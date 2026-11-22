@@ -40,6 +40,7 @@ const GROUPS = {
     'telemetry-heartbeat.mjs',
     'system-font-fallback.mjs',
     'pdfjs-wasm-assets.mjs',         // 扫描页 JBIG2/JPEG2000 解码资源与 wasmUrl 接线
+    'native-file-io.mjs',            // 文件读取 + MD5 下移 Tauri 的接线与哈希向量
     'window-state.mjs',
     'startup-file.mjs',
     'recent-time-group.mjs',
@@ -82,6 +83,7 @@ const GROUPS = {
     'oobe-skip-check-mutation.mjs',
     // 严格形式化验证：新增模块的变异测试
     'large-doc-mutation.mjs',
+    'native-file-io-mutation.mjs',   // 原生读取守卫的变异自检（16 项）
     'gesture-tolerance-mutation.mjs',
     'gesture-damper-mutation.mjs',
     'gesture-pinch-mutation.mjs',

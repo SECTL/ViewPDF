@@ -2,9 +2,16 @@
 // Tauri IPC 命令注册入口，集成了图像处理、设置管理、文件转换、更新检测等核心模块
 
 use tauri::{Manager, Emitter};
+use tauri::ipc::Response;
 
 use zip::ZipArchive;
 use std::io::{Read, Write};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::UNIX_EPOCH;
+use once_cell::sync::Lazy;
+
+mod md5;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -54,6 +61,98 @@ impl AppPaths {
             config_dir,
             cache_dir,
         })
+    }
+}
+
+// ==================== 文件读取 + MD5 下移 ====================
+//
+// 原先前端 fs.readFile 拿到 45MB 字节后，还要用纯 JS 再算一遍 MD5（实测 ~1.2s），
+// Word 路径更是把整份文件 Array.from 成 JSON 数字数组经 IPC 送回 Rust。
+// 这里让 Rust 读一次文件、算一次哈希，字节以 binary IPC 回传（前端拿到 ArrayBuffer），
+// 哈希按 path+size+mtime 缓存在内存里，由 file_hash_take 取回。
+// 任何一步失败前端都会回退到旧的 fs.readFile + main_file_md5 路径。
+
+#[derive(Debug, Clone)]
+struct FileHashEntry {
+    size: u64,
+    mtime_ms: i64,
+    hash: String,
+}
+
+/// 会话内哈希备忘。与前端 _FILE_HASH_MEMO_MAX 同阶；超过后按插入顺序淘汰。
+/// 用 Mutex 是因为 Tauri command 可在多线程上并发执行。
+static FILE_HASH_CACHE: Lazy<Mutex<HashMap<std::path::PathBuf, FileHashEntry>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+const FILE_HASH_CACHE_MAX: usize = 128;
+
+fn file_mtime_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 路径校验：自定义 command 默认绕过 Tauri fs 的 ACL，必须自己守住 scope。
+/// capabilities/default.json 的 fs:scope 是 ** 全放行 + 少量 deny，这里按同样的口径：
+/// canonicalize（同时拆掉符号链接逃逸）后拒绝命中敏感目录的文件。
+fn allowed_doc_path(path: &str) -> Result<std::path::PathBuf, String> {
+    let raw = std::path::Path::new(path);
+    let canonical = std::fs::canonicalize(raw)
+        .map_err(|e| format!("无法访问文件: {}", e))?;
+    if !canonical.is_file() {
+        return Err("路径不是文件".to_string());
+    }
+    let denied = ["ebwebview", ".ssh", ".aws", ".gnupg"];
+    for comp in canonical.components() {
+        let name = comp.as_os_str().to_string_lossy().to_lowercase();
+        if denied.iter().any(|d| name == *d) {
+            return Err(format!("拒绝访问受保护目录: {}", name));
+        }
+    }
+    Ok(canonical)
+}
+
+/// 读文件 + 算 MD5，字节以 binary IPC 回传（前端收到 ArrayBuffer）。
+#[tauri::command]
+fn file_read_with_hash(path: String) -> Result<Response, String> {
+    let canonical = allowed_doc_path(&path)?;
+    let bytes = std::fs::read(&canonical)
+        .map_err(|e| format!("读取文件失败: {}", e))?;
+    let hash = md5::md5_hex(&bytes);
+
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|e| format!("读取文件属性失败: {}", e))?;
+    let entry = FileHashEntry {
+        size: meta.len(),
+        mtime_ms: file_mtime_ms(&meta),
+        hash,
+    };
+    if let Ok(mut cache) = FILE_HASH_CACHE.lock() {
+        if cache.len() >= FILE_HASH_CACHE_MAX && !cache.contains_key(&canonical) {
+            if let Some(oldest) = cache.keys().next().cloned() {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(canonical, entry);
+    }
+    Ok(Response::new(bytes))
+}
+
+/// 取回上一次 file_read_with_hash 算出的 MD5。
+/// 重新 stat 并比对 size+mtime：文件在两次调用间被覆盖时不返回旧哈希。
+#[tauri::command]
+fn file_hash_take(path: String) -> Result<String, String> {
+    let canonical = allowed_doc_path(&path)?;
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|e| format!("读取文件属性失败: {}", e))?;
+    let cache = FILE_HASH_CACHE.lock()
+        .map_err(|e| format!("哈希缓存不可用: {}", e))?;
+    match cache.get(&canonical) {
+        Some(entry) if entry.size == meta.len() && entry.mtime_ms == file_mtime_ms(&meta) => {
+            Ok(entry.hash.clone())
+        }
+        _ => Err("哈希缓存未命中或文件已变化".to_string()),
     }
 }
 
@@ -3048,11 +3147,9 @@ fn office_convert_libreoffice(docx_path: &str, _pdf_path: &str, cache_dir: &std:
         .map_err(|e| format!("LibreOffice 转换失败: {}", e))
 }
 
-/// Tauri IPC 命令：接收 docx 文件字节数据，转换为 PDF 后返回缓存路径
-///
-/// 使用 MD5 内容哈希实现缓存：已转换过的文件直接返回缓存的 PDF，避免重复转换
-#[tauri::command]
-async fn office_convert_docx_to_pdf_bytes(file_data: Vec<u8>, file_name: String, file_md5: String, app: tauri::AppHandle) -> Result<String, String> {
+/// Word 转换实现：路径版与字节版共用同一段逻辑，避免两条路径行为漂移。
+/// 使用 MD5 内容哈希实现缓存：已转换过的文件直接返回缓存的 PDF，避免重复转换。
+fn office_convert_docx_impl(file_data: &[u8], file_name: &str, file_md5: &str, app: &tauri::AppHandle) -> Result<String, String> {
     use std::fs;
     use std::io::Write;
 
@@ -3066,8 +3163,8 @@ async fn office_convert_docx_to_pdf_bytes(file_data: Vec<u8>, file_name: String,
 
     // file_md5 直接拼进缓存文件名，必须先校验成 32 位十六进制；
     // file_name 虽然只用于日志，也走一次清洗，避免将来被拼进路径时带分隔符
-    let file_md5 = validate_hex_md5(&file_md5)?;
-    sanitize_file_name(&file_name)?;
+    let file_md5 = validate_hex_md5(file_md5)?;
+    sanitize_file_name(file_name)?;
 
     let paths = AppPaths::new(&app)?;
     let word_cache = paths.cache_dir.join("word-cache");
@@ -3091,7 +3188,7 @@ async fn office_convert_docx_to_pdf_bytes(file_data: Vec<u8>, file_name: String,
     {
         let mut file = fs::File::create(&temp_docx_path)
             .map_err(|e| format!("创建临时文件失败: {}", e))?;
-        file.write_all(&file_data)
+        file.write_all(file_data)
             .map_err(|e| format!("写入临时文件失败: {}", e))?;
         file.sync_all()
             .map_err(|e| format!("同步文件失败: {}", e))?;
@@ -3168,6 +3265,25 @@ async fn office_convert_docx_to_pdf_bytes(file_data: Vec<u8>, file_name: String,
     } else {
         Err("PDF 文件生成失败".to_string())
     }
+}
+
+/// 旧入口：前端把整份 docx 按 JSON 数组送来（保留作回退路径）。
+#[tauri::command]
+async fn office_convert_docx_to_pdf_bytes(
+    file_data: Vec<u8>, file_name: String, file_md5: String, app: tauri::AppHandle
+) -> Result<String, String> {
+    office_convert_docx_impl(&file_data, &file_name, &file_md5, &app)
+}
+
+/// 新入口：Rust 直接按路径读文件，省掉前端 Array.from + JSON IPC 的大数组搬运。
+#[tauri::command]
+async fn office_convert_docx_to_pdf_path(
+    path: String, file_name: String, file_md5: String, app: tauri::AppHandle
+) -> Result<String, String> {
+    let canonical = allowed_doc_path(&path)?;
+    let bytes = std::fs::read(&canonical)
+        .map_err(|e| format!("读取文件失败: {}", e))?;
+    office_convert_docx_impl(&bytes, &file_name, &file_md5, &app)
 }
 
 /// Tauri IPC 命令：将本地 docx 文件路径转换为 PDF
@@ -3983,10 +4099,13 @@ pub fn app_init_run() {
             app_confirm_close,
             app_close_dialog_mode,
             file_fetch_stat,
+            file_read_with_hash,
+            file_hash_take,
             office_detect_all,
             office_check_runtime,
             office_convert_docx_to_pdf,
             office_convert_docx_to_pdf_bytes,
+            office_convert_docx_to_pdf_path,
             filetype_set_icons,
             device_detect_all,
             get_device_uuid,

@@ -212,12 +212,13 @@ console.log('\n=== 2. 页数轴（N）：窗口化守卫 ===');
     ok('布局高度上限是具体常量（不是散落的魔数）',
         (dr.match(/const MAX_DOC_LAYOUT_PX = (\d+) \* 1000 \* 1000/) || [])[1] === '30');
 
-    // —— 导入路径必须走「感知体积」的哈希入口 ——
+    // —— 导入路径必须走统一读取入口（原生快路径 + 失败回退的体积感知哈希）——
     {
-        const callSites = [...mjs.matchAll(/const fileMd5 = (?:await\s+)?([A-Za-z_$][\w$]*)\(/g)].map(m => m[1]);
-        ok('两处导入路径都走 main_file_md5（自动选同步/流式 + 会话备忘）',
-            callSites.length === 2 && callSites.every(n => n === 'main_file_md5'),
-            `got=${JSON.stringify(callSites)}`);
+        const loadSites = [...mjs.matchAll(/await main_load_pdf_bytes\(/g)].length;
+        ok('三处读取路径都走 main_load_pdf_bytes（Word / PDF / 后台重载）',
+            loadSites === 3, `got=${loadSites}`);
+        ok('哈希统一入口仍调用 main_file_md5（原生失败时回退体积感知哈希 + 会话备忘）',
+            /async function main_load_pdf_bytes[\s\S]*?main_file_md5\(bytes, filePath\)/.test(mjs));
         ok('流式 MD5 有明确的体积阈值（不是无条件走流式）',
             (mjs.match(/const _MD5_STREAM_THRESHOLD = (\d+) \* 1024 \* 1024/) || [])[1] === '4');
         ok('流式 MD5 会话内备忘存在（重复打开不再重算）',
@@ -234,9 +235,9 @@ console.log('\n=== 2. 页数轴（N）：窗口化守卫 ===');
     // 可守的不变式是：转换之前有体积上限守卫，且超限时给出可读提示而不是
     // 让窗口卡死/OOM。
     {
-        const arrIdx = mjs.indexOf('const fileDataForConvert = Array.from(uint8Array)');
-        const guardIdx = mjs.indexOf('if (uint8Array.length > _WORD_MAX_BYTES)');
-        ok('Word 转换的 Array.from 之前有体积上限守卫',
+        const arrIdx = mjs.indexOf('Array.from(uint8Array)');
+        const guardIdx = mjs.indexOf('if (!nativeRead && uint8Array.length > _WORD_MAX_BYTES)');
+        ok('Word 回退路径的 Array.from 之前有体积上限守卫（原生路径不受此限）',
             arrIdx > 0 && guardIdx > 0 && guardIdx < arrIdx,
             `guard@${guardIdx} convert@${arrIdx}`);
         ok('超限时给出可读的错误提示（不是静默 OOM）',

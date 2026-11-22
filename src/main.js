@@ -688,6 +688,34 @@ async function main_file_md5(uint8Array, filePath = null) {
     return md5;
 }
 
+/**
+ * 读文件 + 算哈希的原生快路径。
+ * Rust 读一次文件、算一次 MD5，字节以 binary IPC 回传（前端拿 ArrayBuffer），
+ * 哈希按 path+size+mtime 缓存后由 file_hash_take 取回。
+ * 任何一步失败都回退到 fs.readFile + main_file_md5 —— 新命令只是加速，不承担正确性。
+ */
+async function main_load_pdf_bytes(filePath) {
+    const core = window.__TAURI__?.core;
+    if (core?.invoke) {
+        try {
+            const buffer = await core.invoke('file_read_with_hash', { path: filePath });
+            if (buffer instanceof ArrayBuffer) {
+                const md5 = await core.invoke('file_hash_take', { path: filePath });
+                if (typeof md5 === 'string' && /^[0-9a-f]{32}$/.test(md5)) {
+                    return { bytes: new Uint8Array(buffer), md5, native: true };
+                }
+            }
+        } catch (e) {
+            console.warn('[native-io] 原生读取失败，回退前端路径:', e);
+        }
+    }
+    const { fs } = window.__TAURI__;
+    const fileData = await fs.readFile(filePath);
+    const bytes = fileData instanceof Uint8Array ? fileData : new Uint8Array(fileData);
+    const md5 = await main_file_md5(bytes, filePath);
+    return { bytes, md5, native: false };
+}
+
 // Word 转换要把 Uint8Array 经 Tauri IPC(JSON) 传给 Rust：JSON 会把 TypedArray
 // 序列化成 {"0":..}，因此必须 Array.from 成普通数组。这一步本身改不动（要改
 // 得动 Rust 端），能守的是转换前的体积上限：超限直接给可读提示，不让窗口 OOM/卡死。
@@ -1218,9 +1246,15 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
         
         main_update_loading_progress(window.i18n?.format_translate('loading.readingFile') || '正在读取文件...');
         
-        let fileData;
+        let uint8Array;
+        let fileMd5;
+        let nativeRead = false;
         try {
-            fileData = await fs.readFile(filePath);
+            const payload = await main_load_pdf_bytes(filePath);
+            uint8Array = payload.bytes;
+            fileMd5 = payload.md5;
+            nativeRead = payload.native;
+            console.log('文件大小:', uint8Array.length, '字节');
         } catch (readError) {
             main_hide_loading_overlay();
             console.error('文件读取失败:', readError);
@@ -1231,16 +1265,8 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
 
             return;
         }
-        
-        let uint8Array;
-        if (Array.isArray(fileData)) {
-            uint8Array = new Uint8Array(fileData);
-        } else {
-            uint8Array = new Uint8Array(fileData);
-        }
-        
-        console.log('文件大小:', uint8Array.length, '字节');
-        if (uint8Array.length > _WORD_MAX_BYTES) {
+        // 体积上限只约束回退路径（原生路径不需要把字节搬进 IPC）
+        if (!nativeRead && uint8Array.length > _WORD_MAX_BYTES) {
             main_hide_loading_overlay();
             main_show_error_dialog(
                 window.i18n?.format_translate('errors.convertFailed') || '转换失败',
@@ -1248,7 +1274,6 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             );
             return;
         }
-        const fileMd5 = await main_file_md5(uint8Array, filePath);
         // 与 PDF 路径一致：加载中去重，避免同一 Word 文件并发打开产生重复标签
         if (main_check_file_open(fileMd5) || state.loadingPdfMd5.has(fileMd5)) {
             main_hide_loading_overlay();
@@ -1260,37 +1285,67 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
         main_update_loading_progress(window.i18n?.format_translate('loading.processingWord') || '正在处理 Word 文档...');
         
         const fileName = filePath.split(/[\\/]/).pop();
-        const fileDataForConvert = Array.from(uint8Array);
-        fileData = null;
+        // 原生路径：Rust 按路径自己读，省掉 Array.from + JSON 数组 IPC。
+        // 回退路径：保留旧的字节入参命令，并把大文件挡在 Array.from 之前。
+        let fileDataForConvert = null;
+        if (!nativeRead) fileDataForConvert = Array.from(uint8Array);
         uint8Array = null;
         
         let pdfPath = null;
         try {
-            pdfPath = await invoke('office_convert_docx_to_pdf_bytes', {
-                fileData: fileDataForConvert,
-                fileName: fileName,
-                fileMd5: fileMd5
-            });
+            pdfPath = nativeRead
+                ? await invoke('office_convert_docx_to_pdf_path', {
+                    path: filePath,
+                    fileName: fileName,
+                    fileMd5: fileMd5
+                })
+                : await invoke('office_convert_docx_to_pdf_bytes', {
+                    fileData: fileDataForConvert,
+                    fileName: fileName,
+                    fileMd5: fileMd5
+                });
             console.log('Word 文档已转换为 PDF:', pdfPath);
         } catch (convertError) {
-            main_hide_loading_overlay();
-            console.error('Word 转换失败:', convertError);
-            const errorMsg = String(convertError);
-            let friendlyMsg = window.i18n?.format_translate('errors.wordConvertFailed') || 'Word 文档转换失败';
-            
-            if (errorMsg.includes('Office') || errorMsg.includes('Word') || errorMsg.includes('WPS')) {
-                friendlyMsg = window.i18n?.format_translate('errors.officeCallFailed') || 'Office 软件调用失败\n\n可能的原因：\n• Office 软件未正确安装\n• 文件被其他程序占用\n• 文件格式不支持';
-            }
-            
-            main_show_error_dialog(
-                window.i18n?.format_translate('errors.convertFailed') || '转换失败',
-                friendlyMsg,
-                () => {
-                    main_load_pdf_from_path(filePath);
+            if (nativeRead) {
+                // 新命令失败时重试旧字节路径（此时上面已释放 uint8Array，需重读）
+                try {
+                    const { fs: fsFallback } = window.__TAURI__;
+                    const raw = await fsFallback.readFile(filePath);
+                    const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+                    if (bytes.length <= _WORD_MAX_BYTES) {
+                        pdfPath = await invoke('office_convert_docx_to_pdf_bytes', {
+                            fileData: Array.from(bytes),
+                            fileName: fileName,
+                            fileMd5: fileMd5
+                        });
+                        console.log('Word 文档已转换为 PDF（字节路径回退）:', pdfPath);
+                    }
+                } catch (retryError) {
+                    console.warn('Word 转换字节路径回退失败:', retryError);
                 }
-            );
+            }
+            if (pdfPath) {
+                // 回退成功，继续走后续流程
+            } else {
+                main_hide_loading_overlay();
+                console.error('Word 转换失败:', convertError);
+                const errorMsg = String(convertError);
+                let friendlyMsg = window.i18n?.format_translate('errors.wordConvertFailed') || 'Word 文档转换失败';
 
-            return;
+                if (errorMsg.includes('Office') || errorMsg.includes('Word') || errorMsg.includes('WPS')) {
+                    friendlyMsg = window.i18n?.format_translate('errors.officeCallFailed') || 'Office 软件调用失败\n\n可能的原因：\n• Office 软件未正确安装\n• 文件被其他程序占用\n• 文件格式不支持';
+                }
+
+                main_show_error_dialog(
+                    window.i18n?.format_translate('errors.convertFailed') || '转换失败',
+                    friendlyMsg,
+                    () => {
+                        main_load_pdf_from_path(filePath);
+                    }
+                );
+
+                return;
+            }
         }
         
         main_update_loading_progress(window.i18n?.format_translate('loading.renderingPage') || '正在加载页面...');
@@ -1415,10 +1470,14 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
         
         const { fs } = window.__TAURI__;
         
-        let fileData;
+        let uint8Array;
+        let fileMd5;
         try {
-            fileData = await fs.readFile(filePath);
-            console.log('文件读取成功，数据类型:', typeof fileData, '是否数组:', Array.isArray(fileData));
+            // 原生快路径：Rust 读文件 + MD5；失败自动回退 fs.readFile + main_file_md5
+            const payload = await main_load_pdf_bytes(filePath);
+            uint8Array = payload.bytes;
+            fileMd5 = payload.md5;
+            console.log('PDF数据大小:', uint8Array.length, 'MD5:', fileMd5, '原生读取:', payload.native);
         } catch (readError) {
             console.error('文件读取失败:', readError);
             main_hide_loading_overlay();
@@ -1429,21 +1488,8 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
 
             return;
         }
-        
-        let uint8Array;
-        if (Array.isArray(fileData)) {
-            uint8Array = new Uint8Array(fileData);
-        } else if (fileData instanceof ArrayBuffer) {
-            uint8Array = new Uint8Array(fileData);
-        } else {
-            uint8Array = new Uint8Array(fileData);
-        }
-        
-        console.log('PDF数据大小:', uint8Array.length);
 
-        const fileMd5 = await main_file_md5(uint8Array, filePath);
         if (main_check_file_open(fileMd5) || state.loadingPdfMd5.has(fileMd5)) {
-            fileData = null;
             uint8Array = null;
             main_hide_loading_overlay();
             return;
@@ -1468,7 +1514,6 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             // JBIG2/JPEG2000 等扫描页解码器：pdf.js 6 走 WASM，缺失时整页静默空白
             wasmUrl: PDFJS_ASSETS_BASE + 'wasm/'
         }).promise;
-        fileData = null;
         uint8Array = null;
         console.log('PDF加载成功，页数:', loadedPdfDoc.numPages);
         
@@ -3551,9 +3596,10 @@ async function main_ensure_folder_doc(folder) {
     try {
         const ready = await main_wait_pdfjs();
         if (!ready) return false;
-        const { fs } = window.__TAURI__;
-        let data = await fs.readFile(folder.reloadPath);
-        if (!(data instanceof Uint8Array)) data = new Uint8Array(data);
+        // 与首次打开共用原生读取快路径（含失败回退）；这里不需要 md5，
+        // 读一次文件即可，但统一走同一入口避免两处读取行为漂移。
+        const payload = await main_load_pdf_bytes(folder.reloadPath);
+        const data = payload.bytes;
         const doc = await pdfjsLib.getDocument({
             data: data,
             enableXfa: false,
