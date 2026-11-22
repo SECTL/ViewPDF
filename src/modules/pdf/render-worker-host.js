@@ -3,7 +3,7 @@
  *
  * 职责：
  * - worker 生命周期管理（懒创建、崩溃检测）
- * - 文档字节投递（pdfDoc.getData() 取副本 → transfer 给渲染线程）
+ * - 文档字节投递（优先 transfer main.js 留存的原始字节；取不到才 getData() 复制）
  * - 请求调度：可见页渲染优先于预渲染（unshift / push 两级队列）
  * - 按页取消：force 重渲染、虚拟化卸载、关文档时停掉在途任务
  *
@@ -160,12 +160,27 @@ export class PdfRenderWorkerHost {
         if (this._open_failed_doc === pdfDoc) return false;
 
         let bytes;
+        let from_source = false;
         try {
-            // getData() 返回原字节副本；再复制一份以 transfer（零拷贝移交，
-            // 避免与 pdf.js 内部持有的缓冲共享所有权）
-            const raw = await pdfDoc.getData();
-            bytes = new Uint8Array(raw.length);
-            bytes.set(raw);
+            // main.js 在 getDocument 时给 pdf.js 的是副本，原始字节没人持有，
+            // 可直接 transfer —— 省掉 getData() + set() 两次全量拷贝。
+            // 取不到（老 pdfDoc / 非完整视图 / 已 transfer 过）就走原来的复制路径。
+            const src = pdfDoc?._vpSourceBytes;
+            if (src instanceof Uint8Array
+                && src.byteOffset === 0
+                && src.byteLength === src.buffer.byteLength) {
+                bytes = src;
+                from_source = true;
+                // 必须在 postMessage 前清空：串行链里下一次 ensure_document
+                // 不能再次 transfer 已经 detach 的 buffer。
+                pdfDoc._vpSourceBytes = null;
+            } else {
+                // getData() 返回原字节副本；再复制一份以 transfer（零拷贝移交，
+                // 避免与 pdf.js 内部持有的缓冲共享所有权）
+                const raw = await pdfDoc.getData();
+                bytes = new Uint8Array(raw.length);
+                bytes.set(raw);
+            }
         } catch (e) {
             console.warn('[render-worker-host] 读取文档字节失败:', e);
             this._open_failed_doc = pdfDoc;
@@ -182,6 +197,10 @@ export class PdfRenderWorkerHost {
             this._cur_doc = pdfDoc;
             return true;
         } catch (e) {
+            // postMessage 抛错时 transfer 并未发生，把原始字节还回去以便下次再试
+            if (from_source) {
+                try { pdfDoc._vpSourceBytes = bytes; } catch (_) {}
+            }
             console.warn('[render-worker-host] 文档投递失败，回退主线程渲染:', e);
             this._open_failed_doc = pdfDoc;
             return false;

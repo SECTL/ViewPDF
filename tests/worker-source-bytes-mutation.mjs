@@ -1,0 +1,102 @@
+// 变异测试：逐个破坏 worker-source-bytes.mjs 的守卫，确认每条真的会变红。
+// 只在 os.tmpdir() 的隔离副本里改文件，绝不碰仓库源码。
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+const HARNESS = 'tests/worker-source-bytes.mjs';
+const FILES = ['src/main.js', 'src/modules/pdf/render-worker-host.js'];
+const ORIG = Object.fromEntries(FILES.map(f => [f, fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n')]));
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wsb-mut-'));
+fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
+fs.copyFileSync(HARNESS, path.join(tmpDir, HARNESS));
+for (const f of FILES) {
+    const dst = path.join(tmpDir, f);
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.writeFileSync(dst, ORIG[f], 'utf8');
+}
+
+const M = [
+    {
+        label: 'PDF 打开时把原始字节直接给 pdf.js',
+        file: 'src/main.js', expect: '三处 getDocument 都给 pdf.js 副本',
+        from: 'data: uint8Array.slice(),', to: 'data: uint8Array,',
+    },
+    {
+        label: 'Word 转换产物把原始字节直接给 pdf.js',
+        file: 'src/main.js', expect: '三处 getDocument 都给 pdf.js 副本',
+        from: 'data: pdfBytes.slice(),', to: 'data: pdfBytes.buffer,',
+    },
+    {
+        label: '后台重载把原始字节直接给 pdf.js',
+        file: 'src/main.js', expect: '三处 getDocument 都给 pdf.js 副本',
+        from: 'data: data.slice(),', to: 'data: data,',
+    },
+    {
+        label: 'PDF 打开不再挂原始字节',
+        file: 'src/main.js', expect: '三处 getDocument 都把原始字节挂到 pdfDoc',
+        from: 'main_attach_worker_source(loadedPdfDoc, uint8Array);', to: '',
+    },
+    {
+        label: 'helper 挂到别的属性名',
+        file: 'src/main.js', expect: 'helper 用 _vpSourceBytes 挂载原字节',
+        from: "Object.defineProperty(pdfDoc, '_vpSourceBytes', {", to: "Object.defineProperty(pdfDoc, '_vpOther', {",
+    },
+    {
+        label: 'helper 不再拒绝非完整视图',
+        file: 'src/main.js', expect: 'helper 拒绝非完整视图',
+        from: 'if (bytes.byteOffset !== 0 || bytes.byteLength !== bytes.buffer.byteLength) return pdfDoc;',
+        to: 'if (false) return pdfDoc;',
+    },
+    {
+        label: 'Worker 不再读原始字节',
+        file: 'src/modules/pdf/render-worker-host.js', expect: '有原始字节时不调用 getData',
+        from: 'if (src instanceof Uint8Array', to: 'if (false',
+    },
+    {
+        label: 'Worker 不再校验完整视图',
+        file: 'src/modules/pdf/render-worker-host.js', expect: 'Worker 校验完整视图',
+        from: '&& src.byteOffset === 0', to: '&& true',
+    },
+    {
+        label: 'transfer 前不清空属性（重复 transfer 会 detach）',
+        file: 'src/modules/pdf/render-worker-host.js', expect: 'transfer 前先清空属性',
+        from: 'pdfDoc._vpSourceBytes = null;', to: 'pdfDoc._vpSourceBytes = void 0;',
+    },
+    {
+        label: 'postMessage 不再带 transfer list',
+        file: 'src/modules/pdf/render-worker-host.js', expect: 'postMessage 仍带 transfer list',
+        from: "postMessage({ type: 'open', id, data: bytes }, [bytes.buffer]);",
+        to: "postMessage({ type: 'open', id, data: bytes });",
+    },
+    {
+        label: '回退路径不再复制 getData 结果',
+        file: 'src/modules/pdf/render-worker-host.js', expect: 'getData 复制回退仍在',
+        from: 'bytes.set(raw);', to: 'bytes = raw;',
+    },
+    {
+        label: '投递失败不再恢复原始字节',
+        file: 'src/modules/pdf/render-worker-host.js', expect: 'postMessage 失败时恢复原始字节',
+        from: 'if (from_source) {', to: 'if (false) {',
+    },
+];
+
+let pass = 0, fail = 0;
+for (const m of M) {
+    const src = ORIG[m.file];
+    const hits = src.split(m.from).length - 1;
+    if (hits !== 1) { fail++; console.log('FAIL  [' + m.label + '] 锚点出现 ' + hits + ' 次'); continue; }
+    fs.writeFileSync(path.join(tmpDir, m.file), src.replace(m.from, m.to), 'utf8');
+    let out = '';
+    try { out = execFileSync(process.execPath, [HARNESS], { cwd: tmpDir, encoding: 'utf8', timeout: 60000 }); }
+    catch (e) { out = (e.stdout || '') + (e.stderr || ''); }
+    const caught = out.split('\n').some(l => l.startsWith('FAIL') && l.includes(m.expect));
+    if (caught) { pass++; console.log('PASS  ' + m.label); }
+    else { fail++; console.log('FAIL  [' + m.label + '] 没抓到（预期 ' + m.expect + '）'); }
+    fs.writeFileSync(path.join(tmpDir, m.file), src, 'utf8');
+}
+fs.rmSync(tmpDir, { recursive: true, force: true });
+console.log('\n==== ' + pass + ' passed, ' + fail + ' failed ====');
+if (fail) process.exitCode = 1;

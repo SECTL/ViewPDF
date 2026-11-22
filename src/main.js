@@ -716,6 +716,26 @@ async function main_load_pdf_bytes(filePath) {
     return { bytes, md5, native: false };
 }
 
+/**
+ * 把「原始文件字节」挂到 pdfDoc 上，供渲染 Worker 直接 transfer。
+ *
+ * 关键在所有权：getDocument 收到的必须是 **副本** —— pdf.js 自己的 worker
+ * 可能 transfer/detach 传入的 buffer；原始那份留在主线程没人持有，才能安全地
+ * 移交给渲染 Worker。这样原本 Worker 装载时的 getData() + set() 两次全量拷贝
+ * 就省掉了（45MB 扫描版每开一次省约 90MB 临时分配）。
+ *
+ * 非完整视图（有 byteOffset 或底层 buffer 更大）不能整体 transfer，
+ * 直接不挂，Worker 会走原来的复制回退。
+ */
+function main_attach_worker_source(pdfDoc, bytes) {
+    if (!pdfDoc || !(bytes instanceof Uint8Array)) return pdfDoc;
+    if (bytes.byteOffset !== 0 || bytes.byteLength !== bytes.buffer.byteLength) return pdfDoc;
+    Object.defineProperty(pdfDoc, '_vpSourceBytes', {
+        value: bytes, writable: true, configurable: true, enumerable: false
+    });
+    return pdfDoc;
+}
+
 // Word 转换要把 Uint8Array 经 Tauri IPC(JSON) 传给 Rust：JSON 会把 TypedArray
 // 序列化成 {"0":..}，因此必须 Array.from 成普通数组。这一步本身改不动（要改
 // 得动 Rust 端），能守的是转换前的体积上限：超限直接给可读提示，不让窗口 OOM/卡死。
@@ -1365,9 +1385,9 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             }
             
             let pdfBytes = await fs.readFile(pdfPath);
-            let pdfArrayBuffer = pdfBytes.buffer;
             wordPdfDoc = await pdfjsLib.getDocument({
-                data: pdfArrayBuffer,
+                // pdf.js 拿副本，原始字节留给渲染 Worker transfer（见 main_attach_worker_source）
+                data: pdfBytes.slice(),
                 enableXfa: false,
                 // 大文件不自动预取全部字节：按需 Range 读取，省一份内存
                 disableAutoFetch: true,
@@ -1382,8 +1402,8 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
                 // 抑制 PDF 内嵌字体触发的 "TT: undefined function" 等噪音警告
                 verbosity: pdfjsLib.VerbosityLevel?.ERRORS ?? 0
             }).promise;
+            main_attach_worker_source(wordPdfDoc, pdfBytes);
             pdfBytes = null;
-            pdfArrayBuffer = null;
             console.log('PDF加载成功，页数:', wordPdfDoc.numPages);
             
             const totalPages = wordPdfDoc.numPages;
@@ -1497,7 +1517,8 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
         state.loadingPdfMd5.add(fileMd5);
         loadingPdfMd5 = fileMd5;
         loadedPdfDoc = await pdfjsLib.getDocument({
-            data: uint8Array,
+            // pdf.js 拿副本，原始字节留给渲染 Worker transfer（见 main_attach_worker_source）
+            data: uint8Array.slice(),
             enableXfa: false,
             // 大文件不自动预取全部字节：按需 Range 读取，省一份内存
             disableAutoFetch: true,
@@ -1514,6 +1535,7 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             // JBIG2/JPEG2000 等扫描页解码器：pdf.js 6 走 WASM，缺失时整页静默空白
             wasmUrl: PDFJS_ASSETS_BASE + 'wasm/'
         }).promise;
+        main_attach_worker_source(loadedPdfDoc, uint8Array);
         uint8Array = null;
         console.log('PDF加载成功，页数:', loadedPdfDoc.numPages);
         
@@ -3601,7 +3623,8 @@ async function main_ensure_folder_doc(folder) {
         const payload = await main_load_pdf_bytes(folder.reloadPath);
         const data = payload.bytes;
         const doc = await pdfjsLib.getDocument({
-            data: data,
+            // 与首次打开同口径：pdf.js 拿副本，原始字节留给渲染 Worker
+            data: data.slice(),
             enableXfa: false,
             // 大文件不自动预取全部字节（与首次打开同口径）
             disableAutoFetch: true,
@@ -3615,6 +3638,7 @@ async function main_ensure_folder_doc(folder) {
             // JBIG2/JPEG2000 等扫描页解码器：pdf.js 6 走 WASM，缺失时整页静默空白
             wasmUrl: PDFJS_ASSETS_BASE + 'wasm/'
         }).promise;
+        main_attach_worker_source(doc, data);
         folder.pdfDoc = doc;
         folder.totalPages = doc.numPages;
         console.log('[tabs] 已重新加载后台文档:', folder.name);
