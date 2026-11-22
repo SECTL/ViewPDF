@@ -39,6 +39,7 @@ const GROUPS = {
     'oobe-skip-check.mjs',
     'telemetry-heartbeat.mjs',
     'system-font-fallback.mjs',
+    'pdfjs-wasm-assets.mjs',         // 扫描页 JBIG2/JPEG2000 解码资源与 wasmUrl 接线
     'window-state.mjs',
     'startup-file.mjs',
     'recent-time-group.mjs',

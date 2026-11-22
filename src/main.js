@@ -1321,6 +1321,8 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
                 standardFontDataUrl: PDFJS_ASSETS_BASE + 'standard_fonts/',
                 cMapUrl: PDFJS_ASSETS_BASE + 'cmaps/',
                 cMapPacked: true,
+                // 扫描页 JBIG2/JPEG2000 解码器：pdf.js 6 走 WASM，缺失时整页静默空白
+                wasmUrl: PDFJS_ASSETS_BASE + 'wasm/',
                 // 仅报告错误级日志（getDocument 只认参数里的 verbosity，全局赋值无效），
                 // 抑制 PDF 内嵌字体触发的 "TT: undefined function" 等噪音警告
                 verbosity: pdfjsLib.VerbosityLevel?.ERRORS ?? 0
@@ -1462,7 +1464,9 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             isEvalSupported: false,
             standardFontDataUrl: PDFJS_ASSETS_BASE + 'standard_fonts/',
             cMapUrl: PDFJS_ASSETS_BASE + 'cmaps/',
-            cMapPacked: true
+            cMapPacked: true,
+            // JBIG2/JPEG2000 等扫描页解码器：pdf.js 6 走 WASM，缺失时整页静默空白
+            wasmUrl: PDFJS_ASSETS_BASE + 'wasm/'
         }).promise;
         fileData = null;
         uint8Array = null;
@@ -3561,7 +3565,9 @@ async function main_ensure_folder_doc(folder) {
             isEvalSupported: false,
             standardFontDataUrl: PDFJS_ASSETS_BASE + 'standard_fonts/',
             cMapUrl: PDFJS_ASSETS_BASE + 'cmaps/',
-            cMapPacked: true
+            cMapPacked: true,
+            // JBIG2/JPEG2000 等扫描页解码器：pdf.js 6 走 WASM，缺失时整页静默空白
+            wasmUrl: PDFJS_ASSETS_BASE + 'wasm/'
         }).promise;
         folder.pdfDoc = doc;
         folder.totalPages = doc.numPages;

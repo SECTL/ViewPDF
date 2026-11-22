@@ -79,6 +79,9 @@ const BASE_OPTIONS = {
     standardFontDataUrl: new URL('./standard_fonts/', import.meta.url).href,
     cMapUrl: new URL('./cmaps/', import.meta.url).href,
     cMapPacked: true,
+    // 扫描页 JBIG2/JPEG2000 走 WASM 解码器；缺失时 pdf.js 跳过图像 → 整页白屏。
+    // 路径相对本文件，与主线程的 PDFJS_ASSETS_BASE + 'wasm/' 指向同一目录。
+    wasmUrl: new URL('./wasm/', import.meta.url).href,
     // 无 DOM 环境的画布/滤镜工厂（见上方类定义）。缺省时 pdf.js 用
     // DOMCanvasFactory（document.createElement）——凡命中临时画布的特性
     // （平铺图案/网格渐变/透明组/蒙版/图片重采样）整页崩溃回退主线程。
