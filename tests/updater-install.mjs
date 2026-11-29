@@ -152,6 +152,9 @@ ok('pubkey 非空且不是文件路径', (() => {
 const ep = /"endpoints"\s*:\s*\[([\s\S]*?)\]/.exec(conf)?.[1] || '';
 const urls = [...ep.matchAll(/"(https:\/\/[^"]+)"/g)].map(m => m[1]);
 ok('GitHub 直连是首选 endpoint', urls[0]?.startsWith('https://github.com/SECTL/ViewPDF/'), JSON.stringify(urls));
+ok('endpoint 指向 releases/latest（与安装包同一 release）',
+  urls[0]?.includes('/releases/latest/download/latest.json'), JSON.stringify(urls));
+ok('不再用单独的 updater-manifests release', !conf.includes('updater-manifests'));
 ok('gh-proxy 是兜底 endpoint', urls.some(u => u.startsWith('https://gh-proxy.com/')));
 ok('manifest 只服务 windows-x86_64（Linux 不走 updater）', !/darwin-x86_64|linux-x86_64/.test(conf));
 
@@ -182,9 +185,10 @@ ok('不再用 v1 的 TAURI_PRIVATE_KEY 做构建 env', !/TAURI_PRIVATE_KEY:\s*\$
 ok('.sig 被保留', /! -name '\*\.sig'/.test(ci));
 ok('prerelease 从 build-info.json 读', ci.includes("jq -r '.prerelease' src-tauri/build-info.json"));
 ok('tag 正则 -(alpha|beta|rc) 已移除', !/-\(alpha\|beta\|rc\)/.test(ci));
-ok('生成 latest.json', ci.includes('> latest.json'));
-ok('manifest 发到固定 tag updater-manifests', ci.includes('tag_name: updater-manifests'));
-ok('manifest release 必须 published', /tag_name: updater-manifests[\s\S]*?draft: false/.test(ci));
+ok('manifest 输出到 artifacts/latest.json（随安装包一起上传）', ci.includes('> artifacts/latest.json'));
+ok('不再单独发 updater-manifests release', !ci.includes('tag_name: updater-manifests'));
+ok('版本 release 必须 published（releases/latest 才能取到 manifest）', /Create GitHub Release[\s\S]{0,200}?draft: false/.test(ci));
+ok('Create Release 的 files 覆盖 artifacts/**（含 manifest）', /Create GitHub Release[\s\S]{0,200}?files: artifacts\/\*\*/.test(ci));
 ok('有双端点一致性探测', ci.includes('Verify updater endpoints agree'));
 ok('CI 校验 version 与 signature', ci.includes('signature | length > 0'));
 ok('manifest version 从 Cargo 版本取（非 git tag 名，保证与签名一致）',
@@ -192,7 +196,9 @@ ok('manifest version 从 Cargo 版本取（非 git tag 名，保证与签名一�
 ok('SECTL 包查询用 Cargo 版本带 v 前缀（非 git tag）',
   ci.includes('--arg t "v$version"'));
 ok('SECTL 包查询按 Windows 平台筛选（否则会选到 Linux AppImage）',
-  /version_tag == \$t and \.os == "Windows" and \(\.file_name \/\/ ""\) \| endswith\("-setup\.exe"\)/.test(ci));
+  /version_tag == \$t and \.os == "Windows" and \(\(\.file_name \/\/ ""\) \| endswith\("-setup\.exe"\)\)/.test(ci));
+ok('endswith 管道整体加括号（jq 优先级：否则 endswith 收到 boolean 报错）',
+  /\(\(\.file_name \/\/ ""\) \| endswith\("-setup\.exe"\)\)/.test(ci));
 ok('SECTL 包查询优先 NSIS setup.exe（与签名/下载一致）',
   ci.includes('endswith("-setup.exe")'));
 ok('有 exe 兜底查询（setup.exe 命名不符时）',

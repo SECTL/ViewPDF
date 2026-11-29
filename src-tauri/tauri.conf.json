@@ -80,8 +80,8 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc2MTAzMTAxMDU2RURCMTYKUldRVzIyNEZBVEVRZHRpR0F4enlqazRmV1pRdVBhU1pXSjE3Uzc5ZzRLYTYvSnVZRzZXZ2FBZFEK",
       "endpoints": [
-        "https://github.com/SECTL/ViewPDF/releases/download/updater-manifests/latest.json",
-        "https://gh-proxy.com/https://github.com/SECTL/ViewPDF/releases/download/updater-manifests/latest.json"
+        "https://github.com/SECTL/ViewPDF/releases/latest/download/latest.json",
+        "https://gh-proxy.com/https://github.com/SECTL/ViewPDF/releases/latest/download/latest.json"
       ],
       "windows": { "installMode": "passive" },
       "requireSignedVersion": true
