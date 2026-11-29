@@ -3227,6 +3227,9 @@ class DocumentReaderManager {
         if (!page_data) return;
         page_data.is_visible = false;
 
+        // 实验性文字选择层：离屏即拆，防止滚动过的页把成千 span 留在 DOM 里
+        this._hybrid?.on_hidden(page_data);
+
         // 立即归还显示画布到复用池（2026-11-21）：位图在提交时已入 _page_bitmap_cache，
         // 回翻该页会走缓存快速路径直接回贴，无需重新栅格化；画布本身继续占着
         // backing store 毫无意义（页面已完全离开视口）。早归还才能让**紧接着的
@@ -4089,10 +4092,14 @@ class DocumentReaderManager {
             this._render_in_flight++;
             try {
             if (force && page_data.pdf_render_task) {
+                // 先取出与本 task 同源的 promise，再 cancel：取消会同步 reject 它。
+                // 两处兜底都要挂 —— task promise 是直接被 reject 的那个，外层
+                // render_promise 是旧调用方 await 的那个。只兜其中一个仍可能漏。
+                const cancelled_task_promise = page_data.pdf_render_task_promise;
                 page_data.pdf_render_task.cancel?.();
                 page_data.pdf_render_task = null;
-                // 被取消的旧任务其 promise 会以 RenderingCancelledException reject；
-                // 此处兜底吞掉，避免旧调用方缺失 catch 时产生 Uncaught (in promise)
+                page_data.pdf_render_task_promise = null;
+                try { cancelled_task_promise?.catch(() => {}); } catch (_) {}
                 try { prev_render_promise?.catch(() => {}); } catch (_) {}
             }
             // force 取消：渲染线程在途请求一并停掉（旧结果同样会被 seq 丢弃，
@@ -4210,10 +4217,18 @@ class DocumentReaderManager {
                     // force 重渲染/页面卸载会在 await 之前 cancel 本任务，其 promise
                     // 会以 RenderingCancelledException reject。先挂 noop catch 兜住
                     // 「Uncaught (in promise)」；下方 await 仍能正常收到取消异常。
-                    render_task.promise.catch(() => {});
+                    //
+                    // 必须把「被 cancel 的对象」与「兜底 catch 的 promise」绑成同一对：
+                    // task 引用会被后续 force 调用覆盖，若取消方从 page_data 上取到的
+                    // promise 与本任务 promise 不同源，noop catch 就落空。这里把本次
+                    // 任务的 promise 单独记在页上，取消方一律按它兜底（见 4092 / 5141）。
+                    const task_promise = render_task.promise;
+                    task_promise.catch(() => {});
                     page_data.pdf_render_task = render_task;
-                    await render_task.promise;
+                    page_data.pdf_render_task_promise = task_promise;
+                    await task_promise;
                     page_data.pdf_render_task = null;
+                    page_data.pdf_render_task_promise = null;
 
                     // 结果收尾统一走 _pdf_commit_render_result（与渲染线程路径共用）：
                     // 过期丢弃 → 原子换帧 → 守卫参数写入 → 位图缓存 → 页盒校验 →
@@ -4233,6 +4248,10 @@ class DocumentReaderManager {
                 this._render_in_flight--;
             }
         })();
+        // 统一兜底：外层渲染 promise 可能与页上的 task 引用错位（force 并发改写），
+        // 或调用方因 seq 过期提前放弃 await。此处 noop catch 只标记 rejection
+        // 已处理，不会吞掉下方 await 收到的异常（取消仍走正常清理路径）。
+        render_promise.catch(() => {});
         page_data.pdf_render_promise = render_promise;
 
         try {
@@ -5138,9 +5157,14 @@ class DocumentReaderManager {
         this._hybrid?.release(page_data);
 
         if (page_data.pdf_render_task) {
+            const cancelled_task_promise = page_data.pdf_render_task_promise;
             page_data.pdf_render_task.cancel?.();
             page_data.pdf_render_task = null;
-            // 兜底吞掉被取消任务 promise 的预期 reject（见 _render_pdf_page_direct 同类处理）
+            page_data.pdf_render_task_promise = null;
+            // 兜底吞掉被取消任务 promise 的预期 reject（见 _render_pdf_page_direct 同类处理）。
+            // task promise 与外层渲染 promise 都要兜：前者被 cancel 直接 reject，
+            // 后者是调用方 await 的对象；任一处缺失都会留下 Uncaught (in promise)。
+            try { cancelled_task_promise?.catch(() => {}); } catch (_) {}
             try { page_data.pdf_render_promise?.catch(() => {}); } catch (_) {}
         }
         // 渲染线程在途请求一并取消（释放 worker 渲染槽位）
@@ -7450,6 +7474,7 @@ class DocumentReaderManager {
         for (let i = 0; i < this.page_manager.pages_list.length; i++) {
             const pd = this.page_manager.pages_list[i];
             if (!pd) continue;
+
             pd.stroke_history = [];
             // 坐标基准作废：批注已清空，但留着旧基准会让下一份批注按错误的
             // 补偿比例落笔（比例 = 当前页盒 / coord 基准）。
@@ -8006,7 +8031,13 @@ class DocumentReaderManager {
                 viewport,
                 transform: [1, 0, 0, 1, offset_x, offset_y]
             });
-            await task.promise;
+            // 与主线程整页渲染同口径：缩略图任务同样可能被取消（换文档时
+            // pdfDoc.destroy() 会 cancel 该页所有在途任务，宿主侧也可能提前放弃）。
+            // 创建后立刻挂 noop catch 消除 "Uncaught (in promise)"；下方 await
+            // 仍收到取消异常，交给 _load_page_sidebar_thumbnail 的清理分支。
+            const thumb_promise = task.promise;
+            thumb_promise.catch(() => {});
+            await thumb_promise;
 
             // 将渲染结果转换为blob URL并缓存
             const blob_url = await new Promise(resolve => {

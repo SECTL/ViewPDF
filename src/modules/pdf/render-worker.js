@@ -170,8 +170,14 @@ self.onmessage = async (e) => {
                         viewport,
                         annotationMode: 0
                     });
+                    // cancel 消息 / close / pdfDoc.destroy() 都会 reject 该 promise。
+                    // 创建后立刻挂 noop catch：即使下方 await 的 handler 尚未挂上，
+                    // 取消也不会变成 "Uncaught (in promise)"；await 仍能收到异常，
+                    // 走 catch 分支回 render-error(cancelled) 让宿主清理请求槽位。
+                    const task_promise = task.promise;
+                    task_promise.catch(() => {});
                     render_tasks.set(req, task);
-                    await task.promise;
+                    await task_promise;
                     render_tasks.delete(req);
 
                     const bitmap = canvas.transferToImageBitmap();

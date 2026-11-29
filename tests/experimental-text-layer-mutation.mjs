@@ -1,4 +1,4 @@
-// 断言 experimental-text-layer.mjs 的守卫都能被对应变异触发（新分层架构）。
+// 断言 experimental-text-layer.mjs 的守卫都能被对应变异触发（透明选择层架构）。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,7 +12,122 @@ fs.cpSync('src', path.join(tmpDir, 'src'), { recursive: true });
 fs.mkdirSync(path.join(tmpDir, 'src-tauri', 'src'), { recursive: true });
 fs.cpSync('src-tauri/src/lib.rs', path.join(tmpDir, 'src-tauri/src/lib.rs'));
 
+const P = 'src/modules/pdf/hybrid/pipeline.js';
+const R = 'src/modules/pdf/document_reader.js';
+const C = 'src/styles.css';
 const M = [
+    {
+        label: '管线改为接管视觉（return true）',
+        expect: 'render 恒返回 false',
+        file: P,
+        from: '            return false; // ← 视觉完全交给旧栅格路径',
+        to: '            return true;',
+    },
+    {
+        label: '选择层改回旧类名（被旧路径清理误删）',
+        expect: '文字层类名独立',
+        file: P,
+        from: "            container.className = 'doc-reader-hybrid-text';",
+        to: "            container.className = 'doc-reader-text-layer';",
+    },
+    {
+        label: '去掉幂等检查（重复建层）',
+        expect: '重复 render 复用同一容器',
+        file: P,
+        from: '        if (st?.container?.parentNode === el && st.css_w === css_w && st.rot === rot) {\n            return false;\n        }',
+        to: '        /* no idempotence */',
+    },
+    {
+        label: '尺寸变化不重建（坐标错位）',
+        expect: '旧容器已移除',
+        file: P,
+        from: '        if (st) this.release(page_data);',
+        to: '        /* keep stale layer */',
+    },
+    {
+        label: '预渲染也建文字层（DOM 堆积）',
+        expect: '离屏预渲染不建层',
+        file: P,
+        from: '        if (flags.is_prerender) return false;',
+        to: '        /* prerender builds layer */',
+    },
+    {
+        label: '隐藏页不拆层（span 常驻 DOM）',
+        expect: '隐藏后拆层',
+        file: P,
+        from: '    on_hidden(page_data) { this.release(page_data); }',
+        to: '    on_hidden(page_data) { /* keep */ }',
+    },
+    {
+        label: 'span 上限放宽回去',
+        expect: 'span 上限收紧到 4000',
+        file: P,
+        from: 'const MAX_TEXT_DIVS = 4000;',
+        to: 'const MAX_TEXT_DIVS = 100000;',
+    },
+    {
+        label: '关闭开关不拆层',
+        expect: '关闭开关后拆除选择层',
+        file: P,
+        from: '    _yield(page_data) {\n        if (!page_data?.__hybrid) return;\n        this.release(page_data);\n    }',
+        to: '    _yield(page_data) { /* keep layer */ }',
+    },
+    {
+        label: 'release 不拆层',
+        expect: 'release 拆层并递增代次',
+        file: P,
+        from: '        try { st.container?.remove?.(); } catch (_) {}\n        page_data.__hybrid = null;',
+        to: '        /* keep */',
+    },
+    {
+        label: '占位渲染也建层',
+        expect: '占位渲染不建层',
+        file: P,
+        from: '        if (flags.is_placeholder) return false;',
+        to: '        /* placeholder handled */',
+    },
+    {
+        label: '总入口从旧 reader 删除',
+        expect: 'document_reader.js 中 hybrid 总入口出现 1 次',
+        file: R,
+        from: '        if (await this._hybrid?.render(page_index, page_data, {\n            is_prerender, is_placeholder,\n        })) return;',
+        to: '        /* dispatch removed */',
+    },
+    {
+        label: '池化画布不复原 className',
+        expect: '池化画布取用时复原成老画布身份',
+        file: R,
+        from: "                c.className = 'doc-reader-pdf-canvas';\n                c.style.background = '';",
+        to: '                /* pooled as-is */',
+    },
+    {
+        label: '关文档时先清空池再 close',
+        expect: '关文档先 close 再清池',
+        file: R,
+        from: "        this._hybrid?.close();\n\n        // 释放 canvas 池",
+        to: "        // 释放 canvas 池",
+    },
+    {
+        label: 'CSS 文字层改回可见（重影）',
+        expect: '选择层 span 透明',
+        file: C,
+        from: '.doc-reader-hybrid-text span,\n.doc-reader-hybrid-text br {\n    color: transparent;',
+        to: '.doc-reader-hybrid-text span,\n.doc-reader-hybrid-text br {\n    color: #000;',
+    },
+    {
+        label: 'CSS 重新隐藏老画布（视觉丢失）',
+        expect: '不再隐藏老画布',
+        file: C,
+        from: '/* pdf.js 6.5.438 的 TextLayer CSS 契约（实验性：透明文字选择层）。',
+        to: '.doc-reader-page.hybrid-active .doc-reader-pdf-canvas { visibility: hidden; }\n/* pdf.js 6.5.438 的 TextLayer CSS 契约（实验性：透明文字选择层）。',
+    },
+    {
+        label: 'CSS 禁止文本选择（功能失效）',
+        expect: '选择层文本可选中',
+        file: C,
+        from: '    /* 全局规则已禁用所有文本选择（含这一层），无需在此重复声明。 */',
+        to: '    /* 全局规则已禁用所有文本选择（含这一层），无需在此重复声明。 */\n.doc-reader-hybrid-text span { user-select: none; }',
+    },
     {
         label: 'Rust 默认改为开启',
         expect: 'Rust 默认 false',
@@ -56,210 +171,18 @@ const M = [
         to: 'settings_save_all_local({});',
     },
     {
-        label: '抑制判据改回带引号家族名（ctx.font 匹配失败）',
-        expect: '抑制判据用裸家族名（ctx.font 里的名字不带引号）',
-        file: 'src/modules/pdf/hybrid/pipeline.js',
-        from: 'result.push(bare(family));',
-        to: 'result.push(quoted(family));',
-    },
-    {
-        label: '占位渲染不再交给旧路径',
-        expect: '占位渲染完全交给旧路径',
-        file: 'src/modules/pdf/hybrid/pipeline.js',
-        from: '        if (flags.is_placeholder) return false;',
-        to: '        /* placeholder handled */',
-    },
-    {
-        label: '预渲染也栅格化背景 canvas',
-        expect: '预渲染不栅格化背景 canvas',
-        file: 'src/modules/pdf/hybrid/pipeline.js',
-        from: "            if (verdict.kind === 'mixed' && !flags.is_prerender) {",
-        to: "            if (verdict.kind === 'mixed') {",
-    },
-    {
-        label: '完全相同的扫描也强制 update',
-        expect: '完全相同的扫描不调用 layer.update',
-        file: 'src/modules/pdf/hybrid/pipeline.js',
-        from: '            if (st.css_w === css_w && st.rot === rot && !needsCanvas) {',
-        to: '            if (false && st.css_w === css_w && st.rot === rot && !needsCanvas) {',
-    },
-    {
-        label: 'ctx 判定不做缓存（每字形都遍历家族）',
-        expect: '同一字体字符串只判定一次（不是每个字形）',
-        file: 'src/modules/pdf/hybrid/ctx-suppress.js',
-        from: '        if (cache.has(font)) return cache.get(font);',
-        to: '        /* no cache lookup */',
-    },
-    {
-        label: 'FontFaceSet 改回每 span 遍历',
-        expect: 'FontFaceSet 只遍历一次（原实现每 span 一次）',
-        file: 'src/modules/pdf/hybrid/pipeline.js',
-        from: '        const registered = this._registered_font_families();',
-        to: '        const registered = new Set(); for (let i = 0; i < divs.length; i++) { for (const f of this._registered_font_families()) registered.add(f); }',
-    },
-    {
-        label: '尺寸变化不再原地更新（整层重建）',
-        expect: '复用同一个 TextLayer 实例（不重建 span）',
-        file: 'src/modules/pdf/hybrid/pipeline.js',
-        from: '            if (await this._update(page_index, page_data, st, css_w, rot)) return true;',
-        to: '            if (false && await this._update(page_index, page_data, st, css_w, rot)) return true;',
-    },
-    {
-        label: '原地更新不再调用 layer.update()',
-        expect: 'layer.update() 被调用',
-        file: 'src/modules/pdf/hybrid/pipeline.js',
-        from: '            if (typeof st.layer?.update === \'function\') st.layer.update({ viewport });',
-        to: '            /* no layer update */',
-    },
-    {
-        label: 'ctx 抑制不区分字体（Type3 也被吞）',
-        expect: '无 FontFace 的字形透传给 canvas',
-        file: 'src/modules/pdf/hybrid/ctx-suppress.js',
-        from: '        if (decide(ctx.font)) { calls.suppressed++; return; }',
-        to: '        calls.suppressed++; return;',
-    },
-    {
-        label: 'ctx 完全不抑制文字',
-        expect: 'fillText + strokeText 共 2 次被抑制',
-        file: 'src/modules/pdf/hybrid/ctx-suppress.js',
-        from: '        if (decide(ctx.font)) { calls.suppressed++; return; }',
-        to: '        if (false) { calls.suppressed++; return; }',
-    },
-    {
-        label: 'restore 不恢复原型方法',
-        expect: 'restore 后原型方法恢复',
-        file: 'src/modules/pdf/hybrid/ctx-suppress.js',
-        from: '            try { delete ctx.fillText; } catch (_) {}',
-        to: '            /* keep override */',
-    },
-    // 注：禁表与「不在文字白名单即非文字」是双重保险，单独删禁表项不会改变
-    // 判定结果，因此这里不做无效变异。
-    {
-        label: '未知 opcode 被当作文字',
-        expect: '未知 opcode 保守非文字',
-        file: 'src/modules/pdf/hybrid/pipeline.js',
-        from: '                    if (!name || NON_TEXT_OPS.has(name) || !TEXT_OPS.has(name)) hasNonText = true;',
-        to: '                    if (!name || NON_TEXT_OPS.has(name)) hasNonText = true;',
-    },
-    {
-        label: '判定结果不缓存',
-        expect: '同页判定缓存，只解析一次',
-        file: 'src/modules/pdf/hybrid/pipeline.js',
-        from: '        if (page.__hybridClassify) return page.__hybridClassify;',
-        to: '        /* no classify cache */',
-    },
-    {
-        label: '热路径失效',
-        expect: '热路径在独立管线里（不在旧 reader 里）',
-        file: 'src/modules/pdf/hybrid/pipeline.js',
-        from: '            if (st.css_w === css_w && st.rot === rot && !needsCanvas) {',
-        to: '            if (false && st.css_w !== css_w && st.rot === rot && !needsCanvas) {',
-    },
-    {
-        label: '混排页不再申请背景 canvas',
-        expect: '混排页申请 1 块背景 canvas',
-        file: 'src/modules/pdf/hybrid/pipeline.js',
-        from: "            if (verdict.kind === 'mixed' && !flags.is_prerender) {",
-        to: "            if (false && verdict.kind === 'mixed' && !flags.is_prerender) {",
-    },
-    {
-        label: '释放时归还 canvas 被去掉',
-        expect: '释放时归还 canvas',
-        file: 'src/modules/pdf/hybrid/pipeline.js',
-        from: '            try { this.deps.release_canvas(st.bgCanvas); } catch (_) {}',
-        to: '            /* leak */',
-    },
-    {
-        label: '纯图页也被新管线接管',
-        expect: '扫描/纯图页交回旧栅格路径',
-        file: 'src/modules/pdf/hybrid/pipeline.js',
-        from: "            if (verdict.kind === 'raster') return false;",
-        to: "            /* always handle */",
-    },
-    {
-        label: '旧渲染路径删掉总入口',
-        expect: 'document_reader.js 中 hybrid 总入口出现 1 次',
-        file: 'src/modules/pdf/document_reader.js',
-        from: '        if (await this._hybrid?.render(page_index, page_data, {\n            is_prerender, is_placeholder,\n        })) return;',
-        to: '        /* dispatch removed */',
-    },
-    {
-        label: '卸载页不再调用 release',
-        expect: '卸载页只调用一行 release',
-        file: 'src/modules/pdf/document_reader.js',
-        from: '        this._hybrid?.release(page_data);',
-        to: '        /* no release */',
-    },
-    {
-        label: '关闭文档不再调用 close',
-        expect: '关闭文档只调用一行 close',
-        file: 'src/modules/pdf/document_reader.js',
-        from: '        this._hybrid?.close();',
-        to: '        /* no close */',
-    },
-    {
-        label: '背景 canvas 层样式丢失',
-        expect: '背景 canvas 层样式存在',
-        file: 'src/styles.css',
-        from: '.doc-reader-hybrid-bg {\n    position: absolute;',
-        to: '.doc-reader-hybrid-bg-unused {\n    position: absolute;',
-    },
-    {
         label: '某语言缺失 key',
         expect: 'fr-FR.json 标签与提示齐全',
         file: 'src/locales/fr-FR.json',
-        from: '    "experimentalTextLayer": "Expérimental : rendu direct du texte",',
+        from: '    "experimentalBadge": "Expérimental",',
         to: '    "unusedKey": "x",',
     },
     {
         label: '标签不再标注实验性',
         expect: 'en-US.json 标签与提示齐全',
         file: 'src/locales/en-US.json',
-        from: '"experimentalTextLayer": "Experimental: direct text rendering"',
-        to: '"experimentalTextLayer": "Direct text rendering"',
-    },
-    // 以下六条对应"新机制污染旧路径"的隔离契约
-    {
-        label: '文字层改回旧类名（会被旧路径清理误删）',
-        expect: '文字层用独立类名',
-        file: 'src/modules/pdf/hybrid/pipeline.js',
-        from: "            container.className = 'doc-reader-hybrid-text';",
-        to: "            container.className = 'doc-reader-text-layer';",
-    },
-    {
-        label: '接管页面不再打 hybrid-active 标记',
-        expect: '页面被打上 hybrid-active 标记',
-        file: 'src/modules/pdf/hybrid/pipeline.js',
-        from: "            el.classList.add('hybrid-active');",
-        to: '            /* no marker */',
-    },
-    {
-        label: '关闭开关不再拆层清守卫（旧路径空白页）',
-        expect: '关闭后 css_width 守卫清零',
-        file: 'src/modules/pdf/hybrid/pipeline.js',
-        from: '        if (!d.enabled()) { this._yield(page_data); return false; }',
-        to: '        if (!d.enabled()) return false;',
-    },
-    {
-        label: '池化画布不复原 className（旧路径找不到画布，重插白底）',
-        expect: '池化画布取用时复原成老画布身份',
-        file: 'src/modules/pdf/document_reader.js',
-        from: "                c.className = 'doc-reader-pdf-canvas';\n                c.style.background = '';",
-        to: '                /* pooled as-is */',
-    },
-    {
-        label: '关文档时先清空池再 close（hybrid 画布残留）',
-        expect: '关文档先 close 混合管线再清空画布池',
-        file: 'src/modules/pdf/document_reader.js',
-        from: "        this._hybrid?.close();\n\n        // 释放 canvas 池",
-        to: "        // 释放 canvas 池",
-    },
-    {
-        label: '并发 build 不去重（插两套图层）',
-        expect: '并发只建一个文字层容器',
-        file: 'src/modules/pdf/hybrid/pipeline.js',
-        from: '        if (inflight) return inflight;',
-        to: '        /* no dedupe */',
+        from: '"experimentalBadge": "Experimental",',
+        to: '"experimentalBadge": "Not experimental",',
     },
 ];
 
@@ -272,13 +195,14 @@ for (const m of M) {
     fs.writeFileSync(full, orig.replace(m.from, m.to), 'utf8');
     let out = '';
     try {
-        out = execFileSync(process.execPath, [HARNESS], { cwd: tmpDir, encoding: 'utf8', timeout: 60000 });
-    } catch (e) { out = (e.stdout || '') + (e.stderr || ''); }
-    const caught = out.split('\n').some(l => l.startsWith('FAIL') && l.includes(m.expect));
-    if (caught) { pass++; console.log('PASS  ' + m.label); }
-    else { fail++; console.log(`FAIL  [${m.label}] 没抓到（预期 ${m.expect}）`); }
+        out = execFileSync(process.execPath, [HARNESS], { cwd: tmpDir, encoding: 'utf8' });
+    } catch (e) {
+        out = String(e.stdout || '') + String(e.stderr || '');
+    }
     fs.writeFileSync(full, orig, 'utf8');
+    const tripped = out.includes('FAIL  ' + m.expect);
+    if (tripped) { pass++; console.log('PASS  ' + m.label); }
+    else { fail++; console.log(`FAIL  [${m.label}] 没抓到（预期 ${m.expect}）`); }
 }
-fs.rmSync(tmpDir, { recursive: true, force: true });
 console.log(`\n==== ${pass} passed, ${fail} failed ====`);
 if (fail) process.exitCode = 1;

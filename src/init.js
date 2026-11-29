@@ -147,6 +147,9 @@ async function settings_load_config() {
             window.__highMemoryMode = settings.highMemoryMode === true;
             // 实验性纯文字直排：默认关闭，只影响本次启动后打开的文档。
             window.__experimentalTextLayer = settings.experimentalTextLayer === true;
+            // 应用内快捷更新开关：默认开启，只有显式 false 才回退到完整安装包路径。
+            // 唯一消费者是 update.js 的 resolve_update_route（经 startDownload 传入）。
+            window.__inAppUpdateEnabled = settings.inAppUpdate !== false;
             // 主页更新入口：默认关闭，只有开启后才静默检查
             window.homeUpdateEntry?.start(settings);
             window.documentReaderManager?.apply_perf_tier?.(

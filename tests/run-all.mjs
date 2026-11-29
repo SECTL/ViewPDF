@@ -26,6 +26,7 @@ const GROUPS = {
     'high-memory-mode.mjs',
     'preload-window.mjs',
     'render-cancel.mjs',
+    'render-cancel-exec.mjs',         // page.render() 三路径取消的执行守卫（整页/缩略图/渲染线程）
     'flip-perf.mjs',
     'flip-prerender-layout.mjs',
     'display-canvas-pool.mjs',
@@ -45,6 +46,7 @@ const GROUPS = {
     'experimental-text-layer.mjs',   // 实验性分层混合渲染：管线/隔离/设置接线的执行守卫
     'home-update-entry.mjs',         // 主页更新入口：默认关闭/显示条件/跳转接线
     'updater-install.mjs',           // 应用内更新：分流/哨兵/配置/CI 接线的执行守卫
+    'inapp-update-toggle.mjs',       // 应用内更新开关：默认开启/可关闭回退旧路径的执行守卫
     'legacy-install.mjs',            // 旧 perMachine 残留提示：检测/平台门禁/9 locale 守卫
     'window-state.mjs',
     'startup-file.mjs',
@@ -82,6 +84,7 @@ const GROUPS = {
     'reader-momentum-mutation.mjs',
     'scroll-perf-mutation.mjs',
     'render-cancel-mutation.mjs',
+    'render-cancel-exec-mutation.mjs', // 三路径取消守卫的变异自检（8 项）
     'flip-perf-mutation.mjs',
     'flip-prerender-layout-mutation.mjs',
     'display-canvas-pool-mutation.mjs',
@@ -93,7 +96,8 @@ const GROUPS = {
     'pdfjs-assets-mutation.mjs',     // 资源完整性守卫的变异自检（13 项）
     'experimental-text-layer-mutation.mjs', // 分层渲染守卫的变异自检（35 项）
     'home-update-entry-mutation.mjs', // 主页更新入口守卫的变异自检（19 项）
-    'updater-install-mutation.mjs',  // 应用内更新守卫的变异自检（34 项）
+    'updater-install-mutation.mjs',  // 应用内更新守卫的变异自检（38 项）
+    'inapp-update-toggle-mutation.mjs', // 更新开关守卫的变异自检（9 项）
     'legacy-install-mutation.mjs',   // 旧安装残留提示守卫的变异自检（12 项）
     'gesture-tolerance-mutation.mjs',
     'gesture-damper-mutation.mjs',

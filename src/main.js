@@ -1161,6 +1161,11 @@ function main_setup_pdf_file_open() {
             window.__experimentalTextLayer = settings.experimentalTextLayer === true;
         }
 
+        // 应用内快捷更新开关：运行时改动立即生效（下一次点更新走对应路径）
+        if (settings.inAppUpdate !== undefined) {
+            window.__inAppUpdateEnabled = settings.inAppUpdate !== false;
+        }
+
         // 主页更新入口：仅当自动检查开启且有更新时才显示
         window.homeUpdateEntry?.on_settings_changed(settings);
 

@@ -39,8 +39,9 @@ let _unlistenProgress = null;
  * 「beta 必须走完整安装包」。platform 单独传入，不塞进 checkForUpdate 的返回形状，
  * 避免破坏既有契约（update-resolve.mjs / home-update-entry.mjs 都读它）。
  */
-export function resolve_update_route(result, platform) {
+export function resolve_update_route(result, platform, enabled = true) {
   return !!(
+    enabled === true &&
     platform === 'windows' &&
     result &&
     result.current_is_prerelease === false &&
@@ -200,7 +201,10 @@ export async function startDownload(result) {
 
   // platform 单独取，不写进 checkForUpdate 返回值（保持既有形状契约）
   const platform = await invoke('app_fetch_platform');
-  if (resolve_update_route(result, platform)) {
+  // inAppUpdate 开关默认 true；只有显式 false（window 上被回显为 false）才回退旧路径。
+  // 用 !== false 而不是 === true：测试环境/早期窗口没设这个全局时也默认开启。
+  const inAppUpdate = window.__inAppUpdateEnabled !== false;
+  if (resolve_update_route(result, platform, inAppUpdate)) {
     await updaterPrepare();
     return UPDATER_MARK;
   }

@@ -93,22 +93,21 @@
     }
 }
 
-/* 内容文本始终可选中；仅控件 / 画布保留 user-select:none */
-.doc-reader-hybrid-text span,
-.doc-reader-hybrid-text span *,
-.error-message,
-.release-notes,
-.release-notes *,
-.sp-setting-label,
-.sp-setting-hint,
-.sp-update-text,
-.sp-update-channel-hint,
-.sp-release-notes,
-.sp-release-notes *,
-.sp-model-description,
-.sp-model-description *,
-.sp-update-build-info,
-#cacheSize {
+/* 全局禁用文本选择（含设置面板、阅读器、所有展示文字）。
+   唯一例外是可编辑输入框：input / textarea / [contenteditable] 仍需能选中文字，
+   否则数字预设、搜索框等无法正常使用。 */
+*,
+*::before,
+*::after {
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+input,
+textarea,
+[contenteditable="true"],
+[contenteditable=""],
+[contenteditable]:not([contenteditable="false"]) {
     user-select: text;
     -webkit-user-select: text;
 }
@@ -2341,17 +2340,12 @@ html.is-fullscreen .titlebar {
     pointer-events: none;
 }
 
-/* 混合接管的页面：老路径在页面初始化时建的空 pdf-canvas 同为 z-index:1，
-   但在 DOM 中排在混合背景之后，白色背景会把背景 canvas 完全盖住。
-   接管期间把它透明化（位图本身也是透明的），释放时由管线恢复。 */
-.doc-reader-page.hybrid-active .doc-reader-pdf-canvas {
-    background: transparent;
-}
-
-/* pdf.js 6.5.438 的 TextLayer CSS 契约（实验性：纯文字页直接上屏）。
+/* pdf.js 6.5.438 的 TextLayer CSS 契约（实验性：透明文字选择层）。
    来源：pdfjs-dist@6.5.438/web/pdf_viewer.css 的 .textLayer 段。
-   与官方的两点差异：span 颜色改为可见（官方 transparent 是给栅格画面
-   做选中叠加用的）；pointer-events 保持 none，批注/手势不受文字层影响。
+   与官方唯一差异：pointer-events 保持 none，批注/手势不受文字层影响。
+   视觉 100% 由旧栅格路径提供，这一层只承载文本选择/搜索，因此 span 必须
+   保持 transparent —— 一旦可见就会与栅格文字叠加成重影，且字体度量、
+   嵌入字体子集、数学符号都会与 pdf.js 栅格结果不一致。
    改 pdf.js 版本时必须同步核对该契约。 */
 .doc-reader-hybrid-text {
     color-scheme: only light;
@@ -2386,15 +2380,14 @@ html.is-fullscreen .titlebar {
 
 .doc-reader-hybrid-text span,
 .doc-reader-hybrid-text br {
-    color: #000;
+    color: transparent;
     position: absolute;
     margin: 0;
     padding: 0;
     white-space: pre;
     cursor: text;
     transform-origin: 0% 0%;
-    user-select: none;
-    -webkit-user-select: none;
+    /* 全局规则已禁用所有文本选择（含这一层），无需在此重复声明。 */
 }
 
 .doc-reader-hybrid-text .markedContent {

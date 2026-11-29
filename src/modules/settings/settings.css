@@ -625,6 +625,21 @@
     order: 3;
 }
 
+/* 实验性标识：橙色小徽章，和设置项名称并排 */
+.sp-exp-badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(245, 158, 11, 0.16);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    color: #f59e0b;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.4;
+    vertical-align: 1px;
+}
+
 /* ===== 颜色选择器 ===== */
 .sp-color-editor {
     display: flex;
@@ -1614,11 +1629,15 @@ dialog.sp-modal-overlay::backdrop {
 }
 
 #updateStatus .sp-spinner {
+    /* 必须是 <div>：WebView2 里原生 <progress> 即便 appearance:none 仍会被
+       画成灰色立方体，border / border-radius / animation 全部被忽略。
+       普通 div 才能画出完整的旋转圆环。 */
     width: 24px;
     height: 24px;
     border: 3px solid var(--color-surface-strong);
     border-top-color: var(--color-brand-accent);
     border-radius: 50%;
+    background: transparent;
     animation: settings_spin 0.6s linear infinite;
 }
 
@@ -2771,7 +2790,8 @@ dialog.sp-modal-overlay::backdrop {
     border: 0;
 }
 
-/* 内容文本可选中（设置面板 / OOBE 共用） */
+/* 设置面板文字全局不可选中；只有可编辑输入框保留选中（见 styles.css 全局规则）。
+   这里把旧的"可选中"白名单显式关掉，避免高优先级选择器覆盖全局 none。 */
 .sp-setting-label,
 .sp-setting-hint,
 .sp-update-text,
@@ -2782,8 +2802,8 @@ dialog.sp-modal-overlay::backdrop {
 .sp-model-description *,
 .sp-update-build-info,
 #cacheSize {
-    user-select: text;
-    -webkit-user-select: text;
+    user-select: none;
+    -webkit-user-select: none;
 }
 
 /* OOBE 选项按钮里的勾选提示：固定宽度，出现/消失不抖动 */

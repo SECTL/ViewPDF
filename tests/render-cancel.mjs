@@ -84,9 +84,9 @@ process.on('unhandledRejection', onUnhandled);
 // force 重渲染/页面卸载在 await 之前 cancel 主线程 render task，其 promise 无 awaiter。
 {
   const dr = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8');
-  ok('主线程 render_task 创建后立即挂 noop catch',
-    /page_data\.pdf_render_task = render_task;[\s\S]{0,40}?render_task\.promise\.catch\(\(\) => \{\}\)/.test(dr) ||
-    /render_task\.promise\.catch\(\(\) => \{\}\)[\s\S]{0,60}?page_data\.pdf_render_task = render_task;/.test(dr));
+  ok('主线程 render_task 创建后立即挂 noop catch（兜底的就是 await 的那个 promise）',
+    /const task_promise = render_task\.promise;[\s\S]{0,40}?task_promise\.catch\(\(\) => \{\}\)/.test(dr) &&
+    /task_promise\.catch\(\(\) => \{\}\)[\s\S]{0,300}?await task_promise;/.test(dr));
 }
 
 process.off('unhandledRejection', onUnhandled);

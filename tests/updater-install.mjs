@@ -57,6 +57,10 @@ ok('已是最新 → 不触发', resolve_update_route({ ...base, has_update: fal
 ok('通道为空 → 不触发', resolve_update_route({ ...base, has_update: false, channel_empty: true }, 'windows') === false);
 ok('current_is_prerelease 缺失 → 旧路径（保守）', resolve_update_route({ ...base, current_is_prerelease: undefined }, 'windows') === false);
 ok('result 为空 → 旧路径', resolve_update_route(null, 'windows') === false);
+ok('开关关闭 → 旧路径（即使 stable+windows+有更新）',
+  resolve_update_route(base, 'windows', false) === false);
+ok('开关默认开启（不传第三参数）', resolve_update_route(base, 'windows') === true);
+ok('开关非布尔 → 旧路径（保守）', resolve_update_route(base, 'windows', 'true') === false);
 eq('channel 常量仍是 stable', (() => {
   // 分流必须从 update-resolve 的 CHANNEL_STABLE 取值，不能本地写死别的串
   return strip(updateSrc).includes('result.channel === CHANNEL_STABLE');

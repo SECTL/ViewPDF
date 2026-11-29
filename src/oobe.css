@@ -72,8 +72,8 @@ body {
 .toggle-desc,
 .step-title,
 .step-subtitle {
-  user-select: text;
-  -webkit-user-select: text;
+  user-select: none;
+  -webkit-user-select: none;
 }
 button,
 .toggle-switch,

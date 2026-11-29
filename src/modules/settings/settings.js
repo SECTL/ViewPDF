@@ -545,6 +545,12 @@ async function initSettings() {
                     autoCheckUpdateToggle.checked = settings.autoCheckUpdate === true;
                 }
 
+                // 应用内快捷更新：默认开启，只有显式 false 才回显为关。
+                const inAppUpdateToggle = document.getElementById('inAppUpdateToggle');
+                if (inAppUpdateToggle) {
+                    inAppUpdateToggle.checked = settings.inAppUpdate !== false;
+                }
+
                 // 复杂文字兼容模式：只有显式开启过（=== true）才回显为开。
                 const systemFontFallbackToggle = document.getElementById('systemFontFallbackToggle');
                 if (systemFontFallbackToggle) {
@@ -982,6 +988,7 @@ async function initSettings() {
         });
     }
     window.settings_init_all_selects = settings_init_all_selects;
+    window.settings_close_select = closeSelect;
     settings_init_all_selects();
 
     // 选项按钮组 = 单选语义；开关复选框在不支持 switch 属性的 WebView 里补 role。
@@ -2116,6 +2123,15 @@ async function initSettings() {
         });
     }
 
+    // 应用内快捷更新开关：保存后 settings-changed 同步 window.__inAppUpdateEnabled，
+    // 下一次点更新即按新路径走（无需重启）。
+    const inAppUpdateToggle = document.getElementById('inAppUpdateToggle');
+    if (inAppUpdateToggle) {
+        inAppUpdateToggle.addEventListener('change', async () => {
+            await settings_save_all_local({ inAppUpdate: inAppUpdateToggle.checked });
+        });
+    }
+
     // 复杂文字兼容模式开关。新文档按此决定 pdf.js 是否启用系统字体，
     // 已打开的文档仍是打开时的取值（提示文案已写明需重新打开）。
     const systemFontFallbackToggle = document.getElementById('systemFontFallbackToggle');
@@ -2388,21 +2404,41 @@ async function initSettings() {
      * 从设置读，用户改了就落盘 —— 切换后必须重新检查（`_updateChecked` 复位），
      * 否则面板会拿上一个通道的结论继续显示。
      */
+    /** 从自定义下拉框当前选中项读通道（.sp-selected 的 data-value）。 */
     function _update_channel() {
-        const el = document.getElementById('updateChannelSelect');
-        return el && el.value === 'prerelease' ? 'prerelease' : 'stable';
+        const sel = document.getElementById('updateChannelSelect');
+        const chosen = sel?.querySelector('.sp-select-option.sp-selected');
+        return chosen?.dataset.value === 'prerelease' ? 'prerelease' : 'stable';
     }
 
     function _setup_update_channel() {
-        const el = document.getElementById('updateChannelSelect');
-        if (!el) return;
-        el.value = _loadedSettings?.updateChannel === 'prerelease' ? 'prerelease' : 'stable';
-        // 每次进更新页都会调 setupCheckUpdate → 这里。重复 addEventListener 会让
-        // 一次 change 触发 N 次「保存 + 重新检查」，请求量翻 N 倍。
+        const sel = document.getElementById('updateChannelSelect');
+        const selected = document.getElementById('updateChannelSelected');
+        const options = document.getElementById('updateChannelOptions');
+        if (!sel || !selected || !options) return;
+        // 回显：设置面板加载设置时（_loadedSettings）已填好选中项；这里兜底一次。
+        const saved = _loadedSettings?.updateChannel === 'prerelease' ? 'prerelease' : 'stable';
+        options.querySelectorAll('.sp-select-option').forEach(opt => {
+            const on = opt.dataset.value === saved;
+            opt.classList.toggle('sp-selected', on);
+            opt.setAttribute('aria-selected', on ? 'true' : 'false');
+            if (on) selected.textContent = opt.textContent;
+        });
+        // 每次进更新页都会调 setupCheckUpdate → 这里。重复绑定会让一次点击
+        // 触发 N 次「保存 + 重新检查」，请求量翻 N 倍。
         if (_channel_bound) return;
         _channel_bound = true;
-        el.addEventListener('change', async () => {
-            const channel = el.value === 'prerelease' ? 'prerelease' : 'stable';
+        options.addEventListener('click', async (e) => {
+            const opt = e.target.closest('.sp-select-option');
+            if (!opt || !sel.contains(opt) && !options.contains(opt)) return;
+            const channel = opt.dataset.value === 'prerelease' ? 'prerelease' : 'stable';
+            options.querySelectorAll('.sp-select-option').forEach(o => {
+                const on = o === opt;
+                o.classList.toggle('sp-selected', on);
+                o.setAttribute('aria-selected', on ? 'true' : 'false');
+            });
+            selected.textContent = opt.textContent;
+            window.settings_close_select?.(sel);
             await settings_save_all_local({ updateChannel: channel });
             // 通道变了，之前的结论作废，重新检查
             _updateChecked = false;
@@ -2421,9 +2457,12 @@ async function initSettings() {
         if (_updateChecked) {
             _showUpdateResult(_updateResult);
         } else {
-            // 无确定进度的 <progress> 即 indeterminate，等价于原 .sp-spinner。
-            const spinner = document.createElement('progress');
+            // 用 <div> 而不是 <progress>：WebView2 里原生 <progress> 即便
+            // appearance:none 仍显示成方块/立方体，CSS 的 border-radius + 旋转动画
+            // 对它无效。普通 div 才能画出真正的圆环 spinner。
+            const spinner = document.createElement('div');
             spinner.className = 'sp-spinner';
+            spinner.setAttribute('role', 'progressbar');
             spinner.setAttribute('aria-label', 'Loading');
             const checkingText = document.createElement('div');
             checkingText.className = 'sp-update-text';

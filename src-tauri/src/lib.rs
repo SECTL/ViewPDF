@@ -1672,6 +1672,9 @@ fn config_fetch_default() -> serde_json::Value {
         // 自动检查更新：默认关闭。开启后启动时静默检查，有更新时主页显示入口。
         // 放进 defaults 才能吃到 config_validate_and_merge 的 bool 类型校验。
         "autoCheckUpdate": false,
+        // 应用内快捷更新：默认开启。关闭后 stable+Windows 也走旧的完整安装包路径，
+        // 用于新更新模式出问题时可快速回退。放进 defaults 才能吃到 bool 类型校验。
+        "inAppUpdate": true,
         // 实验性功能：纯文字页用文字层直接上屏，含图片/图形的页仍走原有栅格渲染。
         // 默认 false（老配置升级后保持关闭）；放进 defaults 才能吃到
         // config_validate_and_merge 的 bool 类型校验。
