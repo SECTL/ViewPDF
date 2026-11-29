@@ -266,9 +266,13 @@ console.log('\n=== 3. 管线执行 ===');
     ok('混排页由新管线处理', (await pipe.render(0, pd)) === true && pd.__hybrid.kind === 'mixed');
     eq('混排页申请 1 块背景 canvas', state.canvasAcquired, 1);
     ok('背景 canvas 插在文字层之前', el.children[0]?.className === 'doc-reader-hybrid-bg');
-    const ctx = pd.__hybrid.bgCanvas._ctx;
+    // bgCanvas 可能因变异为空；此处要 FAIL 而不是抛 TypeError —— 崩溃没有
+    // FAIL 行，mutation 脚本会判成「没抓到」，在 Node 20 下尤甚。
+    const bg = pd.__hybrid.bgCanvas;
+    ok('混排页有背景 canvas', !!bg);
+    const ctx = bg?._ctx;
     ok('DOM 字体文字被抑制、Type3 文字保留',
-        ctx.calls.length === 1 && ctx.calls[0][1] === 'B');
+        !!ctx && ctx.calls.length === 1 && ctx.calls[0][1] === 'B');
     pipe.release(pd);
     eq('释放时归还 canvas', state.canvasReleased, 1);
 }

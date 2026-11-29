@@ -3939,7 +3939,9 @@ impl simplelog::SharedLogger for LocalTimeFileLogger {
 /// 首次运行打开 OOBE 引导窗口，非首次运行读取配置设置窗口尺寸并全屏显示。
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn app_init_run() {
-    use simplelog::{CombinedLogger, LevelFilter, Config};
+    use simplelog::{CombinedLogger, LevelFilter};
+    #[cfg(debug_assertions)]
+    use simplelog::Config;
     use std::fs::File;
 
     // 与 AppPaths / dir_fetch_log 使用同一根目录（tauri 标识符 SECTL.viewpdf），

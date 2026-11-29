@@ -191,6 +191,12 @@ ok('manifest version 从 Cargo 版本取（非 git tag 名，保证与签名一�
   /version=\$\(jq -r '\.version' src-tauri\/tauri\.conf\.json\)/.test(ci));
 ok('SECTL 包查询用 Cargo 版本带 v 前缀（非 git tag）',
   ci.includes('--arg t "v$version"'));
+ok('SECTL 包查询按 Windows 平台筛选（否则会选到 Linux AppImage）',
+  /version_tag == \$t and \.os == "Windows" and \(\.file_name \/\/ ""\) \| endswith\("-setup\.exe"\)/.test(ci));
+ok('SECTL 包查询优先 NSIS setup.exe（与签名/下载一致）',
+  ci.includes('endswith("-setup.exe")'));
+ok('有 exe 兜底查询（setup.exe 命名不符时）',
+  ci.includes('endswith(".exe")'));
 
 /* ══════════ 6. OOBE 接线 ══════════ */
 console.log('\n=== 6. OOBE ===');

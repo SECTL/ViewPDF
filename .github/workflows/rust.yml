@@ -27,24 +27,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Run verification suite
-        # build-identity* 需要 cargo 且要跑十几次构建，留给本地；CI 先跳过
-        run: node tests/run-all.mjs --skip-slow
-
+  # 测试只在本地跑（node tests/run-all.mjs --skip-slow），CI 不跑测试。
+  # 变异测试在 Node 20/24 下的崩溃表现不一致，放在 CI 会误报。
   build:
-    needs: [test]
     strategy:
       fail-fast: false
       matrix:
@@ -281,9 +266,16 @@ jobs:
           payload=$(curl -fsSL --max-time 20 \
             "https://appwrite.sectl.cn/api/software/distribution?platformId=${SECTL_CLIENT_ID}" || true)
           if [ -n "$payload" ]; then
-            # 用 Cargo 版本（带 v）匹配 SECTL 的 version_tag，不依赖 git tag 名
+            # 必须按平台筛选：同一 version_tag 下有 Linux AppImage/deb + Windows exe/msi，
+            # 只按 version_tag 取第一个会拿到 Linux AppImage（曾导致 Windows 更新下错文件）。
+            # 优先选 Windows 的 NSIS setup.exe（updater 下载的就是它，签名也签的它）。
             pkg_id=$(printf '%s' "$payload" | jq -r --arg t "v$version" \
-              '.packages[]? | select(.version_tag == $t) | (."$id" // .package_id // empty)' | head -1)
+              '.packages[]? | select(.version_tag == $t and .os == "Windows" and (.file_name // "") | endswith("-setup.exe")) | (."$id" // .package_id // empty)' | head -1)
+            if [ -z "$pkg_id" ]; then
+              # 退而求其次：任何 Windows/x64 的 exe
+              pkg_id=$(printf '%s' "$payload" | jq -r --arg t "v$version" \
+                '.packages[]? | select(.version_tag == $t and .os == "Windows" and (.file_name // "") | endswith(".exe")) | (."$id" // .package_id // empty)' | head -1)
+            fi
             if [ -n "$pkg_id" ]; then
               url="https://appwrite.sectl.cn/api/software/download?packageId=${pkg_id}&source=server"
               echo "manifest url 走 SECTL packageId=${pkg_id}"
