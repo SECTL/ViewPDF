@@ -132,8 +132,10 @@ jobs:
       - name: Build Tauri application
         run: cargo tauri build --config ${{ matrix.config-path }}
         env:
-          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
-          TAURI_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
+          # Tauri v2 认这两个名字；v1 的 TAURI_PRIVATE_KEY / TAURI_KEY_PASSWORD 不生效，
+          # 不改成 v2 名字就不会产出 .sig，updater 整体失效。
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
 
       # ── AppImage 补丁（Issue #19）────────────────────────────
       # CI 捆绑的 Ubuntu 版 WebKitGTK 在 Fedora 等新 Mesa 宿主上
@@ -194,14 +196,17 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Only keep installer packages
+      - name: Only keep installer packages and signatures
         shell: bash
         run: |
+          # .sig 必须保留：manifest 的 signature 字段直接来自它，删掉就无法生成
+          # 可验签的 latest.json（updater 会拒绝安装）。
           find artifacts -type f \
             ! -name '*.msi' \
             ! -name '*.exe' \
             ! -name '*.deb' \
             ! -name '*.AppImage' \
+            ! -name '*.sig' \
             -delete
 
       - name: Generate release notes
@@ -224,9 +229,13 @@ jobs:
 
       - name: Determine prerelease status
         id: prerelease
+        shell: bash
         run: |
-          tag="${GITHUB_REF#refs/tags/}"
-          if echo "$tag" | grep -Eq -- '-(alpha|beta|rc)'; then
+          # build-info.json 是构建 channel 的唯一声明源（与 build.rs 同一份）。
+          # 旧版靠 tag 后缀正则判定，认不出本仓库的 -BataN 写法，
+          # 会把 beta 当 stable → beta 发版也去更新 stable manifest。
+          pre=$(jq -r '.prerelease' src-tauri/build-info.json)
+          if [ "$pre" = "true" ]; then
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
           else
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
@@ -241,3 +250,98 @@ jobs:
           prerelease: ${{ steps.prerelease.outputs.prerelease }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # ── 应用内更新 manifest（stable only）────────────────────────
+      # updater 的 manifest 和它指向的安装包都放进一个固定 tag、始终 published 的
+      # release：不依赖版本 release 是否从 draft 发布，也不依赖 SECTL 后台的录入时序。
+      - name: Generate updater manifest
+        id: manifest
+        if: steps.prerelease.outputs.prerelease == 'false'
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          SECTL_CLIENT_ID: '6a48ced10013cdd594f8'
+        run: |
+          set -euo pipefail
+          setup=$(find artifacts -type f -iname '*-setup.exe' | head -1)
+          sig="${setup}.sig"
+          if [ -z "$setup" ] || [ ! -f "$sig" ]; then
+            echo "::error::缺少 Windows setup.exe 或其 .sig，无法生成 updater manifest"
+            exit 1
+          fi
+          # manifest 的 version 必须等于签名时的版本（Cargo 版本），而不是 git tag 名。
+          # requireSignedVersion:true 会比对签名 trusted comment 里的版本与这里，
+          # 用 tag 名（如 v5.0PRE-release）会因为与 Cargo 0.4.5 不一致而被客户端拒绝。
+          version=$(jq -r '.version' src-tauri/tauri.conf.json)
+          file_name=$(basename "$setup")
+
+          # 优先 SECTL 下载端点（国内快、与现有下载链一致）；查不到就回退到
+          # updater-manifests release 自己的 asset（经 gh-proxy），不让发版卡住。
+          url=""
+          payload=$(curl -fsSL --max-time 20 \
+            "https://appwrite.sectl.cn/api/software/distribution?platformId=${SECTL_CLIENT_ID}" || true)
+          if [ -n "$payload" ]; then
+            # 用 Cargo 版本（带 v）匹配 SECTL 的 version_tag，不依赖 git tag 名
+            pkg_id=$(printf '%s' "$payload" | jq -r --arg t "v$version" \
+              '.packages[]? | select(.version_tag == $t) | (."$id" // .package_id // empty)' | head -1)
+            if [ -n "$pkg_id" ]; then
+              url="https://appwrite.sectl.cn/api/software/download?packageId=${pkg_id}&source=server"
+              echo "manifest url 走 SECTL packageId=${pkg_id}"
+            fi
+          fi
+          if [ -z "$url" ]; then
+            url="https://gh-proxy.com/https://github.com/SECTL/ViewPDF/releases/download/updater-manifests/${file_name}"
+            echo "::warning::SECTL 未查到该版本包，manifest url 回退到 gh-proxy + updater-manifests asset"
+          fi
+
+          signature=$(cat "$sig")
+          jq -n \
+            --arg version "$version" \
+            --arg notes "$(cat /tmp/release-notes.md)" \
+            --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg url "$url" \
+            --arg signature "$signature" \
+            '{version:$version, notes:$notes, pub_date:$pub_date,
+              platforms:{"windows-x86_64":{url:$url,signature:$signature}}}' > latest.json
+
+          # CI 强校验：version 必须等于 tag（去掉 v），signature 必须非空，
+          # 否则配好 require_signed_version 的客户端会一律拒绝安装。
+          jq -e --arg v "$version" \
+            '.version == $v and (.platforms["windows-x86_64"].signature | length > 0)' \
+            latest.json > /dev/null
+          echo "setup_file=${file_name}" >> "$GITHUB_OUTPUT"
+          echo "manifest_version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish updater manifest and signed package
+        if: steps.prerelease.outputs.prerelease == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: updater-manifests
+          files: |
+            latest.json
+            artifacts/${{ steps.manifest.outputs.setup_file }}
+            artifacts/${{ steps.manifest.outputs.setup_file }}.sig
+          overwrite_files: true
+          draft: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # 双端点探测：GitHub 直连是首选（无 CDN 缓存），gh-proxy 是国内兜底。
+      # 若两者返回的 version 不一致，说明 gh-proxy 缓存了旧 manifest —— 用户会
+      # 被静默卡在旧版本（plugin 认为「已是最新」，无任何错误提示）。
+      - name: Verify updater endpoints agree
+        if: steps.prerelease.outputs.prerelease == 'false'
+        shell: bash
+        env:
+          EXPECTED: ${{ steps.manifest.outputs.manifest_version }}
+        run: |
+          set -euo pipefail
+          primary="https://github.com/SECTL/ViewPDF/releases/download/updater-manifests/latest.json"
+          mirror="https://gh-proxy.com/${primary}"
+          sleep 5  # 等 asset 在 CDN 上可见
+          v1=$(curl -fsSL --max-time 30 "$primary" | jq -r .version)
+          v2=$(curl -fsSL --max-time 30 "$mirror" | jq -r .version)
+          echo "primary=${v1} mirror=${v2} expected=${EXPECTED}"
+          if [ "$v1" != "$v2" ] || [ "$v1" != "$EXPECTED" ]; then
+            echo "::warning::两个 updater endpoint 版本不一致或不符合预期，gh-proxy 可能缓存了旧 manifest"
+          fi

@@ -6,6 +6,9 @@
 
 import { InputSource, PinchZoomSourceV2, ZoomWallDamper } from '../gesture/index.js';
 import { DocumentReaderPageManager } from './document_reader_page.js';
+// 实验性分层混合渲染：独立管线，与下方旧栅格路径完全隔离。
+// 旧路径只有一个总入口（_render_pdf_page_direct 顶部的 _hybrid.render）。
+import { create_hybrid_pipeline } from './hybrid/pipeline.js';
 import {
     history_execute_command,
     history_init_manager,
@@ -594,7 +597,38 @@ class DocumentReaderManager {
         this._display_canvas_pool_max_bytes = 48 * 1024 * 1024;
         this._display_canvas_pool_max_count = 4;
 
-
+        // 实验性分层混合渲染管线（独立模块）。旧栅格路径只通过
+        // _render_pdf_page_direct 顶部的 _hybrid.render() 一个入口接触它。
+        // typeof 守卫：测试 harness 用 eval 抽取类体时不提供该 import。
+        if (typeof create_hybrid_pipeline === 'function') {
+        this._hybrid = create_hybrid_pipeline({
+            enabled: () => window.__experimentalTextLayer === true,
+            paused: () => this._dr_renders_paused(),
+            modules: () => import('./pdf.min.mjs').then(pdf => ({
+                OPS: pdf.OPS, TextLayer: pdf.TextLayer,
+            })),
+            get_folder: () => this._get_active_folder(),
+            get_pdf_page: i => this._pdf_page_cache.get(i),
+            put_pdf_page: (i, p) => {
+                this._pdf_page_cache.set(i, p);
+                this._pdf_page_cache_evict();
+            },
+            rotation: () => this._page_rotation,
+            css_width: pd => Math.round(parseFloat(pd.page_element?.style.width)) ||
+                pd.page_element?.clientWidth || 0,
+            page_element: pd => pd.page_element,
+            acquire_canvas: (w, h) => this._acquire_display_canvas(w, h),
+            release_canvas: c => this._release_display_canvas(c),
+            set_page_dims: (pd, w, h) => {
+                pd.page_width = w;
+                pd.page_height = h;
+                this._refresh_page_aspect(pd);
+            },
+            desired_dpr: (i, pd) => this._pdf_desired_render_params(i, pd, false).target_dpr,
+            is_open: () => this.is_open,
+            pages: () => this.page_manager?.pages_list || [],
+        });
+        }
 
         // PDFPage 对象缓存（避免每次渲染重调 folder.pdfDoc.getPage()）
         this._pdf_page_cache = new Map();
@@ -1528,6 +1562,11 @@ class DocumentReaderManager {
         }
         // 释放缩略图缓存
         this._release_sidebar_thumbnail_cache();
+
+        // 实验性分层管线：必须在清空画布池之前释放。
+        // 它的 release 会把背景画布归还到池里；若先清空，归还发生在清空之后，
+        // 带 backing store 的旧纹理就带着 hybrid-active 状态残留在"已清空"的池中。
+        this._hybrid?.close();
 
         // 释放 canvas 池
         this._canvas_pool.forEach(c => {
@@ -3657,6 +3696,12 @@ class DocumentReaderManager {
                 this._display_canvas_pool.splice(i, 1);
                 this._display_canvas_pool_bytes -= c.width * c.height * 4;
                 c.__pooled = false;
+                // 混合管线归还的画布带着 doc-reader-hybrid-bg / 透明背景。
+                // 池是旧路径与新管线共用的，取用时无条件复原成老画布身份，
+                // 否则 querySelector('.doc-reader-pdf-canvas') 找不到它，
+                // 旧路径会再插一块白底画布盖住真正的内容。
+                c.className = 'doc-reader-pdf-canvas';
+                c.style.background = '';
                 return c;
             }
         }
@@ -3888,6 +3933,13 @@ class DocumentReaderManager {
         const page_data = this.page_manager.pages_list[page_index];
         if (!page_data || page_data.render_mode !== 'pdfjs') return;
 
+        // 实验性分层混合渲染：唯一总入口。新管线自行判定 text / mixed / raster；
+        // 返回 true 时本页已上屏，下面整段旧栅格路径一行都不执行。
+        // 关闭开关或手势期时 false，旧路径行为与未引入该功能时完全一致。
+        if (await this._hybrid?.render(page_index, page_data, {
+            is_prerender, is_placeholder,
+        })) return;
+
         // 手势期暂停渲染启动：缩放全程 + 平移/惯性静默窗口（120ms）内，
         // 新渲染与升清接管一律挂起，把手势帧完整让给 transform 合成。
         // 恢复零遗漏：_check_page_visibility 每次都对可见页重触发
@@ -3913,6 +3965,7 @@ class DocumentReaderManager {
         if (!folder?.pdfDoc || !page_data.page_element) return;
 
         this._create_pdf_page_layers(page_data);
+
         const { css_w, target_dpr } = this._pdf_desired_render_params(page_index, page_data, is_prerender, is_placeholder);
         if (!force &&
             page_data.pdf_render_css_width === css_w &&
@@ -5080,6 +5133,9 @@ class DocumentReaderManager {
     _release_pdf_page_render(page_index) {
         const page_data = this.page_manager.pages_list[page_index];
         if (!page_data) return;
+
+        // 实验性分层管线：卸载页时统一释放（旧栅格逻辑不感知其内部状态）
+        this._hybrid?.release(page_data);
 
         if (page_data.pdf_render_task) {
             page_data.pdf_render_task.cancel?.();

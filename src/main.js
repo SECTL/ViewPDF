@@ -5,6 +5,7 @@
  */
 
 import './modules/canvas/batch-draw.js';
+import { create_home_update_controller } from './modules/update/home-update-entry.js';
 import ThemeManager from './themes/theme.js';
 import {
     history_execute_command,
@@ -839,6 +840,13 @@ function main_load_source_data(sourceId) {
 
 let dom = {};  // DOM 元素引用缓存
 
+// 主页「有可用更新」入口：默认关闭，与设置面板解耦。
+const homeUpdateEntry = create_home_update_controller({
+    open_update_settings: () => main_open_update_settings(),
+});
+homeUpdateEntry.bind();
+window.homeUpdateEntry = homeUpdateEntry;
+
 // 将 dom 暴露到全局，供 batch-draw.js 使用
 window.dom = dom;
 window.state = state;
@@ -1146,6 +1154,16 @@ function main_setup_pdf_file_open() {
             window.__systemFontFallback = settings.systemFontFallback === true;
         }
 
+        // 实验性纯文字直排：与系统字体补全一致，只影响之后打开的文档。
+        // 不在运行时热切换两种页面表示——那需要对所有可见页拆除/重建，
+        // 实验阶段不值得引入竞态；提示文案已写明需重新打开文档。
+        if (settings.experimentalTextLayer !== undefined) {
+            window.__experimentalTextLayer = settings.experimentalTextLayer === true;
+        }
+
+        // 主页更新入口：仅当自动检查开启且有更新时才显示
+        window.homeUpdateEntry?.on_settings_changed(settings);
+
         // 遥测开关：立即生效，不等下一个心跳周期。
         // 关掉必须 telemetry_stop()（清定时器），否则关开关后还会继续发最多一条；
         // 打开则补一次启动上报，用户不必重启应用。
@@ -1396,6 +1414,8 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
                 standardFontDataUrl: PDFJS_ASSETS_BASE + 'standard_fonts/',
                 cMapUrl: PDFJS_ASSETS_BASE + 'cmaps/',
                 cMapPacked: true,
+                // DeviceCMYK 缺 /N 时的兜底 ICC 配置：缺失时 CMYK 页颜色会偏色
+                iccUrl: PDFJS_ASSETS_BASE + 'iccs/',
                 // 扫描页 JBIG2/JPEG2000 解码器：pdf.js 6 走 WASM，缺失时整页静默空白
                 wasmUrl: PDFJS_ASSETS_BASE + 'wasm/',
                 // 仅报告错误级日志（getDocument 只认参数里的 verbosity，全局赋值无效），
@@ -1532,6 +1552,8 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             standardFontDataUrl: PDFJS_ASSETS_BASE + 'standard_fonts/',
             cMapUrl: PDFJS_ASSETS_BASE + 'cmaps/',
             cMapPacked: true,
+            // DeviceCMYK 缺 /N 时的兜底 ICC 配置：缺失时 CMYK 页颜色会偏色
+            iccUrl: PDFJS_ASSETS_BASE + 'iccs/',
             // JBIG2/JPEG2000 等扫描页解码器：pdf.js 6 走 WASM，缺失时整页静默空白
             wasmUrl: PDFJS_ASSETS_BASE + 'wasm/'
         }).promise;
@@ -3358,6 +3380,23 @@ async function main_show_settings_window() {
     main_update_tabs();
 }
 
+/** 从主页入口直接进入「设置 → 更新」页。
+ *  先确保设置面板已打开（main_show_settings_window 自带 toggle 语义），
+ *  再等 settings.js 初始化完成，最后跳到 pageUpdate。 */
+async function main_open_update_settings() {
+    const panel = document.getElementById('settingsPanel');
+    if (!(state.settingsOpen && panel?.style.display === 'flex')) {
+        state.settingsOpen = false; // 强制走"打开"分支而不是 toggle 关闭
+        await main_show_settings_window();
+    }
+    try {
+        const m = await import('./modules/settings/settings.js');
+        await m.settings_open_update_page?.();
+    } catch (err) {
+        console.error('打开更新设置失败:', err);
+    }
+}
+
 function main_close_settings() {
     if (!state.settingsOpen) return;
     state.settingsOpen = false;
@@ -3635,6 +3674,8 @@ async function main_ensure_folder_doc(folder) {
             standardFontDataUrl: PDFJS_ASSETS_BASE + 'standard_fonts/',
             cMapUrl: PDFJS_ASSETS_BASE + 'cmaps/',
             cMapPacked: true,
+            // DeviceCMYK 缺 /N 时的兜底 ICC 配置：缺失时 CMYK 页颜色会偏色
+            iccUrl: PDFJS_ASSETS_BASE + 'iccs/',
             // JBIG2/JPEG2000 等扫描页解码器：pdf.js 6 走 WASM，缺失时整页静默空白
             wasmUrl: PDFJS_ASSETS_BASE + 'wasm/'
         }).promise;
@@ -3739,6 +3780,7 @@ window.main_delete_all_pdf_blob_urls = main_delete_all_pdf_blob_urls;
 window.main_load_pdf = main_load_pdf;
 window.main_load_pdf_from_path = main_load_pdf_from_path;
 window.main_show_settings_window = main_show_settings_window;
+window.main_open_update_settings = main_open_update_settings;
 window.main_close_settings = main_close_settings;
 window.main_open_folder = main_open_folder;
 window.main_update_move_bound = main_update_move_bound;

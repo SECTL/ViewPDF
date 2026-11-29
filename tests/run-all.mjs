@@ -39,9 +39,13 @@ const GROUPS = {
     'oobe-skip-check.mjs',
     'telemetry-heartbeat.mjs',
     'system-font-fallback.mjs',
-    'pdfjs-wasm-assets.mjs',         // 扫描页 JBIG2/JPEG2000 解码资源与 wasmUrl 接线
+    'pdfjs-wasm-assets.mjs',         // pdf.js 全部随包资源（wasm/cmaps/字体/ICC）的完整性与接线
     'native-file-io.mjs',            // 文件读取 + MD5 下移 Tauri 的接线与哈希向量
     'worker-source-bytes.mjs',       // 渲染 Worker 直传原始字节（省两次全量拷贝）
+    'experimental-text-layer.mjs',   // 实验性分层混合渲染：管线/隔离/设置接线的执行守卫
+    'home-update-entry.mjs',         // 主页更新入口：默认关闭/显示条件/跳转接线
+    'updater-install.mjs',           // 应用内更新：分流/哨兵/配置/CI 接线的执行守卫
+    'legacy-install.mjs',            // 旧 perMachine 残留提示：检测/平台门禁/9 locale 守卫
     'window-state.mjs',
     'startup-file.mjs',
     'recent-time-group.mjs',
@@ -86,6 +90,11 @@ const GROUPS = {
     'large-doc-mutation.mjs',
     'native-file-io-mutation.mjs',   // 原生读取守卫的变异自检（16 项）
     'worker-source-bytes-mutation.mjs', // Worker 直传守卫的变异自检（12 项）
+    'pdfjs-assets-mutation.mjs',     // 资源完整性守卫的变异自检（13 项）
+    'experimental-text-layer-mutation.mjs', // 分层渲染守卫的变异自检（35 项）
+    'home-update-entry-mutation.mjs', // 主页更新入口守卫的变异自检（19 项）
+    'updater-install-mutation.mjs',  // 应用内更新守卫的变异自检（34 项）
+    'legacy-install-mutation.mjs',   // 旧安装残留提示守卫的变异自检（12 项）
     'gesture-tolerance-mutation.mjs',
     'gesture-damper-mutation.mjs',
     'gesture-pinch-mutation.mjs',

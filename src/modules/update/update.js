@@ -23,8 +23,31 @@ import {
 // 身份常量直接取自单一事实来源，不经 update-resolve.js 转手
 import { SECTL_API_BASE, SECTL_CLIENT_ID } from '../sectl-client.js';
 import { resolve_build_identity } from '../build-identity.js';
+import {
+  UPDATER_MARK,
+  updaterPrepare,
+  updaterInstallAndRestart,
+} from './updater.js';
 
 let _unlistenProgress = null;
+
+/**
+ * 分流判定（纯函数，可被 tests 真跑）：
+ * 只有 stable 构建 + stable 通道 + Windows + 确实有更新，才走 updater。
+ *
+ * 注意 beta 构建即使切到 stable 通道也走旧路径 —— 用户明确要求
+ * 「beta 必须走完整安装包」。platform 单独传入，不塞进 checkForUpdate 的返回形状，
+ * 避免破坏既有契约（update-resolve.mjs / home-update-entry.mjs 都读它）。
+ */
+export function resolve_update_route(result, platform) {
+  return !!(
+    platform === 'windows' &&
+    result &&
+    result.current_is_prerelease === false &&
+    result.channel === CHANNEL_STABLE &&
+    result.has_update === true
+  );
+}
 
 // ── 接口调用 ───────────────────────────────────────────────────────
 
@@ -174,6 +197,15 @@ export async function checkForUpdate(opts = {}) {
  */
 export async function startDownload(result) {
   const { invoke } = window.__TAURI__.core;
+
+  // platform 单独取，不写进 checkForUpdate 返回值（保持既有形状契约）
+  const platform = await invoke('app_fetch_platform');
+  if (resolve_update_route(result, platform)) {
+    await updaterPrepare();
+    return UPDATER_MARK;
+  }
+
+  // ---- 旧路径：beta / Linux / prerelease 通道，完整安装包 ----
   const pkg = result?.package;
   if (!pkg) throw new Error('没有可用于当前平台的更新包');
 
@@ -189,6 +221,11 @@ export async function startDownload(result) {
 }
 
 export async function installDownload(filePath) {
+  // 哨兵优先：绝不能把 UPDATER_MARK 传给 update_install_release（会去执行一个不存在的路径）
+  if (filePath === UPDATER_MARK) {
+    await updaterInstallAndRestart();
+    return;
+  }
   const { invoke } = window.__TAURI__.core;
   await invoke('update_install_release', { filePath });
 }

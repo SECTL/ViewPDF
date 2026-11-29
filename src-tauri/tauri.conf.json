@@ -37,11 +37,12 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "windows": {
       "nsis": {
         "installerHooks": "./installer-hooks.nsh",
         "languages": ["SimpChinese", "English"],
-        "installMode": "perMachine"
+        "installMode": "currentUser"
       }
     },
     "icon": [
@@ -75,6 +76,15 @@
     ]
   },
   "plugins": {
-    "opener": {}
+    "opener": {},
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc2MTAzMTAxMDU2RURCMTYKUldRVzIyNEZBVEVRZHRpR0F4enlqazRmV1pRdVBhU1pXSjE3Uzc5ZzRLYTYvSnVZRzZXZ2FBZFEK",
+      "endpoints": [
+        "https://github.com/SECTL/ViewPDF/releases/download/updater-manifests/latest.json",
+        "https://gh-proxy.com/https://github.com/SECTL/ViewPDF/releases/download/updater-manifests/latest.json"
+      ],
+      "windows": { "installMode": "passive" },
+      "requireSignedVersion": true
+    }
   }
 }

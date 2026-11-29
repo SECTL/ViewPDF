@@ -79,9 +79,15 @@ const BASE_OPTIONS = {
     standardFontDataUrl: new URL('./standard_fonts/', import.meta.url).href,
     cMapUrl: new URL('./cmaps/', import.meta.url).href,
     cMapPacked: true,
+    // DeviceCMYK 缺 /N 时的兜底 ICC 配置：缺失时 CMYK 页颜色会偏色
+    iccUrl: new URL('./iccs/', import.meta.url).href,
     // 扫描页 JBIG2/JPEG2000 走 WASM 解码器；缺失时 pdf.js 跳过图像 → 整页白屏。
     // 路径相对本文件，与主线程的 PDFJS_ASSETS_BASE + 'wasm/' 指向同一目录。
     wasmUrl: new URL('./wasm/', import.meta.url).href,
+    // 必须显式开启：pdf.js 默认路径会读 document.baseURI 判断能否让解析 worker
+    // 自行 fetch 资源，而本线程没有 document——不开的话 getDocument 直接抛
+    // ReferenceError，open 失败后整条渲染线程被静默弃用（一直回退主线程）。
+    useWorkerFetch: true,
     // 无 DOM 环境的画布/滤镜工厂（见上方类定义）。缺省时 pdf.js 用
     // DOMCanvasFactory（document.createElement）——凡命中临时画布的特性
     // （平铺图案/网格渐变/透明组/蒙版/图片重采样）整页崩溃回退主线程。

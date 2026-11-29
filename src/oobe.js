@@ -2,7 +2,7 @@
  * ViewPDF OOBE — 首次引导设置
  * 纯原生 JS，滑动向导
  */
-import { checkForUpdate, startDownload, onProgress, offProgress } from './modules/update/update.js';
+import { checkForUpdate, startDownload, installDownload, onProgress, offProgress } from './modules/update/update.js';
 
 const invoke = window.__TAURI__?.core?.invoke;
 const _t = (key) => window.i18n?.format_translate(key) ?? key;
@@ -772,7 +772,8 @@ async function setupInstalling() {
   try {
     await performFinalSave();
     if (_downloadFilePath) {
-      await invoke('update_install_release', { filePath: _downloadFilePath });
+      // 统一走 installDownload：内部按哨兵分流 updater / 旧完整安装包路径
+      await installDownload(_downloadFilePath);
     } else {
       await invoke('oobe_submit_complete');
     }

@@ -1473,11 +1473,18 @@ dialog.sp-modal-overlay::backdrop {
     padding: 6px 8px;
     font-size: 13px;
     font-family: inherit;
-    color: var(--color-ink);
-    background: var(--color-surface, #fff);
-    border: 1px solid var(--color-border, rgba(0, 0, 0, 0.12));
+    color: var(--color-ink, #fff);
+    /* --color-surface / --color-border 只在 OOBE 的 oobe.css 里定义，主窗口没有。
+       用 #fff 兜底会在深色主题下变成白字白底；按其他设置控件的口径取色。 */
+    background: var(--color-surface-card, #2a2a2a);
+    border: 1px solid var(--color-hairline, rgba(255, 255, 255, 0.15));
     border-radius: 8px;
     cursor: pointer;
+}
+
+#pageUpdate .sp-select-native option {
+    /* 原生弹层的选项显式跟随主题文字色，不依赖 WebView2 的继承行为 */
+    color: var(--color-ink, #fff);
 }
 
 #pageUpdate .sp-select-native:focus-visible {

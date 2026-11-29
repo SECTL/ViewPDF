@@ -145,6 +145,10 @@ async function settings_load_config() {
             // 若这里用 if 过滤，档位缺失时高内存模式也会被一起跳过。
             window.__renderPerfTier = settings.renderPerfTier;
             window.__highMemoryMode = settings.highMemoryMode === true;
+            // 实验性纯文字直排：默认关闭，只影响本次启动后打开的文档。
+            window.__experimentalTextLayer = settings.experimentalTextLayer === true;
+            // 主页更新入口：默认关闭，只有开启后才静默检查
+            window.homeUpdateEntry?.start(settings);
             window.documentReaderManager?.apply_perf_tier?.(
                 window.__renderPerfTier, window.__highMemoryMode);
 

@@ -15,18 +15,26 @@
  */
 
 import { checkForUpdate, startDownload, installDownload, onProgress, offProgress } from '../update/update.js';
+import { create_legacy_install_controller } from '../update/legacy-install.js';
 import { resolve_build_identity, on_build_identity_change } from '../build-identity.js';
 
-let _initialized = false;
+let _init_promise = null;
+let _open_update_page = null;
 
 /**
- * 初始化设置面板（幂等：重复调用直接返回）
+ * 初始化设置面板（幂等：重复调用返回同一个 Promise，避免"正在初始化时
+ * 被主页入口再调一次"导致 pageUpdate 的回调还没绑好）。
  * @returns {Promise<void>}
  */
-export async function init_settings_panel() {
-    if (_initialized) return;
-    _initialized = true;
-    await initSettings();
+export function init_settings_panel() {
+    if (!_init_promise) _init_promise = initSettings();
+    return _init_promise;
+}
+
+/** 主页「有可用更新」入口调用：打开设置并跳到更新页。 */
+export async function settings_open_update_page() {
+    await init_settings_panel();
+    if (_open_update_page) _open_update_page();
 }
 
 async function initSettings() {
@@ -531,10 +539,22 @@ async function initSettings() {
                     telemetryToggle.checked = telemetryEnabled;
                 }
 
+                // 自动检查更新：默认关闭，只有显式 true 才回显为开。
+                const autoCheckUpdateToggle = document.getElementById('autoCheckUpdateToggle');
+                if (autoCheckUpdateToggle) {
+                    autoCheckUpdateToggle.checked = settings.autoCheckUpdate === true;
+                }
+
                 // 复杂文字兼容模式：只有显式开启过（=== true）才回显为开。
                 const systemFontFallbackToggle = document.getElementById('systemFontFallbackToggle');
                 if (systemFontFallbackToggle) {
                     systemFontFallbackToggle.checked = settings.systemFontFallback === true;
+                }
+
+                // 实验性纯文字直排：默认关闭，只有显式 true 才回显为开。
+                const experimentalTextLayerToggle = document.getElementById('experimentalTextLayerToggle');
+                if (experimentalTextLayerToggle) {
+                    experimentalTextLayerToggle.checked = settings.experimentalTextLayer === true;
                 }
 
                 // 高内存模式：默认关闭，只有显式开启才回显为开
@@ -2088,12 +2108,28 @@ async function initSettings() {
         });
     }
 
+    // 自动检查更新：保存后 settings-changed 会通知主页入口重新决定是否检查。
+    const autoCheckUpdateToggle = document.getElementById('autoCheckUpdateToggle');
+    if (autoCheckUpdateToggle) {
+        autoCheckUpdateToggle.addEventListener('change', async () => {
+            await settings_save_all_local({ autoCheckUpdate: autoCheckUpdateToggle.checked });
+        });
+    }
+
     // 复杂文字兼容模式开关。新文档按此决定 pdf.js 是否启用系统字体，
     // 已打开的文档仍是打开时的取值（提示文案已写明需重新打开）。
     const systemFontFallbackToggle = document.getElementById('systemFontFallbackToggle');
     if (systemFontFallbackToggle) {
         systemFontFallbackToggle.addEventListener('change', async () => {
             await settings_save_all_local({ systemFontFallback: systemFontFallbackToggle.checked });
+        });
+    }
+
+    // 实验性纯文字直排：只影响之后打开的文档，不做运行时热切换。
+    const experimentalTextLayerToggle = document.getElementById('experimentalTextLayerToggle');
+    if (experimentalTextLayerToggle) {
+        experimentalTextLayerToggle.addEventListener('change', async () => {
+            await settings_save_all_local({ experimentalTextLayer: experimentalTextLayerToggle.checked });
         });
     }
 
@@ -2376,8 +2412,12 @@ async function initSettings() {
         });
     }
 
+    const _legacyCtl = create_legacy_install_controller();
+
     function setupCheckUpdate() {
         _setup_update_channel();
+        // 旧 perMachine 残留提示：检测失败静默，不阻塞更新检查
+        _legacyCtl.check();
         if (_updateChecked) {
             _showUpdateResult(_updateResult);
         } else {
@@ -2392,6 +2432,12 @@ async function initSettings() {
             _doCheckUpdate();
         }
     }
+
+    // 供主页入口跳转用：复用同一个 show + check 流程，不重复请求。
+    _open_update_page = () => {
+        settings_show_page('pageUpdate');
+        setupCheckUpdate();
+    };
 
     async function _doCheckUpdate() {
         try {

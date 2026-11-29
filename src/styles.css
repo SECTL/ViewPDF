@@ -94,8 +94,8 @@
 }
 
 /* 内容文本始终可选中；仅控件 / 画布保留 user-select:none */
-.doc-reader-text-layer span,
-.doc-reader-text-layer span *,
+.doc-reader-hybrid-text span,
+.doc-reader-hybrid-text span *,
 .error-message,
 .release-notes,
 .release-notes *,
@@ -391,6 +391,16 @@ html.is-fullscreen .titlebar {
 .sidebar-footer {
     margin-top: auto;
     padding-top: 8px;
+}
+
+/* 主页「有可用更新」入口：仅在 autoCheckUpdate 开启且确有更新时显示 */
+#sideUpdate {
+    color: var(--color-brand-accent, var(--color-ink));
+    font-weight: 600;
+}
+
+#sideUpdate:hover {
+    color: var(--color-ink);
 }
 
 /* ===== Main Content ===== */
@@ -2322,30 +2332,76 @@ html.is-fullscreen .titlebar {
     -webkit-user-select: none;
 }
 
-.doc-reader-text-layer {
+/* 实验性分层混合渲染：非文字背景 canvas。位于文字层下方、批注层上方。 */
+.doc-reader-hybrid-bg {
     position: absolute;
     inset: 0;
-    z-index: 2;
-    overflow: hidden;
-    line-height: 1;
-    text-align: initial;
-    text-size-adjust: none;
-    transform-origin: 0 0;
+    z-index: 1;
+    display: block;
     pointer-events: none;
 }
 
-.doc-reader-text-layer span,
-.doc-reader-text-layer br {
+/* 混合接管的页面：老路径在页面初始化时建的空 pdf-canvas 同为 z-index:1，
+   但在 DOM 中排在混合背景之后，白色背景会把背景 canvas 完全盖住。
+   接管期间把它透明化（位图本身也是透明的），释放时由管线恢复。 */
+.doc-reader-page.hybrid-active .doc-reader-pdf-canvas {
+    background: transparent;
+}
+
+/* pdf.js 6.5.438 的 TextLayer CSS 契约（实验性：纯文字页直接上屏）。
+   来源：pdfjs-dist@6.5.438/web/pdf_viewer.css 的 .textLayer 段。
+   与官方的两点差异：span 颜色改为可见（官方 transparent 是给栅格画面
+   做选中叠加用的）；pointer-events 保持 none，批注/手势不受文字层影响。
+   改 pdf.js 版本时必须同步核对该契约。 */
+.doc-reader-hybrid-text {
+    color-scheme: only light;
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    overflow: clip;
+    opacity: 1;
+    line-height: 1;
+    letter-spacing: normal;
+    word-spacing: normal;
+    text-size-adjust: none;
+    -webkit-text-size-adjust: none;
+    forced-color-adjust: none;
+    transform-origin: 0 0;
+    caret-color: CanvasText;
+    pointer-events: none;
+    --min-font-size: 1;
+    --text-scale-factor: calc(var(--total-scale-factor, 1) * var(--min-font-size));
+    --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.doc-reader-hybrid-text > :not(.markedContent),
+.doc-reader-hybrid-text .markedContent span:not(.markedContent) {
+    z-index: 1;
+    --font-height: 0;
+    font-size: calc(var(--text-scale-factor) * var(--font-height));
+    --scale-x: 1;
+    --rotate: 0deg;
+    transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+
+.doc-reader-hybrid-text span,
+.doc-reader-hybrid-text br {
+    color: #000;
     position: absolute;
     margin: 0;
     padding: 0;
-    color: transparent;
     white-space: pre;
     cursor: text;
-    transform-origin: 0 0;
+    transform-origin: 0% 0%;
+    user-select: none;
+    -webkit-user-select: none;
 }
 
-.doc-reader-text-layer ::selection {
+.doc-reader-hybrid-text .markedContent {
+    display: contents;
+}
+
+.doc-reader-hybrid-text ::selection {
     background: rgb(var(--color-brand-accent-rgb) / 0.35);
 }
 

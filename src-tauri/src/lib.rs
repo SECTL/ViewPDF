@@ -1669,6 +1669,13 @@ fn config_fetch_default() -> serde_json::Value {
         // 复杂文字兼容模式：开启后用系统字体补全 PDF 缺失字形。
         // 放进 defaults 才能吃到 config_validate_and_merge 的 bool 类型校验。
         "systemFontFallback": false,
+        // 自动检查更新：默认关闭。开启后启动时静默检查，有更新时主页显示入口。
+        // 放进 defaults 才能吃到 config_validate_and_merge 的 bool 类型校验。
+        "autoCheckUpdate": false,
+        // 实验性功能：纯文字页用文字层直接上屏，含图片/图形的页仍走原有栅格渲染。
+        // 默认 false（老配置升级后保持关闭）；放进 defaults 才能吃到
+        // config_validate_and_merge 的 bool 类型校验。
+        "experimentalTextLayer": false,
         // 高内存模式：内存充裕的电脑主动开启，拉大预加载/预挂载与缓存窗口。
         // 放进 defaults 才能吃到 config_validate_and_merge 的 bool 类型校验。
         "highMemoryMode": false
@@ -2331,6 +2338,135 @@ async fn update_install_release(app: tauri::AppHandle, file_path: String) -> Res
     });
 
     Ok(())
+}
+
+// ==================== 应用内更新（tauri-plugin-updater）====================
+//
+// 只服务 stable + Windows：检查仍由前端 checkForUpdate（SECTL）决定，这里只做
+// check（拿展示信息）和 download_and_install（下载、验签、静默安装、自动重启）。
+// beta / Linux 走上面旧的 update_download_file + update_install_release 完整安装包路径。
+
+#[derive(Serialize)]
+struct UpdaterInfo {
+    version: String,
+    notes: Option<String>,
+    date: Option<String>,
+}
+
+/// 只 check，不下载。前端据此把「下载更新」按钮切成「立即安装」。
+/// version_comparator 用 plugin 默认（远端版本 > 当前版本才算更新），
+/// 这里和 checkForUpdate 的 semver 判定是同一口径。
+#[tauri::command]
+async fn updater_prepare(app: tauri::AppHandle) -> Result<UpdaterInfo, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let update = app
+        .updater_builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "没有可用的更新".to_string())?;
+    Ok(UpdaterInfo {
+        version: update.version.clone(),
+        notes: update.body.clone(),
+        date: update.date.map(|d| d.to_string()),
+    })
+}
+
+/// 一段式：check → download_and_install。
+/// plugin 在下载时会验签（pubkey + require_signed_version），签名不匹配直接失败，
+/// 不会安装任何字节。Windows 上 install 成功后自动重启应用（restart_after_install
+/// 默认 true），passive 模式显示进度窗口但不需要用户交互、不弹 UAC。
+///
+/// 不用两段式缓存 Update/bytes：Update 虽是 Send+Sync，但跨 command 持有它
+/// 会让「检查」与「安装」之间出现 manifest 漂移窗口；一段式把这个窗口压到最小。
+#[tauri::command]
+async fn updater_install_and_restart(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let update = app
+        .updater_builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "更新已失效，请重新检查更新".to_string())?;
+
+    let mut downloaded: usize = 0;
+    let mut last_pct: u32 = 0;
+    log::info!("[updater] 开始下载更新包: {}", update.download_url);
+
+    update
+        .download_and_install(
+            |chunk_len, content_len| {
+                downloaded += chunk_len;
+                if let Some(total) = content_len {
+                    if total > 0 {
+                        let pct = ((downloaded as u64 * 100) / total) as u32;
+                        if pct != last_pct {
+                            last_pct = pct;
+                            let _ = app.emit("updater-progress", pct);
+                        }
+                    }
+                }
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| {
+            log::error!("[updater] 下载/安装失败: {}", e);
+            e.to_string()
+        })?;
+    Ok(())
+}
+
+/// Windows：查 HKLM 卸载表（64 位视图 + WOW6432Node 32 位视图），
+/// 看是否残留旧版 perMachine 安装的 ViewPDF。
+///
+/// 新版本 NSIS 用 currentUser，装到 %LOCALAPPDATA%，卸载项写在 HKCU；
+/// 旧版 perMachine 卸载项写在 HKLM。只查 HKLM 就能区分二者，不会把自己算进去。
+#[cfg(target_os = "windows")]
+fn has_legacy_viewpdf_uninstall_entry() -> bool {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+    use winreg::RegKey;
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let roots = [
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+    ];
+    for root in roots {
+        let Ok(uninstall) = hklm.open_subkey_with_flags(root, KEY_READ) else {
+            continue;
+        };
+        for key in uninstall.enum_keys().filter_map(|k| k.ok()) {
+            let Ok(sub) = uninstall.open_subkey_with_flags(&key, KEY_READ) else {
+                continue;
+            };
+            let name: String = sub.get_value("DisplayName").unwrap_or_default();
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("viewpdf") || lower.contains("viewstage") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 非 Windows：没有 HKLM perMachine 这一说，恒为 false。
+#[cfg(not(target_os = "windows"))]
+fn has_legacy_viewpdf_uninstall_entry() -> bool {
+    false
+}
+
+/// Tauri IPC：设置页更新页用它决定是否显示「旧版残留可手动卸载」提示。
+/// 这是纯检测，不自动卸载 —— 清掉 HKLM 项需要管理员权限，自动做就回到 UAC 了。
+#[tauri::command]
+async fn update_check_legacy_install() -> bool {
+    has_legacy_viewpdf_uninstall_entry()
 }
 
 /// Tauri IPC 命令：完成 OOBE 引导后重启应用
@@ -3896,6 +4032,7 @@ pub fn app_init_run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             println!("单实例回调: args={:?}", args);
             if args.len() > 1 {
@@ -4083,6 +4220,9 @@ pub fn app_init_run() {
             update_download_file,
             update_download_cancel,
             update_install_release,
+            updater_prepare,
+            updater_install_and_restart,
+            update_check_legacy_install,
             settings_fetch_all,
             settings_save_all,
             settings_delete_all,
