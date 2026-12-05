@@ -167,10 +167,23 @@ console.log('\n=== 6. 源码接线 ===');
         build.includes('this._sidebar_last_synced_page = undefined;\n        if (use_virtual_sidebar)') &&
         build.includes('this._sync_page_sidebar();'));
 
-    ok('建项不再用打开时的快照（两处都改传实时页码）',
-        !src.includes('this._create_page_sidebar_item(page, index, current_index)'));
-    const liveCalls = (src.match(/_create_page_sidebar_item\([^\n]*this\.page_manager\.current_index\)/g) || []);
-    eq('两处建项调用都传实时页码', liveCalls.length, 2);
+    ok('建项不再用打开时的快照（实时页码进 _sidebar_acquire_item）',
+        !src.includes('this._create_page_sidebar_item(page, index, current_index)') &&
+        /const item = this\._sidebar_acquire_item\(pages, i\);/.test(src));
+    // 建项收敛到单一入口 _sidebar_acquire_item：虚拟与非虚拟两条路径都走它
+    const acq_start = src.indexOf('_sidebar_acquire_item(pages, i) {');
+    const acquire = src.slice(acq_start, src.indexOf('_sidebar_apply_cached_thumb(item, i) {'));
+    ok('_sidebar_acquire_item 内部传实时页码',
+        acquire.includes('this._create_page_sidebar_item(pages[i], i, this.page_manager.current_index)'));
+    eq('虚拟与非虚拟两条建项路径都走条目缓存入口',
+        (src.match(/this\._sidebar_acquire_item\(pages, i\)/g) || []).length, 2);
+    ok('条目复用时刷新 active（页码可能已变）',
+        acquire.includes("item.classList.toggle('active', active)"));
+    ok('观察者只建一次（滚动重绘不再反复 new IntersectionObserver）',
+        src.includes('if (!this._thumbnail_observer || this._thumbnail_observer_root !== content)'));
+    ok('旋转作废旧缩略图与条目缓存',
+        src.includes('_release_sidebar_items();') &&
+        src.includes('this._sidebar_item_cache.clear();'));
 }
 
 console.log('');

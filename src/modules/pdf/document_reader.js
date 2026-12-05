@@ -352,7 +352,16 @@ class DocumentReaderManager {
         this._max_history_steps = 15;
         this._sidebar_thumbnail_cache = new Map(); // 缩略图缓存：page_index -> blob URL
         this._sidebar_thumbnail_cache_max = 30; // LRU 上限：保留最近 30 个缩略图
+
+        // 条目 DOM 缓存（虚拟化侧边栏专用）：page_index -> 建好的条目元素。
+        // 虚拟列表每次滚动都重建条目，重建出来的新 <img> 会让浏览器把已解码的
+        // 缩略图重新解码一遍 —— 表现为「每滑一屏缩略图就闪一下重新加载」。
+        // 复用条目节点即可把解码结果与合成层状态一并留住。
+        this._sidebar_item_cache = new Map();
+        this._sidebar_item_cache_max = 200;      // 条目 DOM 常驻上限（含已滚过的页）
+
         this._thumbnail_observer = null;            // 侧边栏缩略图 IntersectionObserver
+        this._thumbnail_observer_root = null;       // observer 当前绑定的滚动容器
 
         // 分块渲染相关
         this.batch_draw = null;
@@ -1563,13 +1572,14 @@ class DocumentReaderManager {
         if (page_sidebar) page_sidebar.remove();
         this._sidebar_last_synced_page = undefined;
 
-        // 断开缩略图 IntersectionObserver
+        // 断开缩略图 IntersectionObserver（root 一并清掉：再打开侧边栏是新的容器）
         if (this._thumbnail_observer) {
             this._thumbnail_observer.disconnect();
             this._thumbnail_observer = null;
+            this._thumbnail_observer_root = null;
         }
-        // 释放缩略图缓存
-        this._release_sidebar_thumbnail_cache();
+        // 释放缩略图缓存与条目 DOM 缓存（换文档后页码与内容全部作废）
+        this._release_sidebar_items();
 
         // 实验性分层管线：必须在清空画布池之前释放。
         // 它的 release 会把背景画布归还到池里；若先清空，归还发生在清空之后，
@@ -7640,6 +7650,13 @@ class DocumentReaderManager {
         // 用户会以为旋转把批注弄丢了却又出现了。
         this._save_annotations_to_cache({ awaitIdle: false });
         this._update_sidebar_rotation_ui();
+        // 侧边栏缩略图缓的全是旧朝向：作废后按新角度重建条目（若侧边栏正开着）。
+        // 只清缓存不重建的话，开着的侧边栏会一直显示旧朝向缩略图。
+        this._release_sidebar_items();
+        if (document.getElementById('drPageSidebar')) {
+            this._toggle_page_sidebar();   // 关掉（连带清监听）
+            this._toggle_page_sidebar();   // 按新朝向重开
+        }
         return this._page_rotation;
     }
 
@@ -7763,11 +7780,13 @@ class DocumentReaderManager {
         if (use_virtual_sidebar) {
             content.classList.add('virtualized');
         } else {
-            pages.forEach((page, index) => {
-                // 传实时页码：侧边栏可能在打开后被翻页重建（如缩略图轮转），
-                // 快照的 current_index 会把旧页重新标成 active
-                content.appendChild(this._create_page_sidebar_item(page, index, this.page_manager.current_index));
-            });
+            // 非虚拟化（≤160 页）是一次性建全部条目：同样走条目缓存，
+            // 否则每次开关侧边栏都把已解码的缩略图重新解码一遍
+            for (let i = 0; i < pages.length; i++) {
+                const item = this._sidebar_acquire_item(pages, i);
+                content.appendChild(item);
+                this._sidebar_apply_cached_thumb(item, i);
+            }
         }
 
         sidebar.appendChild(content);
@@ -7871,12 +7890,13 @@ class DocumentReaderManager {
             spacer.style.height = `${pages.length * item_h}px`;
 
             for (let i = start; i < end; i++) {
-                // 每次重绘都读实时页码：虚拟化列表滚动时复用打开时的快照
-                // 会让侧边栏永远高亮打开时那一页
-                const item = this._create_page_sidebar_item(pages[i], i, this.page_manager.current_index);
+                let item = this._sidebar_acquire_item(pages, i);
                 item.style.top = `${i * item_h}px`;
                 item.style.height = `${item_h - 6}px`;
+                // 必须先入文档树：_sidebar_apply_cached_thumb 内部用 replaceWith
+                // 把 canvas 换成 img，游离节点上 replaceWith 是空操作
                 spacer.appendChild(item);
+                this._sidebar_apply_cached_thumb(item, i);
             }
 
             content.replaceChildren(spacer);
@@ -7891,6 +7911,57 @@ class DocumentReaderManager {
         content.addEventListener('scroll', schedule_render, { passive: true });
         content.scrollTop = Math.max(0, current_index * this._sidebar_item_height - this._sidebar_item_height);
         render_window();
+    }
+
+    /**
+     * 条目 DOM 缓存只保留最近若干个：缓存本身就是「近期会滚回来的页」的优化，
+     * 让整份文档的条目全部常驻反而把虚拟化的意义抹掉。
+     * Map 的迭代序即插入序，超出上限丢最早建的那批。
+     */
+    _prune_sidebar_item_cache() {
+        while (this._sidebar_item_cache.size > this._sidebar_item_cache_max) {
+            const oldest_key = this._sidebar_item_cache.keys().next().value;
+            this._sidebar_item_cache.delete(oldest_key);
+        }
+    }
+
+    /**
+     * 取（或建）第 i 页的侧边栏条目 —— 虚拟与非虚拟两条建项路径唯一的共同入口。
+     *
+     * 缓存命中时直接复用元素：<img> 上的解码位图与合成层状态都还在，平滑滚动
+     * 不再每滑一屏就重建 DOM + 重新解码一遍缩略图；开关侧边栏同理。
+     *
+     * 返回的条目**尚未插入文档树**：调用方必须先 append 再让它贴缩略图 ——
+     * `_set_sidebar_thumbnail_src` 内部用 replaceWith 把 canvas 换成 img，
+     * 游离节点上 replaceWith 是空操作。
+     */
+    _sidebar_acquire_item(pages, i) {
+        const active = i === this.page_manager.current_index;
+        let item = this._sidebar_item_cache.get(i);
+        if (item) {
+            // 页码可能在建项后变化（翻页/滚动）—— 高亮按实时页码刷新
+            item.classList.toggle('active', active);
+            return item;
+        }
+        item = this._create_page_sidebar_item(pages[i], i, this.page_manager.current_index);
+        this._sidebar_item_cache.set(i, item);
+        this._prune_sidebar_item_cache();
+        return item;
+    }
+
+    /** 条目已在文档树里后调用：命中缩略图缓存就立即回贴，省掉一次 IO 往返 */
+    _sidebar_apply_cached_thumb(item, i) {
+        if (!item || item.dataset.thumb_src) return;
+        const cached = this._sidebar_thumbnail_cache.get(i);
+        if (!cached) return;
+        this._set_sidebar_thumbnail_src(item.querySelector('.dr-page-sidebar-thumb'), i, cached);
+        item.dataset.thumb_src = '1';
+    }
+
+    /** 作废旧朝向/旧文档的缩略图与条目缓存（旋转、关闭文档、重建侧边栏） */
+    _release_sidebar_items() {
+        this._sidebar_item_cache.clear();
+        this._release_sidebar_thumbnail_cache();
     }
 
     _setup_page_sidebar_thumbnail_loading(content) {
@@ -7936,24 +8007,26 @@ class DocumentReaderManager {
             return;
         }
 
-        // 断开前一个 observer（防止多次打开侧边栏导致泄漏）
-        if (this._thumbnail_observer) {
-            this._thumbnail_observer.disconnect();
-            this._thumbnail_observer = null;
+        // observer 只建一次：滚动重绘会反复走到这里，每次 new 一个再 disconnect
+        // 是老的高频分配来源（条目复用以���，待加载的图已经很少，更不该为此重建）。
+        // 唯一必须重建的情况是滚动容器换了（侧边栏关掉再打开是新的 content）。
+        if (!this._thumbnail_observer || this._thumbnail_observer_root !== content) {
+            this._thumbnail_observer?.disconnect();
+            this._thumbnail_observer_root = content;
+            // 使用IntersectionObserver加载可见区域的缩略图
+            this._thumbnail_observer = new IntersectionObserver((entries) => {
+                for (const entry of entries) {
+                    if (!entry.isIntersecting) continue;
+                    const img = entry.target;
+                    this._thumbnail_observer?.unobserve(img);
+                    this._load_page_sidebar_thumbnail(parseInt(img.dataset.page), img);
+                }
+            }, {
+                root: content,
+                rootMargin: '200px 0px', // 增加预加载区域
+                threshold: 0.01
+            });
         }
-        // 使用IntersectionObserver加载可见区域的缩略图
-        this._thumbnail_observer = new IntersectionObserver((entries) => {
-            for (const entry of entries) {
-                if (!entry.isIntersecting) continue;
-                const img = entry.target;
-                this._thumbnail_observer?.unobserve(img);
-                this._load_page_sidebar_thumbnail(parseInt(img.dataset.page), img);
-            }
-        }, {
-            root: content,
-            rootMargin: '200px 0px', // 增加预加载区域
-            threshold: 0.01
-        });
 
         deferred_imgs.forEach(img => this._thumbnail_observer.observe(img));
     }
@@ -8186,9 +8259,18 @@ class DocumentReaderManager {
     }
 
     _update_page_sidebar_thumbnail(page_index, src) {
-        const img = document.querySelector(`#drPageSidebar .dr-page-sidebar-thumb[data-page="${page_index}"]`);
-        if (!img || !src) return;
+        if (!src) return;
+        // 可能在 DOM 里的（当前窗口内）
+        let img = document.querySelector(`#drPageSidebar .dr-page-sidebar-thumb[data-page="${page_index}"]`);
+        // 已滚出窗口：条目仍在 DOM 缓存里，一并回贴 —— 否则滚回来时明明有缓存
+        // 却要重排一遍渲染（白缩略图 + 二次栅格化）
+        if (!img) {
+            const cached_item = this._sidebar_item_cache.get(page_index);
+            if (cached_item) img = cached_item.querySelector('.dr-page-sidebar-thumb');
+        }
+        if (!img) return;
         this._set_sidebar_thumbnail_src(img, page_index, src);
+        img.closest('.dr-page-sidebar-item')?.setAttribute('data-thumb_src', '1');
     }
 
     _set_sidebar_thumbnail_src(thumb_el, page_index, src) {
