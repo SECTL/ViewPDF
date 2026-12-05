@@ -1554,6 +1554,7 @@ class DocumentReaderManager {
         // 清理页面侧边栏
         const page_sidebar = document.getElementById('drPageSidebar');
         if (page_sidebar) page_sidebar.remove();
+        this._sidebar_last_synced_page = undefined;
 
         // 断开缩略图 IntersectionObserver
         if (this._thumbnail_observer) {
@@ -6959,8 +6960,57 @@ class DocumentReaderManager {
         if (el) {
             el.textContent = `${this.page_manager.current_index + 1} / ${this.page_manager.get_page_count()}`;
         }
+        // 侧边栏没有自己的翻页通道：所有当前页变化（滚动/滚轮/键盘/翻页/
+        // 跳转/撤销/标签恢复）都汇到这里，跟随逻辑挂此处即可全覆盖。
+        this._sync_page_sidebar();
         // 翻页/滚动改变当前页 → 防抖保存阅读位置
         this._schedule_annotation_save();
+    }
+
+    /**
+     * 让页面侧边栏跟随当前页：标题、高亮项、并把活动项滚进视口。
+     *
+     * 此前 current_index 只在侧边栏打开那一刻被快照一次，之后所有翻页路径
+     * 都只更新工具栏文字，侧边栏便永久停在打开时的页（通常是第 1 页）。
+     * 虚拟化侧边栏更糟：滚动重绘复用同一个过期快照，每次都把旧页标成 active。
+     *
+     * 只在页码真正变化时滚动：用户手动滚侧边栏挑页时不应被反复拽回，
+     * 页码没变的重复 _update_page_indicator（如防抖保存）也不写 scrollTop。
+     */
+    _sync_page_sidebar() {
+        const sidebar = document.getElementById('drPageSidebar');
+        if (!sidebar || !this.page_manager) return;
+        const idx = this.page_manager.current_index;
+        const total = this.page_manager.get_page_count();
+
+        const title = sidebar.querySelector('.dr-page-sidebar-title');
+        if (title) title.textContent = `页面 (${idx + 1}/${total})`;
+
+        const content = sidebar.querySelector('.dr-page-sidebar-content');
+        if (!content) return;
+
+        let active_el = null;
+        for (const item of content.querySelectorAll('.dr-page-sidebar-item')) {
+            const on = Number(item.dataset.page) === idx;
+            item.classList.toggle('active', on);
+            if (on) active_el = item;
+        }
+
+        if (this._sidebar_last_synced_page === idx) return;
+        this._sidebar_last_synced_page = idx;
+
+        if (active_el) {
+            // 用视口矩形而非 offsetTop：非虚拟化下 content 不是定位祖先，
+            // offsetTop 会把 header 高度算进去，滚动位置会偏一截。
+            const cr = content.getBoundingClientRect();
+            const ir = active_el.getBoundingClientRect();
+            if (ir.top < cr.top) content.scrollTop = Math.max(0, content.scrollTop - (cr.top - ir.top));
+            else if (ir.bottom > cr.bottom) content.scrollTop += ir.bottom - cr.bottom;
+        } else {
+            // 虚拟化侧边栏：活动项尚未渲染，按索引定位；scroll 事件触发的
+            // 重绘会用实时 current_index 建项（见 _setup_virtual_page_sidebar）
+            content.scrollTop = Math.max(0, idx * this._sidebar_item_height - this._sidebar_item_height);
+        }
     }
 
     /** 点击页码指示器时显示页码跳转输入框 */
@@ -7601,6 +7651,7 @@ class DocumentReaderManager {
         const existing_sidebar = document.getElementById('drPageSidebar');
         if (existing_sidebar) {
             existing_sidebar.remove();
+            this._sidebar_last_synced_page = undefined;
             // 菜单的 document 级收口监听是为这个侧边栏装的，侧边栏没了就必须摘掉，
             // 否则每次开关都往 document 上叠一个捕获监听（长会话下无界增长）。
             if (this._rotate_menu_close) {
@@ -7699,7 +7750,9 @@ class DocumentReaderManager {
             content.classList.add('virtualized');
         } else {
             pages.forEach((page, index) => {
-                content.appendChild(this._create_page_sidebar_item(page, index, current_index));
+                // 传实时页码：侧边栏可能在打开后被翻页重建（如缩略图轮转），
+                // 快照的 current_index 会把旧页重新标成 active
+                content.appendChild(this._create_page_sidebar_item(page, index, this.page_manager.current_index));
             });
         }
 
@@ -7710,11 +7763,15 @@ class DocumentReaderManager {
         window.ThemeManager?.theme_load_icons?.();
         // 侧边栏建好后立刻同步一次按钮态：菜单可能在 open 之前就被旋转过
         this._update_sidebar_rotation_ui();
+        // 打开时强制同步一次（不与上一次打开共享页码）：快照的 current_index
+        // 可能滞后一帧，且非虚拟化侧边栏初始 scrollTop 为 0
+        this._sidebar_last_synced_page = undefined;
         if (use_virtual_sidebar) {
             this._setup_virtual_page_sidebar(content, pages, current_index);
         } else {
             this._setup_page_sidebar_thumbnail_loading(content);
         }
+        this._sync_page_sidebar();
 
         // 绑定点击事件
         content.addEventListener('click', (event) => {
@@ -7727,12 +7784,14 @@ class DocumentReaderManager {
             this._update_page_indicator();
             this._sync_page_buttons();
             sidebar.remove();
+            this._sidebar_last_synced_page = undefined;
         });
 
         // 点击外部关闭
         const close_handler = (e) => {
             if (!sidebar.contains(e.target) && e.target.id !== 'drPageIndicator') {
                 sidebar.remove();
+                this._sidebar_last_synced_page = undefined;
                 document.removeEventListener('click', close_handler);
             }
         };
@@ -7798,7 +7857,9 @@ class DocumentReaderManager {
             spacer.style.height = `${pages.length * item_h}px`;
 
             for (let i = start; i < end; i++) {
-                const item = this._create_page_sidebar_item(pages[i], i, current_index);
+                // 每次重绘都读实时页码：虚拟化列表滚动时复用打开时的快照
+                // 会让侧边栏永远高亮打开时那一页
+                const item = this._create_page_sidebar_item(pages[i], i, this.page_manager.current_index);
                 item.style.top = `${i * item_h}px`;
                 item.style.height = `${item_h - 6}px`;
                 spacer.appendChild(item);
