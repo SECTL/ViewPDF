@@ -2506,13 +2506,16 @@ async function initSettings() {
      * 三档引擎、同一份白名单：原生 Sanitizer(setHTML) → DOMPurify → 本地
      * DOMParser 白名单（无网络、无依赖，自己实现）。绝不把原始字符串塞进 innerHTML。
      */
-    const CHANGELOG_ELEMENTS = ['H3', 'H4', 'P', 'UL', 'OL', 'LI', 'STRONG', 'CODE', 'A', 'BR', 'EM'];
-    const CHANGELOG_ATTRS = ['href', 'title'];
+    // Sanitizer API 的元素名按规范是小写；本地 DOMParser 兜底仍按 tagName.toUpperCase()
+    // 比对，因此保留大写集合供后者使用（见 settings_sanitize_fragment）。
+    const CHANGELOG_ELEMENTS = ['h3', 'h4', 'p', 'ul', 'ol', 'li', 'strong', 'code', 'a', 'br', 'em'];
+    const CHANGELOG_ELEMENTS_UPPER = CHANGELOG_ELEMENTS.map(t => t.toUpperCase());
+    const CHANGELOG_ATTRS = ['href', 'title', 'class'];
 
     function settings_sanitize_fragment(input) {
         const raw = typeof input === 'string' ? input : '';
         const doc = new DOMParser().parseFromString(raw, 'text/html');
-        const allowed = new Set(CHANGELOG_ELEMENTS);
+        const allowed = new Set(CHANGELOG_ELEMENTS_UPPER);
         const frag = document.createDocumentFragment();
 
         function safeUrl(value) {
@@ -2537,6 +2540,10 @@ async function initSettings() {
                         if (!CHANGELOG_ATTRS.includes(name)) continue; // on*, src, style 全丢
                         if (name === 'href') {
                             if (safeUrl(attr.value)) el.setAttribute('href', attr.value);
+                        } else if (name === 'class') {
+                            // 只保留渲染器自己用到的类名，不照单全收远端 class
+                            const keep = attr.value.split(/\s+/).filter(c => c === 'changelog-empty');
+                            if (keep.length) el.setAttribute('class', keep.join(' '));
                         } else {
                             el.setAttribute(name, attr.value);
                         }
@@ -2590,6 +2597,50 @@ async function initSettings() {
         return esc ? '<p>' + esc + '</p>' : '<p class="changelog-empty">暂无更新说明</p>';
     }
 
+    /**
+     * 渲染更新日志区域。
+     *
+     * 此前取不到 changelog 就把 #updateNotes 整块 display:none —— 用户看到的是
+     * 一块什么都没有的区域，和网络加载失败完全无法区分。现在内容为空时保留
+     * 面板并给出明确提示；接口里本就带着的 GitHub Release 地址也一并展示，
+     * 让「到 GitHub 看完整说明」成为可用出口（不直连 GitHub API）。
+     *
+     * 内容直接摊在 #updateNotes 上，不再套一层容器：`.sp-release-notes-content`
+     * 自己也是一块带背景/内边距的卡片，套在 `.sp-release-notes` 里就是双层盒，
+     * 内层盒的滚动与最大高度还要和外层各配一套，纯属多余。
+     */
+    function _show_notes(result) {
+        const notes = _upd.notes;
+        if (!notes) return;
+        if (!result || result.channel_empty) {
+            notes.replaceChildren();
+            notes.style.display = 'none';
+            return;
+        }
+        notes.style.display = '';
+
+        if (result.release_notes) {
+            sanitize_html(notes, _render_changelog(result.release_notes));
+        } else {
+            const empty = document.createElement('p');
+            empty.className = 'sp-release-notes-placeholder';
+            empty.textContent = window.i18n?.format_translate('settings.clickToCheck') || '暂无更新说明';
+            notes.replaceChildren(empty);
+        }
+
+        // 远端地址只接受 GitHub 上的 release 页面，避免把不可信协议塞进 href
+        const url = typeof result.release_url === 'string' ? result.release_url : '';
+        if (/^https:\/\/github\.com\//i.test(url)) {
+            const link = document.createElement('a');
+            link.className = 'sp-release-notes-link';
+            link.href = url;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.textContent = 'GitHub Release ↗';
+            notes.appendChild(link);
+        }
+    }
+
     function _showUpdateResult(result) {
         _upd.status.replaceChildren();
 
@@ -2608,18 +2659,13 @@ async function initSettings() {
             _upd.banner.className = 'update-banner banner-latest';
             _upd.banner.textContent = window.i18n?.format_translate('settings.noVersionOnChannel') || '该通道当前没有可用版本';
             _upd.banner.style.display = '';
-            _upd.notes.style.display = 'none';
+            _show_notes(result);
             return;
         }
 
         if (result.has_update) {
             _upd.banner.style.display = 'none';
-            if (result.release_notes) {
-                sanitize_html(_upd.notes, _render_changelog(result.release_notes));
-                _upd.notes.style.display = '';
-            } else {
-                _upd.notes.style.display = 'none';
-            }
+            _show_notes(result);
             _latestRelease = result;
             // 有新版但服务端没镜像本平台的包 —— 必须区别于「可更新」，
             // 否则用户点下载才报错，且不知道是分发侧的问题
@@ -2636,12 +2682,7 @@ async function initSettings() {
             _upd.banner.className = 'update-banner banner-latest';
             _upd.banner.textContent = window.i18n?.format_translate('settings.alreadyLatest') || '当前已是最新版本';
             _upd.banner.style.display = '';
-            if (result.release_notes) {
-                sanitize_html(_upd.notes, _render_changelog(result.release_notes));
-                _upd.notes.style.display = '';
-            } else {
-                _upd.notes.style.display = 'none';
-            }
+            _show_notes(result);
         }
     }
 

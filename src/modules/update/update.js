@@ -169,6 +169,7 @@ export async function checkForUpdate(opts = {}) {
       latest_version: '',
       latest_tag: '',
       release_notes: '',
+      release_url: '',
       package: null,
       file_name: '',
       file_size: null,

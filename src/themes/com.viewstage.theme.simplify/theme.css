@@ -1895,18 +1895,13 @@ body {
     background: var(--color-surface-card);
 }
 
-.sp-release-notes-content {
-    background: var(--color-surface-card);
-    color: var(--color-muted);
-}
-
-.sp-release-notes-content h3,
-.sp-release-notes-content h4,
-.sp-release-notes-content h5 {
+.sp-release-notes h3,
+.sp-release-notes h4,
+.sp-release-notes h5 {
     color: var(--color-ink);
 }
 
-.sp-release-notes-content code {
+.sp-release-notes code {
     background: var(--color-surface-strong);
     color: var(--color-brand-accent);
 }

@@ -833,7 +833,11 @@ function skipUpdateCheck() {
 // ==================== Release notes sanitizing ====================
 // 分发 API 返回的 release_notes 是不可信远程内容。renderMarkdownSimple 虽然转义了
 // 文本，但产出的 HTML 仍必须过白名单才能进 DOM —— 绝不把它的返回值直接塞进 innerHTML。
-const RELEASE_NOTES_ELEMENTS = ['H3', 'H4', 'P', 'UL', 'OL', 'LI', 'STRONG', 'CODE', 'A', 'BR', 'EM'];
+// Sanitizer API 的元素名按规范是小写：大写名**不参与匹配**，原生 setHTML 会
+// 把整棵更新日志剥成空壳（正文消失、面板看起来就是「加载失败」）。
+// 本地 DOMParser 兜底仍按 tagName.toUpperCase() 比对，保留大写集合。
+const RELEASE_NOTES_ELEMENTS = ['h3', 'h4', 'p', 'ul', 'ol', 'li', 'strong', 'code', 'a', 'br', 'em'];
+const RELEASE_NOTES_ELEMENTS_UPPER = RELEASE_NOTES_ELEMENTS.map(t => t.toUpperCase());
 const RELEASE_NOTES_ATTRS = ['href', 'title', 'target', 'rel', 'class'];
 
 /**
@@ -869,7 +873,7 @@ function sanitize_html(html) {
   }
 
   try {
-    const allowed = new Set(RELEASE_NOTES_ELEMENTS);
+    const allowed = new Set(RELEASE_NOTES_ELEMENTS_UPPER);
     const attrs = new Set(RELEASE_NOTES_ATTRS);
     // 这些标签即使拆掉也绝不能留下其文本内容
     const dropTree = new Set(['SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'SVG', 'MATH', 'TEMPLATE']);

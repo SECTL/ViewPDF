@@ -259,6 +259,11 @@ export function resolve_update(latestTag, dist, build, opts) {
     latest_is_prerelease: !!latest?.prerelease || is_prerelease(latest_semver),
     prerelease_leading: !!latestTag?.prerelease_leading,
     release_notes: has_update ? (version_row?.changelog || '') : (current_row?.changelog || ''),
+    // 分发接口同时给出 GitHub Release 页面地址（latest-tag 的 html_url /
+    // distribution 的 github_release_url）。此前前端直接丢掉，更新页只剩一块
+    // 没有标题、没有空态的裸盒子，取不到 changelog 时看起来就是「加载失败」。
+    release_url: (version_row?.github_release_url || current_row?.github_release_url ||
+      latest?.html_url || latestTag?.html_url || ''),
     package: pkg,
     file_name: pkg?.file_name || '',
     file_size: pkg?.size ?? null,

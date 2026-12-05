@@ -174,7 +174,8 @@ console.log('\n--- settings-panel：模板结构 + 危险 innerHTML 使用点 --
   ok('sanitizer 第二档：DOMPurify', /DOMPurify\.sanitize/.test(ss));
   ok('sanitizer 第三档：DOMParser 白名单', /settings_sanitize_fragment/.test(ss));
   ok('落 DOM 用 replaceChildren（不经 innerHTML）', /replaceChildren\s*\(/.test(ss));
-  ok('更新说明渲染点都先过 sanitize_html（至少两处）', (ss.match(/sanitize_html\(_upd\.notes,\s*_render_changelog/g) || []).length >= 2);
+  ok('更新说明先过 sanitize_html 再入 DOM', /sanitize_html\(notes,\s*_render_changelog/.test(ss));
+  ok('有更新/已最新两个分支都经 _show_notes 渲染', (ss.match(/_show_notes\(result\)/g) || []).length >= 2);
 }
 
 // ── 4. telemetry 辅助模块 ───────────────────────────────────────

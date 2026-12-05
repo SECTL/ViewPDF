@@ -1785,52 +1785,33 @@ dialog.sp-modal-overlay::backdrop {
     text-transform: uppercase;
 }
 
-.sp-release-notes-content {
-    background: var(--color-surface-card);
-    border-radius: 8px;
-    box-shadow:
-        0px 0px 0px 1px var(--color-hairline, rgba(255, 255, 255, 0.1)),
-        0px 2px 4px rgba(0, 0, 0, 0.2);
-    padding: var(--spacing-md, 16px);
-    max-height: 260px;
-    overflow-y: auto;
-    font-size: 13px;
-    color: var(--color-muted);
-    line-height: 1.7;
-    white-space: pre-wrap;
-}
-
-.sp-release-notes-placeholder {
-    color: var(--color-muted-soft);
-    font-style: italic;
-}
-
-.sp-release-notes-content h3,
-.sp-release-notes-content h4,
-.sp-release-notes-content h5 {
+/* 更新日志直接摊在 #updateNotes 上（不再套 .sp-release-notes-content 卡片） */
+.sp-release-notes h3,
+.sp-release-notes h4,
+.sp-release-notes h5 {
     color: var(--color-ink);
     margin: var(--spacing-sm, 12px) 0 var(--spacing-xs, 8px) 0;
 }
 
-.sp-release-notes-content h3 { font-size: 14px; }
-.sp-release-notes-content h4 { font-size: 13px; }
-.sp-release-notes-content h5 { font-size: 12px; }
+.sp-release-notes h3 { font-size: 14px; }
+.sp-release-notes h4 { font-size: 13px; }
+.sp-release-notes h5 { font-size: 12px; }
 
-.sp-release-notes-content ul,
-.sp-release-notes-content ol {
+.sp-release-notes ul,
+.sp-release-notes ol {
     padding-left: 20px;
     margin: var(--spacing-xs, 8px) 0;
 }
 
-.sp-release-notes-content li {
+.sp-release-notes li {
     margin-bottom: 4px;
 }
 
-.sp-release-notes-content p {
+.sp-release-notes p {
     margin: var(--spacing-xs, 8px) 0;
 }
 
-.sp-release-notes-content code {
+.sp-release-notes code {
     background: var(--color-surface-strong);
     padding: 2px 6px;
     border-radius: 3px;

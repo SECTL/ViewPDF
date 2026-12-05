@@ -32,6 +32,7 @@ const GROUPS = {
     'display-canvas-pool.mjs',
     'gesture-page-state-reset.mjs',  // 缩放/移动偶发白屏：离屏复位 gesture-pending 状态
     'sidebar-page-follow.mjs',       // 页面侧边栏跟随当前页（高亮/标题/滚动）
+    'update-release-notes.mjs',      // 更新页更新日志：标题/空态/GitHub Release 链接
     'reader-rotation.mjs',
     'reader-confirm.mjs',
     'reader-offpage-pan.mjs',
@@ -92,6 +93,7 @@ const GROUPS = {
     'display-canvas-pool-mutation.mjs',
     'gesture-page-state-reset-mutation.mjs',  // 白屏守卫的变异自检
     'sidebar-page-follow-mutation.mjs',       // 侧边栏跟随守卫的变异自检
+    'update-release-notes-mutation.mjs',      // 更新日志守卫的变异自检
     'oobe-skip-check-mutation.mjs',
     // 严格形式化验证：新增模块的变异测试
     'large-doc-mutation.mjs',
