@@ -30,6 +30,7 @@ const GROUPS = {
     'flip-perf.mjs',
     'flip-prerender-layout.mjs',
     'display-canvas-pool.mjs',
+    'gesture-page-state-reset.mjs',  // 缩放/移动偶发白屏：离屏复位 gesture-pending 状态
     'reader-rotation.mjs',
     'reader-confirm.mjs',
     'reader-offpage-pan.mjs',
@@ -88,6 +89,7 @@ const GROUPS = {
     'flip-perf-mutation.mjs',
     'flip-prerender-layout-mutation.mjs',
     'display-canvas-pool-mutation.mjs',
+    'gesture-page-state-reset-mutation.mjs',  // 白屏守卫的变异自检
     'oobe-skip-check-mutation.mjs',
     // 严格形式化验证：新增模块的变异测试
     'large-doc-mutation.mjs',

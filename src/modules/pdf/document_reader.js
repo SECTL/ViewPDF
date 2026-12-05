@@ -3176,7 +3176,7 @@ class DocumentReaderManager {
             if (need_sharp &&
                 this._dr_renders_paused() &&
                 !page_data.pdf_render_promise &&
-                !page_data._dr_commit_pending &&
+                !this._dr_has_pending_commit(page_index) &&
                 !page_data.pdf_render_css_width &&
                 !page_data._dr_placeholder_done) {
                 page_data._dr_placeholder_done = true;
@@ -3242,6 +3242,19 @@ class DocumentReaderManager {
             page_data.pdf_canvas = null;
             page_data.pdf_render_css_width = 0;
         }
+
+        // 手势期逐页状态复位（缩放/移动偶发白屏）：占位图与挂起提交都只在
+        // 「页面当前可见」这一前提下才有意义——离开视口的占位结果会被 commit
+        // 的 is_visible 守卫丢弃，挂起提交持的也是旧几何下的位图。若把这两个
+        // 标志原样留给回视路径：
+        //   _dr_placeholder_done 残留 → 占位分支被跳过，而真实渲染又被
+        //     _dr_renders_paused 拦住 → 新挂的画布整段手势期全白；
+        //   _dr_commit_pending 残留 → pending 守卫让 _on_page_visible 与
+        //     _render_pdf_page_direct 直接返回，白屏一直钉到手势结束。
+        // 位图按归属收进位图缓存，回视走缓存快速路径即可零栅格化回贴。
+        page_data._dr_placeholder_done = false;
+        page_data.pdf_render_inflight = null;
+        this._dr_cancel_page_deferred_commit(page_index);
 
         // 离开视口后延迟释放页面 GPU 资源（防抖动 + requestIdleCallback 降 GPU 峰值）。
         // 定时器挂在 page_data 上（而非全局单变量）：隐藏 A 页后再显示 B 页时，
@@ -3961,8 +3974,9 @@ class DocumentReaderManager {
         if (page_data.pdf_render_promise && !force) return page_data.pdf_render_promise;
 
         // 该页渲染已完成但结果提交仍挂起（手势期）：位图待回贴、守卫值即将写入，
-        // 不必（也不应）对相同参数重复栅格化
-        if (!force && page_data._dr_commit_pending) return;
+        // 不必（也不应）对相同参数重复栅格化。以挂起表为准：布尔标志在页面
+        // 隐藏/卸载后可能残留，单看它会挡住回视后的渲染（偶发白屏）。
+        if (!force && this._dr_has_pending_commit(page_index)) return;
 
         const folder = this._get_active_folder();
         if (!folder?.pdfDoc || !page_data.page_element) return;
@@ -4562,6 +4576,30 @@ class DocumentReaderManager {
             }
         };
         requestAnimationFrame(step);
+    }
+
+    /**
+     * pending 守卫是否有真实挂起任务支撑。
+     *
+     * 只认布尔标志不够：_dr_commit_pending 可能在「任务已被丢弃但标志未清」
+     * 的窗口里残留（隐藏/卸载、挂起表溢出、同页新任务取代、回贴循环异常）。
+     * 此时页面回视，占位分支因标志跳过、真实渲染因 pending 守卫直接返回，
+     * 新挂的空白画布整段手势期无人上屏 —— 即缩放/移动时的偶发白屏。
+     * 以挂起表为唯一权威，标志只是它的投影，可自愈任何残留。
+     */
+    _dr_has_pending_commit(page_index) {
+        return this._deferred_commits.has(page_index);
+    }
+
+    /** 丢弃一页的挂起提交（位图按归属收进缓存，不白做栅格化）。
+     *  页面离开视口/被卸载时调用：回视后走缓存快速路径回贴，且不会被
+     *  残留的 pending 守卫挡住渲染。 */
+    _dr_cancel_page_deferred_commit(page_index) {
+        const job = this._deferred_commits.get(page_index);
+        if (!job) return false;
+        this._deferred_commits.delete(page_index);
+        this._dr_discard_commit_job(job);
+        return true;
     }
 
     /** 挂起一个渲染结果提交。同页新结果取代旧结果（旧位图按归属释放） */
@@ -5205,9 +5243,13 @@ class DocumentReaderManager {
         // _render_pdf_page_direct 会因 pdf_render_promise 残留（truthy）而直接
         // return 旧 promise、跳过重新栅格化 → 已浏览/翻回的页永久空白（下滑翻页失效）
         page_data.pdf_render_promise = null;
+        page_data.pdf_render_inflight = null;
         page_data._dr_render_worker_active = false;
         // 滑动占位资格复位：页面重新滚回视口时允许再次 0.5x 占位
         page_data._dr_placeholder_done = false;
+        // 挂起提交同样作废：位图按归属入缓存，回视可零栅格化回贴；
+        // 否则 pending 守卫会挡住回视后的渲染（缩放/移动偶发白屏）。
+        this._dr_cancel_page_deferred_commit(page_index);
 
         // PDFPage 不再随虚拟化驱逐：由 _pdf_page_cache 的 LRU（上限 12）统一管理。
         // 虚拟化是高频路径，驱逐意味着翻回该页必须重新 getPage + 解析 + 栅格化

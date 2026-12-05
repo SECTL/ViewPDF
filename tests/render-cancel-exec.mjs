@@ -92,6 +92,7 @@ function extractMethod(src, name) {
     const r = {
       is_open: true, _RENDER_MAX: 8, _render_in_flight: 0, _hybrid: null,
       _page_rotation: 0, _pending_first_render: false, active_page_index: 0,
+      _deferred_commits: new Map(), _dr_has_pending_commit: () => false,
       page_manager: { pages_list: [pd] },
       _pdf_page_cache: new Map([[0, pdf_page]]),
       _dr_renders_paused: () => false,
