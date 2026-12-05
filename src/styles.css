@@ -2433,6 +2433,16 @@ html.is-fullscreen .titlebar {
     will-change: transform;
 }
 
+/* 工具栏翻页：**眼看得到的位移**。
+ * _scroll_to_page 走的是 impulse（瞬时写入 transform），不补这一条的话
+ * 点击翻页只换页码文字、内容瞬移，用户读作「没点到」。
+ * transition-property 与时长只由 JS 在该路经下开启（见 _dr_flip_animate），
+ * 手势路径仍逐帧写 transform、绝不经过这里。 */
+.dr-zoom-wrapper.smooth-transform {
+    transition-property: transform;
+    transition-timing-function: cubic-bezier(0.33, 1, 0.68, 1);
+}
+
 .doc-reader-page-tiles {
     position: absolute;
     top: 0;

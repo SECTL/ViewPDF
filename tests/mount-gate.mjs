@@ -81,6 +81,7 @@ const mkReader = (total = 200) => {
     _render_host: { set_throttled() {} },
     _render_resume_timer: 1,
     _prerender_enabled: true,
+    _dr_flip_animate_cancel() {},
     // 形参顺序 = new Function 的声明顺序 = [...params, 'performance']。
     // 顺序写反不会报错，只会让 performance 拿到数字，症状是 `100.now is not a function`。
     allow(i) { return allowed.call(this, MOUNT_TAIL_EXEMPT_PAGES, i, performance); },

@@ -71,6 +71,7 @@ const build = (opts = {}) => {
     _check_page_visibility() { self.vis_calls++; },
     _dr_sync_transform() { self.transforms++; },
     _dr_schedule_disable_smooth_transform() {},
+    _dr_flip_animate_cancel() {},
     _dr_cancel_momentum() {
       if (self._dr_momentum_raf !== null) { ctl.rafs.delete(self._dr_momentum_raf); self._dr_momentum_raf = null; }
     },

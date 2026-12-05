@@ -427,6 +427,12 @@ class DocumentReaderManager {
         this._dr_is_zooming = false;            // 缩放进行中标记，缩放结束后延迟批量重绘
         this._zoom_complete_timer = null;        // 缩放结束延迟触发重绘
 
+        // 工具栏翻页滑动动画（CSS transition）。
+        // _scroll_to_page 是 impulse（瞬时写 transform），不补动画时点翻页
+        // 只换页码文字、内容瞬移，用户读作「没点到」。
+        this._dr_flip_anim_ms = 360;             // 时长：一页位移可感且不拖沓，偏慢一点更明显
+        this._dr_flip_anim_timer = null;         // 落点收尾定时器（清 duration + 补扫）
+
         // 触摸手势优化状态
         this._touch_raf_id = null;               // 捏合缩放 rAF 节流 ID
         this._dr_touch_pending = null;            // 捏合缩放最新触摸数据（rAF 节流用）
@@ -1545,6 +1551,7 @@ class DocumentReaderManager {
         this._dr_mb_cache_vh = -1;
         this._dr_last_transform = { x: 0, y: 0, scale: 1 };
         this._dr_mb_cache_scale = -1;
+        this._dr_flip_animate_cancel();
         this._zoom_wrapper = null;
         this._cached_container_rect = null;
 
@@ -4461,6 +4468,9 @@ class DocumentReaderManager {
 
     /** 手势帧标记：平移/惯性/滚轮每帧调用，续期静默期限并确保恢复定时器在途 */
     _dr_mark_render_gesture() {
+        // 用户介入即接管：翻页动画的 duration 必须在此清掉，否则手势帧写出的
+        // transform 会被一个已失效的动画时长拖成橡皮糖。
+        this._dr_flip_animate_cancel();
         this._render_pause_until = performance.now() + 120;
         // 挂载门控的连续移动窗口挂在这里：这是「正在连续滑动」的唯一权威信号。
         // 单独维护、各输入源分别打戳会踩坑 —— 程序化翻页（impulse）根本不经过
@@ -6880,6 +6890,8 @@ class DocumentReaderManager {
         await this._submit_stroke();
         const moved = this.page_manager.nav_prev();
         if (moved) {
+            // 滑动动画：工具栏翻页要有看得见的位移，否则用户以为没点到
+            this._dr_flip_animate_start();
             await this._scroll_to_page(this.page_manager.current_index);
             this._update_page_indicator();
             this._sync_page_buttons();
@@ -6892,6 +6904,8 @@ class DocumentReaderManager {
         await this._submit_stroke();
         const moved = this.page_manager.nav_next();
         if (moved) {
+            // 滑动动画：工具栏翻页要有看得见的位移，否则用户以为没点到
+            this._dr_flip_animate_start();
             await this._scroll_to_page(this.page_manager.current_index);
             this._update_page_indicator();
             this._sync_page_buttons();
@@ -8499,6 +8513,50 @@ class DocumentReaderManager {
         }
     }
 
+    /**
+     * 开启工具栏翻页的滑动动画。
+     *
+     * 必须在 _scroll_to_page **之前**调用：翻页路径整段无 await（transform
+     * 在同一同步块内写完），类与 duration 就位后这次写入才会被 CSS 过渡接手。
+     * 位移本身由合成器插值，主线程照样去渲染目标页。
+     *
+     * ⚠️ 落点必须补扫可见性：动画期间没有任何 rAF 写入合成器，坐标是 CSS
+     * 插值出来的，t≈0 时那次扫描按旧位置判定可见页 —— 和 overscroll 回弹
+     * 同一个坑（动画结束时新可见的页仍是 hidden 记录、随后被虚拟化卸载，
+     * 表现为「翻页后文档少一截」）。_dr_transform_changed 也要强制置脏，
+     * 否则复用的是 t≈0 的过期容器矩形。
+     */
+    _dr_flip_animate_start() {
+        const w = this._zoom_wrapper;
+        if (!w) return;
+        // 连点翻页：动画中途改目标，CSS 过渡会从当前插值位置继续，视觉连续
+        this._dr_flip_animate_cancel();
+        this._dr_enable_smooth_transform();
+        w.style.transitionDuration = this._dr_flip_anim_ms + 'ms';
+        this._dr_flip_anim_timer = setTimeout(() => {
+            this._dr_flip_anim_timer = null;
+            w.style.transitionDuration = '';
+            this._dr_schedule_disable_smooth_transform();
+            this._dr_transform_changed = true;
+            this._check_page_visibility();
+        }, this._dr_flip_anim_ms);
+    }
+
+    /**
+     * 取消翻页动画：清掉 duration（否则后续逐帧写出的 transform 会被过渡
+     * 拖延一整个动画时长）与落点定时器。
+     *
+     * 用户中途介入（拖拽 / 滚轮 / 捏合 / 惯性）必须走这里，否则手势会被
+     * 一个已失效的动画时长拖成橡皮糖。
+     */
+    _dr_flip_animate_cancel() {
+        if (this._dr_flip_anim_timer !== null) {
+            clearTimeout(this._dr_flip_anim_timer);
+            this._dr_flip_anim_timer = null;
+        }
+        if (this._zoom_wrapper) this._zoom_wrapper.style.transitionDuration = '';
+    }
+
     /** 延迟移除 will-change: transform（交互结束后 150ms 释放 GPU 资源） */
     _dr_schedule_disable_smooth_transform() {
         if (this._smooth_transform_timeout_id !== null) {
@@ -8535,6 +8593,9 @@ class DocumentReaderManager {
      */
     _dr_snap_deferred_motion() {
         this._dr_cancel_momentum();
+        // 起笔即接管：翻页动画的 duration 一并清掉（书写期间 transform 逐帧
+        // 在动会让笔画坐标整体错位，且被拖延的写入晚于起笔落地）
+        this._dr_flip_animate_cancel();
         if (this._dr_momentum_final_id !== null) {
             if (window.cancelIdleCallback) window.cancelIdleCallback(this._dr_momentum_final_id);
             this._dr_momentum_final_id = null;
