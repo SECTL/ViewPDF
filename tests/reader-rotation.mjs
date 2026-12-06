@@ -63,18 +63,47 @@ const normalize = new Function('deg', normalizeBody + '\nreturn next;');
 }
 
 // ====== 4. 主线程与缩略图路径同样带 rotation =====
+// ⚠️ 这一节的真正 invariant 不是"传了 rotation"，而是"传的是**有效**旋转"。
+// pdf.js 的签名是 getViewport({ scale, rotation = this.rotate, ... })：
+// **省略** rotation 时用页面自己的 /Rotate，**显式传值**就把它整个覆盖掉。
+// 我们曾经直接传 this._page_rotation（默认 0），于是 PDF 里声明 /Rotate 180
+// 的页被按 0 渲染、整页倒过来，而 /Rotate 0 的页正常——真机 194 页语料
+// （155 页 /Rotate 180 + 57 页 /Rotate 0）表现为"部分页面会倒、另一部分正常"。
 {
-  // 主线程渲染路径
+  // 主线程渲染路径：base/css/render 三个 viewport 都用同一个 rot
   ok('主线程渲染路径 base/css/render 三个 viewport 都带 rotation',
-     /const rot = this\._page_rotation;[\s\S]{0,400}?getViewport\(\{ scale: 1, rotation: rot \}\)[\s\S]{0,300}?getViewport\(\{ scale: css_scale, rotation: rot \}\)[\s\S]{0,300}?getViewport\(\{ scale: css_scale \* render_dpr, rotation: rot \}\)/.test(SRC));
+     /const rot = this\._page_view_rot\(pdf_page\);[\s\S]{0,400}?getViewport\(\{ scale: 1, rotation: rot \}\)[\s\S]{0,300}?getViewport\(\{ scale: css_scale, rotation: rot \}\)[\s\S]{0,300}?getViewport\(\{ scale: css_scale \* render_dpr, rotation: rot \}\)/.test(SRC));
   // 缩略图主线程回退路径
   ok('缩略图回退路径 viewport 带 rotation',
-     /const rot = this\._page_rotation;[\s\S]{0,900}?getViewport\(\{ scale: page_scale, rotation: rot \}\)/.test(SRC));
+     /const rot = this\._page_view_rot\(pdf_page\);[\s\S]{0,900}?getViewport\(\{ scale: page_scale, rotation: rot \}\)/.test(SRC));
   // 不允许残留未带 rotation 的 getViewport（渲染相关）
   const bare = [...SRC.matchAll(/getViewport\(\{([^}]*)\}\)/g)]
     .map(m => m[1])
     .filter(args => !/rotation/.test(args));
   eq('document_reader 内无「漏传 rotation」的 getViewport', bare.join(' || '), '');
+}
+
+// ====== 4b. 有效旋转必须含页面自己的 /Rotate（"部分页面会倒"的回归） =====
+{
+  ok('存在 _page_view_rot：把页面 /Rotate 与用户旋转相加',
+     /_page_view_rot\(pdf_page\) \{[\s\S]{0,300}?pdf_page\?\.rotate \| 0/.test(SRC)
+     && /own \+ \(this\._page_rotation \| 0\)/.test(SRC));
+  // 渲染路径不得直接把 this._page_rotation 当 rotation 传给 getViewport
+  // （那会覆盖掉 PDF 的 /Rotate）。允许出现在非 getViewport 的场合。
+  const direct = [...SRC.matchAll(/getViewport\(\{[^}]*rotation:\s*this\._page_rotation/g)];
+  eq('没有 getViewport 直接传 this._page_rotation（会把 /Rotate 覆盖掉）', direct.length, 0);
+  // worker 侧同口径：msg.rotation 必须加上 page.rotate
+  ok('render-worker 的有效旋转含 page.rotate',
+     /\(\(page\.rotate \| 0\) \+ \(rotation \| 0\)\) % 360/.test(WORKER));
+  // measure 回填也必须同口径，否则页盒比例用另一套尺寸
+  ok('render-worker measure 的有效旋转含 page.rotate',
+     /\(\(page\.rotate \| 0\) \+ \(rotation \| 0\)\) % 360/.test(WORKER)
+     && /const measureRot =/.test(WORKER));
+  // get_pdf_page_info 用省略 rotation 的写法（默认取 this.rotate）——
+  // 它给的是初始尺寸估计，与渲染路径必须同为「含 /Rotate」口径
+  const loaderSrc = fs.readFileSync('src/modules/pdf/document_loader.js', 'utf8');
+  ok('初始页尺寸估计也含 /Rotate（与渲染路径同口径）',
+     /getViewport\(\{ scale: 1 \}\)/.test(loaderSrc));
 }
 
 // ====== 5. 旋转后必须让重渲染守卫失效 ======

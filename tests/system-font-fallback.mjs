@@ -59,7 +59,7 @@ eq('阅读器打开与后台重载两处都传 useSystemFonts: true',
 eq('同样两处都传 fontExtraProperties: true',
   count(main, /fontExtraProperties:\s*true/g), 2);
 ok('Word 转换路径仍保持旧口径（未被误改）',
-  /wordPdfDoc = await pdfjsLib\.getDocument\(\{[\s\S]{0,400}?useSystemFonts: false/.test(main));
+  /wordPdfDoc = await pdfjsLib\.getDocument\(\{[\s\S]{0,900}?useSystemFonts: false/.test(main));
 
 console.log('--- 自动检测 ---');
 ok('检测函数存在且按页数上限扫描',

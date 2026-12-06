@@ -49,7 +49,9 @@ class HybridPagePipeline {
         if (!el) return false;
 
         const css_w = d.css_width(page_data);
-        const rot = d.rotation();
+        // 取 pdf_page 自己的 /Rotate + 用户旋转（见 document_reader._page_view_rot）。
+        // 只取用户旋转会把 PDF 声明的 /Rotate 覆盖掉，文字层与栅格层会错位。
+        const rot = d.rotation(d.get_pdf_page(page_index));
         const st = page_data.__hybrid;
         if (st?.container?.parentNode === el && st.css_w === css_w && st.rot === rot) {
             return false;

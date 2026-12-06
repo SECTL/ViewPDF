@@ -109,6 +109,18 @@ function extractMethod(src, name) {
       _refresh_page_aspect() {},
       _handle_render_failure() {},
       _ensure_render_host: async () => null,
+      // S1 诊断记录：真机上渲染线程回退就靠它留痕（探针读 _render_fallback_reasons）
+      _render_fallback_reasons: [],
+      _vp_first_render_path: null,
+      _note_render_fallback(reason, detail) {
+        this._render_fallback_reasons.push({ reason, detail: String(detail?.message || detail || '') });
+      },
+      // 有效旋转 = 页面 /Rotate + 用户旋转（PDF 里 /Rotate 180 的页不能按 0 渲染）
+      _page_rotation: 0,
+      _page_view_rot(pdf_page) {
+        const own = pdf_page?.rotate | 0;
+        return ((own + (this._page_rotation | 0)) % 360 + 360) % 360;
+      },
     };
     const p1 = render.call(r, 0);
     await tick();
@@ -148,6 +160,12 @@ function extractMethod(src, name) {
       _pdf_page_cache: new Map(),
       _pdf_page_cache_evict() {},
       _sidebar_thumbnail_cache_evict() {},
+      // 有效旋转 = /Rotate + 用户旋转（缩略图必须与正文同口径）
+      _page_rotation: 0,
+      _page_view_rot(pdf_page) {
+        const own = pdf_page?.rotate | 0;
+        return ((own + (this._page_rotation | 0)) % 360 + 360) % 360;
+      },
     };
     const sandboxWindow = { ResolutionController: { calc_ui_dpr: () => 1 } };
     const thumb = new Function('window', 'URL',

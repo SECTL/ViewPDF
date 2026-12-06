@@ -6,8 +6,9 @@ import { execFileSync } from 'node:child_process';
 
 const HARNESS = 'tests/reader-rotation.mjs';
 const SRC = 'src/modules/pdf/document_reader.js';
-// harness 还会读 worker 与 host，三个都得复制到临时目录
-const EXTRA = ['src/modules/pdf/render-worker.js', 'src/modules/pdf/render-worker-host.js'];
+// harness 还会读 worker / host / document_loader（初始页尺寸口径），都得复制到临时目录
+const EXTRA = ['src/modules/pdf/render-worker.js', 'src/modules/pdf/render-worker-host.js',
+    'src/modules/pdf/document_loader.js'];
 const LOCALES = 'src/locales';
 const ORIG = fs.readFileSync(SRC, 'utf8').replace(/\r\n/g, '\n');
 

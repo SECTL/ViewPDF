@@ -2024,6 +2024,27 @@ class DocumentReaderManager {
         }
     }
 
+    /**
+     * 传给 pdf.js 的有效旋转角 = 页面自己的 /Rotate + 用户旋转。
+     *
+     * 这是「部分页面会倒」的根因。pdf.js 的 viewport 参数里 rotation 有默认值
+     * this.rotate —— **不传这个键时用页面自己的 /Rotate，显式传值就把它整个覆盖掉**。
+     * 我们原来每一处都写 `rotation: this._page_rotation`（默认 0），于是 PDF 里声明
+     * `/Rotate 180` 的页面被按 0 渲染，整页倒过来；同文档里 `/Rotate 0` 的页面
+     * 正常——正好就是真机上的"部分页面会倒"。
+     *
+     * 顺带修掉第二处不一致：document_loader 取初始页尺寸时不传 rotation 键，
+     * 拿到的是**含 /Rotate** 的尺寸，而渲染路径拿的是不含的尺寸——凡是
+     * /Rotate 90/270 的页，页盒比例会反过来，盒子形状跟着错。
+     * @param {object} pdf_page - PDFPageProxy
+     * @returns {number} 0/90/180/270
+     */
+    _page_view_rot(pdf_page) {
+        const own = pdf_page?.rotate | 0;
+        const total = own + (this._page_rotation | 0);
+        return ((total % 360) + 360) % 360;
+    }
+
     _get_annotations_cache_id() {
         const folder = this._get_active_folder();
         if (folder?.fileMd5) {
@@ -4213,7 +4234,7 @@ class DocumentReaderManager {
             try {
                 // rotation 必须与渲染线程路径同口径，否则主线程与 worker 会渲染出
                 // 不同朝向；base 的宽高也随之互换，页盒比例（aspect_ratio）跟着翻转。
-                const rot = this._page_rotation;
+                const rot = this._page_view_rot(pdf_page);
                 const base_viewport = pdf_page.getViewport({ scale: 1, rotation: rot });
                 const css_scale = css_w / base_viewport.width;
                 const css_viewport = pdf_page.getViewport({ scale: css_scale, rotation: rot });
@@ -8190,7 +8211,7 @@ class DocumentReaderManager {
         }
         try {
             // 与渲染线程缩略图同口径：旋转后 base 宽高互换，缩略图朝向才一致
-            const rot = this._page_rotation;
+            const rot = this._page_view_rot(pdf_page);
             const base_viewport = pdf_page.getViewport({ scale: 1, rotation: rot });
             // 使用更小的渲染尺寸以提高性能
             const css_w = Math.max(120, Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || 180));
