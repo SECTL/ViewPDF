@@ -40,6 +40,20 @@ function is_starred(path) {
     return get_starred_set().has(path);
 }
 
+// pdf.js 的渲染取消在本应用里是**结构性预期**：翻页/滚动/强制重渲染/虚拟化卸载/
+// 关文档都会 cancel 在途 RenderTask，pdf.js 于是抛 RenderingCancelledException。
+// 我们把每个自己创建的 task.promise 都挂了 noop catch，但 pdf.js 内部
+// （InternalRenderTask.#eo、PDFPageProxy._destroy() 的 Promise.all、以及
+// PDFPageProxy.render 里 Promise.all([displayReadyCapability, l]) 的派生链）
+// 仍有路径把取消异常曝到 window。真机实测：滚到第 18/19 页时刷出
+// `Uncaught (in promise) RenderingCancelledException`，页面本身渲染正常。
+// 因此这里对**只有** RenderingCancelledException 的未处理拒绝做兜底：
+// 不 preventDefault 之外的任何处理、绝不吞其它类型的拒绝（真 bug 照常上报）。
+window.addEventListener('unhandledrejection', (e) => {
+    const r = e.reason;
+    if (r && r.name === 'RenderingCancelledException') e.preventDefault();
+});
+
 if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {
         console.log('[init] DOMContentLoaded -> initPdfJs');
