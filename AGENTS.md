@@ -222,6 +222,103 @@ Data source is the SECTL distribution API, **not** GitHub. See `https://sectl.cn
 Also note: grep the whole repo **must** be scoped to `src/` — `src-tauri/` has ~25k files
 and will time out.
 
+### 变异测试的副作用（2026-12-06 真机踩过，代价一天）
+
+`perf-tier-mutation.mjs` **曾经直接改仓库源码**再 `restore()`。进程一旦在
+`writeFileSync` 之后、`restore()` 之前被杀（Ctrl+C / 超时 / OOM），变异就**永久留在盘上**：
+`lib.rs` 的 `"renderPerfTier": "balanced"` 被换成 `"someOtherKey": "balanced"`
+留了一整天，症状是 `dpr-harness.mjs` 无来由地红一条（`Rust 默认配置含 renderPerfTier`），
+而那条红和当时改的代码毫无关系——极易误判成"我哪里又弄坏了"。
+现已改为仓库标准做法：把 `src/`、`src-tauri/src/`、`tests/` 复制到 `os.tmpdir()`
+的隔离目录，mutate / run / restore 全在那边发生，仓库源码自始至终只读。
+**教训：任何会改文件的测试，宁可多复制一份，也不要在真源码上写。**
+排查手段：`git diff` 看可疑文件的 `-`/`+` 行——变异泄漏一定是一次可疑的键名/常量改写。
+
+### 首屏后全量加载 / Range 分片大小（2026-12-06 产品硬性要求）
+
+- **PDF 必须「首屏到位后全量加载」，不能一次只加载一点。** 口径是
+  `disableStream: true` + `disableAutoFetch: false`（四处：主线程三处 getDocument +
+  渲染线程 `BASE_OPTIONS`）。前者让首屏只取 xref + 首页；后者让 pdf.js 的
+  `ChunkedStreamManager` 在首屏后持续请求 `nextEmptyChunk`，直到整份进内存。
+  - ⚠️ `disableAutoFetch` 改回 `true` = 回到旧行为（翻到哪页拉哪页，扫描件滑到就白）。
+  - ⚠️ `disableStream` 改回 `false` 也不行：pdf.js 会执行
+    `f.disableAutoFetch ||= u.isStreamingSupported` 把全量加载**关掉**，且非线型
+    PDF 的 xref 在文件尾，首屏会被整份读取阻塞。
+- **`rangeChunkSize` 必须按文件大小算，不能写固定大常数。** pdf.js 默认 **64KB**，
+  不设的话全量加载一份 138MB 文档要发 ~2200 次 HTTP 请求，每次一个新 TCP 连接 +
+  Rust 一个新线程 + 一次 `File::open`——连接与线程的开销完全压过字节搬运，
+  真机表现为"PDF 加载到 webview 太慢"。改成自适应后 138MB 只要 **65 次**。
+  - ⚠️ 硬门槛：pdf.js 的 `validateRangeRequestCapabilities` 有一条
+    `if (contentLength <= 2 * rangeChunkSize) → isRangeSupported = false`。
+    踩到它 worker 的 `getPdfManager` **永远不 resolve 也不 reject**，文档直接打不开。
+    所以 `pdfjs_range_chunk(size)` 保证 `2*chunk < size`；4MB 固定值会让所有
+    ≤8MB 的文件打不开（实测过）。
+  - 渲染线程的 `BASE_OPTIONS` 只留保守兜底值，真实值由主线程算好后随 `open` 消息
+    （`msg.chunkSize`）带过来——worker 无法自己知道文件大小。
+- **有效旋转 = 页面自己的 `/Rotate` + 用户旋转（`_page_view_rot`）。** pdf.js 的
+  `getViewport` 里 rotation 有默认值 `this.rotate`：**不传这个键**才用页面自己的
+  `/Rotate`，**显式传值就把它整个覆盖掉**。我们原来每处都写
+  `rotation: this._page_rotation`（默认 0），于是 `/Rotate 180` 的页被按 0 渲染、
+  整页倒过来，而 `/Rotate 0` 的页正常——真机 194 页语料（155 页 180 + 61 页 0），
+  用户实测第 20 页倒、第 21 页正常，与数据完全吻合。
+- **渲染线程的 Canvas/Filter Factory 必须齐平 pdf.js 的 `Base*Factory` 接口。**
+  pdf.js 6.5.438 给 `BaseCanvasFactory` 加了 `getNoAlphaContext(canvas)`，我们的
+  `WorkerCanvasFactory` 没实现 → `InternalRenderTask` 里
+  `this._canvasContext || this.canvasFactory.getNoAlphaContext(this._canvas)`
+  抛 TypeError，整页渲染失败回退主线程。`tests/native-file-io.mjs` 现在直接从
+  `pdf.min.mjs` **解析方法表**逐个比对——这类接口漂移没有任何源码守卫看得见。
+- **`file_md5` 为 null 是设计使然，但不是终点。** URL 路径的 MD5 故意放在后台算
+  （`file_hash_compute`），不在首屏关键路径上，所以打开那一刻 `folder.fileMd5` 是
+  null、写进 config.json 的 `file_md5` 也是 null。**哈希到达后必须重写一次
+  last-doc 状态**（`reader._save_last_doc_state()`），否则重启后按 md5 定位文档的
+  分支全部失效，只能退回 `folder_index`——而它会随标签顺序变化。
+- **预渲染队列深度必须跟档位窗口同源。** 窗口是 `prerender_distance` 屏
+  （balanced=10 屏、滑动时前倾 12 屏），而 `_schedule_prerender` 曾经写死
+  `slice(0, 5)`——窗口里九成的页进不了队列，只能等用户快滑到了才现场栅格化。
+  现在取 `prerender_urgent_span`（low 10 / balanced 16 / high 22），
+  上限仍由渲染线程宿主的 `_prerender_queue_max`（6）兜底。
+- **pdf.js 的告警刷屏只有 verbosity 一个闸门，`annotationMode` 不是。**
+  pdf.js 6.5.438 的 worker `getOperatorList` 里
+  `await Promise.all([S, this._parsedAnnotations, q])` 是**无条件**的——annotationMode
+  只决定批注图形是否进 operator list，不决定批注对象是否被解析。设
+  `annotationMode: 0` 挡不住 `AnnotationBorderStyle.setWidth - ignoring width: 1.5`
+  刷屏（第一版守卫就是这么误判的）。主线程三处 getDocument 都要传
+  `verbosity: pdfjs_verbosity()`（取 ERRORTS），渲染线程的 BASE_OPTIONS 早就有了。
+
+### Loopback 流服务（`src-tauri/src/pdf_stream.rs`）与渲染取消
+
+- **accept 出来的子 socket 必须显式 `set_nonblocking(false)`。** listener 为了轮询停止旗标
+  必须非阻塞，而 **Windows 上 accept 出的 socket 会继承非阻塞标志** → 写出缓冲区一满就拿到
+  `WouldBlock` → 提前 return → body 被截断 → Chromium 报 `net::ERR_CONTENT_LENGTH_MISMATCH`
+  → pdf.js 抛 `UnknownErrorException: network error`，文档直接打不开。小文件因 socket
+  缓冲区吸收而**侥幸通过**，192MB 满量流必现——这也是它躲过全部单测的原因（测试的
+  `request()` helper 读得飞快，永远不触发背压）。回归单测
+  `accepted_socket_is_blocking_slow_reader_gets_full_body` 在**读之前先睡 1.5s** 强制触发
+  背压；`tests/native-file-io.mjs` 另有一条源码守卫 + 变异自检。
+  教训：**「服务端能跑通小请求」完全不能证明「大响应不被截断」**，压测必须造背压。
+- **URL 路径必须 `disableStream: true`。** pdf.js `PDFFetchStreamReader` 首次 fetch 不带
+  Range、`disableAutoFetch` 又让它在读够后 cancel；若服务端按真实 `Content-Length` 写满，
+  Chromium 也报 mismatch。所以三处 `getDocument`（主线程 / Word 转换产物 / 后台重载）与
+  worker 都要 `disableStream: true`，让 pdf.js 主动取消首次流并改走 206 Range。
+  反过来只发 1MB 前缀也不行：`getDocument({url})` 没有 length 参数，总长只能来自响应头，
+  pdf.js 会误判文件大小 → xref 定位错误 → `InvalidPDFException`。两个方向都真机踩过。
+- **worker 里必须传 `new URL(msg.url)`。** pdf.js `getUrlProp` 对字符串 URL 会读
+  `window.location`，worker 里没有 `window` → `ReferenceError` → `ensure_document` 返回
+  false → **每一帧都静默回退主线程栅格化**。这就是 S1「132MB 首帧在主线程花 1.51s、
+  worker 明明 46ms 就绪」的真相。回退原因现在由 `_render_fallback_reasons` 记结构化记录，
+  探针读得到（`_note_render_fallback`），但 `system-font-fallback-opted-in` 只
+  `console.info` 一次：那是用户显式开的慢路径，每页 warn 会把真问题埋掉。
+- **缩略图渲染必须显式 `annotationMode: 0`。** pdf.js 的默认值是 ENABLE，于是缩略图会让
+  worker 处理整页批注——滚侧边栏时几十行 `AnnotationBorderStyle.setWidth - ignoring
+  width: 1.5` 刷屏，且纯属缩略图不需要的工作。
+- **pdf.js 的渲染取消例外由 `init.js` 的 `unhandledrejection` 兜底（只兜这一种）。**
+  翻页/滚动/force/虚拟化卸载/关文档都会 cancel 在途 RenderTask；我们给每个自建
+  `task.promise` 都挂了 noop catch，但 pdf.js 内部仍会把取消异常曝到 window（真机：滚到
+  第 18/19 页时刷 `Uncaught (in promise) RenderingCancelledException`，页面渲染正常）。
+  **绝不能放宽成吞所有拒绝**——那会埋掉真 bug。守卫是执行型的：把真实 handler 切出来对
+  合成事件跑，`const r = e.reason` 改成 `const r = {}` 这类"源码一字不差但行为全变"的
+  改动必须能被抓到。
+
 ## Key Quirks
 
 - Office document conversion uses PowerShell COM interop (Word/WPS/LibreOffice) — **Windows only**.
@@ -233,8 +330,10 @@ and will time out.
 - **All pdf.js shipped resource directories live in `src/modules/pdf/`**: `wasm/` (JBIG2/OpenJPEG/QCMS/QuickJS decoders), `cmaps/` (packed Adobe CMaps), `standard_fonts/` (fallback fonts), `iccs/` (`CGATS001Compat-v2-micro.icc` for DeviceCMYK), and `image_decoders/` (separate decoder bundle for pdf.js's opt-in renderer worker; kept complete for that path, not fetched by our current render path). All four `getDocument` sites (three in `main.js`, one in `render-worker.js` `BASE_OPTIONS`) must pass `wasmUrl`, `cMapUrl`+`cMapPacked`, `standardFontDataUrl` and `iccUrl`, each ending in `/`, and the CSP must allow `'wasm-unsafe-eval'`. A missing/stale resource does **not** throw in the UI: scanned pages go **blank white** (`ignoring XObject: Jbig2Error`), CJK text falls back or disappears, unmapped fonts render wrong, and CMYK colours shift. `tests/pdfjs-assets-manifest.json` pins the SHA-256 of **every** shipped file; `tests/pdfjs-wasm-assets.mjs` verifies the exact file set/hashes, compiles every `.wasm` over HTTP, and checks all four wiring sites; `tests/pdfjs-assets-mutation.mjs` proves each guard can fail.
 - **Upgrading pdf.js**: copy `build/pdf.min.mjs` + `build/pdf.worker.min.mjs`, replace the five asset directories wholesale from the npm tarball, regenerate `tests/pdfjs-assets-manifest.json` (it records `version`/`build` plus every file hash), then run `node tests/pdfjs-wasm-assets.mjs` and `node tests/pdfjs-assets-mutation.mjs`. Never copy only the build files — that is exactly how the scanned-page white screen shipped.
 - **`render-worker.js` must set `useWorkerFetch: true`.** pdf.js otherwise derives that default by reading `document.baseURI`, and our module worker has no `document`: `getDocument` throws `ReferenceError`, `open` fails, and the whole render thread is silently retired (everything falls back to main-thread rendering with no visible error). `tests/pdfjs-wasm-assets.mjs` guards this line.
-- **File read + MD5 live in native Rust, not JS.** `main_load_pdf_bytes()` (all three read sites) invokes `file_read_with_hash` → binary IPC (`tauri::ipc::Response`, JS gets `ArrayBuffer`) then `file_hash_take` (hash cached by canonical path + size + mtime). The 45 MB JS MD5 took ~1.2 s; Rust `src-tauri/src/md5.rs` takes ~0.34 s. Word conversion prefers `office_convert_docx_to_pdf_path` (Rust reads by path) — the old `..._bytes` command with `Array.from(uint8Array)` JSON IPC is fallback only, which is why `_WORD_MAX_BYTES` now guards only that branch. Every step must fall back to `fs.readFile` + `main_file_md5`; never make the native commands a correctness dependency. `allowed_doc_path()` is mandatory: custom commands bypass the fs ACL. `tests/native-file-io.mjs` guards the wiring; `tests/large-doc-harness.mjs` / `-mutation.mjs` were updated for the unified helper.
-- **pdf.js gets a copy; the render worker gets the original bytes.** All three `getDocument` sites in `main.js` pass `data.slice()` to pdf.js and attach the untouched original to the resulting doc via `main_attach_worker_source` (`_vpSourceBytes`, non-enumerable). `render-worker-host.js:_open_doc` transfers that original buffer (clearing the property **before** `postMessage`, so a second `ensure_document` can't re-transfer a detached buffer); only when it's missing or a partial view does it fall back to `getData()` + `new Uint8Array` + `set()`. This removes two full-size copies (45 MB scan ≈ 90 MB of transient allocations) per document open. Never hand pdf.js the buffer you intend to transfer — its own worker may detach it. `tests/worker-source-bytes.mjs` executes both halves against mocks; `tests/worker-source-bytes-mutation.mjs` proves each guard can fail.
+- **Big PDFs must NOT cross the process boundary as one IPC payload.** Measured on a 192 MB / 442-page scan (release, `dev-tools/perf/`): moving 192 MB from Rust into the WebView via `tauri::ipc::Response` cost **5.1 s** — 66% of the ~8 s first-screen time, while Rust read+MD5 was only 1.75 s. pdf.js now opens via `getDocument({ url })` against a per-file loopback HTTP server (`src-tauri/src/pdf_stream.rs`, command `file_stream_start`), which streams full GET / 206 Range with a one-shot token and only serves the registered file. **pdf.js requires `http(s)://`** — `PDFFetchStream` asserts on the protocol, so a Tauri custom scheme will not work; CSP needs `http://127.0.0.1:*` in `connect-src`. The worker must receive the same URL (`_vpPdfUrl` → `render-worker-host` → `render-worker.js`); byte transfer stays as fallback, and `main_load_pdf_bytes` stays for fallback only. One server **per path** (`PDF_STREAM` HashMap) — a single global would kill background tabs' URLs on the next open. MD5 is no longer on the critical path: `file_hash_compute` runs in `spawn_blocking` and returns only 32 chars; it later fills `folder.fileMd5`, but the annotation cache id is **locked at open time** (`folder._annotations_cache_id`) or annotations would be saved under `md5_xxx` and loaded under `index_N`. `allowed_doc_path()` is mandatory on both new commands.
+- **File read + MD5 fallback stays native.** `main_load_pdf_bytes()` (URL-path fallback) invokes `file_read_with_hash` → binary IPC then `file_hash_take`. The 45 MB JS MD5 took ~1.2 s; Rust `src-tauri/src/md5.rs` takes ~0.34 s. Word conversion prefers `office_convert_docx_to_pdf_path`; the old `..._bytes` command with `Array.from(uint8Array)` is fallback only (`_WORD_MAX_BYTES` guards that branch). Never make the native commands a correctness dependency: fall back to `fs.readFile` + `main_file_md5`. `tests/native-file-io.mjs` guards all of this; `tests/worker-source-bytes.mjs` guards the URL-first / bytes-fallback wiring.
+- **Fixed open-path costs that are not about file size:** `_wait_panel_settled` used to wait for `transitionend` with a 400 ms hard floor — but the panel only animates `transform: translateY`, which **does not change layout width**, so the geometry is final from frame one. Floor is now 120 ms (transitionend still honored in case a layout animation is added later). `_ensure_render_host` + `ensure_document` are now kicked off **fire-and-forget at the start of `open()`** so the worker's parse overlaps the main-thread DOM build; `await`ing there would just make it serial again. `tests/open-perf-wiring.mjs` + `-mutation.mjs` guard both. The font-fallback probe and GPU probe must stay before the first render — they decide render path and DPR; deferring them would ship tofu glyphs or wrong resolution, so the obvious-looking "defer all probes past first paint" idea was rejected.
+- **Fallback path only: pdf.js gets a copy; the render worker gets the original bytes.** With the loopback URL path active this is the fallback; if `file_stream_start` fails, all three `getDocument` sites in `main.js` pass `data.slice()` to pdf.js and attach the untouched original to the resulting doc via `main_attach_worker_source` (`_vpSourceBytes`, non-enumerable). `render-worker-host.js:_open_doc` transfers that original buffer (clearing the property **before** `postMessage`, so a second `ensure_document` can't re-transfer a detached buffer); only when it's missing or a partial view does it fall back to `getData()` + `new Uint8Array` + `set()`. This removes two full-size copies (45 MB scan ≈ 90 MB of transient allocations) per document open. Never hand pdf.js the buffer you intend to transfer — its own worker may detach it. `tests/worker-source-bytes.mjs` executes both halves against mocks; `tests/worker-source-bytes-mutation.mjs` proves each guard can fail.
 
 
 
