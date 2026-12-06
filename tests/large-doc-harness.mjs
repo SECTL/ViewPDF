@@ -214,9 +214,11 @@ console.log('\n=== 2. 页数轴（N）：窗口化守卫 ===');
 
     // —— 导入路径必须走统一读取入口（原生快路径 + 失败回退的体积感知哈希）——
     {
-        const loadSites = [...mjs.matchAll(/await main_load_pdf_bytes\(/g)].length;
-        ok('三处读取路径都走 main_load_pdf_bytes（Word / PDF / 后台重载）',
+        const loadSites = [...mjs.matchAll(/await main_get_pdf_source\(/g)].length;
+        ok('三处读取路径都走 main_get_pdf_source（Word / PDF / 后台重载）',
             loadSites === 3, `got=${loadSites}`);
+        ok('大文件优先 URL 流、字节只作回退（192MB 不再整份过 IPC）',
+            /file_stream_start/.test(mjs) && /main_load_pdf_bytes\(filePath\)/.test(mjs));
         ok('哈希统一入口仍调用 main_file_md5（原生失败时回退体积感知哈希 + 会话备忘）',
             /async function main_load_pdf_bytes[\s\S]*?main_file_md5\(bytes, filePath\)/.test(mjs));
         ok('流式 MD5 有明确的体积阈值（不是无条件走流式）',
@@ -246,11 +248,19 @@ console.log('\n=== 2. 页数轴（N）：窗口化守卫 ===');
     ok('Word 转换体积上限有具体数值（_WORD_MAX_BYTES）',
         (mjs.match(/const _WORD_MAX_BYTES = (\d+) \* 1024 \* 1024/) || [])[1] === '50');
 
-    // —— pdf.js 取字节：大文件不自动预取全部 ——
-    ok('主线程三处 getDocument 全部禁用自动全量预取（大文件省一份内存）',
-        (mjs.match(/disableAutoFetch:\s*true/g) || []).length === 3);
-    ok('渲染线程 getDocument 同样禁用自动预取',
-        /disableAutoFetch:\s*true/.test(rw));
+    // —— pdf.js 取字节：首屏到位后**全量加载**（产品硬性要求，2026-12-06 变更）——
+    // 旧口径是 disableAutoFetch:true（按需 Range，省内存）。但那意味着翻到哪页
+    // 才拉哪页——扫描件每页一张 DCTDecode JPEG，滑到就白一下。现在改成 false：
+    // pdf.js 的 ChunkedStreamManager 在首屏后持续请求 nextEmptyChunk 直到整份进内存。
+    // ⚠️ 不能同时改 disableStream:false：streaming 下 pdf.js 会执行
+    // `disableAutoFetch ||= isStreamingSupported` 把全量加载关掉，且非线型 PDF 的
+    // xref 在文件尾，首屏会被整份读取阻塞。
+    ok('主线程三处 getDocument 都是 disableAutoFetch:false（首屏后全量加载）',
+        (mjs.match(/disableAutoFetch:\s*false/g) || []).length === 3);
+    ok('渲染线程 getDocument 同样 disableAutoFetch:false',
+        /disableAutoFetch:\s*false/.test(rw));
+    ok('URL 路径保留 disableStream:true（否则全量加载被 pdf.js 关掉）',
+        (mjs.match(/disableStream: true/g) || []).length === 3);
 
     // —— 常驻内存不得随 N 增长 ——
     const rc = strip(fs.readFileSync(SRC + 'canvas/resolution-controller.js', 'utf8'));

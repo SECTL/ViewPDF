@@ -46,6 +46,17 @@ class WorkerCanvasFactory {
         canvasAndContext.canvas = null;
         canvasAndContext.context = null;
     }
+
+    // pdf.js 6.5.438 的 BaseCanvasFactory 接口方法。**必须实现**：
+    // InternalRenderTask 在拿不到外部 canvasContext 时会走
+    // `this._canvasContext || this.canvasFactory.getNoAlphaContext(this._canvas)`，
+    // 缺这个方法直接抛 TypeError，整页渲染失败并回退主线程（真机踩过：
+    // "缩略图渲染线程失败：this.canvasFactory.getNoAlphaContext is not a function"）。
+    // 注意入参是 **canvas 元素**，不是 { canvas, context }。
+    getNoAlphaContext(canvas) {
+        if (!canvas) throw new Error('Canvas is not specified');
+        return canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+    }
 }
 
 // 无 DOM 滤镜工厂（同 pdf.js 的 NodeFilterFactory extends BaseFilterFactory）：
@@ -71,8 +82,15 @@ class WorkerFilterFactory {
 // 不依赖任何 DOM 字体设施，代价是字形栅格化略慢（发生在线程内，不阻塞主线程）。
 const BASE_OPTIONS = {
     enableXfa: false,
-    // 大文件不自动预取全部字节：渲染线程只按页取所需，省一份完整副本
-    disableAutoFetch: true,
+    // 与主线程同口径：首屏到位后全量加载整份文档（见 AGENTS.md「PDF 全量加载」）。
+    // 渲染线程也走 Range（BASE_OPTIONS 上层的 getDocument 传 disableStream:true），
+    // disableAutoFetch:false 让它在首屏后把剩余 chunk 全部拉到本线程内存，
+    // 翻页/滚动不再有按需 Range 的等待。
+    disableAutoFetch: false,
+    // Range 分片大小的**兜底默认**。真实值由主线程按文件大小算好后随 open 消息
+    // 带过来（见下方 case 'open' 的 rangeChunkSize）；这里只能给保守值：
+    // pdf.js 要求 contentLength > 2*rangeChunkSize，固定大值会让小文件直接打不开。
+    rangeChunkSize: 64 * 1024,
     useSystemFonts: false,
     isEvalSupported: false,
     disableFontFace: true,
@@ -137,7 +155,21 @@ self.onmessage = async (e) => {
                     try { await pdf_doc.destroy(); } catch (_) { /* 旧文档销毁失败不阻塞新文档 */ }
                     pdf_doc = null;
                 }
-                pdf_doc = await pdfjsLib.getDocument({ ...BASE_OPTIONS, data: msg.data }).promise;
+                // 阶段 B：优先 URL —— pdf.js 在本 worker 内按 Range 自取字节，
+                // 不再把整份文件 transfer 进来（192MB 时这是一次全量拷贝）。
+                // 老路径（_vpSourceBytes / getData）保留作回退。
+                pdf_doc = await pdfjsLib.getDocument({
+                    ...BASE_OPTIONS,
+                    // disableStream 让 pdf.js 主动取消首次全量流、改走 206 Range，
+                    // 避免 Chromium ERR_CONTENT_LENGTH_MISMATCH（真机踩过）
+                    // PDF.js 的 getUrlProp 对字符串 URL 会读 window.location ——
+                    // worker 里没有 window，必须传 URL 对象（第一行 instanceof 直接返回）
+                    ...(msg.url ? { url: new URL(msg.url), disableStream: true } : { data: msg.data }),
+                    // 分片大小由主线程按文件大小算好后带过来（BASE_OPTIONS 里那个
+                    // 固定值只是兜底）：pdf.js 要求 contentLength > 2*rangeChunkSize，
+                    // 否则判定"不支持 Range"，文档根本打不开。
+                    ...(Number(msg.chunkSize) > 0 ? { rangeChunkSize: Number(msg.chunkSize) } : {})
+                }).promise;
                 self.postMessage({ type: 'opened', id: msg.id, pages: pdf_doc.numPages });
                 break;
             }
@@ -147,11 +179,14 @@ self.onmessage = async (e) => {
                 try {
                     if (!pdf_doc) throw new Error('render worker: document not open');
                     const page = await _get_page(pageNum);
-                    // rotation 必须进 getViewport：90/270 会让 base 宽高互换，
-                    // css_scale 由 base.width 推出，cssW 因此是「旋转后的页宽」，
-                    // 与主线程路径同口径。缺了 rotation 会与主线程渲染出不同朝向，
-                    // 且 pageW/pageH 回传未旋转尺寸，页盒比例会算错。
-                    const rot = ((rotation | 0) % 360 + 360) % 360;
+                    // 有效旋转 = 页面自己的 /Rotate + 用户旋转。**不能**只用 msg.rotation
+                    // （主线程传的是 this._page_rotation，默认 0）——pdf.js 的
+                    // getViewport({rotation = this.rotate}) 是「显式传值即覆盖」，
+                    // 只传 0 会把 PDF 声明的 /Rotate 180 冲掉，那些页整页倒过来
+                    // （真机：194 页语料 155 页 /Rotate 180 + 57 页 /Rotate 0，
+                    // 正好对应"部分页面会倒、另一部分正常"）。与主线程
+                    // _page_view_rot 同口径。
+                    const rot = (((page.rotate | 0) + (rotation | 0)) % 360 + 360) % 360;
                     const base = page.getViewport({ scale: 1, rotation: rot });
                     const css_scale = cssW / base.width;
                     const viewport = page.getViewport({ scale: css_scale * dpr, rotation: rot });
@@ -209,7 +244,9 @@ self.onmessage = async (e) => {
                     const page = await _get_page(pageNum);
                     // 变量名不与渲染路径的 rot 重合：reader-rotation 守卫统计
                     // render-worker 中带 rotation 的 getViewport 恰好 2 处。
-                    const measureRot = ((rotation | 0) % 360 + 360) % 360;
+                    // 同样要加上 page.rotate：回填的宽高比必须与渲染路径一致，
+                    // 否则页盒比例（进而 CSS 盒高）用的是另一套口径。
+                    const measureRot = (((page.rotate | 0) + (rotation | 0)) % 360 + 360) % 360;
                     const base = page.getViewport({ scale: 1, rotation: measureRot });
                     self.postMessage({
                         type: 'measured', req,

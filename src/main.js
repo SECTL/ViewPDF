@@ -29,6 +29,46 @@ import { DocLoader, get_pdf_page_info, get_pdfjs_assets_base } from './modules/p
 // 不提供则 useSystemFonts:false 时标准字体（Helvetica/Times/Courier 等）页无法正确渲染，
 // 并刷出 "Ensure that the standardFontDataUrl API parameter is provided" 警告。
 const PDFJS_ASSETS_BASE = get_pdfjs_assets_base();
+// pdf.js 的 warn 默认开着（verbosity=WARNINGS），任何页带 /Annots 就会刷屏。
+// 关键认知：pdf.js 6.5.438 的 worker `getOperatorList` 里
+// `await Promise.all([S, this._parsedAnnotations, q])` 是**无条件**的 ——
+// annotationMode 只决定批注**图形**是否进 operator list，不决定批注对象是否被解析。
+// 所以 `annotationMode: 0` 挡不住这些告警（真机踩过：设了 0 仍然满屏）。
+// 真正的闸门只有 verbosity（主线程 setVerbosityLevel + worker 的 configure 消息都会走它），
+// 且 ERRORS 时只留真错误。渲染线程的 BASE_OPTIONS 早就用 ERRORS，这里对齐。
+// 必须**调用时求值**：main.js 是 ES module，求值时刻 window.pdfjsLib 还没加载
+// （pdf.js 是单独 <script>），写成顶层常量会静默永远拿到兜底值 0。
+function pdfjs_verbosity() {
+    const lvl = window.pdfjsLib?.VerbosityLevel;
+    return typeof lvl?.ERRORS === 'number' ? lvl.ERRORS : 0;
+}
+
+// pdf.js 的 Range 分片大小，**默认只有 64KB**（`rangeChunkSize ?? 65536`）。
+// 我们没设过，于是「首屏后全量加载」一份 138MB 文档要发 ~2100 次 HTTP 请求：
+// 每次都是新 TCP 连接 + Rust 侧新起一个线程 + 新 File::open/seek/read，
+// 真机表现为"PDF 加载到 webview 太慢"（连接建立/销毁与线程创建的开销完全压过了字节搬运）。
+// 调到 4MB 后同样一份文档只要 ~35 次请求，字节量不变、往返次数少两个数量级。
+const PDFJS_RANGE_CHUNK = 4 * 1024 * 1024;
+
+/**
+ * 按文件大小算 pdf.js 的 rangeChunkSize。
+ *
+ * ⚠️ 不能无脑用一个大常数：pdf.js 的 validateRangeRequestCapabilities 有一条硬门槛
+ * `if (contentLength <= 2 * rangeChunkSize) → isRangeSupported = false`。
+ * 踩到它，worker 的 getPdfManager 永远不 resolve 也不 reject——**文档直接打不开**
+ * （4MB 分片会让所有 ≤8MB 的文件踩线，实测过）。所以分片必须 < size/2。
+ *
+ * 目标：大文件用大分片（2048 次小请求 → 35 次），小文件自动退到安全区间。
+ * @param {number} size 文件字节数；0/非数时用保守默认
+ * @returns {number} rangeChunkSize
+ */
+function pdfjs_range_chunk(size) {
+    const MB = 1024 * 1024;
+    if (!(size > 0)) return 64 * 1024;
+    const want = Math.min(PDFJS_RANGE_CHUNK, Math.max(64 * 1024, Math.floor(size / 64)));
+    // 2*want 必须 < size，否则 pdf.js 判定"不支持 Range"
+    return want * 2 < size ? want : Math.max(16 * 1024, Math.floor(size / 8));
+}
 import { resetContextState, updateContextState } from './modules/canvas/context-state.js';
 import { renderStrokesToContext, getPenEffectMode, invalidate_stroke_path_cache } from './modules/canvas/stroke-renderer.js';
 import { createHistoryCompactor } from './modules/canvas/history-compactor.js';
@@ -718,6 +758,73 @@ async function main_load_pdf_bytes(filePath) {
 }
 
 /**
+ * 取得 pdf.js 的文档来源：优先本地 loopback HTTP URL（阶段 B），
+ * 失败回退原来的字节路径。哈希另起后台命令，绝不占首屏关键路径。
+ *
+ * @returns {Promise<{url?:string, data?:Uint8Array, md5?:string}>}
+ */
+async function main_get_pdf_source(filePath) {
+    const core = window.__TAURI__?.core;
+    if (core?.invoke) {
+        try {
+            const info = await core.invoke('file_stream_start', { path: filePath });
+            const url = info?.url;
+            const size = Number(info?.size) || 0;
+            if (typeof url === 'string' && /^http:\/\/127\.0\.0\.1:\d+\//.test(url)) {
+                // 后台算哈希（只回 32 字符，192MB 的字节不再经 IPC 搬一次）。
+                // 返回 promise 让调用方在哈希到达后回填 folder.fileMd5（缓存 id 已在打开时锁定）。
+                const hashPromise = core.invoke('file_hash_compute', { path: filePath })
+                    .then(md5 => (typeof md5 === 'string' && /^[0-9a-f]{32}$/.test(md5)) ? md5 : null)
+                    .catch(() => null);
+                return { url, size, chunkSize: pdfjs_range_chunk(size), hashPromise };
+            }
+        } catch (e) {
+            console.warn('[pdf-stream] 本地流服务不可用，回退字节路径:', e);
+        }
+    }
+    const payload = await main_load_pdf_bytes(filePath);
+    return { data: payload.bytes, md5: payload.md5 };
+}
+
+/** 把来源挂到 pdfDoc：URL 给渲染 worker 自取；字节路径保留 transfer 快路 */
+function main_attach_pdf_source(pdfDoc, source) {
+    if (!pdfDoc || !source) return pdfDoc;
+    if (source.url) {
+        Object.defineProperty(pdfDoc, '_vpPdfUrl', {
+            value: source.url, writable: true, configurable: true, enumerable: false
+        });
+        // 分片大小随文档走：渲染线程宿主要把它转交给渲染 worker，
+        // 否则 worker 用 BASE_OPTIONS 里的固定值，与主线程口径不一致。
+        if (Number(source.chunkSize) > 0) {
+            Object.defineProperty(pdfDoc, '_vpRangeChunk', {
+                value: source.chunkSize, writable: true, configurable: true, enumerable: false
+            });
+        }
+    } else if (source.data) {
+        main_attach_worker_source(pdfDoc, source.data);
+    }
+    return pdfDoc;
+}
+
+/**
+ * 按路径快速去重（md5 走后台，来不及在打开前判定）。
+ *
+ * ⚠️ 必须跳过 is_loading 的占位标签：调用方在打开前刚 push 了一个同路径占位，
+ * 不加这个判断会把自己认成「已打开」，main_switch_to_tab 后直接 return ——
+ * 表现就是「点开文档，立刻回主页」。_loadingPaths 同理：那是本次导入自己加的标记，
+ * 不能当去重依据。只认**已完成加载**的同路径标签。
+ */
+function main_check_file_open_path(filePath) {
+    const found = (state.fileList || []).findIndex(
+        f => f && !f.is_loading && f.filePath === filePath);
+    if (found !== -1) {
+        main_switch_to_tab(found);
+        return true;
+    }
+    return false;
+}
+
+/**
  * 把「原始文件字节」挂到 pdfDoc 上，供渲染 Worker 直接 transfer。
  *
  * 关键在所有权：getDocument 收到的必须是 **副本** —— pdf.js 自己的 worker
@@ -1211,6 +1318,9 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
     // 加载动画显示在标签（阅读器区域）内，而非盖在首页的全屏遮罩上
     let _importIdx = -1;
     if (autoOpen) {
+        // 去重必须在创建占位标签**之前**：否则 «已打开» 的文件还会先多出一个
+        // is_loading 占位；而读文件后的检查又会跳过占位，导致两个标签并存。
+        if (main_check_file_open_path(filePath)) return;
         state._loadingPaths = state._loadingPaths || new Set();
         // 同一路径正在导入则跳过，避免重复占位标签
         if (state._loadingPaths.has(filePath)) return;
@@ -1407,13 +1517,20 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
                 return;
             }
             
-            let pdfBytes = await fs.readFile(pdfPath);
+            const pdfSource = await main_get_pdf_source(pdfPath);
             wordPdfDoc = await pdfjsLib.getDocument({
-                // pdf.js 拿副本，原始字节留给渲染 Worker transfer（见 main_attach_worker_source）
-                data: pdfBytes.slice(),
+                // URL 路径按 Range 自取（转换结果在缓存目录）；失败回退字节
+                ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data.slice() }),
                 enableXfa: false,
-                // 大文件不自动预取全部字节：按需 Range 读取，省一份内存
-                disableAutoFetch: true,
+                // 首屏到位后**全量加载**整份文档（产品要求，见 AGENTS.md「PDF 全量加载」）。
+                // disableStream:true 走 Range，首屏只取 xref + 首页；
+                // disableAutoFetch:false 让 pdf.js 的 ChunkedStreamManager 在首屏
+                // 就绪后持续请求 nextEmptyChunk，直到整份文档进内存。
+                // ⚠️ 不能顺手改回 true：那正是"一次只加载一点、翻页时再按需拉"的旧行为。
+                // ⚠️ 也不能改 disableStream:false：streaming 下 pdf.js 会执行
+                // `disableAutoFetch ||= isStreamingSupported` 把全量加载关掉，
+                // 而且非线型 PDF 的 xref 在文件尾，首屏会被整份读取阻塞。
+                disableAutoFetch: false,
                 useSystemFonts: false,
                 isEvalSupported: false,
                 standardFontDataUrl: PDFJS_ASSETS_BASE + 'standard_fonts/',
@@ -1425,10 +1542,11 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
                 wasmUrl: PDFJS_ASSETS_BASE + 'wasm/',
                 // 仅报告错误级日志（getDocument 只认参数里的 verbosity，全局赋值无效），
                 // 抑制 PDF 内嵌字体触发的 "TT: undefined function" 等噪音警告
-                verbosity: pdfjsLib.VerbosityLevel?.ERRORS ?? 0
+                verbosity: pdfjs_verbosity(),
+                // Word 转换产物也可能走 URL 路径：同样把分片调大，避免上千次小请求
+                rangeChunkSize: pdfjs_range_chunk(pdfSource.size)
             }).promise;
-            main_attach_worker_source(wordPdfDoc, pdfBytes);
-            pdfBytes = null;
+            main_attach_pdf_source(wordPdfDoc, pdfSource);
             console.log('PDF加载成功，页数:', wordPdfDoc.numPages);
             
             const totalPages = wordPdfDoc.numPages;
@@ -1515,14 +1633,13 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
         
         const { fs } = window.__TAURI__;
         
-        let uint8Array;
-        let fileMd5;
+        let pdfSource;
         try {
-            // 原生快路径：Rust 读文件 + MD5；失败自动回退 fs.readFile + main_file_md5
-            const payload = await main_load_pdf_bytes(filePath);
-            uint8Array = payload.bytes;
-            fileMd5 = payload.md5;
-            console.log('PDF数据大小:', uint8Array.length, 'MD5:', fileMd5, '原生读取:', payload.native);
+            // 阶段 B：本地 HTTP URL（pdf.js 按 Range 自取，字节不再整份过 IPC），
+            // 失败自动回退原来的原生字节路径
+            pdfSource = await main_get_pdf_source(filePath);
+            console.log('PDF来源:', pdfSource.url ? 'http-range' : 'bytes',
+                        'MD5:', pdfSource.md5 || '(后台计算)');
         } catch (readError) {
             console.error('文件读取失败:', readError);
             main_hide_loading_overlay();
@@ -1534,19 +1651,34 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             return;
         }
 
-        if (main_check_file_open(fileMd5) || state.loadingPdfMd5.has(fileMd5)) {
-            uint8Array = null;
+        if (main_check_file_open_path(filePath)) {
+            pdfSource = null;
             main_hide_loading_overlay();
             return;
         }
-        state.loadingPdfMd5.add(fileMd5);
-        loadingPdfMd5 = fileMd5;
+        state._loadingPaths = state._loadingPaths || new Set();
+        state._loadingPaths.add(filePath);
+        loadingPdfMd5 = pdfSource.md5 || null;
+        const pdfUrl = pdfSource.url || null;
+        const pdfBytes = pdfSource.data || null;
+        const sourceMd5 = pdfSource.md5 || null;
+        const hashPromise = pdfSource.hashPromise || null;
         loadedPdfDoc = await pdfjsLib.getDocument({
-            // pdf.js 拿副本，原始字节留给渲染 Worker transfer（见 main_attach_worker_source）
-            data: uint8Array.slice(),
+            // URL 路径：pdf.js 自己按 Range 拉。disableStream 是关键：让 pdf.js
+            // 主动取消首次全量流、改走 206 Range —— 否则 disableAutoFetch 的中途
+            // cancel 会让 Chromium 报 ERR_CONTENT_LENGTH_MISMATCH → network error；
+            // 而只发前缀又会让它误判文件总长 → InvalidPDFException（都真机踩过）。
+            ...(pdfUrl ? { url: pdfUrl, disableStream: true } : { data: pdfBytes.slice() }),
             enableXfa: false,
-            // 大文件不自动预取全部字节：按需 Range 读取，省一份内存
-            disableAutoFetch: true,
+            verbosity: pdfjs_verbosity(),
+            // Range 分片大小：不设的话 pdf.js 用默认 64KB，全量加载会發出上千次
+            // 小请求（每次一个新连接 + Rust 一个新线程），这就是"加载到 webview 慢"的主因。
+            // 必须按文件大小算——分片 ≥ size/2 会让 pdf.js 判定"不支持 Range"，文档直接打不开。
+            rangeChunkSize: pdfjs_range_chunk(pdfSource.size),
+            // 首屏到位后全量加载整份文档（见 AGENTS.md「PDF 全量加载」）。
+            // Range 路径 + disableAutoFetch:false = 首屏只取所需字节，
+            // 随后 pdf.js 自动把剩余 chunk 全部拉到内存（不停请求 nextEmptyChunk）。
+            disableAutoFetch: false,
             // 始终打开这两项：它们让 getTextContent() 的 styles 里出现 fontSubstitution，
             // 用于检测「PDF 未嵌入、需要系统字体兜底」的文档。渲染是否真正走系统字体
             // 由 window.__systemFontFallback 与渲染线程门控决定，不受这两项影响
@@ -1562,8 +1694,8 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             // JBIG2/JPEG2000 等扫描页解码器：pdf.js 6 走 WASM，缺失时整页静默空白
             wasmUrl: PDFJS_ASSETS_BASE + 'wasm/'
         }).promise;
-        main_attach_worker_source(loadedPdfDoc, uint8Array);
-        uint8Array = null;
+        main_attach_pdf_source(loadedPdfDoc, pdfSource);
+        pdfSource = null;
         console.log('PDF加载成功，页数:', loadedPdfDoc.numPages);
         
         const totalPages = loadedPdfDoc.numPages;
@@ -1593,9 +1725,13 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             pages: pages,
             isWord: false,
             pdfDoc: loadedPdfDoc,
+            pdfUrl: pdfUrl,
+            // 文件总长：LRU 重载复用 pdfUrl 时不再打 file_stream_start，
+            // 靠它算 rangeChunkSize（否则退回 64KB 兜底，又变两千次小请求）
+            _pdfSize: pdfSource.size || 0,
             totalPages: totalPages,
             docNumber: docNumber,
-            fileMd5: fileMd5,
+            fileMd5: sourceMd5,
             // 后台 LRU 卸载后可按此路径重新加载
             filePath: filePath,
             reloadPath: filePath,
@@ -1604,6 +1740,24 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
         };
         
         loadedPdfDoc = null;
+
+        // 后台哈希到达后回填 md5：最近列表/去重/Word 转换缓存用得上。
+        // 批注缓存 id 已在 _get_annotations_cache_id 里锁定，不会因此漂移。
+        //
+        // md5 到达后还要**重写一次 last-doc 状态**：否则 config.json 里的
+        // file_md5 永远是 null（打开那一刻哈希还没算完），重启后按 md5 定位
+        // 文档的分支全部失效，只能退回 folder_index——而它会随标签顺序变化。
+        // 这就是"为什么 file_md5 是 null"的答案：哈希故意不在首屏关键路径上。
+        if (hashPromise) {
+            hashPromise.then(async (md5) => {
+                if (typeof md5 !== 'string' || !/^[0-9a-f]{32}$/.test(md5)) return;
+                folder.fileMd5 = md5;
+                const reader = window.documentReaderManager;
+                if (reader?.is_open && reader._active_folder === folder) {
+                    try { await reader._save_last_doc_state(); } catch (_) {}
+                }
+            }).catch(() => {});
+        }
         
         // 保存到最近打开文件列表
         window.main_add_recent_file?.(filePath);
@@ -1622,7 +1776,9 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             window.i18n?.format_translate('errors.importFailedDesc') || '文件导入失败，请确保文件格式正确'
         );
     } finally {
+        // URL 路径没有 md5：用路径清理 loading 标记；字节路径兼容旧行为
         if (loadingPdfMd5) state.loadingPdfMd5.delete(loadingPdfMd5);
+        if (state._loadingPaths) state._loadingPaths.delete(filePath);
     }
 }
 
@@ -3662,16 +3818,31 @@ async function main_ensure_folder_doc(folder) {
     try {
         const ready = await main_wait_pdfjs();
         if (!ready) return false;
-        // 与首次打开共用原生读取快路径（含失败回退）；这里不需要 md5，
-        // 读一次文件即可，但统一走同一入口避免两处读取行为漂移。
-        const payload = await main_load_pdf_bytes(folder.reloadPath);
-        const data = payload.bytes;
+        // S4：URL 路径的后台重载不再重新走一遍 file_stream_start。流服务按路径
+        // 常驻（PDF_STREAM 以文件路径为 key，只在进程退出时释放），首次打开拿到的
+        // folder.pdfUrl 在整个会话内都有效 —— LRU 重载复用它即可，省掉一个 IPC
+        // 往返和一次「旧 URL 刚被替换」的竞态。地址失效（服务被清理/格式不符）时
+        // 才回落到统一入口重新获取。
+        let pdfSource = null;
+        if (folder.pdfUrl && /^http:\/\/127\.0\.0\.1:\d+\//.test(folder.pdfUrl)) {
+            // chunkSize 必须一起复用：重载时不再打 file_stream_start 就拿不到 size，
+            // 少了它 pdfjs_range_chunk 会退回 64KB 兜底 —— 一份 138MB 文档又变回
+            // 两千多次小请求，正是这次要治的那个病。
+            pdfSource = { url: folder.pdfUrl, size: folder._pdfSize || 0 };
+        }
+        if (!pdfSource) {
+            // 与首次打开同口径：优先本地流 URL，失败回退字节路径。
+            // 统一走同一入口避免两处读取行为漂移。
+            pdfSource = await main_get_pdf_source(folder.reloadPath);
+        }
         const doc = await pdfjsLib.getDocument({
-            // 与首次打开同口径：pdf.js 拿副本，原始字节留给渲染 Worker
-            data: data.slice(),
+            ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data.slice() }),
             enableXfa: false,
-            // 大文件不自动预取全部字节（与首次打开同口径）
-            disableAutoFetch: true,
+            verbosity: pdfjs_verbosity(),
+            // 分片大小与首次打开同口径（按文件大小算，见 pdfjs_range_chunk 注释）
+            rangeChunkSize: pdfjs_range_chunk(pdfSource.size),
+            // 首屏到位后全量加载整份文档（与首次打开同口径）
+            disableAutoFetch: false,
             // 与首次打开同口径（检测元数据始终可用）。
             useSystemFonts: true,
             fontExtraProperties: true,
@@ -3684,7 +3855,8 @@ async function main_ensure_folder_doc(folder) {
             // JBIG2/JPEG2000 等扫描页解码器：pdf.js 6 走 WASM，缺失时整页静默空白
             wasmUrl: PDFJS_ASSETS_BASE + 'wasm/'
         }).promise;
-        main_attach_worker_source(doc, data);
+        main_attach_pdf_source(doc, pdfSource);
+        folder.pdfUrl = pdfSource.url || null;
         folder.pdfDoc = doc;
         folder.totalPages = doc.numPages;
         console.log('[tabs] 已重新加载后台文档:', folder.name);

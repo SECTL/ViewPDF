@@ -322,16 +322,16 @@ const MUTATIONS = [
     {
         label: '主线程三处 getDocument 中删掉一处 disableAutoFetch',
         file: 'main.js',
-        anchor: 'disableAutoFetch: true,\n                useSystemFonts: false,',
-        edits: [{ from: 'disableAutoFetch: true,\n                useSystemFonts: false,', to: 'useSystemFonts: false,' }],
-        expect: /主线程三处 getDocument 全部禁用自动全量预取/,
+        anchor: 'disableAutoFetch: false,\n                useSystemFonts: false,',
+        edits: [{ from: 'disableAutoFetch: false,\n                useSystemFonts: false,', to: 'useSystemFonts: false,' }],
+        expect: /主线程三处 getDocument 都是 disableAutoFetch:false/,
     },
     {
         label: '渲染线程 getDocument 的 disableAutoFetch 被去掉',
         file: 'modules/pdf/render-worker.js',
-        anchor: 'disableAutoFetch: true,',
-        edits: [{ from: 'disableAutoFetch: true,', to: 'disableAutoFetch: false,' }],
-        expect: /渲染线程 getDocument 同样禁用自动预取/,
+        anchor: 'disableAutoFetch: false,',
+        edits: [{ from: 'disableAutoFetch: false,', to: 'disableAutoFetch: true,' }],
+        expect: /渲染线程 getDocument 同样 disableAutoFetch:false/,
     },
 
     // ────────── 9. 批注瓦片 ──────────

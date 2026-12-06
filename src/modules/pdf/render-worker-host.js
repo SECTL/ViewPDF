@@ -159,6 +159,33 @@ export class PdfRenderWorkerHost {
         if (this._cur_doc === pdfDoc) return true;
         if (this._open_failed_doc === pdfDoc) return false;
 
+        // 阶段 B：URL 路径 —— 只把地址交给 worker，它自己按 Range 从本地流服务取字节。
+        // 192MB 的整份 transfer 是此前首屏最大的单项（实测 5.1s）。
+        const docUrl = pdfDoc?._vpPdfUrl;
+        if (typeof docUrl === 'string' && /^http:\/\/127\.0\.0\.1:\d+\//.test(docUrl)) {
+            try {
+                this._ensure_worker();
+                await new Promise((resolve, reject) => {
+                    const id = ++this._req_id;
+                    this._open_waiters.set(id, { resolve, reject });
+                    // chunkSize 必须与主线程同口径：pdf.js 要求 contentLength > 2*rangeChunkSize，
+                // 否则判定"不支持 Range"，文档根本打不开。worker 侧无法自己知道文件大小，
+                // 所以由主线程算好后随 open 消息带过来。
+                const chunk = pdfDoc?._vpRangeChunk;
+                this._worker.postMessage({
+                    type: 'open', id, url: docUrl,
+                    ...(Number(chunk) > 0 ? { chunkSize: Number(chunk) } : {})
+                });
+                });
+                this._cur_doc = pdfDoc;
+                return true;
+            } catch (e) {
+                console.warn('[render-worker-host] URL 投递失败，回退字节路径:', e);
+                this._open_failed_doc = pdfDoc;
+                return false;
+            }
+        }
+
         let bytes;
         let from_source = false;
         try {
