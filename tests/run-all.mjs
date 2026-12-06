@@ -44,7 +44,10 @@ const GROUPS = {
     'telemetry-heartbeat.mjs',
     'system-font-fallback.mjs',
     'pdfjs-wasm-assets.mjs',         // pdf.js 全部随包资源（wasm/cmaps/字体/ICC）的完整性与接线
-    'native-file-io.mjs',            // 文件读取 + MD5 下移 Tauri 的接线与哈希向量
+    'native-file-io.mjs',            // 文件读取 + MD5 / loopback 流服务 / 后台哈希的接线与哈希向量
+    'open-perf-wiring.mjs',          // 打开链路性能：worker 预热 / panelSettle 上限 / 缓存 id 锁定
+    'open-stress.mjs',               // 打开链路压力：200 次开关 / 200 并发来源 / 兜底幂等 / 失败注入
+    'file-open-dedup.mjs',           // 打开前路径去重：不能把 loading 占位当「已打开」（点开即回主页）
     'worker-source-bytes.mjs',       // 渲染 Worker 直传原始字节（省两次全量拷贝）
     'experimental-text-layer.mjs',   // 实验性分层混合渲染：管线/隔离/设置接线的执行守卫
     'home-update-entry.mjs',         // 主页更新入口：默认关闭/显示条件/跳转接线
@@ -97,8 +100,10 @@ const GROUPS = {
     'oobe-skip-check-mutation.mjs',
     // 严格形式化验证：新增模块的变异测试
     'large-doc-mutation.mjs',
-    'native-file-io-mutation.mjs',   // 原生读取守卫的变异自检（16 项）
-    'worker-source-bytes-mutation.mjs', // Worker 直传守卫的变异自检（12 项）
+    'native-file-io-mutation.mjs',   // 原生读取守卫的变异自检（23 项）
+    'open-perf-wiring-mutation.mjs', // 打开链路性能守卫的变异自检（6 项）
+    'open-stress-mutation.mjs',      // 打开链路压力守卫的变异自检（6 项）
+    'worker-source-bytes-mutation.mjs', // Worker 直传守卫的变异自检（13 项）
     'pdfjs-assets-mutation.mjs',     // 资源完整性守卫的变异自检（13 项）
     'experimental-text-layer-mutation.mjs', // 分层渲染守卫的变异自检（35 项）
     'home-update-entry-mutation.mjs', // 主页更新入口守卫的变异自检（19 项）
@@ -129,6 +134,7 @@ const GROUPS = {
   slow: [
     'build-identity.mjs',            // 内部跑 cargo build，数分钟
     'build-identity-mutation.mjs',   // 14 次 cargo build
+    'pdf-stream-stress.mjs',         // Rust 起真实 TCP 服务：64 并发 / 畸形 Range / token 校验
   ],
   spec: [
     // 手写触发：规格/自检查工具，不进默认套件

@@ -153,12 +153,17 @@ await runCase('postMessage 失败时恢复原始字节并快速失败', async ()
 
 // ===== 4. 静态守卫 =====
 {
-    const attachSites = (MAIN.match(/^\s+main_attach_worker_source\(/gm) || []).length;
-    ok('三处 getDocument 都把原始字节挂到 pdfDoc', attachSites === 3, `got=${attachSites}`);
-    const copies = (MAIN.match(/data: [A-Za-z_$][\w$]*\.slice\(\)/g) || []).length;
-    ok('三处 getDocument 都给 pdf.js 副本', copies === 3, `got=${copies}`);
-    ok('helper 用 _vpSourceBytes 挂载原字节',
-        /Object\.defineProperty\(pdfDoc, '_vpSourceBytes'/.test(MAIN));
+    const attachSites = (MAIN.match(/^\s+main_attach_pdf_source\(/gm) || []).length;
+    ok('三处 getDocument 都把来源（URL 或原始字节）挂到 pdfDoc', attachSites === 3, `got=${attachSites}`);
+    // URL 路径由 pdf.js 自己按 Range 取字节；只有回退的字节路径才需要做副本
+    const copies = (MAIN.match(/data: [\w$.]+\.slice\(\)/g) || []).length;
+    ok('字节回退分支仍给 pdf.js 副本（三处来源分支各一）', copies === 3, `got=${copies}`);
+    ok('helper 优先挂 _vpPdfUrl，并保留 _vpSourceBytes 字节路径',
+        /Object\.defineProperty\(pdfDoc, '_vpPdfUrl'/.test(MAIN)
+        && /Object\.defineProperty\(pdfDoc, '_vpSourceBytes'/.test(MAIN));
+    ok('worker 宿主优先把 URL 交给 worker（不再 transfer 整份文件）',
+        /pdfDoc\?\._vpPdfUrl/.test(fs.readFileSync('src/modules/pdf/render-worker-host.js', 'utf8'))
+        && /postMessage\(\{\n\s*type: 'open', id, url: docUrl,/.test(fs.readFileSync('src/modules/pdf/render-worker-host.js', 'utf8')));
     ok('helper 拒绝非完整视图',
         /bytes\.byteOffset !== 0 \|\| bytes\.byteLength !== bytes\.buffer\.byteLength/.test(MAIN));
     ok('WASM 资源参数三处仍在（白屏修复不能回退）',

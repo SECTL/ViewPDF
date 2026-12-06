@@ -20,29 +20,36 @@ for (const f of FILES) {
 
 const M = [
     {
-        label: 'PDF 打开时把原始字节直接给 pdf.js',
-        file: 'src/main.js', expect: '三处 getDocument 都给 pdf.js 副本',
-        from: 'data: uint8Array.slice(),', to: 'data: uint8Array,',
+        label: 'PDF 打开时把原始字节直接给 pdf.js（不做副本）',
+        file: 'src/main.js', expect: '字节回退分支仍给 pdf.js 副本',
+        from: 'data: pdfBytes.slice()', to: 'data: pdfBytes',
     },
     {
         label: 'Word 转换产物把原始字节直接给 pdf.js',
-        file: 'src/main.js', expect: '三处 getDocument 都给 pdf.js 副本',
-        from: 'data: pdfBytes.slice(),', to: 'data: pdfBytes.buffer,',
+        file: 'src/main.js', expect: '字节回退分支仍给 pdf.js 副本',
+        from: 'wordPdfDoc = await pdfjsLib.getDocument({\n                // URL 路径按 Range 自取（转换结果在缓存目录）；失败回退字节\n                ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data.slice() }),',
+        to: 'wordPdfDoc = await pdfjsLib.getDocument({\n                // URL 路径按 Range 自取（转换结果在缓存目录）；失败回退字节\n                ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data }),',
     },
     {
         label: '后台重载把原始字节直接给 pdf.js',
-        file: 'src/main.js', expect: '三处 getDocument 都给 pdf.js 副本',
-        from: 'data: data.slice(),', to: 'data: data,',
+        file: 'src/main.js', expect: '字节回退分支仍给 pdf.js 副本',
+        from: 'const doc = await pdfjsLib.getDocument({\n            ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data.slice() }),',
+        to: 'const doc = await pdfjsLib.getDocument({\n            ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data }),',
     },
     {
-        label: 'PDF 打开不再挂原始字节',
-        file: 'src/main.js', expect: '三处 getDocument 都把原始字节挂到 pdfDoc',
-        from: 'main_attach_worker_source(loadedPdfDoc, uint8Array);', to: '',
+        label: 'PDF 打开不再挂来源',
+        file: 'src/main.js', expect: '三处 getDocument 都把来源（URL 或原始字节）挂到 pdfDoc',
+        from: 'main_attach_pdf_source(loadedPdfDoc, pdfSource);', to: '',
     },
     {
-        label: 'helper 挂到别的属性名',
-        file: 'src/main.js', expect: 'helper 用 _vpSourceBytes 挂载原字节',
-        from: "Object.defineProperty(pdfDoc, '_vpSourceBytes', {", to: "Object.defineProperty(pdfDoc, '_vpOther', {",
+        label: 'helper 不再挂 _vpPdfUrl（worker 拿不到 URL）',
+        file: 'src/main.js', expect: 'helper 优先挂 _vpPdfUrl',
+        from: "Object.defineProperty(pdfDoc, '_vpPdfUrl', {", to: "Object.defineProperty(pdfDoc, '_vpOther', {",
+    },
+    {
+        label: 'worker 宿主不再把 URL 交给 worker（退回整份 transfer）',
+        file: 'src/modules/pdf/render-worker-host.js', expect: 'worker 宿主优先把 URL 交给 worker',
+        from: "url: docUrl,", to: "url: undefined,",
     },
     {
         label: 'helper 不再拒绝非完整视图',

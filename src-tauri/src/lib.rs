@@ -12,6 +12,7 @@ use std::time::UNIX_EPOCH;
 use once_cell::sync::Lazy;
 
 mod md5;
+mod pdf_stream;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -113,13 +114,158 @@ fn allowed_doc_path(path: &str) -> Result<std::path::PathBuf, String> {
     Ok(canonical)
 }
 
+/// 登记一份文件到本地 loopback HTTP 服务，返回 pdf.js 可用 `getDocument({url})` 的地址。
+///
+/// 阶段 B 的核心：字节不再作为一次 IPC 载荷搬进 WebView（192MB 实测 5.1s），
+/// 而是 pdf.js 自己按 Range/流式从本机拉取，首屏只消费所需字节。
+/// 同一时刻只服务一份文件：换文档直接替换，旧连接自然失效。
+// 按路径缓存：多标签场景里后台文档的 pdf.js 仍会按需 Range 读它，
+// 单例替换会把旧 URL 打死，切回标签就是白屏。每个文件一个服务，退出时统一释放。
+static PDF_STREAM: Lazy<Mutex<HashMap<std::path::PathBuf, pdf_stream::PdfStreamServer>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// 登记一份文件到本地 loopback HTTP 服务后返回给前端的地址 + 总大小。
+///
+/// 为什么必须带 size：前端要据此算 pdf.js 的 `rangeChunkSize`。
+/// pdf.js 的 `validateRangeRequestCapabilities` 有一条硬门槛
+/// `if (contentLength <= 2 * rangeChunkSize) → isRangeSupported = false`，
+/// 一旦踩到，worker 的 getPdfManager 永远不 resolve（也不 reject）——文档直接打不开。
+/// 所以分片大小必须按文件大小自适应，前端拿不到 size 就只能用很小的保守值。
+#[derive(serde::Serialize)]
+struct PdfStreamInfo {
+    url: String,
+    size: u64,
+}
+
+#[tauri::command]
+fn file_stream_start(path: String) -> Result<PdfStreamInfo, String> {
+    let canonical = allowed_doc_path(&path)?;
+    let total = std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0);
+    log::info!("[pdf-stream] 请求登记文件: {} ({} bytes)", canonical.display(), total);
+
+    let mut guard = PDF_STREAM.lock()
+        .map_err(|e| {
+            log::error!("[pdf-stream] 缓存锁失败: {}", e);
+            format!("流服务缓存锁失败: {}", e)
+        })?;
+    if let Some(existing) = guard.get(&canonical) {
+        log::info!("[pdf-stream] 复用已有服务: {} → {}", canonical.display(), existing.url());
+        return Ok(PdfStreamInfo { url: existing.url().to_string(), size: existing.total });
+    }
+    match pdf_stream::PdfStreamServer::start(&canonical) {
+        Ok(server) => {
+            let url = server.url().to_string();
+            log::info!("[pdf-stream] 新服务已启动: {} → {}", canonical.display(), url);
+            guard.insert(canonical, server);
+            Ok(PdfStreamInfo { url, size: total })
+        }
+        Err(e) => {
+            log::error!("[pdf-stream] 服务启动失败 {}: {}", canonical.display(), e);
+            Err(e)
+        }
+    }
+}
+
+/// 查询 loopback 流服务的推送进度：「全量加载」的进度条就靠它。
+///
+/// 为什么要单独一个命令：pdf.js 用 `disableAutoFetch:false` 在首屏就绪后把整份
+/// 文档按 chunk 拉完，这些字节全部经过我们的流服务。`sent` 计数器记的是真实写出
+/// 量，`total` 是登记时的文件大小，两者相除就是推送进度。
+/// 未登记（或已被替换）时返回 Ok(None)，调用方按"没有进度可显示"处理。
+#[tauri::command]
+fn file_stream_progress(path: String) -> Result<Option<(u64, u64)>, String> {
+    let canonical = allowed_doc_path(&path)?;
+    let guard = PDF_STREAM.lock()
+        .map_err(|e| format!("流服务缓存锁失败: {}", e))?;
+    match guard.get(&canonical) {
+        Some(srv) => {
+            let sent = srv.sent().min(srv.total);
+            Ok(Some((sent, srv.total)))
+        }
+        None => Ok(None),
+    }
+}
+
+/// 后台算哈希：只回传 32 字符字符串，不搬文件字节。
+/// 阶段 B 之后 pdf.js 走 URL 流，主线程不再收到整份字节；
+/// 哈希只服务缓存键/去重，改为独立命令在后台线程算，绝不占首屏关键路径。
+#[tauri::command]
+async fn file_hash_compute(path: String) -> Result<String, String> {
+    let canonical = allowed_doc_path(&path)?;
+    // 缓存命中直接返回：重开同一文档（标签切换 / LRU 重载）时零读盘、零 MD5。
+    // 此前 compute 不查缓存，每次后台重开都要把整份文件再读一遍算一次 MD5
+    // （192MB 实测 ~0.3s 读盘 + 一份全量内存峰值）。
+    if let Ok(meta) = std::fs::metadata(&canonical) {
+        let size = meta.len();
+        let mtime_ms = file_mtime_ms(&meta);
+        if let Ok(cache) = FILE_HASH_CACHE.lock() {
+            if let Some(entry) = cache.get(&canonical) {
+                if entry.size == size && entry.mtime_ms == mtime_ms {
+                    log::info!("[pdf-hash] 命中会话缓存: {} → {}", canonical.display(), entry.hash);
+                    return Ok(entry.hash.clone());
+                }
+            }
+        }
+    }
+    log::info!("[pdf-hash] 后台计算开始: {}", canonical.display());
+    let t0 = std::time::Instant::now();
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = std::fs::read(&canonical)
+            .map_err(|e| { log::error!("[pdf-hash] 读取失败 {}: {}", canonical.display(), e); format!("读取文件失败: {}", e) })?;
+        let hash = md5::md5_hex(&bytes);
+        log::info!("[pdf-hash] 计算完成: {} → {} ({}ms, {} bytes)",
+            canonical.display(), hash, t0.elapsed().as_millis(), bytes.len());
+        let meta = std::fs::metadata(&canonical)
+            .map_err(|e| format!("读取文件属性失败: {}", e))?;
+        let entry = FileHashEntry {
+            size: meta.len(),
+            mtime_ms: file_mtime_ms(&meta),
+            hash: hash.clone(),
+        };
+        if let Ok(mut cache) = FILE_HASH_CACHE.lock() {
+            if cache.len() >= FILE_HASH_CACHE_MAX && !cache.contains_key(&canonical) {
+                if let Some(oldest) = cache.keys().next().cloned() {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(canonical, entry);
+        }
+        Ok(hash)
+    })
+    .await
+    .map_err(|e| format!("哈希任务失败: {}", e))?
+}
+
 /// 读文件 + 算 MD5，字节以 binary IPC 回传（前端收到 ArrayBuffer）。
 #[tauri::command]
 fn file_read_with_hash(path: String) -> Result<Response, String> {
     let canonical = allowed_doc_path(&path)?;
+    // dev 构建下分段计时：读盘与 MD5 哪一段占大头，只有量过才知道。
+    // 生产构建不含这些语句（cfg(debug_assertions)），零开销。
+    // 探针开启时分段计时：读盘与 MD5 哪一段占大头，只有量过才知道。
+    // 关闭时 Instant 也不取，零开销（perf_bench_enabled 是 OnceLock 缓存的环境变量判断）。
+    let t_read = std::time::Instant::now();
     let bytes = std::fs::read(&canonical)
         .map_err(|e| format!("读取文件失败: {}", e))?;
+    let read_ms = t_read.elapsed().as_millis();
+    let t_hash = std::time::Instant::now();
     let hash = md5::md5_hex(&bytes);
+    let hash_ms = t_hash.elapsed().as_millis();
+    if perf_bench_enabled() {
+        // epoch 毫秒：与前端 performance.timeOrigin + mark 对齐用，
+        // 用来把「open:call → 载荷到达 JS」这段切成 JS 前置 / Rust 计算 / IPC 搬运三段
+        let epoch_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        println!(
+            "[perf] file_read_with_hash: read {}MB in {}ms, md5 in {}ms, epoch_ms={}",
+            bytes.len() / 1048576,
+            read_ms,
+            hash_ms,
+            epoch_ms
+        );
+    }
 
     let meta = std::fs::metadata(&canonical)
         .map_err(|e| format!("读取文件属性失败: {}", e))?;
@@ -139,6 +285,37 @@ fn file_read_with_hash(path: String) -> Result<Response, String> {
     Ok(Response::new(bytes))
 }
 
+/// dev 探针的回报通道：App 内跑分结果写回仓库 runs/ 目录。
+///
+/// 为什么需要它：WebView 的 console.log 不会进 `cargo tauri dev` 的终端，
+/// 打开链路跑分（app-open-bench.js）在 App 内执行，结果必须有一条回到磁盘的路。
+/// 未设 VP_PERF_BENCH=1 时直接 no-op（生产构建永远写不到文件）。
+#[tauri::command]
+fn perf_bench_report(payload: String) -> Result<(), String> {
+    // 未开探针时完全 no-op：生产构建永远走不到这里
+    if !perf_bench_enabled() {
+        return Ok(());
+    }
+    use std::io::Write;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("dev-tools")
+        .join("perf")
+        .join("runs")
+        .join("bench-results.jsonl");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(mut f) => {
+            let _ = writeln!(f, "{}", payload);
+            println!("[perf] {}", payload);
+            Ok(())
+        }
+        Err(e) => Err(format!("写入失败: {}", e)),
+    }
+}
+
 /// 取回上一次 file_read_with_hash 算出的 MD5。
 /// 重新 stat 并比对 size+mtime：文件在两次调用间被覆盖时不返回旧哈希。
 #[tauri::command]
@@ -153,6 +330,60 @@ fn file_hash_take(path: String) -> Result<String, String> {
             Ok(entry.hash.clone())
         }
         _ => Err("哈希缓存未命中或文件已变化".to_string()),
+    }
+}
+
+/// 打开链路性能探针注入（环境变量 VP_PERF_BENCH=1 时生效，与构建类型无关）。
+///
+/// 把 dev-tools/perf/app-open-bench.js 读进主窗口 eval：探针只猴子补丁现有全局
+/// （core.invoke / pdfjsLib.getDocument / documentReaderManager / main_load_pdf_from_path）
+/// 做计时，不改任何业务代码路径；脚本在磁盘上，随改随跑，不必为改埋点重新编译。
+/// 生产 release 不设该环境变量时三个入口（注入 / 回报 / 分段计时）全部静默。
+/// 注意门禁不能是 `cfg(debug_assertions)`：release 真值测量会被它整扇门挡掉（实测踩过）。
+/// 探针总开关：只认环境变量，不认构建类型。
+/// 生产 release 不设 `VP_PERF_BENCH=1` 时三个入口全部静默；测 release 真值时
+/// 显式设变量即可注入（debug 构建下 debug_assertions 门禁会把 release 测量挡掉，实测踩过）。
+fn perf_bench_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("VP_PERF_BENCH").as_deref() == Ok("1"))
+}
+
+fn perf_bench_inject(window: &tauri::WebviewWindow) {
+    use std::sync::OnceLock;
+    static INJECTED: OnceLock<()> = OnceLock::new();
+    if INJECTED.set(()).is_err() {
+        return;
+    }
+    if !perf_bench_enabled() {
+        return;
+    }
+    let n = std::env::var("VP_BENCH_N").unwrap_or_else(|_| "1".to_string());
+    let settle = std::env::var("VP_BENCH_SETTLE_MS").unwrap_or_else(|_| "1200".to_string());
+    let ready = std::env::var("VP_BENCH_READY_MS").unwrap_or_else(|_| "2000".to_string());
+    let file = std::env::var("VP_BENCH_FILE").unwrap_or_default();
+    // 编译期锚定路径：cargo tauri dev 的 cwd 是 src-tauri，相对路径读不到仓库根的 dev-tools。
+    let script_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("dev-tools")
+        .join("perf")
+        .join("app-open-bench.js");
+    let script = match std::fs::read_to_string(&script_path) {
+        Ok(s) => s,
+        Err(e) => {
+            println!("[perf] 读取探针脚本失败({:?}): {}", script_path, e);
+            return;
+        }
+    };
+    let boot = format!(
+        "window.__VP_BENCH={{n:{},file:{},settleMs:{},readyMs:{}}};",
+        serde_json::to_string(n.trim()).unwrap_or_else(|_| "\"1\"".to_string()),
+        serde_json::to_string(&file).unwrap_or_else(|_| "\"\"".to_string()),
+        serde_json::to_string(settle.trim()).unwrap_or_else(|_| "\"1200\"".to_string()),
+        serde_json::to_string(ready.trim()).unwrap_or_else(|_| "\"2000\"".to_string()),
+    );
+    match window.eval(&format!("{}{}", boot, script)) {
+        Ok(()) => println!("[perf] 已注入打开链路探针 VP_BENCH_N={}", n),
+        Err(e) => println!("[perf] 注入探针失败: {}", e),
     }
 }
 
@@ -4121,7 +4352,9 @@ pub fn app_init_run() {
                         *guard = Some(file_path);
                     }
                 }
-                
+
+                perf_bench_inject(&window);
+
             }
 
             // 启动清理（与缓存清理一并执行，不阻塞窗口启动）：
@@ -4246,6 +4479,10 @@ pub fn app_init_run() {
             file_fetch_stat,
             file_read_with_hash,
             file_hash_take,
+            file_stream_start,
+            file_stream_progress,
+            file_hash_compute,
+            perf_bench_report,
             office_detect_all,
             office_check_runtime,
             office_convert_docx_to_pdf,

@@ -6,7 +6,13 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 const HARNESS = 'tests/native-file-io.mjs';
-const FILES = ['src/main.js', 'src-tauri/src/lib.rs', 'src-tauri/src/md5.rs'];
+const FILES = ['src/main.js', 'src-tauri/src/lib.rs', 'src-tauri/src/md5.rs',
+    'src-tauri/src/pdf_stream.rs', 'src-tauri/tauri.conf.json',
+    'src/modules/pdf/document_reader.js', 'src/modules/pdf/render-worker.js',
+    'src/modules/pdf/render-worker-host.js',
+    'src/modules/pdf/pdf.min.mjs',
+    'src/init.js', 'src/styles.css',
+    'dev-tools/perf/app-open-bench.js'];
 const ORIG = Object.fromEntries(FILES.map(f => [f, fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n')]));
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'native-io-mut-'));
@@ -51,7 +57,7 @@ const M = [
     },
     {
         label: '新命令未注册',
-        file: 'src-tauri/src/lib.rs', expect: '三个新命令已注册到 generate_handler',
+        file: 'src-tauri/src/lib.rs', expect: '原生读取 / 哈希 / 转换 / 流服务命令已注册到 generate_handler',
         from: '            file_hash_take,\n', to: '',
     },
     {
@@ -72,7 +78,8 @@ const M = [
     {
         label: '前端不再校验哈希格式',
         file: 'src/main.js', expect: '前端取回哈希并校验 32 位小写十六进制',
-        from: '/^[0-9a-f]{32}$/', to: '/.*/',
+        from: "const md5 = await core.invoke('file_hash_take', { path: filePath });\n                if (typeof md5 === 'string' && /^[0-9a-f]{32}$/.test(md5)) {",
+        to: "const md5 = await core.invoke('file_hash_take', { path: filePath });\n                if (typeof md5 === 'string') {",
     },
     {
         label: '前端回退路径被删掉',
@@ -81,9 +88,45 @@ const M = [
     },
     {
         label: '某一处读取路径不再走统一入口',
-        file: 'src/main.js', expect: '三处读取路径统一走 main_load_pdf_bytes',
-        from: 'await main_load_pdf_bytes(folder.reloadPath)', to: 'await fs.readFile(folder.reloadPath)',
+        file: 'src/main.js', expect: '三处读取路径统一走 main_get_pdf_source',
+        from: 'await main_get_pdf_source(folder.reloadPath)', to: 'await fs.readFile(folder.reloadPath)',
     },
+    // —— 阶段 B：loopback 流服务 / 后台哈希（新守卫的变异证明）——
+        {
+            label: '流服务不再只监听 loopback',
+            file: 'src-tauri/src/pdf_stream.rs', expect: '流服务只监听 loopback 且带一次性 token',
+            from: 'TcpListener::bind("127.0.0.1:0")', to: 'TcpListener::bind("0.0.0.0:0")',
+        },
+        {
+            label: '流服务不再返回 206（pdf.js Range 失效）',
+            file: 'src-tauri/src/pdf_stream.rs', expect: '流服务支持 Range 206 且暴露 Accept-Ranges',
+            from: '"206 Partial Content"', to: '"200 OK"',
+        },
+        {
+            label: '流服务不再校验 token',
+            file: 'src-tauri/src/pdf_stream.rs', expect: '流服务校验 token 且只服务登记的那一份文件',
+            from: '|| !valid', to: '|| false',
+        },
+        {
+            label: '后台哈希不再用 spawn_blocking（冻住 UI）',
+            file: 'src-tauri/src/lib.rs', expect: '哈希改为独立后台命令',
+            from: 'tauri::async_runtime::spawn_blocking', to: 'tauri::async_runtime::spawn',
+        },
+        {
+            label: 'CSP 不再放行 loopback 流地址',
+            file: 'src-tauri/tauri.conf.json', expect: 'CSP 放行 loopback 流地址',
+            from: 'http://127.0.0.1:*', to: '',
+        },
+        {
+            label: '来源 helper 不再优先 URL',
+            file: 'src/main.js', expect: '来源 helper 优先 URL',
+            from: "invoke('file_stream_start'", to: "invoke('file_stream_removed'",
+        },
+        {
+            label: '哈希不再回填 fileMd5（缓存 id 会漂移）',
+            file: 'src/main.js', expect: '后台哈希完成后回填 fileMd5',
+            from: 'hashPromise.then(async (md5) => {', to: 'Promise.resolve(null).then(async (md5) => {',
+        },
     {
         label: 'Word 不再优先按路径转换',
         file: 'src/main.js', expect: 'Word 优先按路径转换，字节命令只在回退分支',
@@ -98,6 +141,156 @@ const M = [
         label: 'Rust 测试向量被改坏',
         file: 'src-tauri/src/md5.rs', expect: '向量 n=55 与 node:crypto 一致',
         from: '2e9bb1851f0009cb337c0bde4ee97c79', to: '00000000000000000000000000000000',
+    },
+    // —— S1：渲染线程回退原因回报 / S2：哈希缓存命中——
+    {
+        label: '渲染线程回退不再留原因（真机永远不知道为何走主线程）',
+        file: 'src/modules/pdf/document_reader.js',
+        expect: '渲染线程回退原因被记录，且探针可读',
+        from: 'this._render_fallback_reasons.push({', to: 'this._render_fallback_unused.push({',
+    },
+    {
+        label: '首帧渲染路径不再记录（探针无从判断走了哪条路）',
+        file: 'src/modules/pdf/document_reader.js',
+        expect: '渲染线程回退原因被记录，且探针可读',
+        from: "this._vp_first_render_path = page_data._vp_render_path || 'main';",
+        to: "this._vp_first_render_path_x = page_data._vp_render_path || 'main';",
+    },
+    {
+        label: 'hash compute 不查会话缓存（每次重开都重算 MD5）',
+        file: 'src-tauri/src/lib.rs', expect: 'file_hash_compute 命中会话缓存（size + mtime 相符即返回，不读盘）',
+        from: '                    return Ok(entry.hash.clone());',
+        to: '',
+    },
+    {
+        label: 'worker 把 URL 字符串直接交给 pdf.js（window.location 崩）',
+        file: 'src/modules/pdf/render-worker.js', expect: 'worker 传 URL 对象（字符串会触发 pdf.js 读 window.location，worker 无 window）',
+        from: 'url: new URL(msg.url), disableStream: true', to: 'url: msg.url, disableStream: true',
+    },
+    {
+        label: 'accept 出的子 socket 没设回阻塞（大文件 body 截断）',
+        file: 'src-tauri/src/pdf_stream.rs',
+        expect: 'accept 出的子 socket 显式设回阻塞（否则大文件 body 截断 → ERR_CONTENT_LENGTH_MISMATCH）',
+        from: 'let _ = stream.set_nonblocking(false);', to: 'let _ = stream.set_nonblocking(true);',
+    },
+    {
+        label: 'Range 满足不了时冒充 200（pdf.js 记账错位 → 文档倒过来）',
+        file: 'src-tauri/src/pdf_stream.rs',
+        expect: 'Range 满足不了时回 416（绝不拿整份 200 冒充一个分片）',
+        from: '"HTTP/1.1 416 Range Not Satisfiable\\r\\n', to: '"HTTP/1.1 200 OK\\r\\n',
+    },
+    {
+        label: '无 Range 头不再回整份（pdf.js 拿不到 Content-Length → 打不开）',
+        file: 'src-tauri/src/pdf_stream.rs',
+        expect: '「无 Range 头」仍回整份 200（pdf.js 靠 Content-Length 定位 xref）',
+        from: '(None, _) => (0, size.saturating_sub(1), "200 OK"),',
+        to: '(None, _) => (0, 0, "206 Partial Content"),',
+    },
+    {
+        label: '系统字体补全回退每页 warn（把真回退埋掉）',
+        file: 'src/modules/pdf/document_reader.js',
+        expect: '有意开启的系统字体补全只提示一次（不刷屏，也不埋掉真回退）',
+        from: "if (reason === 'system-font-fallback-opted-in') {",
+        to: "if (false) {",
+    },
+    {
+        label: 'unhandledrejection 兜底被改成只读 reason（真取消异常不再被兜）',
+        file: 'src/init.js',
+        expect: 'RenderingCancelledException 被兜掉（不再刷 Uncaught）',
+        from: 'const r = e.reason;', to: 'const r = {};',
+    },
+    {
+        label: 'unhandledrejection 兜底放宽到吞所有拒绝（真 bug 被埋）',
+        file: 'src/init.js',
+        expect: '其它拒绝不被兜（真 bug 照常上报）',
+        from: "if (r && r.name === 'RenderingCancelledException') e.preventDefault();",
+        to: 'e.preventDefault();',
+    },
+    {
+        label: 'unhandledrejection 兜底被删掉（pdf.js 取消异常刷屏）',
+        file: 'src/init.js',
+        expect: 'init.js 里注册了 unhandledrejection 兜底',
+        from: "window.addEventListener('unhandledrejection', (e) => {", to: 'window.addEventListener.__noop && ((e) => {',
+    },
+    {
+        label: '缩略图渲染不再显式 annotationMode:0（缩略图需要它）',
+        file: 'src/modules/pdf/document_reader.js',
+        expect: '缩略图渲染显式 annotationMode:0（缩略图不需要批注图形）',
+        from: 'transform: [1, 0, 0, 1, offset_x, offset_y],\n                annotationMode: 0',
+        to: 'transform: [1, 0, 0, 1, offset_x, offset_y]',
+    },
+    {
+        label: 'verbosity 被调回 WARNINGS（pdf.js 告警刷屏回来了）',
+        file: 'src/main.js',
+        expect: 'pdfjsLib 就绪时取 ERRORS',
+        from: "return typeof lvl?.ERRORS === 'number' ? lvl.ERRORS : 0;",
+        to: "return typeof lvl?.WARNINGS === 'number' ? lvl.WARNINGS : 1;",
+    },
+    {
+        label: '主线程 getDocument 漏设一处 verbosity（pdf.js 告警刷屏）',
+        file: 'src/main.js',
+        expect: '三处 getDocument 都设 verbosity（pdf.js 告警刷屏的唯一闸门）',
+        from: 'verbosity: pdfjs_verbosity(),\n            // Range 分片大小', to: '// Range 分片大小',
+    },
+    {
+        label: 'verbosity 改成顶层常量（module 求值时 pdfjsLib 还没加载，永远拿兜底）',
+        file: 'src/main.js',
+        expect: 'verbosity 用函数取（不能是顶层常量：module 求值时 pdfjsLib 还没加载）',
+        from: 'function pdfjs_verbosity() {', to: 'const PDFJS_VERBOSITY = 0; function pdfjs_verbosity() {',
+    },
+    {
+        label: 'verbosity helper 去掉兜底（pdfjsLib 未就绪时抛异常）',
+        file: 'src/main.js',
+        expect: 'pdfjsLib 缺失时回退 0 而不是抛',
+        from: 'const lvl = window.pdfjsLib?.VerbosityLevel;', to: 'const lvl = window.pdfjsLib.VerbosityLevel;',
+    },
+    {
+        label: 'disableAutoFetch 改回 true（回到"一次只加载一点"的旧行为）',
+        file: 'src/main.js',
+        expect: '三处 getDocument 都是 disableAutoFetch:false（首屏后全量加载）',
+        from: '                disableAutoFetch: false,', to: '                disableAutoFetch: true,',
+    },
+    {
+        label: '渲染线程的 disableAutoFetch 被改回 true（翻页又要按需拉）',
+        file: 'src/modules/pdf/render-worker.js',
+        expect: '渲染线程同口径 disableAutoFetch:false',
+        from: 'disableAutoFetch: false,', to: 'disableAutoFetch: true,',
+    },
+    {
+        label: '去掉 disableStream（pdf.js 关掉全量加载，首屏被整份读阻塞）',
+        file: 'src/main.js',
+        expect: '保留 disableStream:true（否则全量加载被 pdf.js 关掉、首屏被整份读取阻塞）',
+        from: 'url: pdfUrl, disableStream: true', to: 'url: pdfUrl',
+    },
+    {
+        label: 'Rust 侧删掉 file_stream_progress 命令（前端进度没数据源）',
+        file: 'src-tauri/src/lib.rs',
+        expect: 'Rust 侧有 file_stream_progress 命令并向 generate_handler 注册',
+        from: 'fn file_stream_progress(path: String)', to: 'fn file_stream_progress_removed(path: String)',
+    },
+    {
+        label: '流服务不再累加已推送字节（进度永远是 0）',
+        file: 'src-tauri/src/pdf_stream.rs',
+        expect: '流服务统计已推送字节（progress 的真值来源）',
+        from: 'sent.fetch_add(n as u64, Ordering::Relaxed);', to: '',
+    },
+    {
+        label: '前端不再轮询 file_stream_progress（进度小字不出现）',
+        file: 'src/modules/pdf/document_reader.js',
+        expect: '轮询查询 file_stream_progress 且有间隔（不每帧打 IPC）',
+        from: "invoke('file_stream_progress', { path: this._fl_path })", to: 'Promise.resolve(null)',
+    },
+    {
+        label: 'close 不停掉进度轮询（泄漏到下一次打开）',
+        file: 'src/modules/pdf/document_reader.js',
+        expect: 'close() 停掉进度轮询（不泄漏到下一次打开）',
+        from: 'this._stop_full_load_progress();\n        this._dr_is_zooming = false;', to: 'this._dr_is_zooming = false;',
+    },
+    {
+        label: '百分比去掉 clamp（sent 累加会超过 100%）',
+        file: 'src/modules/pdf/document_reader.js',
+        expect: '百分比有上限 clamp（sent 累加可能超过 total）',
+        from: 'Math.min(100, Math.round(sent / total * 100))', to: 'Math.round(sent / total * 100)',
     },
 ];
 
