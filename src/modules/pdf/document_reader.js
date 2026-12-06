@@ -372,8 +372,15 @@ class DocumentReaderManager {
         this._resize_light_raf = null;           // 轻量通道 rAF（几何缓存失效 + transform 校正）
         this._resize_heavy_timer = null;         // 重量通道防抖（全量重布局 + overlay 重分配）
         this._resize_retry_timer = null;         // 最大化/最小化过渡期的延后重试定时器
-        this._panel_settle_timer = null;     // 面板滑入动画结束等待的兜底定时器
+        this._panel_settle_timer = null;     // 面板宽度稳定兜底定时器（极端场面宽度读不到时用）
+        this._panel_settle_raf = null;       // 连续两帧 clientWidth 探针的 rAF 句柄
         this._panel_settle_finish = null;    // 等待句柄（close 时强制完成，避免悬挂）
+
+        // 首屏后的「全文加载」进度轮询（RS 侧推送进度，见 _start_full_load_progress）
+        this._fl_timer = null;               // 轮询定时器句柄
+        this._fl_el = null;                  // 角落那行小字
+        this._fl_path = null;                // 正在查询的 reloadPath
+        this._fl_done = true;                // 初始即"已完成"，close 里的清理不会误判
         this._open_watchdog_timer = null;    // 开页自愈看门狗定时器
         this._last_resize_base_w = -1;       // 上次重布局的基准页宽（未变化则跳过重量通道）
         this._last_resize_container_h = -1;  // 上次重布局的容器高（高度变化仅需轻量校正）
@@ -628,7 +635,9 @@ class DocumentReaderManager {
                 this._pdf_page_cache.set(i, p);
                 this._pdf_page_cache_evict();
             },
-            rotation: () => this._page_rotation,
+            // 文字层的旋转必须与栅格路径同口径（/Rotate + 用户旋转），否则选中框与
+// 画面会错位；这里传 page 让 _page_view_rot 能读到页面自己的 /Rotate。
+            rotation: (pdf_page) => this._page_view_rot(pdf_page),
             css_width: pd => Math.round(parseFloat(pd.page_element?.style.width)) ||
                 pd.page_element?.clientWidth || 0,
             page_element: pd => pd.page_element,
@@ -654,6 +663,12 @@ class DocumentReaderManager {
         // 滚动/缩放期间 pdf.js 栅格化不再阻塞主线程（卡顿根治点）
         this._render_host = null;
         this._render_host_loading = null;
+        // 渲染线程回退原因记录（S1）：console.warn 在 WebView 里看不到，真机上
+        // 「首帧为何在主线程栅格化」一度完全无从判断。这里留一条有界的结构化记录，
+        // dev-tools/perf/app-open-bench.js 会把它读进跑分报告，生产构建零开销（只在
+        // 回退发生时 push，且上限 20 条）。
+        this._render_fallback_reasons = [];
+        this._vp_first_render_path = null;          // 'worker' | 'main'，首帧实际走的路
 
         // 维护线程宿主（懒创建，见 _ensure_maintenance_host）：
         // 批注缓存的 JSON.stringify/parse 等序列化任务在独立线程完成，
@@ -822,6 +837,18 @@ class DocumentReaderManager {
             }
             this._active_folder = folder;
             this.folder_index = folder_index;
+
+            // 渲染线程预热（阶段 A2）：把 worker 创建 + 文档投递/解析提前到 open 起点，
+            // 与主线程 DOM 构建、面板动画、首屏解析并行。此后首帧 _render_pdf_page_direct
+            // 调 ensure_document 时命中 _open_serial 链，不再现场等待冷启动。
+            // 纯加速：任何失败都静默，回退主线程路径照旧。
+            if (folder.pdfDoc) {
+                this._ensure_render_host().then((host) => {
+                    if (host && this._active_folder === folder) {
+                        host.ensure_document(folder.pdfDoc).catch(() => {});
+                    }
+                }).catch(() => {});
+            }
 
             // 阅读器内加载层：覆盖"打开文档 → 构建 DOM → 首屏渲染"与切标签的 DOM 重建期，
             // 仅当首屏 DOM 真正渲染完成（_render_pdf_page_direct 内 _pending_first_render 判定）才隐藏。
@@ -1316,8 +1343,19 @@ class DocumentReaderManager {
     }
 
     /**
-     * 等待阅读器面板滑入动画结束（transform 过渡完成）。
-     * transitionend 监听 + 400ms 超时兜底（无过渡/reduce-motion/事件丢失）。
+     * 等待阅读器面板几何可用。
+     *
+     * 面板只做 `transform: translateY` 动画（styles.css .document-reader-panel），
+     * transform **不改变布局宽度** —— 后续 _handle_reader_resize / 页尺寸回填
+     * 读到的 clientWidth 从第一帧起就是终态，等整段 0.35s 过渡毫无收益。
+     * 实测这段等待在打开链路上占 0.4–1.3s（transitionend 丢失时走 400ms 兜底）。
+     *
+     * 仍然保留 transitionend 监听：万一将来给面板加宽度/布局动画，它会照常等；
+     * S3：兜底不再是 120ms 定值，而是「连续两帧 clientWidth 相同」。
+     * transform 不影响布局宽度 —— 面板一旦 display 就已是终态宽度，第一帧即可读到；
+     * 定值兜底只是把一个"已经稳定的事实"再等 120ms。连续两帧相同则确认
+     * 宽度真的不会再变（万一将来加了宽度动画也能等住），否则继续等。
+     * 因此这里的等待 ≈ 1 帧（~16ms），定值 120ms 是过去式的浪费。
      * @param {HTMLElement|null} panel
      * @returns {Promise<void>}
      */
@@ -1329,6 +1367,10 @@ class DocumentReaderManager {
                 done = true;
                 this._panel_settle_finish = null;
                 if (panel) panel.removeEventListener('transitionend', on_end);
+                if (this._panel_settle_raf !== null) {
+                    cancelAnimationFrame(this._panel_settle_raf);
+                    this._panel_settle_raf = null;
+                }
                 if (this._panel_settle_timer !== null) {
                     clearTimeout(this._panel_settle_timer);
                     this._panel_settle_timer = null;
@@ -1340,13 +1382,22 @@ class DocumentReaderManager {
                 if (e.target === panel && e.propertyName === 'transform') finish();
             };
             this._panel_settle_finish = finish;
-            if (panel) {
-                panel.addEventListener('transitionend', on_end);
-                // 兜底：400ms 略大于 0.35s 过渡
-                this._panel_settle_timer = setTimeout(finish, 400);
-            } else {
-                finish();
-            }
+            if (!panel) { finish(); return; }
+            panel.addEventListener('transitionend', on_end);
+            // 连续两帧 clientWidth 相同 → 宽度已稳定。transform 不改布局宽度，
+            // 所以通常第一帧读完第二帧确认就 resolve（≈1 帧，而非定值 120ms）。
+            let last_w = -1;
+            const probe = () => {
+                if (done) return;
+                const w = panel.clientWidth;
+                if (w > 0 && w === last_w) { finish(); return; }
+                last_w = w;
+                this._panel_settle_raf = requestAnimationFrame(probe);
+            };
+            this._panel_settle_raf = requestAnimationFrame(probe);
+            // 兜底：极端场面（面板隐藏 / 布局冻结）下宽度永远读不到，
+            // 仍须给出一个上限，否则首屏会被无限挂住。
+            this._panel_settle_timer = setTimeout(finish, 900);
         });
     }
 
@@ -1411,9 +1462,13 @@ class DocumentReaderManager {
         // 强制完成打开后的渲染等待（快速关开时旧回调不得触发；
         // 必须主动 finish，否则无过渡环境下 Promise 悬挂会卡死 open 队列）
         if (this._panel_settle_timer !== null) {
-            clearTimeout(this._panel_settle_timer);
-            this._panel_settle_timer = null;
-        }
+                clearTimeout(this._panel_settle_timer);
+                this._panel_settle_timer = null;
+            }
+            if (this._panel_settle_raf !== null) {
+                cancelAnimationFrame(this._panel_settle_raf);
+                this._panel_settle_raf = null;
+            }
         if (this._panel_settle_finish) {
             const settle_finish = this._panel_settle_finish;
             this._panel_settle_finish = null;
@@ -1448,6 +1503,8 @@ class DocumentReaderManager {
             clearTimeout(this._zoom_complete_timer);
             this._zoom_complete_timer = null;
         }
+        // 全量加载进度轮询与它的小浮层：关文档必须一起停（否则轮询泄漏到下一次打开）
+        this._stop_full_load_progress();
         this._dr_is_zooming = false;
 
         // 手势期渲染暂停状态收尾：恢复定时器与挂起提交（位图按归属释放）
@@ -2024,33 +2081,17 @@ class DocumentReaderManager {
         }
     }
 
-    /**
-     * 传给 pdf.js 的有效旋转角 = 页面自己的 /Rotate + 用户旋转。
-     *
-     * 这是「部分页面会倒」的根因。pdf.js 的 viewport 参数里 rotation 有默认值
-     * this.rotate —— **不传这个键时用页面自己的 /Rotate，显式传值就把它整个覆盖掉**。
-     * 我们原来每一处都写 `rotation: this._page_rotation`（默认 0），于是 PDF 里声明
-     * `/Rotate 180` 的页面被按 0 渲染，整页倒过来；同文档里 `/Rotate 0` 的页面
-     * 正常——正好就是真机上的"部分页面会倒"。
-     *
-     * 顺带修掉第二处不一致：document_loader 取初始页尺寸时不传 rotation 键，
-     * 拿到的是**含 /Rotate** 的尺寸，而渲染路径拿的是不含的尺寸——凡是
-     * /Rotate 90/270 的页，页盒比例会反过来，盒子形状跟着错。
-     * @param {object} pdf_page - PDFPageProxy
-     * @returns {number} 0/90/180/270
-     */
-    _page_view_rot(pdf_page) {
-        const own = pdf_page?.rotate | 0;
-        const total = own + (this._page_rotation | 0);
-        return ((total % 360) + 360) % 360;
-    }
-
     _get_annotations_cache_id() {
         const folder = this._get_active_folder();
-        if (folder?.fileMd5) {
-            return `md5_${folder.fileMd5}`;
-        }
-        return this.folder_index >= 0 ? `index_${this.folder_index}` : null;
+        if (!folder) return null;
+        // 阶段 B：URL 路径打开时 md5 在后台计算，稍后才回填到 folder.fileMd5。
+        // 缓存 id 必须在打开那一刻锁定，否则保存用 md5_xxx、下次加载用 index_N，
+        // 会丢一次批注。锁定后整个会话读写同一 id，稳定可复现。
+        if (folder._annotations_cache_id) return folder._annotations_cache_id;
+        const id = folder.fileMd5 ? `md5_${folder.fileMd5}`
+            : (this.folder_index >= 0 ? `index_${this.folder_index}` : null);
+        if (id) folder._annotations_cache_id = id;
+        return id;
     }
 
     /**
@@ -2793,8 +2834,15 @@ class DocumentReaderManager {
             })
             .sort((a, b) => Math.abs(a - active_page) - Math.abs(b - active_page));
 
-        // 限制预渲染队列长度（最多5页）
-        this._prerender_queue = sorted.slice(0, 5);
+        // 队列深度：与档位的预渲染窗口同源（prerender_urgent_span：low 10 / balanced 16
+        // / high 22），**不要**写死一个小常数。
+        // 曾经写死 5，而预渲染窗口是 prerender_distance 屏（balanced=10 屏）——
+        // 窗口内 90% 的页进不了队列，只能等用户快滑到了才现场栅格化。扫描件
+        // （每页一张 DCTDecode JPEG）那种页的耗时几乎全在解码上，表现就是
+        // 「滑到才加载、滑到就白一下」。队列填满窗口后，翻页/快滑的落点早已就绪。
+        // 上限仍由渲染线程宿主的 _prerender_queue_max（6）兜底，不会无限堆积。
+        const queue_max = Math.max(5, this._prerender_urgent_span || 8);
+        this._prerender_queue = sorted.slice(0, queue_max);
 
         // 如果没有正在预渲染的任务，启动预渲染
         if (!this._is_prerendering && this._prerender_queue.length > 0) {
@@ -4175,9 +4223,11 @@ class DocumentReaderManager {
                 const worker_host = (this._render_host && this._render_host.available)
                     ? this._render_host
                     : await this._ensure_render_host();
+                if (!worker_host) this._note_render_fallback('host-unavailable');
                 let worker_done = false;
                 if (worker_host && page_data.pdf_render_seq === my_seq) {
                     const opened = await worker_host.ensure_document(folder.pdfDoc);
+                    if (!opened) this._note_render_fallback('document-open-failed');
                     if (opened && page_data.pdf_render_seq === my_seq) {
                         page_data._dr_render_worker_active = true;
                         try {
@@ -4213,13 +4263,20 @@ class DocumentReaderManager {
                             if (err?.name === 'RenderingCancelledException') {
                                 throw err; // 取消属预期路径，交给上层统一吞掉
                             }
-                            console.warn('[DocumentReader] 渲染线程失败，本页回退主线程:', err);
+                            this._note_render_fallback('render-error', err);
                         }
                     }
                 }
-                if (worker_done) return;
+                if (worker_done) {
+                    page_data._vp_render_path = 'worker';
+                    return;
+                }
                 // else：走下方主线程路径
+            } else {
+                this._note_render_fallback('system-font-fallback-opted-in');
             }
+
+            page_data._vp_render_path = 'main';
 
             let pdf_page = this._pdf_page_cache.get(page_index);
             if (!pdf_page) {
@@ -4232,8 +4289,11 @@ class DocumentReaderManager {
                 this._pdf_page_cache.set(page_index, pdf_page);
             }
             try {
-                // rotation 必须与渲染线程路径同口径，否则主线程与 worker 会渲染出
-                // 不同朝向；base 的宽高也随之互换，页盒比例（aspect_ratio）跟着翻转。
+                // 有效旋转 = 页面自己的 /Rotate + 用户旋转。**不能**直接传
+                // this._page_rotation（默认 0）——那会把 PDF 声明的 /Rotate 覆盖掉，
+                // 于是 /Rotate 180 的页整页倒过来，而同文档 /Rotate 0 的页正常，
+                // 表现为"部分页面会倒"（真机：194 页语料 155 页 /Rotate 180）。
+                // 与渲染线程路径必须同口径，见 _page_view_rot。
                 const rot = this._page_view_rot(pdf_page);
                 const base_viewport = pdf_page.getViewport({ scale: 1, rotation: rot });
                 const css_scale = css_w / base_viewport.width;
@@ -4460,10 +4520,17 @@ class DocumentReaderManager {
         }
 
         // 首屏 DOM 加载完成：当前活动页真正渲染到显示 canvas 后，
-        // 隐藏阅读器内加载层（满足"等待 DOM 加载成功才算加载成功"）
+        // 隐藏阅读器内加载层（满足"等待 DOM 加载成功才算加载完成"）
         if (this._pending_first_render && page_index === this.active_page_index) {
+            if (this._vp_first_render_path == null) {
+                this._vp_first_render_path = page_data._vp_render_path || 'main';
+            }
             this._pending_first_render = false;
             this._hide_reader_loading();
+            // 首屏到位：开始展示「全文加载」进度（RS 侧推送进度，见
+            // _start_full_load_progress）。此刻 pdf.js 正在把剩余 chunk 拉完。
+            const folder = this._active_folder;
+            if (folder?.reloadPath) this._start_full_load_progress(folder.reloadPath);
         }
 
         // 收敛检查：异步渲染期间缩放继续变化 → 参数已过期，
@@ -4752,6 +4819,62 @@ class DocumentReaderManager {
     // ====== 渲染线程宿主（栅格化卸载到独立线程） ======
 
     /**
+     * 传给 pdf.js 的有效旋转角 = 页面自己的 /Rotate + 用户旋转。
+     *
+     * 这是「部分页面会倒」的根因。pdf.js 的 viewport 参数里 rotation 有默认值
+     * this.rotate —— **不传这个键时用页面自己的 /Rotate，显式传值就把它整个覆盖掉**。
+     * 我们原来每一处都写 `rotation: this._page_rotation`（默认 0），于是 PDF 里声明
+     * `/Rotate 180` 的页面被按 0 渲染，整页倒过来；同文档里 `/Rotate 0` 的页面
+     * 正常——正好就是真机上的"部分页面会倒"（194 页语料：155 页 /Rotate 180 +
+     * 61 页 /Rotate 0，用户实测第 20 页倒、第 21 页正常，与数据完全吻合）。
+     *
+     * 顺带修掉第二处不一致：document_loader 取初始页尺寸时不传 rotation 键，
+     * 拿到的是**含 /Rotate** 的尺寸，而渲染路径拿的是不含的尺寸——凡是
+     * /Rotate 90/270 的页，页盒比例会反过来，盒子形状跟着错。
+     * @param {object} pdf_page - PDFPageProxy
+     * @returns {number} 0/90/180/270
+     */
+    _page_view_rot(pdf_page) {
+        const own = pdf_page?.rotate | 0;
+        const total = own + (this._page_rotation | 0);
+        return ((total % 360) + 360) % 360;
+    }
+
+    /**
+     * 记录一次「渲染线程 → 主线程」回退的原因（S1 诊断）。
+     *
+     * WebView 的 console.warn 不进终端，真机上首帧走了哪条路、为何回退曾经完全
+     * 不可见（worker 的 `window is not defined` 就是这样藏了几轮）。这里保留有界
+     * 的结构化记录，跑分探针读它；正常打开时数组为空，零开销。
+     *
+     * console 侧只对**意外**回退告警：system-font-fallback 是用户显式打开的
+     * 慢路径（每页都会走主线程，属预期），为它每页打一行 warn 只会把真正的
+     * render-error 埋掉。原因聚合只做一次（首次出现时），数组仍然逐条记录。
+     * @param {string} reason 稳定标识（不是给用户看的文案，便于报告里聚合）
+     * @param {*} [detail]
+     */
+    _note_render_fallback(reason, detail) {
+        if (this._render_fallback_reasons.length >= 20) return;
+        this._render_fallback_reasons.push({
+            reason,
+            detail: detail == null ? null : String(detail?.message || detail),
+            page: this.active_page_index ?? null,
+            at: Date.now()
+        });
+        if (reason === 'system-font-fallback-opted-in') {
+            // 预期路径：只提示一次，别把 console 刷满
+            if (this._fb_logged_intentional) return;
+            this._fb_logged_intentional = true;
+            console.info('[DocumentReader] 系统字体补全已开启：栅格化全部走主线程（渲染线程已绕过）');
+            return;
+        }
+        if (!this._fb_logged_reasons) this._fb_logged_reasons = new Set();
+        if (this._fb_logged_reasons.has(reason)) return;   // 同类原因只告警一次
+        this._fb_logged_reasons.add(reason);
+        console.warn('[DocumentReader] 渲染线程回退:', reason, detail || '');
+    }
+
+    /**
      * 懒加载渲染线程宿主。任何失败（Worker 不可用/脚本加载失败）返回 null，
      * 调用方回退主线程渲染路径。宿主崩溃后 available=false，本方法返回 null。
      */
@@ -4969,6 +5092,74 @@ class DocumentReaderManager {
      * 视觉复用 .loading-overlay（深色半透明遮罩 + 居中圆角黑框 + 旋转 spinner），
      * 仅经 .reader-loading-overlay 把定位限定在阅读器面板内，不盖首页/工具栏。
      */
+    /**
+     * 首屏之后的全量加载进度轮询（RS 侧推送进度）。
+     *
+     * 产品要求：文档不能"一次只加载一点"，第一屏到位后就要把整份拉完。
+     * pdf.js 的 disableAutoFetch:false 会在首屏就绪后持续请求剩余 chunk，
+     * 而所有字节都经过我们的 loopback 流服务——Rust 侧的 sent 计数器就是真值。
+     * 这里周期查询 `file_stream_progress`，把它渲染成阅读器角落的一行小字，
+     * 拉完自动停（不留定时器、不留轮询）。
+     *
+     * 为什么不在前端自己 fetch 一遍：那会真的多搬一份字节，还和 pdf.js 抢带宽。
+     * @param {string} reload_path folder.reloadPath（流服务按路径登记）
+     */
+    _start_full_load_progress(reload_path) {
+        this._stop_full_load_progress();
+        if (!reload_path || !window.__TAURI__?.core?.invoke) return;
+        // 只有 URL 路径才有流服务；字节回退路径无所谓"推送进度"
+        const folder = this._active_folder;
+        if (!folder?.pdfUrl) return;
+        this._fl_el = null;
+        this._fl_path = reload_path;
+        this._fl_done = false;
+        const panel = () => document.getElementById('documentReaderPanel');
+        const tick = async () => {
+            if (this._fl_done || !this.is_open) return;
+            let p;
+            try {
+                p = await window.__TAURI__.core.invoke('file_stream_progress', { path: this._fl_path });
+            } catch (_) { p = null; }
+            if (this._fl_done || !this.is_open) return;
+            const host = panel();
+            if (!host) { this._stop_full_load_progress(); return; }
+            if (!p) {
+                // 流服务已不在（文档关了/路径被替换）：没有进度可显示
+                this._stop_full_load_progress();
+                return;
+            }
+            const [sent, total] = p;
+            const pct = total > 0 ? Math.min(100, Math.round(sent / total * 100)) : 100;
+            if (pct >= 100) {
+                this._stop_full_load_progress();
+                return;
+            }
+            if (!this._fl_el) {
+                this._fl_el = document.createElement('div');
+                this._fl_el.className = 'dr-full-load-progress';
+                host.appendChild(this._fl_el);
+            }
+            const mb = (sent / 1048576).toFixed(1);
+            const mbTotal = (total / 1048576).toFixed(1);
+            this._fl_el.textContent = `全文加载 ${pct}%（${mb}/${mbTotal} MB）`;
+            this._fl_timer = setTimeout(tick, 500);
+        };
+        // 首屏已经渲染完了，稍等一拍再开始问，别和首屏抢 IPC
+        this._fl_timer = setTimeout(tick, 800);
+    }
+
+    _stop_full_load_progress() {
+        if (this._fl_timer !== null) {
+            clearTimeout(this._fl_timer);
+            this._fl_timer = null;
+        }
+        if (this._fl_el) {
+            this._fl_el.remove();
+            this._fl_el = null;
+        }
+        this._fl_done = true;
+    }
+
     _show_reader_loading() {
         const panel = document.getElementById('documentReaderPanel');
         if (!panel) return;
@@ -8210,7 +8401,8 @@ class DocumentReaderManager {
             this._pdf_page_cache_evict();
         }
         try {
-            // 与渲染线程缩略图同口径：旋转后 base 宽高互换，缩略图朝向才一致
+            // 与整页渲染同一口径：有效旋转 = /Rotate + 用户旋转（见 _page_view_rot）。
+            // 少了 /Rotate，缩略图会和正文朝向不一致——正文倒的页缩略图却是正的。
             const rot = this._page_view_rot(pdf_page);
             const base_viewport = pdf_page.getViewport({ scale: 1, rotation: rot });
             // 使用更小的渲染尺寸以提高性能
@@ -8237,10 +8429,18 @@ class DocumentReaderManager {
             ctx.fillStyle = '#fff';
             ctx.fillRect(0, 0, canvas_w, canvas_h);
 
+            // annotationMode 显式给 0（DISABLE）：缩略图不需要批注图形，省掉进
+            // operator list 的那部分工作。
+            // ⚠️ 它**挡不住** "AnnotationBorderStyle.setWidth" 告警刷屏：
+            // pdf.js 6.5.438 的 worker getOperatorList 无条件
+            // `await Promise.all([S, this._parsedAnnotations, q])` 解析整页 /Annots，
+            // annotationMode 只决定图形是否进 list。真正的闸门是 verbosity
+            // （见 main.js 的 PDFJS_VERBOSITY）。
             const task = pdf_page.render({
                 canvasContext: ctx,
                 viewport,
-                transform: [1, 0, 0, 1, offset_x, offset_y]
+                transform: [1, 0, 0, 1, offset_x, offset_y],
+                annotationMode: 0
             });
             // 与主线程整页渲染同口径：缩略图任务同样可能被取消（换文档时
             // pdfDoc.destroy() 会 cancel 该页所有在途任务，宿主侧也可能提前放弃）。

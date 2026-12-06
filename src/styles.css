@@ -1649,6 +1649,26 @@ html.is-fullscreen .titlebar {
     z-index: 60;
 }
 
+/* 「全文加载」进度（RS 侧推送进度）：首屏到位后 pdf.js 把剩余 chunk 拉完，
+   这一行小字报 Rust 侧流服务已送出的字节占比。放在面板左下角，不遮内容、
+   不抢焦点；拉完即移除。pointer-events:none 保证它永远不参与交互。 */
+.dr-full-load-progress {
+    position: absolute;
+    left: 12px;
+    bottom: 12px;
+    z-index: 55;
+    padding: 5px 10px;
+    border-radius: var(--rounded-md, 6px);
+    background: rgba(0, 0, 0, 0.62);
+    color: #fff;
+    font-size: 12px;
+    line-height: 1.4;
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
+    user-select: none;
+    white-space: nowrap;
+}
+
 @keyframes fadeIn {
     from { opacity: 0; }
     to { opacity: 1; }
