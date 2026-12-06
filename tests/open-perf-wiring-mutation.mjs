@@ -1,0 +1,83 @@
+// 变异测试：逐个破坏 open-perf-wiring.mjs 的守卫，确认每条真的会变红。
+// 只在 os.tmpdir() 的隔离副本里改文件，绝不碰仓库源码。
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+const HARNESS = 'tests/open-perf-wiring.mjs';
+const SRC = 'src/modules/pdf/document_reader.js';
+const ORIG = fs.readFileSync(SRC, 'utf8').replace(/\r\n/g, '\n');
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'open-perf-mut-'));
+fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
+fs.copyFileSync(HARNESS, path.join(tmpDir, HARNESS));
+const dst = path.join(tmpDir, SRC);
+fs.mkdirSync(path.dirname(dst), { recursive: true });
+
+const M = [
+    {
+        label: '渲染线程预热被删掉',
+        expect: 'open() 里存在渲染线程预热',
+        from: 'this._ensure_render_host().then((host) => {', to: 'Promise.resolve(null).then((host) => {',
+    },
+    {
+        label: '预热改成 await（又变串行）',
+        expect: '预热 fire-and-forget',
+        from: 'host.ensure_document(folder.pdfDoc).catch(() => {});', to: 'await host.ensure_document(folder.pdfDoc);',
+    },
+    {
+        label: '预热失败不再静默（会阻断 open）',
+        expect: '预热失败静默回退',
+        from: 'host.ensure_document(folder.pdfDoc).catch(() => {});\n                    }\n                }).catch(() => {});',
+        to: 'host.ensure_document(folder.pdfDoc).catch(() => {});\n                    }\n                });',
+    },
+    {
+        label: 'panelSettle 改回定值等待（丢了两帧宽度判定）',
+        expect: 'panelSettle 用连续两帧宽度判定稳定',
+        from: 'if (w > 0 && w === last_w) { finish(); return; }', to: 'if (false) { finish(); return; }',
+    },
+    {
+        label: 'panelSettle 丢掉极端上限（宽度读不到会挂死首屏）',
+        expect: 'panelSettle 仍有极端场面上限',
+        from: 'setTimeout(finish, 900)', to: 'setTimeout(finish, 900000)',
+    },
+    {
+        label: 'probe 不再逐帧推进（读完一帧就停）',
+        expect: 'width 探针用 rAF 逐帧推进',
+        from: '                last_w = w;\n                this._panel_settle_raf = requestAnimationFrame(probe);',
+        to: '                last_w = w;\n                // probe 不再续帧',
+    },
+    {
+        label: 'finish 不取消在途 rAF（settle 后继续排队）',
+        expect: 'finish 取消在途 rAF',
+        from: '                if (this._panel_settle_raf !== null) {\n                    cancelAnimationFrame(this._panel_settle_raf);\n                    this._panel_settle_raf = null;\n                }\n                if (this._panel_settle_timer !== null) {',
+        to: '                if (this._panel_settle_timer !== null) {',
+    },
+    {
+        label: 'transform 说明注释被删掉',
+        expect: '注释说明 transform 不改变布局宽度',
+        from: 'transform **不改变布局宽度**', to: 'transform changes geometry',
+    },
+    {
+        label: '批注缓存 id 不再锁定',
+        expect: '批注缓存 id 在会话内锁定',
+        from: 'if (folder._annotations_cache_id) return folder._annotations_cache_id;', to: '',
+    },
+];
+
+let pass = 0, fail = 0;
+for (const m of M) {
+    const hits = ORIG.split(m.from).length - 1;
+    if (hits !== 1) { fail++; console.log('FAIL  [' + m.label + '] 锚点出现 ' + hits + ' 次'); continue; }
+    fs.writeFileSync(dst, ORIG.replace(m.from, m.to), 'utf8');
+    let out = '';
+    try { out = execFileSync(process.execPath, [HARNESS], { cwd: tmpDir, encoding: 'utf8', timeout: 60000 }); }
+    catch (e) { out = (e.stdout || '') + (e.stderr || ''); }
+    const caught = out.split('\n').some(l => l.startsWith('FAIL') && l.includes(m.expect));
+    if (caught) { pass++; console.log('PASS  ' + m.label); }
+    else { fail++; console.log('FAIL  [' + m.label + '] 没抓到（预期 ' + m.expect + '）'); }
+    fs.writeFileSync(dst, ORIG, 'utf8');
+}
+fs.rmSync(tmpDir, { recursive: true, force: true });
+console.log('\n==== ' + pass + ' passed, ' + fail + ' failed ====');
+if (fail) process.exitCode = 1;

@@ -1,7 +1,14 @@
 // 变异测试：逐个破坏新增的档位守卫，确认每条真的会变红。
-// 每次改动前把原文存内存，测完原样写回 —— 不碰 git（这些文件尚未提交，
-// git checkout 会把整轮改动一起丢掉）。
+// ⚠️ 在**临时副本**里跑变异，绝不碰仓库源码。
+// 这个文件曾经直接改仓库源码再 restore()。一旦进程在 writeFileSync 之后、
+// restore() 之前被杀（Ctrl+C / 超时 / OOM），变异就永久留在盘上——
+// 实测发生过：lib.rs 的 "renderPerfTier": "balanced" 被换成
+// "someOtherKey": "balanced" 留了一整天，表现为 dpr-harness 无来由地红。
+// 现在按仓库标准做法（同 native-file-io-mutation.mjs）：把被测文件复制到
+// os.tmpdir() 的隔离目录，mutate/run/restore 全在那边发生。
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 const HARNESS = 'tests/dpr-harness.mjs';
@@ -18,10 +25,20 @@ const F = {
   worker: 'src/modules/pdf/render-worker.js',
   host: 'src/modules/pdf/render-worker-host.js',
 };
-const orig = Object.fromEntries(Object.entries(F).map(([k, p]) => [k, fs.readFileSync(p, 'utf8')]));
-// 注意：orig 的 value 是**文件内容**，路径要从 F 取。
+// 这些脚本还会读仓库里其它文件，一并复制，保证副本自洽
+const EXTRA_DIRS = ['src', 'src-tauri/src', 'tests'];
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'perf-tier-mut-'));
+for (const d of EXTRA_DIRS) {
+  fs.cpSync(d, path.join(tmpDir, d), { recursive: true });
+}
+// 在副本里跑：所有相对路径（SRC/APP/locDir）都解析到 tmpDir
+// 按**路径**作 key：MUTATIONS 表里传的就是 F.reader 这类路径值。
+const orig = Object.fromEntries(Object.values(F).map((p) => [p, fs.readFileSync(p, 'utf8')]));
+const P = Object.fromEntries(Object.values(F).map((p) => [p, path.join(tmpDir, p)]));
+// 注意：orig 的 value 是**文件内容**，路径要从 P 取。
 // （别把内容当路径传给 writeFileSync —— 会 ENAMETOOLONG。）
-const restore = () => Object.keys(orig).forEach((k) => fs.writeFileSync(F[k], orig[k], 'utf8'));
+const restore = () => Object.keys(orig).forEach((p) => fs.writeFileSync(P[p], orig[p], 'utf8'));
 
 // run() 既要认「打印了 FAIL」也要认「直接崩了」。
 // 只看 FAIL 行会漏判：把 const name 换成 String(tier).toLowerCase() 后，
@@ -33,7 +50,7 @@ const run = () => {
   for (const script of [HARNESS, ...ALSO]) {
     let code = 0, buf = '';
     try {
-      buf = execFileSync('node', [script], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 26 });
+      buf = execFileSync('node', [script], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 26, cwd: tmpDir });
     } catch (e) {
       buf = String(e.stdout || '') + String(e.stderr || '');
       code = typeof e.status === 'number' ? e.status : 1;
@@ -363,7 +380,7 @@ const rep = (t, find, to) => {
 };
 for (const [label, file, mutate, expect] of MUTATIONS) {
   const before = run();
-  const src = fs.readFileSync(file, 'utf8');
+  const src = fs.readFileSync(P[file], 'utf8');
   const next = mutate(src);
   if (next === src) {
     console.log('SKIP  变异没生效（源码已变或模式失效）: ' + label);
@@ -372,7 +389,7 @@ for (const [label, file, mutate, expect] of MUTATIONS) {
     uncaught.push('[SKIP] ' + label);
     continue;
   }
-  fs.writeFileSync(file, next, 'utf8');
+  fs.writeFileSync(P[file], next, 'utf8');
   const after = run();
   restore();
   const newFails = after.failed.length - before.failed.length;
@@ -395,4 +412,6 @@ if (uncaught.length) {
   console.log('### UNCAUGHT ' + uncaught.length);
   uncaught.forEach((l, i) => console.log('### ' + (i + 1) + '. ' + l));
 }
+restore();
+fs.rmSync(tmpDir, { recursive: true, force: true });
 process.exit(bad ? 1 : 0);

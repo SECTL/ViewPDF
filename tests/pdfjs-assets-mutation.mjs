@@ -86,8 +86,8 @@ const M = [
   {
     label: '后台重载那处 wasmUrl 丢了尾斜杠',
     file: 'src/main.js', expect: '主线程每处都带齐',
-    from: "            wasmUrl: PDFJS_ASSETS_BASE + 'wasm/'\n        }).promise;\n        main_attach_worker_source(doc, data);",
-    to: "            wasmUrl: PDFJS_ASSETS_BASE + 'wasm'\n        }).promise;\n        main_attach_worker_source(doc, data);",
+    from: "            wasmUrl: PDFJS_ASSETS_BASE + 'wasm/'\n        }).promise;\n        main_attach_pdf_source(doc, pdfSource);",
+    to: "            wasmUrl: PDFJS_ASSETS_BASE + 'wasm'\n        }).promise;\n        main_attach_pdf_source(doc, pdfSource);",
   },
   {
     label: '渲染线程 iccUrl 指错目录',
