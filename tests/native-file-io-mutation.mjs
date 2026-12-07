@@ -12,7 +12,9 @@ const FILES = ['src/main.js', 'src-tauri/src/lib.rs', 'src-tauri/src/md5.rs',
     'src/modules/pdf/render-worker-host.js',
     'src/modules/pdf/pdf.min.mjs',
     'src/init.js', 'src/styles.css',
-    'dev-tools/perf/app-open-bench.js'];
+    // dev-tools/ 是本地 gitignore 目录，干净检出里不存在；缺了就跳过，
+    // 不能让整个变异套件在 readFileSync 阶段就崩掉（那样一条守卫都跑不到）。
+    ].filter(f => fs.existsSync(f));
 const ORIG = Object.fromEntries(FILES.map(f => [f, fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n')]));
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'native-io-mut-'));

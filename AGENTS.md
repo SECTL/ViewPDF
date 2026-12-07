@@ -285,6 +285,19 @@ and will time out.
   刷屏（第一版守卫就是这么误判的）。主线程三处 getDocument 都要传
   `verbosity: pdfjs_verbosity()`（取 ERRORTS），渲染线程的 BASE_OPTIONS 早就有了。
 
+- **打开 PDF 时 `pdfSource` 被置 null 之后不能再读它的字段。** 来源对象里可能握着整份文件
+  字节（`data`），attach 之后设 `pdfSource = null` 是为了释放这份引用；但 `folder._pdfSize`
+  后来又被加了一行 `pdfSource.size`，于是一次 `TypeError` 让**每一个 PDF 打开**都落入
+  `main_load_pdf_from_path` 的 catch，变成「导入失败」弹窗（Word 分支用独立的 `const
+  pdfSource`，所以只有 PDF 中招）。任何要在 attach 之后用的字段，必须在置 null 前抄到局部
+  变量（`sourceSize`）。这是控制流错误：源码里 `pdfSource.size` 确实存在，静态正则看不见；
+  `tests/pdf-open-source-lifetime.mjs` 把真实 `main_load_pdf_from_path` 切出来配 mock 执行，
+  断言「不弹错 / folder 拿到 size」，变异版证明它能变红。
+- **LRU 后台重载复用 `folder.pdfUrl` 时，`chunkSize` 必须和 `url`、`size` 一起带上。**
+  `main_attach_pdf_source` 只在这个字段 >0 时才往 pdfDoc 上挂 `_vpRangeChunk`；渲染 worker
+  靠它覆盖 `BASE_OPTIONS.rangeChunkSize = 64KB` 兜底。漏传不会报错，只是重载后的文档又发
+  几千次小 Range 请求，正好退回这次要治的那个病。
+
 ### Loopback 流服务（`src-tauri/src/pdf_stream.rs`）与渲染取消
 
 - **accept 出来的子 socket 必须显式 `set_nonblocking(false)`。** listener 为了轮询停止旗标

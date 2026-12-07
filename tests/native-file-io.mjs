@@ -142,9 +142,19 @@ ok('三处回退点都真的回报原因（主机/文档打开/渲染出错）',
     && (DR.match(/_note_render_fallback\('document-open-failed'\)/g) || []).length === 1
     && (DR.match(/_note_render_fallback\('render-error', err\)/g) || []).length === 1
     && /_note_render_fallback\('system-font-fallback-opted-in'\)/.test(DR));
-ok('渲染路径探针读这两个字段（真机唯一可见出口）',
-    /_vp_first_render_path/.test(fs.readFileSync('dev-tools/perf/app-open-bench.js', 'utf8'))
-    && /_render_fallback_reasons/.test(fs.readFileSync('dev-tools/perf/app-open-bench.js', 'utf8')));
+// 探针在 dev-tools/（本地 gitignore 目录，干净检出里不存在）。存在时才校验它
+// 读得到这两个字段；不存在时不能让整个套件以 ENOENT 崩掉——那会让前 29 条
+// 真实守卫全部失去意义（CI 里就是这种情况）。
+{
+    const PROBE = 'dev-tools/perf/app-open-bench.js';
+    if (fs.existsSync(PROBE)) {
+        const probe = fs.readFileSync(PROBE, 'utf8');
+        ok('渲染路径探针读这两个字段（真机唯一可见出口）',
+            /_vp_first_render_path/.test(probe) && /_render_fallback_reasons/.test(probe));
+    } else {
+        console.log('SKIP  渲染路径探针（dev-tools/ 是本地 gitignore 目录，未随仓库分发）');
+    }
+}
 // systemFontFallback 是有意打开的慢路径：每页都走主线程是**预期**，
 // 不能为此每页打一行 warn —— 那会把真正的 render-error 埋掉（真机实测刷屏）。
 ok('有意开启的系统字体补全只提示一次（不刷屏，也不埋掉真回退）',
@@ -254,9 +264,14 @@ ok('有意开启的系统字体补全只提示一次（不刷屏，也不埋掉�
     // LRU 重载复用 folder.pdfUrl 时**不再打 file_stream_start**，所以 size 必须
     // 跟着存在 folder 上——否则 pdfjs_range_chunk(undefined) 退回 64KB 兜底，
     // 138MB 文档又变回两千多次小请求（正是这次要治的病）。
+    // size 必须在 source 置 null 释放大字节引用之前抄出来（否则打开必抛 TypeError，
+    // 见 tests/pdf-open-source-lifetime.mjs 的执行型回归）。重载时 chunkSize 也要
+    // 一起带上，否则 worker 退回 64KB。
     ok('打开时把文件大小存进 folder（LRU 重载复用 URL 时算分片要用）',
-        /_pdfSize: pdfSource\.size \|\| 0/.test(mainSrc2)
-        && /size: folder\._pdfSize \|\| 0/.test(mainSrc2));
+        /const sourceSize = pdfSource\.size \|\| 0;/.test(mainSrc2)
+        && /_pdfSize: sourceSize,/.test(mainSrc2)
+        && /size: folder\._pdfSize \|\| 0/.test(mainSrc2)
+        && /chunkSize: pdfjs_range_chunk\(folder\._pdfSize \|\| 0\)/.test(mainSrc2));
     ok('Rust 侧 file_stream_start 返回 url + size（前端算分片要用）',
         /fn file_stream_start\(path: String\) -> Result<PdfStreamInfo, String>/.test(LIB)
         && /PdfStreamInfo \{ url, size: total \}/.test(LIB));

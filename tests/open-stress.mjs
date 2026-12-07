@@ -225,15 +225,24 @@ function extract(src, signature) {
 
     let sourceCalls = 0;
     const fakeSource = { url: 'http://127.0.0.1:9/x/document.pdf' };
-    const runAcquire = new Function('main_get_pdf_source',
+    // 复用分支会算 chunkSize 一起交给 worker，必须把真实 helper 注入进来，
+    // 否则这段一进就 ReferenceError，后面所有分支断言都跑不到。
+    // chunkHelper 是第 2 段的块级 const，这里重新从同一份源码取一次。
+    const chunkForStress = new Function('PDFJS_RANGE_CHUNK',
+        'return ' + MAIN.match(/function pdfjs_range_chunk\(size\) \{[\s\S]*?\n\}/)[0] + ';')
+        (4 * 1024 * 1024);
+    const runAcquire = new Function('main_get_pdf_source', 'pdfjs_range_chunk',
         'return function(folder) {\nlet pdfSource = null;\n' + srcAcquire + '\nreturn pdfSource;\n};'
-    )(() => { sourceCalls++; return fakeSource; });
+    )(() => { sourceCalls++; return fakeSource; }, chunkForStress);
 
     // (a) 有效 URL → 零 IPC，直接复用
-    const fA = { pdfUrl: 'http://127.0.0.1:57258/tok/document.pdf', reloadPath: 'D:/a.pdf' };
+    const fA = { pdfUrl: 'http://127.0.0.1:57258/tok/document.pdf', reloadPath: 'D:/a.pdf',
+        _pdfSize: 40 * 1024 * 1024 };
     const srcA = runAcquire(fA);
     ok('有效 folder.pdfUrl 直接复用（0 次 file_stream_start）',
         srcA && srcA.url === fA.pdfUrl && sourceCalls === 0);
+    ok('复用分支带上 chunkSize（worker 不退回 64KB 兜底）',
+        srcA?.chunkSize === chunkForStress(fA._pdfSize));
 
     // (b) URL 字段缺失 → 回落统一入口
     const fB = { pdfUrl: null, reloadPath: 'D:/b.pdf' };

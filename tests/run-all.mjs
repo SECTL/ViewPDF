@@ -46,6 +46,7 @@ const GROUPS = {
     'pdfjs-wasm-assets.mjs',         // pdf.js 全部随包资源（wasm/cmaps/字体/ICC）的完整性与接线
     'native-file-io.mjs',            // 文件读取 + MD5 / loopback 流服务 / 后台哈希的接线与哈希向量
     'open-perf-wiring.mjs',          // 打开链路性能：worker 预热 / panelSettle 上限 / 缓存 id 锁定
+    'pdf-open-source-lifetime.mjs',  // PDF 打开：source 置 null 后仍可读 size / LRU 重载分片口径（执行型）
     'open-stress.mjs',               // 打开链路压力：200 次开关 / 200 并发来源 / 兜底幂等 / 失败注入
     'file-open-dedup.mjs',           // 打开前路径去重：不能把 loading 占位当「已打开」（点开即回主页）
     'worker-source-bytes.mjs',       // 渲染 Worker 直传原始字节（省两次全量拷贝）
@@ -102,6 +103,7 @@ const GROUPS = {
     'large-doc-mutation.mjs',
     'native-file-io-mutation.mjs',   // 原生读取守卫的变异自检（23 项）
     'open-perf-wiring-mutation.mjs', // 打开链路性能守卫的变异自检（6 项）
+    'pdf-open-source-lifetime-mutation.mjs', // PDF 打开链路守卫的变异自检（3 项）
     'open-stress-mutation.mjs',      // 打开链路压力守卫的变异自检（6 项）
     'worker-source-bytes-mutation.mjs', // Worker 直传守卫的变异自检（13 项）
     'pdfjs-assets-mutation.mjs',     // 资源完整性守卫的变异自检（13 项）

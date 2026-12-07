@@ -1663,6 +1663,10 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
         const pdfBytes = pdfSource.data || null;
         const sourceMd5 = pdfSource.md5 || null;
         const hashPromise = pdfSource.hashPromise || null;
+        // ⚠️ source 在 attach 之后会被置 null 释放大字节引用；folder 还要用文件总长，
+        // 必须先抄下来。早先这里直接读 pdfSource.size，等于每次打开 PDF 都抛
+        // TypeError，落入下方 catch 变成「导入失败」弹窗。
+        const sourceSize = pdfSource.size || 0;
         loadedPdfDoc = await pdfjsLib.getDocument({
             // URL 路径：pdf.js 自己按 Range 拉。disableStream 是关键：让 pdf.js
             // 主动取消首次全量流、改走 206 Range —— 否则 disableAutoFetch 的中途
@@ -1728,7 +1732,7 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             pdfUrl: pdfUrl,
             // 文件总长：LRU 重载复用 pdfUrl 时不再打 file_stream_start，
             // 靠它算 rangeChunkSize（否则退回 64KB 兜底，又变两千次小请求）
-            _pdfSize: pdfSource.size || 0,
+            _pdfSize: sourceSize,
             totalPages: totalPages,
             docNumber: docNumber,
             fileMd5: sourceMd5,
@@ -3828,7 +3832,14 @@ async function main_ensure_folder_doc(folder) {
             // chunkSize 必须一起复用：重载时不再打 file_stream_start 就拿不到 size，
             // 少了它 pdfjs_range_chunk 会退回 64KB 兜底 —— 一份 138MB 文档又变回
             // 两千多次小请求，正是这次要治的那个病。
-            pdfSource = { url: folder.pdfUrl, size: folder._pdfSize || 0 };
+            // chunkSize 本身也要一起复用：main_attach_pdf_source 只在这个字段 >0 时
+            // 才往 pdfDoc 上挂 _vpRangeChunk，渲染 worker 靠它覆盖 BASE_OPTIONS 的
+            // 64KB 兜底。少传一次，重载后的文档又会发几千次小 Range 请求。
+            pdfSource = {
+                url: folder.pdfUrl,
+                size: folder._pdfSize || 0,
+                chunkSize: pdfjs_range_chunk(folder._pdfSize || 0)
+            };
         }
         if (!pdfSource) {
             // 与首次打开同口径：优先本地流 URL，失败回退字节路径。
