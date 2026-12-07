@@ -11,6 +11,7 @@ fs.cpSync(HARNESS, path.join(tmpDir, HARNESS));
 fs.cpSync('src', path.join(tmpDir, 'src'), { recursive: true });
 fs.mkdirSync(path.join(tmpDir, 'src-tauri', 'src'), { recursive: true });
 fs.cpSync('src-tauri/src/lib.rs', path.join(tmpDir, 'src-tauri/src/lib.rs'));
+fs.cpSync('src-tauri/src/legacy_cleanup.rs', path.join(tmpDir, 'src-tauri/src/legacy_cleanup.rs'));
 
 const M = [
   { label: 'linux 也显示', expect: 'linux 即使 Rust 报 true 也不显示',
@@ -25,7 +26,7 @@ const M = [
     to: "const p = platform || 'windows';" },
   { label: '检测失败也显示', expect: '检测失败 → 静默不显示',
     file: 'src/modules/update/legacy-install.js',
-    from: '        visible = false;\n      }\n      const node = el();', to: '        visible = true;\n      }\n      const node = el();' },
+    from: '        visible = false;\n      }\n      const node = banner();', to: '        visible = true;\n      }\n      const node = banner();' },
   { label: 'command 不注册', expect: 'command 已注册',
     file: 'src-tauri/src/lib.rs',
     from: 'update_check_legacy_install,', to: '/* MUT */,' },
@@ -52,6 +53,38 @@ const M = [
   { label: '某个语言包漏 key', expect: 'de-DE.json 含 legacyInstallHint',
     file: 'src/locales/de-DE.json',
     from: '"legacyInstallHint"', to: '"mutatedLegacyHint"' },
+
+  // ── 清理按钮 / 提权清理 ──
+  { label: '按钮不随横幅显示', expect: '有残留：按钮同步显示',
+    file: 'src/modules/update/legacy-install.js',
+    from: "if (btn) btn.style.display = visible ? '' : 'none';", to: "if (btn) btn.style.display = 'none';" },
+  { label: '按钮不绑 click', expect: '按钮只绑一次 click',
+    file: 'src/modules/update/legacy-install.js',
+    from: "btn.addEventListener('click', () => { void api.cleanup(); });", to: '/* MUT */' },
+  { label: '确认框取消也照清不误', expect: '取消时不调 legacy_cleanup_run',
+    file: 'src/modules/update/legacy-install.js',
+    from: 'if (!approved) return false;', to: 'if (false) return false;' },
+  { label: 'UAC 取消不提示', expect: 'UAC 取消有提示',
+    file: 'src/modules/update/legacy-install.js',
+    from: "notify(tr('settings.legacyCleanupUacCancelled', '已取消权限确认，未做任何清理。'));", to: '/* MUT */' },
+  { label: '早退入口被删（会开出第二个窗口）', expect: '早退入口在 app_init_run 顶部',
+    file: 'src-tauri/src/lib.rs',
+    from: 'legacy_cleanup::maybe_run_arg();', to: '/* MUT */' },
+  { label: '提权 verb 改成 open（不再 UAC）', expect: '提权只弹一次 UAC',
+    file: 'src-tauri/src/legacy_cleanup.rs',
+    from: 'wide("runas")', to: 'wide("open")' },
+  { label: '不再删注册表子键', expect: '无文件 → 直接删注册表子键',
+    file: 'src-tauri/src/legacy_cleanup.rs',
+    from: 'parent.delete_subkey(key)', to: 'parent.delete_subkey_unused(key)' },
+  { label: '报告结构不能反序列化', expect: '报告结构能跨进程序列化',
+    file: 'src-tauri/src/legacy_cleanup.rs',
+    from: 'derive(Debug, Default, Serialize, serde::Deserialize)', to: 'derive(Debug, Default, Serialize)' },
+  { label: '面板按钮被删', expect: '横幅里有清理按钮',
+    file: 'src/modules/settings/settings-panel.js',
+    from: 'id="btnLegacyCleanup"', to: 'id="mutBtn"' },
+  { label: '按钮文案缺 i18n', expect: 'en-US.json 含 6 个清理文案',
+    file: 'src/locales/en-US.json',
+    from: '"legacyCleanupButton"', to: '"mutatedCleanupButton"' },
 ];
 
 for (const f of new Set(M.map(x => x.file))) {

@@ -48,7 +48,8 @@ uuid = { version = "1", features = ["v4"] }
 winreg = "0.52"
 windows-sys = { version = "0.59", features = ["Win32_System_SystemInformation"] }
 webview2-com = "0.38"
-windows = { version = "0.61", features = ["Win32_Foundation"] }
+# 旧版残留清理：ShellExecuteExW(runas) 只弹一次 UAC + WaitForSingleObject 等提权进程退出
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = 3

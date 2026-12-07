@@ -352,7 +352,22 @@ and will time out.
 
 ## Uninstall Cleanup
 
-- `ViewPDF.exe --uninstall-cleanup` (or `--cleanup`) runs cleanup and exits without Tauri init.
-- Called automatically via NSIS uninstall hook (`installer-hooks.nsh` → `NSIS_HOOK_PREUNINSTALL`).
-- Cleans up: file association registry entries (ProgIDs, OpenWithProgids, UserChoice for .pdf/.docx/.doc) + deletes `ViewPDF_MemClean` scheduled task.
-- Implementation in `lib.rs:3540-3558` (`uninstall_cleanup_perform`).
+> 早期文档写过 `--uninstall-cleanup` / `uninstall_cleanup_perform`，但当前仓库里**并不存在**
+> 这段代码，`installer-hooks.nsh` 的 `NSIS_HOOK_PREUNINSTALL` 也是空的。以下才是现状。
+
+- **旧 perMachine 残留清理是「一次 UAC + 提权自进程」**：`legacy_cleanup_run` IPC 用
+  `ShellExecuteExW(runas)` 以 `--cleanup-legacy-install <报告路径>` 重新启动自己的 exe；
+  提权子进程在 `app_init_run` 的**最顶部**（Tauri init / 单例插件之前）跑完清理就退出，
+  结果写 JSON 报告文件，父进程 `WaitForSingleObject` 有界等待（5 分钟）后读回。
+  前端传进去的只有随机报告路径——**注册表里的 `UninstallString` 绝不经 WebView 传递**，
+  提权进程自己从注册表读、自己解析（只认绝对路径或 `MsiExec.exe`）。
+- **清理规则按用户要求**：先判文件是否还在（`InstallLocation` 目录或卸载程序文件），
+  **还在 → 运行它的卸载程序**（卸载器若没删自己的 HKLM 键再补删）；**只剩注册表 → 直接
+  删 HKLM 子键**。检测与清理都只看 HKLM 的两个视图（64 位 + WOW6432Node），新版是
+  currentUser 写在 HKCU，所以不会把自己算成残留。
+- 前端横幅 `#legacyInstallHint` 上的 `#btnLegacyCleanup` 走 `legacy-install.js` 的
+  `cleanup()`：确认框列出每一项及「将运行卸载程序 / 仅注册表将直接删除」，确认后才提权；
+  UAC 取消、清理失败都保持横幅可见并把原因写回横幅，不静默吞掉。
+  旧 NSIS 卸载器可能 `taskkill viewpdf.exe`，确认框里已告知应用可能被关闭。
+- 执行型守卫在 `tests/legacy-install.mjs`（按钮/确认/取消/失败/重查 + Rust 源码契约），
+  `legacy-install-mutation.mjs` 证明每条守卫都能变红。新增的 6 个 i18n 键必须进全部 9 个 locale。

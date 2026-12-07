@@ -13,6 +13,7 @@ use once_cell::sync::Lazy;
 
 mod md5;
 mod pdf_stream;
+mod legacy_cleanup;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -2703,6 +2704,30 @@ async fn update_check_legacy_install() -> bool {
     has_legacy_viewpdf_uninstall_entry()
 }
 
+/// 列出 HKLM 里检测到的旧版 perMachine 残留，供前端确认框展示具体项。
+/// 只读，不修改注册表。
+#[tauri::command]
+async fn update_list_legacy_installs() -> Vec<legacy_cleanup::LegacyEntry> {
+    legacy_cleanup::list_entries()
+}
+
+/// 清理旧版残留：弹一次 UAC，提权子进程按「文件还在→跑卸载程序；只剩注册表→删键」
+/// 处理，结果由报告文件带回来。取消 UAC 返回 UAC_CANCELLED。
+#[tauri::command]
+async fn legacy_cleanup_run() -> Result<legacy_cleanup::CleanupReport, String> {
+    // 等提权进程可能要几分钟（旧卸载器的 UI 要人工点完），不能占着 tokio worker。
+    tauri::async_runtime::spawn_blocking(move || {
+        // 报告文件放在系统临时目录，文件名随机，避免多实例互相踩。
+        let name = format!("viewpdf-legacy-cleanup-{}.json", uuid::Uuid::new_v4());
+        let path = std::env::temp_dir().join(name);
+        let result = legacy_cleanup::run_elevated(&path);
+        let _ = std::fs::remove_file(&path);
+        result
+    })
+    .await
+    .map_err(|e| format!("清理任务失败: {}", e))?
+}
+
 /// Tauri IPC 命令：完成 OOBE 引导后重启应用
 #[tauri::command]
 async fn oobe_submit_complete(app: tauri::AppHandle) -> Result<(), String> {
@@ -4173,6 +4198,10 @@ impl simplelog::SharedLogger for LocalTimeFileLogger {
 /// 首次运行打开 OOBE 引导窗口，非首次运行读取配置设置窗口尺寸并全屏显示。
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn app_init_run() {
+    // 旧版 perMachine 残留清理：提权进程在 Tauri/WebView 初始化之前跑完就退出。
+    // 必须在任何窗口、单例插件、日志争用之前判断，否则会开出第二个应用窗口。
+    legacy_cleanup::maybe_run_arg();
+
     use simplelog::{CombinedLogger, LevelFilter};
     #[cfg(debug_assertions)]
     use simplelog::Config;
@@ -4461,6 +4490,8 @@ pub fn app_init_run() {
             updater_prepare,
             updater_install_and_restart,
             update_check_legacy_install,
+            update_list_legacy_installs,
+            legacy_cleanup_run,
             settings_fetch_all,
             settings_save_all,
             settings_delete_all,

@@ -2448,7 +2448,14 @@ async function initSettings() {
         });
     }
 
-    const _legacyCtl = create_legacy_install_controller();
+    // 旧残留横幅：把真正的 i18n 注入控制器（否则文案永远是中文兜底）。
+    // 按钮的 click 由控制器自己绑，避免设置面板里再散一份 UI 逻辑。
+    const _legacyCtl = create_legacy_install_controller({
+        translate: (key, params) => {
+            const v = window.i18n?.format_translate?.(key, params);
+            return (typeof v === 'string' && v && v !== key) ? v : '';
+        },
+    });
 
     function setupCheckUpdate() {
         _setup_update_channel();

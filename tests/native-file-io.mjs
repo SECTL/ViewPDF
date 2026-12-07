@@ -52,9 +52,13 @@ ok('流服务支持 Range 206 且暴露 Accept-Ranges（pdf.js 的硬性要求�
     && /Accept-Ranges: bytes/.test(STREAM) && /Content-Range: bytes/.test(STREAM));
 ok('流服务校验 token 且只服务登记的那一份文件',
     /document\.pdf/.test(STREAM) && /!valid/.test(STREAM) && /allowed_doc_path\(&path\)\?/.test(LIB));
+// 范围必须是 file_hash_compute 的函数体：legacy_cleanup_run 也用了 spawn_blocking，
+// 只查整个 LIB 的话，把哈希的调用改成普通 spawn 后守卫仍会被另一处顶住（静默绿）。
+const hashFnAt = LIB.indexOf('async fn file_hash_compute');
+const HASH_FN = hashFnAt >= 0 ? LIB.slice(hashFnAt, hashFnAt + 2500) : '';
 ok('哈希改为独立后台命令（spawn_blocking，只回 32 字符）',
-    /async fn file_hash_compute/.test(LIB) && /spawn_blocking/.test(LIB)
-    && /Ok\(hash\)/.test(LIB));
+    /async fn file_hash_compute/.test(LIB) && /spawn_blocking/.test(HASH_FN)
+    && /Ok\(hash\)/.test(HASH_FN));
 ok('CSP 放行 loopback 流地址', /http:\/\/127\.0\.0\.1:\*/.test(CONF));
 ok('流服务有排查日志：登记/复用/失败/token 拒绝/Range 明细',
     /\[pdf-stream\] 请求登记文件/.test(LIB)

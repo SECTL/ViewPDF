@@ -1763,6 +1763,22 @@ dialog.sp-modal-overlay::backdrop {
     color: var(--color-success);
 }
 
+/* 旧版本残留横幅：文案在左、清理按钮在右。inline display 由控制器切换，
+   这里只决定显示时的排布（'' 会落回 flex，'none' 仍然隐藏）。 */
+#legacyInstallHint {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    text-align: left;
+}
+#legacyInstallHint .sp-banner-text {
+    flex: 1;
+    min-width: 0;
+}
+#legacyInstallHint .sp-btn-legacy-cleanup {
+    flex: none;
+}
+
 /* 更新日志 */
 .sp-update-release-notes {
     width: 100%;

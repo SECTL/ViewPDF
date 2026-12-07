@@ -112,7 +112,10 @@ const M = [
         {
             label: '后台哈希不再用 spawn_blocking（冻住 UI）',
             file: 'src-tauri/src/lib.rs', expect: '哈希改为独立后台命令',
-            from: 'tauri::async_runtime::spawn_blocking', to: 'tauri::async_runtime::spawn',
+            // 锚点必须唯一：legacy_cleanup_run 也用了 tauri::async_runtime::spawn_blocking，
+            // 裸串会出现 2 次并让变异自检自己报错。锚在 file_hash_compute 的函数体内。
+            from: 'let t0 = std::time::Instant::now();\n    tauri::async_runtime::spawn_blocking',
+            to: 'let t0 = std::time::Instant::now();\n    tauri::async_runtime::spawn',
         },
         {
             label: 'CSP 不再放行 loopback 流地址',
