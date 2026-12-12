@@ -90,8 +90,14 @@ const M = [
     },
     {
         label: '某一处读取路径不再走统一入口',
-        file: 'src/main.js', expect: '三处读取路径统一走 main_get_pdf_source',
+        file: 'src/main.js', expect: '四处读取路径统一走 main_get_pdf_source',
         from: 'await main_get_pdf_source(folder.reloadPath)', to: 'await fs.readFile(folder.reloadPath)',
+    },
+    {
+        label: '文件属性路径绕过统一读取入口（192MB 又整份过 IPC）',
+        file: 'src/main.js', expect: '四处读取路径统一走 main_get_pdf_source',
+        from: 'const source = await main_get_pdf_source(filePath);',
+        to: 'const source = { data: new Uint8Array(0), size: 0 };',
     },
     // —— 阶段 B：loopback 流服务 / 后台哈希（新守卫的变异证明）——
         {
@@ -235,7 +241,8 @@ const M = [
         label: '主线程 getDocument 漏设一处 verbosity（pdf.js 告警刷屏）',
         file: 'src/main.js',
         expect: '三处 getDocument 都设 verbosity（pdf.js 告警刷屏的唯一闸门）',
-        from: 'verbosity: pdfjs_verbosity(),\n            // Range 分片大小', to: '// Range 分片大小',
+        from: 'verbosity: pdfjs_verbosity(),\n                    // Word 转换产物也可能走 URL 路径：同样把分片调大，避免上千次小请求',
+        to: '                    // Word 转换产物也可能走 URL 路径：同样把分片调大，避免上千次小请求',
     },
     {
         label: 'verbosity 改成顶层常量（module 求值时 pdfjsLib 还没加载，永远拿兜底）',
@@ -253,7 +260,8 @@ const M = [
         label: 'disableAutoFetch 改回 true（回到"一次只加载一点"的旧行为）',
         file: 'src/main.js',
         expect: '三处 getDocument 都是 disableAutoFetch:false（首屏后全量加载）',
-        from: '                disableAutoFetch: false,', to: '                disableAutoFetch: true,',
+        from: '                    disableAutoFetch: false,\n                    useSystemFonts: false,',
+        to: '                    disableAutoFetch: true,\n                    useSystemFonts: false,',
     },
     {
         label: '渲染线程的 disableAutoFetch 被改回 true（翻页又要按需拉）',

@@ -4,8 +4,7 @@
 use tauri::{Manager, Emitter};
 use tauri::ipc::Response;
 
-use zip::ZipArchive;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
@@ -36,7 +35,6 @@ struct AppPaths {
     config_dir: std::path::PathBuf,
     cache_dir: std::path::PathBuf,
     log_dir: std::path::PathBuf,
-    themes_dir: std::path::PathBuf,
     updates_dir: std::path::PathBuf,
     config_path: std::path::PathBuf,
     device_path: std::path::PathBuf,
@@ -55,7 +53,6 @@ impl AppPaths {
 
         Ok(Self {
             log_dir: config_dir.join("log"),
-            themes_dir: config_dir.join("themes"),
             updates_dir: data_dir.join("updates"),
             config_path: config_dir.join("config.json"),
             device_path: config_dir.join("device.json"),
@@ -93,6 +90,23 @@ fn file_mtime_ms(meta: &std::fs::Metadata) -> i64 {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// 分块读 + 增量哈希：常驻内存只有 1MB 缓冲。
+/// 早先 `std::fs::read` 把 192MB 整份读进内存，md5_hex 又复制一份补齐缓冲，
+/// 多标签并发时两个大峰值叠加会让后台哈希偶发失败 → fileMd5 永久为 null。
+fn hash_file_streaming(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("打开文件失败: {}", e))?;
+    let mut hasher = md5::Md5::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("读取文件失败: {}", e))?;
+        if n == 0 { break; }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.final_hex())
 }
 
 /// 路径校验：自定义 command 默认绕过 Tauri fs 的 ACL，必须自己守住 scope。
@@ -187,6 +201,21 @@ fn file_stream_progress(path: String) -> Result<Option<(u64, u64)>, String> {
     }
 }
 
+/// 停止某份文件的本地流服务并释放线程/监听端口。
+///
+/// 只为「看文件属性」临时打开的文档没有标签持有它：pdfDoc 销毁后流服务仍在
+/// PDF_STREAM 里常驻（线程每 100ms 醒来查停止旗标 + 一个监听 socket）。
+/// 看很多文件的属性会一路累积到进程退出，所以临时文档关闭时必须主动停掉。
+/// 已打开的标签不会调这里（它们的路径由标签持有，不能误停）。
+#[tauri::command]
+fn file_stream_stop(path: String) -> Result<(), String> {
+    let canonical = allowed_doc_path(&path)?;
+    let mut guard = PDF_STREAM.lock()
+        .map_err(|e| format!("流服务缓存锁失败: {}", e))?;
+    guard.remove(&canonical);
+    Ok(())
+}
+
 /// 后台算哈希：只回传 32 字符字符串，不搬文件字节。
 /// 阶段 B 之后 pdf.js 走 URL 流，主线程不再收到整份字节；
 /// 哈希只服务缓存键/去重，改为独立命令在后台线程算，绝不占首屏关键路径。
@@ -211,11 +240,25 @@ async fn file_hash_compute(path: String) -> Result<String, String> {
     log::info!("[pdf-hash] 后台计算开始: {}", canonical.display());
     let t0 = std::time::Instant::now();
     tauri::async_runtime::spawn_blocking(move || {
-        let bytes = std::fs::read(&canonical)
-            .map_err(|e| { log::error!("[pdf-hash] 读取失败 {}: {}", canonical.display(), e); format!("读取文件失败: {}", e) })?;
-        let hash = md5::md5_hex(&bytes);
-        log::info!("[pdf-hash] 计算完成: {} → {} ({}ms, {} bytes)",
-            canonical.display(), hash, t0.elapsed().as_millis(), bytes.len());
+        // Windows 上文件被别的进程短暂锁住是「部分文档哈希异常」的常见原因：
+        // 短重试一次，仍失败才向上抛，让前端有机会再试一次 / 走回退路径。
+        let mut hash = None;
+        let mut last_err = String::new();
+        for attempt in 0..2u8 {
+            match hash_file_streaming(&canonical) {
+                Ok(h) => { hash = Some(h); break; }
+                Err(e) => {
+                    last_err = e;
+                    log::warn!("[pdf-hash] 读取失败（第 {} 次）{}: {}", attempt + 1, canonical.display(), last_err);
+                    if attempt == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        let hash = hash.ok_or_else(|| last_err)?;
+        log::info!("[pdf-hash] 计算完成: {} → {} ({}ms)",
+            canonical.display(), hash, t0.elapsed().as_millis());
         let meta = std::fs::metadata(&canonical)
             .map_err(|e| format!("读取文件属性失败: {}", e))?;
         let entry = FileHashEntry {
@@ -938,526 +981,6 @@ fn dir_fetch_log(app: tauri::AppHandle) -> Result<String, String> {
     Ok(paths.log_dir.to_string_lossy().to_string())
 }
 
-/// Tauri IPC 命令：获取用户主题目录，不存在则创建
-#[tauri::command]
-fn dir_fetch_theme(app: tauri::AppHandle) -> Result<String, String> {
-    let paths = AppPaths::new(&app)?;
-    
-    if !paths.themes_dir.exists() {
-        std::fs::create_dir_all(&paths.themes_dir)
-            .map_err(|e| format!("Failed to create theme dir: {}", e))?;
-    }
-    
-    Ok(paths.themes_dir.to_string_lossy().to_string())
-}
-
-#[derive(Serialize)]
-struct ThemeInfo {
-    name: String,
-    display_name: String,
-    canvas_bg: String,
-    text_color: String,
-}
-
-/// Tauri IPC 命令：获取用户主题目录下所有已安装的主题信息
-#[tauri::command]
-fn theme_list_user(app: tauri::AppHandle) -> Result<Vec<ThemeInfo>, String> {
-    let paths = AppPaths::new(&app)?;
-    let theme_dir = &paths.themes_dir;
-
-    if !theme_dir.exists() {
-        return Ok(Vec::new());
-    }
-
-    let mut themes = Vec::new();
-    let entries = std::fs::read_dir(theme_dir)
-        .map_err(|e| format!("Failed to read theme dir: {}", e))?;
-
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-
-        let dir_name = path.file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-
-        // 优先从 config.json 读取身份信息，回退到 theme.json
-        let identity_paths = [path.join("config.json"), path.join("theme.json")];
-        let mut found = false;
-
-        for identity_path in &identity_paths {
-            if identity_path.exists() {
-                let content = match std::fs::read_to_string(identity_path) {
-                    Ok(c) => c,
-                    Err(_) => continue,
-                };
-                let json: serde_json::Value = match serde_json::from_str(&content) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-
-                let pkg = json["packageName"].as_str().filter(|s| !s.is_empty());
-                let disp = json["displayName"].as_str().filter(|s| !s.is_empty());
-                let theme_name = pkg.unwrap_or(&dir_name);
-
-                let theme_json_path = path.join("theme.json");
-                let canvas_bg = if theme_json_path.exists() {
-                    if let Ok(tc) = std::fs::read_to_string(&theme_json_path) {
-                        if let Ok(tj) = serde_json::from_str::<serde_json::Value>(&tc) {
-                            tj["canvasBgColor"].as_str().unwrap_or("#1a1a1a").to_string()
-                        } else {
-                            "#1a1a1a".to_string()
-                        }
-                    } else {
-                        "#1a1a1a".to_string()
-                    }
-                } else {
-                    "#1a1a1a".to_string()
-                };
-
-                themes.push(ThemeInfo {
-                    name: theme_name.to_string(),
-                    display_name: disp.unwrap_or(theme_name).to_string(),
-                    canvas_bg,
-                    text_color: "#ffffff".to_string(),
-                });
-                found = true;
-                break;
-            }
-        }
-
-        if !found {
-            let canvas_bg = if path.join("theme.json").exists() {
-                if let Ok(tc) = std::fs::read_to_string(path.join("theme.json")) {
-                    if let Ok(tj) = serde_json::from_str::<serde_json::Value>(&tc) {
-                        tj["canvasBgColor"].as_str().unwrap_or("#1a1a1a").to_string()
-                    } else {
-                        "#1a1a1a".to_string()
-                    }
-                } else {
-                    "#1a1a1a".to_string()
-                }
-            } else {
-                "#1a1a1a".to_string()
-            };
-            themes.push(ThemeInfo {
-                name: dir_name.clone(),
-                display_name: dir_name,
-                canvas_bg,
-                text_color: "#ffffff".to_string(),
-            });
-        }
-    }
-
-    themes.sort_by(|a, b| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()));
-    Ok(themes)
-}
-
-/// Tauri IPC 命令：删除用户安装的主题
-///
-/// # 参数
-/// * `app` — Tauri 应用句柄
-/// * `name` — 主题名称（packageName）
-///
-/// # 异常
-/// * 主题名为空
-/// * 路径遍历检测失败
-/// * 主题不存在或不是用户主题
-/// * 删除目录失败
-#[tauri::command]
-fn theme_delete(app: tauri::AppHandle, name: String) -> Result<(), String> {
-    if name.is_empty() {
-        return Err("Theme name cannot be empty".to_string());
-    }
-
-    let paths = AppPaths::new(&app)?;
-    let theme_base = &paths.themes_dir;
-
-    // 规范化路径防止路径遍历
-    let theme_base_canonical = std::fs::canonicalize(theme_base)
-        .map_err(|_| "Themes directory not found".to_string())?;
-    let theme_dir = theme_base.join(&name);
-    let theme_dir_canonical = std::fs::canonicalize(&theme_dir)
-        .map_err(|_| format!("Theme '{}' not found", name))?;
-
-    if !theme_dir_canonical.starts_with(&theme_base_canonical) {
-        return Err("Invalid theme name".to_string());
-    }
-
-    // 确保不是内置主题（内置主题不在 themes/ 目录下）
-    if !theme_dir_canonical.join("theme.json").exists() && !theme_dir_canonical.join("config.json").exists() {
-        return Err(format!("'{}' is not a valid user theme", name));
-    }
-
-    std::fs::remove_dir_all(&theme_dir_canonical)
-        .map_err(|e| format!("Failed to delete theme '{}': {}", name, e))?;
-
-    log::info!("Theme '{}' deleted", name);
-    Ok(())
-}
-
-/// 极简 base64 编码（仅用于主题预览图内嵌 data URL，避免为此引入依赖）
-fn base64_encode(data: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[(n >> 18) as usize & 63] as char);
-        out.push(TABLE[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
-    }
-    out
-}
-
-/// Tauri IPC 命令：读取用户主题的预览图，返回 data URL（前端直接塞进 <img src>）
-#[tauri::command]
-fn theme_get_preview(app: tauri::AppHandle, name: String) -> Result<String, String> {
-    if name.is_empty() {
-        return Err("Theme name cannot be empty".to_string());
-    }
-
-    let paths = AppPaths::new(&app)?;
-    let theme_base = &paths.themes_dir;
-    let theme_base_canonical = std::fs::canonicalize(theme_base)
-        .map_err(|_| "Themes directory not found".to_string())?;
-    let theme_dir = theme_base.join(&name);
-    let theme_dir_canonical = std::fs::canonicalize(&theme_dir)
-        .map_err(|_| format!("Theme '{}' not found", name))?;
-    if !theme_dir_canonical.starts_with(&theme_base_canonical) {
-        return Err("Invalid theme name".to_string());
-    }
-
-    const CANDIDATES: [(&str, &str); 5] = [
-        ("preview.png", "image/png"),
-        ("preview.jpg", "image/jpeg"),
-        ("preview.jpeg", "image/jpeg"),
-        ("preview.webp", "image/webp"),
-        ("preview.gif", "image/gif"),
-    ];
-    for (file, mime) in CANDIDATES {
-        let p = theme_dir_canonical.join(file);
-        if p.is_file() {
-            let data = std::fs::read(&p)
-                .map_err(|e| format!("Failed to read preview: {}", e))?;
-            // 预览图限 4MB，防止异常包撑爆 IPC
-            if data.len() > 4 * 1024 * 1024 {
-                return Err("Preview image too large (>4MB)".to_string());
-            }
-            return Ok(format!("data:{};base64,{}", mime, base64_encode(&data)));
-        }
-    }
-
-    Err(format!("Theme '{}' has no preview image", name))
-}
-
-/// 在 ZIP 中按文件名模糊匹配条目索引（忽略路径前缀差异）
-fn zip_find_entry(archive: &mut ZipArchive<std::fs::File>, target: &str) -> Option<usize> {
-    for i in 0..archive.len() {
-        if let Ok(entry) = archive.by_index(i) {
-            let name = entry.name().replace('\\', "/");
-            if name.ends_with(target) && (name == target || name.ends_with(&format!("/{}", target))) {
-                return Some(i);
-            }
-        }
-    }
-    None
-}
-
-/// 从 ZIP 中读取指定文件名的文本内容（限长，防超大条目撑爆内存）
-fn zip_read_text(archive: &mut ZipArchive<std::fs::File>, target: &str) -> Result<String, String> {
-    let idx = zip_find_entry(archive, target)
-        .ok_or_else(|| format!("Missing {} in .vst file", target))?;
-    let mut entry = archive.by_index(idx)
-        .map_err(|e| format!("Failed to read {}: {}", target, e))?;
-    let mut content = String::new();
-    entry.by_ref().take(MAX_THEME_TEXT_BYTES + 1).read_to_string(&mut content)
-        .map_err(|e| format!("Failed to read {}: {}", target, e))?;
-    if content.len() as u64 > MAX_THEME_TEXT_BYTES {
-        return Err(format!("{} in .vst file is too large (limit {} bytes)", target, MAX_THEME_TEXT_BYTES));
-    }
-    Ok(content)
-}
-
-/// 主题包单条目解压上限（32 MiB）——正常主题只含 json/css/svg，远小于此值
-const MAX_THEME_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
-/// 主题包解压总量上限（256 MiB）——防 zip bomb 撑爆内存/磁盘
-const MAX_THEME_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
-/// 主题元数据（config.json / theme.json）读取上限（1 MiB）
-const MAX_THEME_TEXT_BYTES: u64 = 1024 * 1024;
-
-/// 把 ZIP 条目名规范化为可安全 join 到 target_dir 的相对路径。
-///
-/// 返回 `None` 表示该条目必须被丢弃。拒绝：
-/// * 绝对路径（`/etc/x`、`C:/x`、`C:\x`）—— 任何形式都会逃出 target_dir；
-/// * 任何 `..` 片段（Zip Slip 的经典载荷）；
-/// * 空片段（`a//b`）与 `.` 片段 —— 说明条目名不规范且可能被不同层解释成不同路径；
-/// * 含 NUL、`:` 的片段 —— NUL 截断与 NTFS 数据流。
-fn zip_entry_relative_path(entry_name: &str) -> Option<String> {
-    let normalized = entry_name.replace('\\', "/");
-
-    if normalized.starts_with('/') {
-        return None;
-    }
-    let bytes = normalized.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' && (bytes[0] as char).is_ascii_alphabetic() {
-        return None;
-    }
-
-    let mut segments: Vec<&str> = Vec::new();
-    for seg in normalized.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return None;
-        }
-        if seg.contains('\0') || seg.contains(':') {
-            return None;
-        }
-        segments.push(seg);
-    }
-    if segments.is_empty() {
-        return None;
-    }
-
-    Some(segments.join("/"))
-}
-
-/// Tauri IPC 命令：从 .vst 文件导入主题
-///
-/// .vst 是重命名的 ZIP 压缩包，包含 theme.json / config.json / theme.css 等文件
-///
-/// # 参数
-/// * `app` — Tauri 应用句柄
-/// * `file_path` — .vst 文件的本地路径
-/// * `force` — 是否允许覆盖已存在的同名主题
-///
-/// # 返回值
-/// * `Ok(ThemeInfo)` — 导入成功的主题信息
-///
-/// # 异常
-/// * 文件打开或 ZIP 解析失败
-/// * 缺少必需文件（theme.json / config.json / theme.css）
-/// * config.json 校验失败（缺少字段或 packageName 格式非法）
-/// * theme.json 字段校验失败
-/// * 主题已存在且 force 为 false
-/// * 解压写入磁盘失败
-#[tauri::command]
-fn theme_import_vst(app: tauri::AppHandle, file_path: String, force: Option<bool>) -> Result<ThemeInfo, String> {
-    let paths = AppPaths::new(&app)?;
-    let theme_base = &paths.themes_dir;
-
-    if !theme_base.exists() {
-        std::fs::create_dir_all(theme_base)
-            .map_err(|e| format!("Failed to create theme dir: {}", e))?;
-    }
-
-    let file = std::fs::File::open(&file_path)
-        .map_err(|e| format!("Failed to open file: {}", e))?;
-    let mut archive = ZipArchive::new(file)
-        .map_err(|e| format!("Invalid .vst file: {}", e))?;
-
-    // 检测 ZIP 中是否包含公共根目录前缀（用于解压时剥离）
-    let common_prefix = {
-        let mut names = Vec::new();
-        for i in 0..archive.len() {
-            if let Ok(entry) = archive.by_index(i) {
-                if !entry.is_dir() {
-                    names.push(entry.name().replace('\\', "/").to_string());
-                }
-            }
-        }
-
-        if names.is_empty() {
-            return Err("Empty .vst file".to_string());
-        }
-
-        let first = names[0].clone();
-        let prefix = first.find('/').map(|i| &first[..=i]).unwrap_or("");
-        if !prefix.is_empty() && names.iter().all(|n| n.starts_with(prefix)) {
-            prefix.to_string()
-        } else {
-            String::new()
-        }
-    };
-
-    if zip_find_entry(&mut archive, "theme.json").is_none() {
-        return Err("Missing theme.json in .vst file (visual config)".to_string());
-    }
-    if zip_find_entry(&mut archive, "config.json").is_none() {
-        return Err("Missing config.json in .vst file (identity)".to_string());
-    }
-    if zip_find_entry(&mut archive, "theme.css").is_none() {
-        return Err("Missing theme.css in .vst file".to_string());
-    }
-
-    let config_json_content = zip_read_text(&mut archive, "config.json")?;
-    let config_json: serde_json::Value = serde_json::from_str(&config_json_content)
-        .map_err(|e| format!("Invalid config.json: {}", e))?;
-
-    let _theme_name = config_json["name"]
-        .as_str()
-        .ok_or_else(|| "config.json: 'name' is required (string)".to_string())?;
-
-    let package_name = config_json["packageName"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "config.json: 'packageName' is required (non-empty string)".to_string())?;
-
-    if !package_name.chars().all(|c| c.is_ascii_lowercase() || c == '.' || c == '_')
-        || package_name.starts_with('.')
-        || package_name.ends_with('.')
-        || !package_name.contains('.')
-    {
-        return Err("config.json: 'packageName' must be a reverse-domain name, e.g. com.example.mytheme".to_string());
-    }
-
-    let display_name = config_json["displayName"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "config.json: 'displayName' is required (non-empty string)".to_string())?;
-
-    let theme_json_content = zip_read_text(&mut archive, "theme.json")?;
-    let theme_json: serde_json::Value = serde_json::from_str(&theme_json_content)
-        .map_err(|e| format!("Invalid theme.json: {}", e))?;
-
-    if theme_json["showToolbarText"].as_bool().is_none() {
-        return Err("theme.json: 'showToolbarText' is required (bool)".to_string());
-    }
-
-    if theme_json["showAuroraEffect"].as_bool().is_none() {
-        return Err("theme.json: 'showAuroraEffect' is required (bool)".to_string());
-    }
-
-    {
-        let bg = theme_json["canvasBgColor"].as_str().filter(|s| !s.is_empty());
-        if bg.is_none() {
-            return Err("theme.json: 'canvasBgColor' is required (non-empty string)".to_string());
-        }
-    }
-
-    // 校验 icons 字段并验证 SVG 文件存在
-    let icons = theme_json.get("icons")
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| "theme.json: 'icons' is required (object)".to_string())?;
-
-    let required_icons = [
-        "menu", "minimize", "move", "pen", "eraser", "undo", "clear",
-        "settings", "image", "file", "folder",
-        "close", "collapse", "addFile", "word", "pdf", "scan",
-        "app-settings", "doc-scan", "canvas", "source", "theme-icon", "about"
-    ];
-
-    for key in &required_icons {
-        if !icons.contains_key(*key) {
-            return Err(format!("theme.json: 'icons.{}' is required", key));
-        }
-    }
-
-    // 不强制，仅警告：引用的图标 SVG 在 ZIP 中不存在
-    for (_key, val) in icons.iter() {
-        if let Some(icon_name) = val.as_str() {
-            let svg_path = format!("icons/{}.svg", icon_name);
-            if zip_find_entry(&mut archive, &svg_path).is_none() {
-                log::warn!("Icon file 'icons/{}.svg' referenced in theme.json but not found in .vst", icon_name);
-            }
-        }
-    }
-
-    let target_dir = theme_base.join(package_name);
-    if target_dir.exists() {
-        if force.unwrap_or(false) {
-            std::fs::remove_dir_all(&target_dir)
-                .map_err(|e| format!("Failed to remove existing theme '{}': {}", package_name, e))?;
-        } else {
-            return Err(format!("Theme '{}' already exists", package_name));
-        }
-    }
-
-    let prefix_len = common_prefix.len();
-    let mut total_bytes: u64 = 0;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)
-            .map_err(|e| format!("Failed to read zip entry {}: {}", i, e))?;
-
-        if entry.is_dir() {
-            continue;
-        }
-
-        let entry_name = entry.name().replace('\\', "/");
-
-        // Zip Slip 防护：条目名必须是可安全落到 target_dir 内的相对路径
-        let Some(validated) = zip_entry_relative_path(&entry_name) else {
-            log::warn!("Skipping unsafe zip entry (absolute or contains '..'): {:?}", entry_name);
-            continue;
-        };
-
-        let relative = if prefix_len > 0 && validated.starts_with(&common_prefix) {
-            let stripped = validated[prefix_len..].to_string();
-            match zip_entry_relative_path(&stripped) {
-                Some(r) => r,
-                None => {
-                    log::warn!("Skipping unsafe zip entry after prefix strip: {:?}", entry_name);
-                    continue;
-                }
-            }
-        } else {
-            validated
-        };
-
-        // 解压体积上限（单条目 + 总量），防 zip bomb
-        let entry_size = entry.size();
-        if entry_size > MAX_THEME_ENTRY_BYTES {
-            return Err(format!(
-                "Entry '{}' is too large ({} bytes, limit {})",
-                entry_name, entry_size, MAX_THEME_ENTRY_BYTES
-            ));
-        }
-        total_bytes = total_bytes.saturating_add(entry_size);
-        if total_bytes > MAX_THEME_TOTAL_BYTES {
-            return Err(format!(
-                "Theme archive unpacks to more than {} bytes",
-                MAX_THEME_TOTAL_BYTES
-            ));
-        }
-
-        let target_path = target_dir.join(&relative);
-
-        if let Some(parent) = target_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create directory {:?}: {}", parent, e))?;
-        }
-
-        let mut buffer = Vec::new();
-        entry.by_ref().take(MAX_THEME_ENTRY_BYTES + 1).read_to_end(&mut buffer)
-            .map_err(|e| format!("Failed to read entry '{}': {}", entry_name, e))?;
-        if buffer.len() as u64 > MAX_THEME_ENTRY_BYTES {
-            return Err(format!(
-                "Entry '{}' exceeds the {} byte limit while reading",
-                entry_name, MAX_THEME_ENTRY_BYTES
-            ));
-        }
-
-        let mut out_file = std::fs::File::create(&target_path)
-            .map_err(|e| format!("Failed to create file {:?}: {}", target_path, e))?;
-        out_file.write_all(&buffer)
-            .map_err(|e| format!("Failed to write file {:?}: {}", target_path, e))?;
-    }
-
-    log::info!("Theme imported successfully: packageName='{}', displayName='{}'", package_name, display_name);
-
-    let canvas_bg = theme_json["canvasBgColor"].as_str().unwrap_or("#1a1a1a").to_string();
-    Ok(ThemeInfo {
-        name: package_name.to_string(),
-        display_name: display_name.to_string(),
-        canvas_bg,
-        text_color: "#ffffff".to_string(),
-    })
-}
 
 // ==================== 全局状态 ====================
 
@@ -1876,7 +1399,14 @@ fn config_fetch_default() -> serde_json::Value {
         ],
         "autoClearCacheDays": 15,
         "lastCacheClearDate": "",
-        "theme": "com.viewstage.theme.simplify",
+        // 外观：深浅色模式（light / dark / system）。旧键 theme（主题包名）已删除，
+        // settings_fetch_all 会把 simplify→light、dark→dark 一次性迁移过来。
+        "themeMode": "light",
+        // 强调色：预设键或 "custom"（此时读 themeAccentCustom 的 Hex）。
+        "themeAccent": "blue",
+        "themeAccentCustom": "#3b82f6",
+        // 阅读器工具栏位置：right-bottom / left-bottom / bottom-center。
+        "toolbarPosition": "right-bottom",
         "macosTitleBar": true,
         "showToolbarText": false,
         // 「移动」工具改用 Windows 光标造型图标。放进 defaults 才能吃到
@@ -1904,9 +1434,14 @@ fn config_fetch_default() -> serde_json::Value {
         // 自动检查更新：默认关闭。开启后启动时静默检查，有更新时主页显示入口。
         // 放进 defaults 才能吃到 config_validate_and_merge 的 bool 类型校验。
         "autoCheckUpdate": false,
+        // 自动更新：发现新版本后在后台静默下载（不自动安装），下载完成后提示重启安装。
+        // 放进 defaults 才能吃到 config_validate_and_merge 的 bool 类型校验。
+        "autoDownloadUpdate": false,
         // 应用内快捷更新：默认开启。关闭后 stable+Windows 也走旧的完整安装包路径，
         // 用于新更新模式出问题时可快速回退。放进 defaults 才能吃到 bool 类型校验。
         "inAppUpdate": true,
+        // 更新通道：stable / prerelease。之前不在 defaults 里，等于不过类型校验。
+        "updateChannel": "stable",
         // 实验性功能：纯文字页用文字层直接上屏，含图片/图形的页仍走原有栅格渲染。
         // 默认 false（老配置升级后保持关闭）；放进 defaults 才能吃到
         // config_validate_and_merge 的 bool 类型校验。
@@ -2059,6 +1594,27 @@ async fn settings_fetch_all(app: tauri::AppHandle) -> Result<SettingsResult, Str
     };
     
     let mut recovered: Vec<String> = Vec::new();
+    // 2026-12 主题重构：旧键 theme（主题包名）迁移为 themeMode。
+    // simplify=浅色、dark=深色；其余值（用户自建主题包已随功能一起删除）回落 light。
+    let existing_config = if let Some(obj) = existing_config.as_object() {
+        if let Some(old) = obj.get("theme").and_then(|v| v.as_str()) {
+            let mut migrated = existing_config.clone();
+            if let Some(m) = migrated.as_object_mut() {
+                if !m.contains_key("themeMode") {
+                    m.insert("themeMode".into(), serde_json::json!(
+                        if old.contains("dark") { "dark" } else { "light" }
+                    ));
+                    log::info!("配置迁移: theme={} → themeMode", old);
+                }
+                m.remove("theme");
+            }
+            migrated
+        } else {
+            existing_config
+        }
+    } else {
+        existing_config
+    };
     let merged_config = config_validate_and_merge(&existing_config, &default_config, &mut recovered);
     
     if merged_config != existing_config {
@@ -2617,6 +2173,99 @@ async fn updater_prepare(app: tauri::AppHandle) -> Result<UpdaterInfo, String> {
 ///
 /// 不用两段式缓存 Update/bytes：Update 虽是 Send+Sync，但跨 command 持有它
 /// 会让「检查」与「安装」之间出现 manifest 漂移窗口；一段式把这个窗口压到最小。
+/// 已下载并存档的更新包。autoDownloadUpdate 开启时由 updater_download 填充，
+/// updater_install_stashed 取出安装 —— 这样「后台静默下载」与「重启安装」才能分开：
+/// 下载阶段验签通过后字节已在内存里，安装只是把已验证的字节交给 plugin。
+struct StashedUpdate {
+    version: String,
+    bytes: Vec<u8>,
+    update: tauri_plugin_updater::Update,
+}
+
+static UPDATER_STASH: std::sync::OnceLock<std::sync::Mutex<Option<StashedUpdate>>> =
+    std::sync::OnceLock::new();
+
+fn updater_stash_slot() -> &'static std::sync::Mutex<Option<StashedUpdate>> {
+    UPDATER_STASH.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 只 check + 下载 + 验签，不安装。供「自动更新」后台静默下载使用。
+/// 成功后更新包驻留内存；进程内随时可用 updater_install_stashed 安装，
+/// 若一直没安装（例如用户继续用旧版），下次下载会整体替换。
+#[tauri::command]
+async fn updater_download(app: tauri::AppHandle) -> Result<UpdaterInfo, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let update = app
+        .updater_builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "没有可用的更新".to_string())?;
+
+    let mut downloaded: usize = 0;
+    let mut last_pct: u32 = 0;
+    log::info!("[updater] 后台下载更新包: {}", update.download_url);
+
+    // download() 自带验签（pubkey + require_signed_version），签名不符直接失败，
+    // 不会留下任何可安装字节。
+    let bytes = update
+        .download(
+            |chunk_len, content_len| {
+                downloaded += chunk_len;
+                if let Some(total) = content_len {
+                    if total > 0 {
+                        let pct = ((downloaded as u64 * 100) / total) as u32;
+                        if pct != last_pct {
+                            last_pct = pct;
+                            let _ = app.emit("updater-progress", pct);
+                        }
+                    }
+                }
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| {
+            log::error!("[updater] 后台下载失败: {}", e);
+            e.to_string()
+        })?;
+
+    let info = UpdaterInfo {
+        version: update.version.clone(),
+        notes: update.body.clone(),
+        date: update.date.map(|d| d.to_string()),
+    };
+    *updater_stash_slot().lock().map_err(|_| "更新包存档锁中毒")? =
+        Some(StashedUpdate { version: info.version.clone(), bytes, update });
+    Ok(info)
+}
+
+/// 安装 updater_download 已下载并验签的更新包。没有存档时返回错误，
+/// 调用方应回退到「点一次按钮走 updater_install_and_restart」的完整路径。
+#[tauri::command]
+async fn updater_install_stashed(app: tauri::AppHandle) -> Result<(), String> {
+    let stashed = updater_stash_slot()
+        .lock()
+        .map_err(|_| "更新包存档锁中毒")?
+        .take();
+    let stashed = stashed.ok_or_else(|| "没有已下载的更新包，请重新检查更新".to_string())?;
+    log::info!("[updater] 安装已下载的更新包: {}", stashed.version);
+    // install 只接受已验证的字节；签名校验发生在 download 阶段。
+    stashed
+        .update
+        .install(stashed.bytes)
+        .map_err(|e| {
+            log::error!("[updater] 安装失败: {}", e);
+            e.to_string()
+        })?;
+    // install 内部结束进程（Windows passive 模式安装器会自行收尾），到这里说明
+    // 安装器走的是「不退出」分支，主动重启以保证版本切换生效。
+    app.restart()
+}
+
 #[tauri::command]
 async fn updater_install_and_restart(app: tauri::AppHandle) -> Result<(), String> {
     use tauri_plugin_updater::UpdaterExt;
@@ -4475,10 +4124,6 @@ pub fn app_init_run() {
             word_cache_validate_auto_clear,
             dir_fetch_config, 
             dir_fetch_log,
-            dir_fetch_theme,
-            theme_list_user,
-            theme_delete,
-            theme_import_vst,
             window_toggle_maximize,
             app_fetch_version,
             app_fetch_platform,
@@ -4488,6 +4133,8 @@ pub fn app_init_run() {
             update_download_cancel,
             update_install_release,
             updater_prepare,
+            updater_download,
+            updater_install_stashed,
             updater_install_and_restart,
             update_check_legacy_install,
             update_list_legacy_installs,
@@ -4498,7 +4145,6 @@ pub fn app_init_run() {
             app_restart_process,
             filetype_validate_pdf_default,
             filetype_validate_word_default,
-            theme_get_preview,
             oobe_submit_complete,
             oobe_check_active,
             main_signal_loaded,
@@ -4512,6 +4158,7 @@ pub fn app_init_run() {
             file_hash_take,
             file_stream_start,
             file_stream_progress,
+            file_stream_stop,
             file_hash_compute,
             perf_bench_report,
             office_detect_all,

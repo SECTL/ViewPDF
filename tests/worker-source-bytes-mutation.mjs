@@ -27,14 +27,14 @@ const M = [
     {
         label: 'Word 转换产物把原始字节直接给 pdf.js',
         file: 'src/main.js', expect: '字节回退分支仍给 pdf.js 副本',
-        from: 'wordPdfDoc = await pdfjsLib.getDocument({\n                // URL 路径按 Range 自取（转换结果在缓存目录）；失败回退字节\n                ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data.slice() }),',
-        to: 'wordPdfDoc = await pdfjsLib.getDocument({\n                // URL 路径按 Range 自取（转换结果在缓存目录）；失败回退字节\n                ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data }),',
+        from: 'wordPdfDoc = await pdfjsLib.getDocument({\n                    // URL 路径按 Range 自取（转换结果在缓存目录）；失败回退字节\n                    ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data.slice() }),',
+        to: 'wordPdfDoc = await pdfjsLib.getDocument({\n                    // URL 路径按 Range 自取（转换结果在缓存目录）；失败回退字节\n                    ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data }),',
     },
     {
         label: '后台重载把原始字节直接给 pdf.js',
         file: 'src/main.js', expect: '字节回退分支仍给 pdf.js 副本',
-        from: 'const doc = await pdfjsLib.getDocument({\n            ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data.slice() }),',
-        to: 'const doc = await pdfjsLib.getDocument({\n            ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data }),',
+        from: 'doc = await pdfjsLib.getDocument({\n                ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data.slice() }),',
+        to: 'doc = await pdfjsLib.getDocument({\n                ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data }),',
     },
     {
         label: 'PDF 打开不再挂来源',
@@ -86,7 +86,8 @@ const M = [
     {
         label: '投递失败不再恢复原始字节',
         file: 'src/modules/pdf/render-worker-host.js', expect: 'postMessage 失败时恢复原始字节',
-        from: 'if (from_source) {', to: 'if (false) {',
+        from: '            // postMessage 抛错时 transfer 并未发生，把原始字节还回去以便下次再试\n            if (from_source) {',
+        to: '            // postMessage 抛错时 transfer 并未发生，把原始字节还回去以便下次再试\n            if (false) {',
     },
 ];
 

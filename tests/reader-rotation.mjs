@@ -42,11 +42,13 @@ const normalize = new Function('deg', normalizeBody + '\nreturn next;');
 // ====== 2. 渲染参数：三条路径都必须带 rotation =====
 {
   ok('渲染线程调用带 rotation 参数',
-     /worker_host\.render\([^)]*this\._page_rotation\)/s.test(SRC));
+     /worker_host\.render\([\s\S]{0,400}?this\._page_rotation/.test(SRC));
   eq('渲染线程 render 调用共 2 处（页面 + 缩略图），都带 rotation',
-     count(SRC, /worker_host\.render\([\s\S]{0,400}?this\._page_rotation\)/g), 2);
+     count(SRC, /worker_host\.render\([\s\S]{0,400}?this\._page_rotation/g), 2);
+  // 末尾的 opts 是缩略图独立合流通道（见 sidebar-thumb-render-lane.mjs），
+  // rotation 仍是第 5 个位置参数，不能因为新增可选参数而丢失。
   eq('worker_host.render 签名新增 rotation 默认参数',
-     /render\(pageNum, cssW, dpr, is_prerender = false, rotation = 0\)/.test(HOST), true);
+     /render\(pageNum, cssW, dpr, is_prerender = false, rotation = 0, opts = \{\}\)/.test(HOST), true);
   ok('host 把 rotation 透传给 worker 消息',
      /type: 'render'[\s\S]{0,300}?rotation: item\.rotation/.test(HOST));
 }

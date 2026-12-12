@@ -213,10 +213,13 @@ console.log('\n=== 2. 页数轴（N）：窗口化守卫 ===');
         (dr.match(/const MAX_DOC_LAYOUT_PX = (\d+) \* 1000 \* 1000/) || [])[1] === '30');
 
     // —— 导入路径必须走统一读取入口（原生快路径 + 失败回退的体积感知哈希）——
+    // 四处的第四处是主页「文件属性」的临时读取（只为读元数据，不进标签列表）：
+    // 它同样必须走统一入口，否则会绕过 URL 流/哈希口径。数错这条会让
+    // 变异测试失去判别力，所以这里钉死精确数量。
     {
         const loadSites = [...mjs.matchAll(/await main_get_pdf_source\(/g)].length;
-        ok('三处读取路径都走 main_get_pdf_source（Word / PDF / 后台重载）',
-            loadSites === 3, `got=${loadSites}`);
+        ok('四处读取路径都走 main_get_pdf_source（Word / PDF / 后台重载 / 文件属性）',
+            loadSites === 4, `got=${loadSites}`);
         ok('大文件优先 URL 流、字节只作回退（192MB 不再整份过 IPC）',
             /file_stream_start/.test(mjs) && /main_load_pdf_bytes\(filePath\)/.test(mjs));
         ok('哈希统一入口仍调用 main_file_md5（原生失败时回退体积感知哈希 + 会话备忘）',

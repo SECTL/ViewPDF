@@ -755,11 +755,14 @@ console.log('--- 运动期降密度 / 停止后升清（2026-10-02 用户指定�
   eq('连点路径必须武装升清补扫',
      /_dr_arm_motion_upgrade\(\);/.test(method('_dr_note_flip') || ''), true);
 
-  // 滑动中卸载不得做 GPU→CPU 回读留档
+  // 滑动中卸载不得做 GPU→CPU 回读留档。留档逻辑已从 _release_pdf_page_render
+  // 提到 _archive_page_bitmap（_on_page_hidden 会先释放画布，等不到这里）。
   const rel = method('_release_pdf_page_render') || '';
   eq('_release_pdf_page_render 存在', rel.length > 0, true);
+  const arch = method('_archive_page_bitmap') || '';
+  eq('_archive_page_bitmap 存在', arch.length > 0, true);
   eq('运动期跳过 createImageBitmap 留档（每页一次同步 GPU 回读）',
-     /_bitmap_cache_peek\([\s\S]{0,120}!this\._pdf_motion_dpr_active\(\)\)/.test(rel), true);
+     /_bitmap_cache_peek\([\s\S]{0,400}_pdf_motion_dpr_active\(\)/.test(arch), true);
   eq('close 必须清理升清补扫定时器',
      /_dr_motion_upgrade_timer != null\)[\s\S]{0,120}clearTimeout\(this\._dr_motion_upgrade_timer\)/.test(dr), true);
 

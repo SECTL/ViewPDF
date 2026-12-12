@@ -107,8 +107,11 @@ ok('前端取回哈希并校验 32 位小写十六进制',
     /invoke\('file_hash_take'/.test(helper) && /\^\[0-9a-f\]\{32\}\$/.test(helper));
 ok('前端保留完整回退（fs.readFile + main_file_md5）',
     /fs\.readFile\(filePath\)/.test(helper) && /main_file_md5\(bytes, filePath\)/.test(helper));
-ok('三处读取路径统一走 main_get_pdf_source（Word / PDF / 后台重载）',
-    [...MAIN.matchAll(/await main_get_pdf_source\(/g)].length === 3);
+// 「四处」：Word 转换产物 / PDF 首次打开 / 后台 LRU 重载 / 主页文件属性的临时读取。
+// 文件属性那条只为读元数据（不进标签列表），也必须走同一入口，否则绕过 URL 流
+// 与哈希口径。数量钉死：任何一处绕过都会让这里从 4 掉到 3。
+ok('四处读取路径统一走 main_get_pdf_source（Word / PDF / 后台重载 / 文件属性）',
+    [...MAIN.matchAll(/await main_get_pdf_source\(/g)].length === 4);
 ok('来源 helper 优先 URL（file_stream_start）并保留字节回退',
     /invoke\('file_stream_start'/.test(MAIN) && /main_load_pdf_bytes\(filePath\)/.test(MAIN)
     && /_vpPdfUrl/.test(MAIN));
@@ -416,7 +419,7 @@ ok('有意开启的系统字体补全只提示一次（不刷屏，也不埋掉�
         && /pointer-events: none/.test(fs.readFileSync('src/styles.css', 'utf8')));
 }
 ok('后台哈希完成后回填 fileMd5（缓存 id 在打开时已锁定）',
-    /hashPromise\.then\(/.test(MAIN) && /folder\.fileMd5 = md5/.test(MAIN)
+    /hashPromise\.then\(async \(md5\) => \{/.test(MAIN) && /folder\.fileMd5 = md5/.test(MAIN)
     && /_annotations_cache_id/.test(fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8')));
 // md5 到达后必须**重写一次 last-doc 状态**：否则 config.json 里的 file_md5
 // 永远是 null（打开那一刻哈希还没算完），重启后按 md5 定位文档的分支全失效，

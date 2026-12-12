@@ -1,0 +1,110 @@
+// 变异测试：逐个破坏 sidebar-thumb-render-lane.mjs 的守卫，确认每条真的会变红。
+// 只在 os.tmpdir() 的隔离副本里改文件，绝不碰仓库源码。
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+const HARNESS = 'tests/sidebar-thumb-render-lane.mjs';
+const FILES = ['src/modules/pdf/render-worker-host.js', 'src/modules/pdf/document_reader.js'];
+const ORIG = Object.fromEntries(FILES.map(f => [f, fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n')]));
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thumb-lane-mut-'));
+fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
+fs.mkdirSync(path.join(tmpDir, 'src', 'modules', 'pdf'), { recursive: true });
+fs.copyFileSync(HARNESS, path.join(tmpDir, HARNESS));
+for (const f of FILES) fs.writeFileSync(path.join(tmpDir, f), ORIG[f], 'utf8');
+
+const M = [
+    {
+        label: '合流 key 退回裸页码（缩略图又取消正文）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        expect: '缩略图请求不取消同页的正文请求',
+        from: 'const key = opts.coalesce_key ? `${opts.coalesce_key}:${pageNum}` : pageNum;',
+        to: 'const key = pageNum;',
+    },
+    {
+        label: '完成清理用页码而不是记录的 key',
+        file: 'src/modules/pdf/render-worker-host.js',
+        expect: '缩略图完成后清理自己的合流记录',
+        from: "if (this._by_page.get(p.key) === msg.req) this._by_page.delete(p.key);\n                    p.resolve(",
+        to: "if (this._by_page.get(p.pageNum) === msg.req) this._by_page.delete(p.pageNum);\n                    p.resolve(",
+    },
+    {
+        label: '同通道合流被误删（同页旧请求不再作废）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        expect: '同页新正文请求取消旧正文请求',
+        from: 'const prev_id = this._by_page.get(key);',
+        to: 'const prev_id = null;',
+    },
+    {
+        label: 'cancel_render 改成碰缩略图通道',
+        file: 'src/modules/pdf/render-worker-host.js',
+        expect: 'cancel_render(9) 取消正文请求',
+        from: 'const reqId = this._by_page.get(pageNum);',
+        to: "const reqId = this._by_page.get('thumb:' + pageNum);",
+    },
+    {
+        label: '缩略图不再使用独立通道',
+        file: 'src/modules/pdf/document_reader.js',
+        expect: '缩略图请求走独立合流通道',
+        from: "{ coalesce_key: 'thumb', lane: 'thumb' }", to: '{ lane: "thumb" }',
+    },
+    {
+        label: '窗口范围判断被删（每帧重建）',
+        file: 'src/modules/pdf/document_reader.js',
+        expect: '滚动但窗口范围没变 → 不重建 DOM',
+        from: 'if (start === last_start && end === last_end && this._sidebar_gen === last_gen) return;',
+        to: 'if (false) return;',
+    },
+    {
+        label: '代号不参与判断（旋转后残留旧条目）',
+        file: 'src/modules/pdf/document_reader.js',
+        expect: '缓存释放后同范围也必须重建',
+        from: 'if (start === last_start && end === last_end && this._sidebar_gen === last_gen) return;',
+        to: 'if (start === last_start && end === last_end) return;',
+    },
+    {
+        label: '滚动中也立刻加载缩略图',
+        file: 'src/modules/pdf/document_reader.js',
+        expect: '滚动中不立即加载缩略图',
+        from: 'schedule_thumbs(!from_scroll);', to: 'schedule_thumbs(true);',
+    },
+    {
+        label: '关闭后定时器照样派活',
+        file: 'src/modules/pdf/document_reader.js',
+        expect: '侧边栏关闭后空闲定时器不再往旧节点上派活',
+        from: 'if (!content.isConnected) return;', to: '',
+    },
+    {
+        label: 'observer 又直接并发调渲染（限流被绕过 → 黑窗）',
+        file: 'src/modules/pdf/document_reader.js',
+        expect: 'observer 不再直接调渲染（无并发旁路）',
+        from: '                    this._sidebar_thumb_enqueue(page_index, img);\n                }\n            }, {',
+        to: '                    this._load_page_sidebar_thumbnail(page_index, img);\n                }\n            }, {',
+    },
+];
+
+let pass = 0, fail = 0;
+for (const m of M) {
+    const dest = path.join(tmpDir, m.file);
+    fs.writeFileSync(dest, ORIG[m.file], 'utf8');
+    const src = fs.readFileSync(dest, 'utf8');
+    const hits = src.split(m.from).length - 1;
+    if (hits !== 1) { fail++; console.log(`FAIL  ${m.label}  (锚点出现 ${hits} 次)`); continue; }
+    fs.writeFileSync(dest, src.replace(m.from, m.to), 'utf8');
+    let out = '', code = 0;
+    try {
+        out = execFileSync(process.execPath, [HARNESS], { cwd: tmpDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+        out = (e.stdout || '') + (e.stderr || ''); code = e.status ?? 1;
+    }
+    const red = code !== 0 && out.includes('FAIL  ' + m.expect);
+    if (red) { pass++; console.log(`PASS  ${m.label}`); }
+    else { fail++; console.log(`FAIL  ${m.label}  (未触发 ${m.expect}, code=${code})`); }
+    fs.writeFileSync(dest, ORIG[m.file], 'utf8');
+}
+
+console.log(`\n${pass} passed, ${fail} failed (${M.length} mutations)`);
+fs.rmSync(tmpDir, { recursive: true, force: true });
+if (fail) process.exit(1);

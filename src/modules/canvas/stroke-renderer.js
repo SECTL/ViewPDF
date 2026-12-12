@@ -254,6 +254,12 @@ export async function renderStrokesToContext(ctx, strokes, options = {}) {
             const lastPt = pts[pts.length - 1];
             batchPrevMidX = (lastPt.fromX + lastPt.toX) / 2;
             batchPrevMidY = (lastPt.fromY + lastPt.toY) / 2;
+            // 开一条待合并路径：后续同色同宽的笔画由 else 分支追加，最后统一
+            // stroke 一次。原实现这里不置 batchActive，else 分支自己的
+            // `if (!batchActive)` 又永远为真 → 合并逻辑完全不可达。
+            batchActive = true;
+            ctx.beginPath();
+            ctx.moveTo(batchPrevMidX, batchPrevMidY);
         } else {
             const pts = stroke.points;
             if (!batchActive) {

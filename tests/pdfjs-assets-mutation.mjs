@@ -81,13 +81,13 @@ const M = [
   {
     label: 'Word 转换产物那处 getDocument 漏配 iccUrl',
     file: 'src/main.js', expect: '主线程每处都带齐',
-    from: "                iccUrl: PDFJS_ASSETS_BASE + 'iccs/',\n", to: '',
+    from: "                    iccUrl: PDFJS_ASSETS_BASE + 'iccs/',\n", to: '',
   },
   {
     label: '后台重载那处 wasmUrl 丢了尾斜杠',
     file: 'src/main.js', expect: '主线程每处都带齐',
-    from: "            wasmUrl: PDFJS_ASSETS_BASE + 'wasm/'\n        }).promise;\n        main_attach_pdf_source(doc, pdfSource);",
-    to: "            wasmUrl: PDFJS_ASSETS_BASE + 'wasm'\n        }).promise;\n        main_attach_pdf_source(doc, pdfSource);",
+    from: "                wasmUrl: PDFJS_ASSETS_BASE + 'wasm/'\n            }).promise;\n        } catch (e) {\n            // 后台重载：密码已缓存时静默复用，否则按需询问（同首次打开口径）。",
+    to: "                wasmUrl: PDFJS_ASSETS_BASE + 'wasm'\n            }).promise;\n        } catch (e) {\n            // 后台重载：密码已缓存时静默复用，否则按需询问（同首次打开口径）。",
   },
   {
     label: '渲染线程 iccUrl 指错目录',

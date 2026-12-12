@@ -276,9 +276,9 @@ const MUTATIONS = [
     {
         label: '宿主 measure 改成直接派发（去掉低优先级队列）',
         file: 'modules/pdf/render-worker-host.js',
-        anchor: 'if (this._inflight.size === 0 && this._queue.length === 0) {',
+        anchor: 'if (this._inflight.size === 0 && this._queue.length === 0 && this._thumb_queue.length === 0) {',
         edits: [
-            { from: 'if (this._inflight.size === 0 && this._queue.length === 0) {', to: 'if (true) {' },
+            { from: 'if (this._inflight.size === 0 && this._queue.length === 0 && this._thumb_queue.length === 0) {', to: 'if (true) {' },
             { from: '_measure_queue', to: '_mq', count: 5 },
             { from: '_measure_pending', to: '_mp', count: 11 },
         ],
@@ -322,8 +322,8 @@ const MUTATIONS = [
     {
         label: '主线程三处 getDocument 中删掉一处 disableAutoFetch',
         file: 'main.js',
-        anchor: 'disableAutoFetch: false,\n                useSystemFonts: false,',
-        edits: [{ from: 'disableAutoFetch: false,\n                useSystemFonts: false,', to: 'useSystemFonts: false,' }],
+        anchor: 'disableAutoFetch: false,\n                    useSystemFonts: false,',
+        edits: [{ from: 'disableAutoFetch: false,\n                    useSystemFonts: false,', to: 'useSystemFonts: false,' }],
         expect: /主线程三处 getDocument 都是 disableAutoFetch:false/,
     },
     {

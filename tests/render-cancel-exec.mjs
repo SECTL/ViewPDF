@@ -168,9 +168,9 @@ function extractMethod(src, name) {
       },
     };
     const sandboxWindow = { ResolutionController: { calc_ui_dpr: () => 1 } };
-    const thumb = new Function('window', 'URL',
+    const thumb = new Function('window', 'URL', 'SIDEBAR_THUMB_MAX_W', 'SIDEBAR_THUMB_ASPECT',
       'return async function (page_index, canvas){\n' + body + '\n}')(
-      sandboxWindow, { createObjectURL: () => 'blob:x' });
+      sandboxWindow, { createObjectURL: () => 'blob:x' }, 240, 3 / 4);
     const p = thumb.call(r, 0, canvas);
     await tick();
     eq('缩略图任务已创建', tasks.length, 1);

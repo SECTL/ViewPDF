@@ -5,6 +5,11 @@
 //! 否则批注缓存文件名会错位（丢批注）。
 //!
 //! 不引入 md-5 crate：构建环境离线，Cargo registry 中没有该依赖。
+//!
+//! 提供增量接口 Md5::update / final_hex：大文档（实测 192MB）不必
+//! `std::fs::read` 整份进内存再复制一份补齐缓冲，畸形/超大文件也不再因
+//! 内存峰值导致后台哈希失败——那会让 fileMd5 永久为 null，批注缓存 id
+//! 退化成按标签序号，翻页恢复就对不上了。
 
 const S: [u32; 64] = [
     7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
@@ -24,63 +29,116 @@ const K: [u32; 64] = [
     0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
 ];
 
-/// 返回 32 位小写十六进制 MD5。
-pub fn md5_hex(data: &[u8]) -> String {
-    let bit_len = (data.len() as u64).wrapping_mul(8);
+const INIT: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
 
-    // 补齐：0x80 + 若干 0 + 8 字节小端 bit 长度。
-    let mut padded = Vec::with_capacity((data.len() / 64 + 2) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
+/// 增量 MD5。缓冲固定 64 字节，处理任意长度输入都不按长度分配内存。
+pub struct Md5 {
+    state: [u32; 4],
+    buf: [u8; 64],
+    buf_len: usize,
+    /// 字节长度，用 wrapping 累加（u64 对任何实际文件都不会溢出）
+    len: u64,
+}
+
+impl Default for Md5 {
+    fn default() -> Self { Self::new() }
+}
+
+impl Md5 {
+    pub fn new() -> Self {
+        Self { state: INIT, buf: [0; 64], buf_len: 0, len: 0 }
     }
-    padded.extend_from_slice(&bit_len.to_le_bytes());
 
-    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    /// 喂入任意长度的数据块；可分多次调用，结果与一次性 md5_hex 逐位一致。
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.len = self.len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let (block, rest) = data.split_at(64);
+            Self::compress(&mut self.state, block);
+            data = rest;
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
 
-    for chunk in padded.chunks_exact(64) {
+    /// 补齐并输出 32 位小写十六进制摘要。消费自身，避免重复 final。
+    pub fn final_hex(mut self) -> String {
+        let bit_len = self.len.wrapping_mul(8);
+        let used = self.buf_len;
+        // 0x80 + 0…0 + 8 字节小端 bit 长度：used<56 时补到 64，否则补到 128。
+        let zeros = if used < 56 { 55 - used } else { 119 - used };
+        let total = used + 1 + zeros + 8;
+        let mut tail = [0u8; 128];
+        tail[..used].copy_from_slice(&self.buf[..used]);
+        tail[used] = 0x80;
+        // tail[used+1 .. used+1+zeros] 已是 0
+        tail[used + 1 + zeros..used + 9 + zeros].copy_from_slice(&bit_len.to_le_bytes());
+        for chunk in tail[..total].chunks_exact(64) {
+            Self::compress(&mut self.state, chunk);
+        }
+        let mut out = String::with_capacity(32);
+        for word in self.state {
+            // 摘要按 little-endian 字节序输出。在小端机上 to_le() 是恒等操作，
+            // 必须显式换字节（等价于 to_be()），否则会打印成 "d98c1dd4…" 而不是 "d41d8cd9…"
+            out.push_str(&format!("{:08x}", word.swap_bytes()));
+        }
+        out
+    }
+
+    fn compress(st: &mut [u32; 4], chunk: &[u8]) {
         let mut m = [0u32; 16];
         for (i, word) in m.iter_mut().enumerate() {
             let off = i * 4;
             *word = u32::from_le_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
         }
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        let (mut a0, mut b0, mut c0, mut d0) = (st[0], st[1], st[2], st[3]);
         for i in 0..64 {
             let (f, g) = if i < 16 {
-                ((b & c) | (!b & d), i)
+                ((b0 & c0) | (!b0 & d0), i)
             } else if i < 32 {
-                ((d & b) | (!d & c), (5 * i + 1) % 16)
+                ((d0 & b0) | (!d0 & c0), (5 * i + 1) % 16)
             } else if i < 48 {
-                (b ^ c ^ d, (3 * i + 5) % 16)
+                (b0 ^ c0 ^ d0, (3 * i + 5) % 16)
             } else {
-                (c ^ (b | !d), (7 * i) % 16)
+                (c0 ^ (b0 | !d0), (7 * i) % 16)
             };
-            let tmp = d;
-            d = c;
-            c = b;
+            let tmp = d0;
+            d0 = c0;
+            c0 = b0;
             // rotate 只作用于 (a + F + K + M)，最后再累加到 b（RFC 1321）
-            let t = a
+            let t = a0
                 .wrapping_add(f)
                 .wrapping_add(K[i])
                 .wrapping_add(m[g])
                 .rotate_left(S[i]);
-            b = b.wrapping_add(t);
-            a = tmp;
+            b0 = b0.wrapping_add(t);
+            a0 = tmp;
         }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
+        st[0] = st[0].wrapping_add(a0);
+        st[1] = st[1].wrapping_add(b0);
+        st[2] = st[2].wrapping_add(c0);
+        st[3] = st[3].wrapping_add(d0);
     }
+}
 
-    let mut out = String::with_capacity(32);
-    for word in [a0, b0, c0, d0] {
-        // 摘要按 little-endian 字节序输出。在小端机上 to_le() 是恒等操作，
-        // 必须显式换字节（等价于 to_be()），否则会打印成 "d98c1dd4…" 而不是 "d41d8cd9…"
-        out.push_str(&format!("{:08x}", word.swap_bytes()));
-    }
-    out
+/// 一次性哈希（小输入 / 测试用）。大文件请自己 Md5::update 分块喂入。
+pub fn md5_hex(data: &[u8]) -> String {
+    let mut h = Md5::new();
+    h.update(data);
+    h.final_hex()
 }
 
 #[cfg(test)]
@@ -126,6 +184,17 @@ mod tests {
         for (n, want) in cases {
             let data: Vec<u8> = (0..n).map(|i| (i * 2654435761) as u8).collect();
             assert_eq!(md5_hex(&data), want, "n={}", n);
+            // 增量调用必须和一次性完全一致：这是大文件分块读取的正确性前提
+            let mut h = Md5::new();
+            let mut off = 0;
+            for step in [1usize, 7, 64, 129, 3, 1000] {
+                while off < n {
+                    let end = (off + step).min(n);
+                    h.update(&data[off..end]);
+                    off = end;
+                }
+            }
+            assert_eq!(h.final_hex(), want, "streamed n={}", n);
         }
     }
 }

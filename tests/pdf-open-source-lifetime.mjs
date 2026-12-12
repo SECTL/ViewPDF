@@ -59,6 +59,11 @@ function makeEnv() {
         DocLoader: { show_loading_overlay() {}, hide_loading_overlay() {} },
         main_cancel_import_view() {},
         main_show_error_dialog: (t, d) => calls.dialogs.push([t, d]),
+        // 打开失败收口：catch 里现在统一走它（密码取消/次数用尽给准确提示）。
+        // 注入成「记一条 dialog」的假实现，别让执行型 harness 在变异触发的
+        // catch 分支里因 ReferenceError 直接崩掉——那样守卫根本跑不到。
+        main_report_open_error: (t, d) => calls.dialogs.push([t, d]),
+        is_password_error: () => false,
         main_update_loading_progress() {},
         window: {
             i18n: { format_translate: k => k },

@@ -212,7 +212,9 @@ function extract(src, signature) {
     const body = extract(MAIN, 'async function main_ensure_folder_doc(folder) {');
     const declAt = body.indexOf('let pdfSource = null;');
     const from = body.indexOf('// S4：URL 路径的后台重载');
-    const to = body.indexOf('const doc = await pdfjsLib.getDocument(');
+    // 密码重试的 try/catch 在 getDocument 之前，截取必须停在它之前，
+    // 否则切出来的片段带着未闭合的 try 块，new Function 直接 SyntaxError。
+    const to = body.indexOf('let doc;');
     ok('S4 源码段定位成功（切出的正是取来源分支）',
         declAt >= 0 && from >= 0 && to > declAt
         && /folder\.pdfUrl/.test(body.slice(from, to))

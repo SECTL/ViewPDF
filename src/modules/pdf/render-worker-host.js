@@ -4,7 +4,10 @@
  * 职责：
  * - worker 生命周期管理（懒创建、崩溃检测）
  * - 文档字节投递（优先 transfer main.js 留存的原始字节；取不到才 getData() 复制）
- * - 请求调度：可见页渲染优先于预渲染（unshift / push 两级队列）
+ * - 请求调度：三条车道按优先级分流 ——
+ *     主队列（正文可见页 unshift 优先 / 预渲染 push 兜底）
+ *     缩略图车道（侧边栏图片，只吃余量槽位，正文有活一律让路）
+ *     尺寸测量车道（三条全空才派发）
  * - 按页取消：force 重渲染、虚拟化卸载、关文档时停掉在途任务
  *
  * 失败语义：渲染线程是纯加速层，不承担正确性——任何失败（创建失败/崩溃/
@@ -24,20 +27,37 @@ export class PdfRenderWorkerHost {
         this._worker = null;
         this._cur_doc = null;           // 当前已成功投递的 PDFDocumentProxy（身份键）
         this._open_failed_doc = null;   // 打开失败的文档：本会话内不再重试（快速失败）
+        // 文档代号：close_document() 会 +1。open 等待者被 close 取消后，
+        // catch 在微任务里才跑；靠代号区分「真的打开失败」和「只是被关闭」，
+        // 避免把刚关闭的文档永久标记成失败（此后整份文档只能主线程渲染）。
+        this._doc_generation = 0;
         this._open_serial = Promise.resolve(); // open 串行化：换文档先关旧再投新
         this._req_id = 0;
         this._open_waiters = new Map(); // openId -> {resolve, reject}
         this._queue = [];               // 待派发：{reqId, pageNum, cssW, dpr}
         this._pending = new Map();      // reqId -> {resolve, reject, pageNum}（已入队未派发）
         this._inflight = new Map();     // reqId -> {resolve, reject, pageNum}（已派发给 worker）
-        this._by_page = new Map();      // pageNum -> reqId（该页最新一次请求，取消按页定位）
+        this._by_page = new Map();      // 合流 key -> reqId（默认 pageNum；独立消费方带前缀），取消按页定位
         this._max_inflight = 2;         // 在途渲染上限：与主线程路径 _RENDER_MAX 口径一致
         this._prerender_queue_max = 6;  // 预渲染队列上限：滚动长距时过期预渲染及时让位
-        // 页面尺寸回填（measure）走独立低优先级队列：只在渲染队列空闲时派发，
+        // 侧边栏缩略图专用车道（与主队列物理分开）。缩略图不是用户正在看的东西，
+        // 绝不能把正文可见页的栅格化槽位占满：过去它和正文共用 2 个在途槽位，
+        // 滚侧边栏时正文会排在整页栅格化后面，表现为一滚动页面就掉帧/翻页变慢。
+        // 现在它只吃「主队列空出来的余量槽位」，且最多 1 个在途；正文请求到达
+        // 时会优先牺牲缩略图（见 render() 的抢占段）。
+        this._thumb_queue = [];
+        this._thumb_max_inflight = 1;
+        // 页面尺寸回填（measure）走独立低优先级队列：三条车道全空才派发，
         // 绝不抢占可见页的栅格化槽位。上限 2，与渲染在途量同阶。
         this._measure_queue = [];
         this._measure_pending = new Map();
         this._measure_max_inflight = 2;
+    }
+
+    /** 是否走缩略图专用车道。显式 lane:'thumb' 优先，兼容按合流通道名判定。 */
+    _is_thumb_lane(opts) {
+        if (opts?.lane === 'thumb') return true;
+        return typeof opts?.coalesce_key === 'string' && opts.coalesce_key.startsWith('thumb');
     }
 
     _ensure_worker() {
@@ -67,7 +87,7 @@ export class PdfRenderWorkerHost {
                 const p = this._inflight.get(msg.req);
                 if (p) {
                     this._inflight.delete(msg.req);
-                    if (this._by_page.get(p.pageNum) === msg.req) this._by_page.delete(p.pageNum);
+                    if (this._by_page.get(p.key) === msg.req) this._by_page.delete(p.key);
                     p.resolve({ bitmap: msg.bitmap, width: msg.width, height: msg.height, pageW: msg.pageW, pageH: msg.pageH });
                 }
                 this._drain();
@@ -77,7 +97,7 @@ export class PdfRenderWorkerHost {
                 const p = this._inflight.get(msg.req);
                 if (p) {
                     this._inflight.delete(msg.req);
-                    if (this._by_page.get(p.pageNum) === msg.req) this._by_page.delete(p.pageNum);
+                    if (this._by_page.get(p.key) === msg.req) this._by_page.delete(p.key);
                     const err = msg.cancelled
                         ? _cancelled_error()
                         : new Error(msg.error || 'worker render failed');
@@ -135,6 +155,7 @@ export class PdfRenderWorkerHost {
         this._measure_pending.clear();
         this._measure_queue.length = 0;
         this._queue.length = 0;
+        this._thumb_queue.length = 0;
         this._by_page.clear();
     }
 
@@ -148,22 +169,27 @@ export class PdfRenderWorkerHost {
         if (!this.available || !pdfDoc) return Promise.resolve(false);
         if (this._cur_doc === pdfDoc) return Promise.resolve(true);
         if (this._open_failed_doc === pdfDoc) return Promise.resolve(false);
+        const gen = this._doc_generation;
         this._open_serial = this._open_serial
-            .then(() => this._open_doc(pdfDoc))
+            .then(() => this._open_doc(pdfDoc, gen))
             .catch(() => false);
         return this._open_serial;
     }
 
-    async _open_doc(pdfDoc) {
+    async _open_doc(pdfDoc, gen = this._doc_generation) {
         // 串行链中前一个请求可能已把同一文档装载完成
         if (this._cur_doc === pdfDoc) return true;
         if (this._open_failed_doc === pdfDoc) return false;
+        // close 可能发生在排队期间（此时连 open waiter 都还没建，_fail_all
+        // 不会触达本次调用）。只看 catch 里的代号会漏这种竞态，直接放弃。
+        if (gen !== this._doc_generation) return false;
 
         // 阶段 B：URL 路径 —— 只把地址交给 worker，它自己按 Range 从本地流服务取字节。
         // 192MB 的整份 transfer 是此前首屏最大的单项（实测 5.1s）。
         const docUrl = pdfDoc?._vpPdfUrl;
         if (typeof docUrl === 'string' && /^http:\/\/127\.0\.0\.1:\d+\//.test(docUrl)) {
             try {
+                if (gen !== this._doc_generation) return false;
                 this._ensure_worker();
                 await new Promise((resolve, reject) => {
                     const id = ++this._req_id;
@@ -181,7 +207,7 @@ export class PdfRenderWorkerHost {
                 return true;
             } catch (e) {
                 console.warn('[render-worker-host] URL 投递失败，回退字节路径:', e);
-                this._open_failed_doc = pdfDoc;
+                if (gen === this._doc_generation) this._open_failed_doc = pdfDoc;
                 return false;
             }
         }
@@ -210,11 +236,16 @@ export class PdfRenderWorkerHost {
             }
         } catch (e) {
             console.warn('[render-worker-host] 读取文档字节失败:', e);
-            this._open_failed_doc = pdfDoc;
+            if (gen === this._doc_generation) this._open_failed_doc = pdfDoc;
             return false;
         }
 
         try {
+            if (gen !== this._doc_generation) {
+                // 期间被 close：字节还没 transfer，还回去供下次打开再用。
+                if (from_source) { try { pdfDoc._vpSourceBytes = bytes; } catch (_) {} }
+                return false;
+            }
             this._ensure_worker();
             await new Promise((resolve, reject) => {
                 const id = ++this._req_id;
@@ -229,7 +260,7 @@ export class PdfRenderWorkerHost {
                 try { pdfDoc._vpSourceBytes = bytes; } catch (_) {}
             }
             console.warn('[render-worker-host] 文档投递失败，回退主线程渲染:', e);
-            this._open_failed_doc = pdfDoc;
+            if (gen === this._doc_generation) this._open_failed_doc = pdfDoc;
             return false;
         }
     }
@@ -237,26 +268,38 @@ export class PdfRenderWorkerHost {
     /**
      * 请求渲染一页。is_prerender=true 进入队尾（预渲染让位于可见页），
      * 否则插队首（翻页升清不被后台预渲染挤占）。
+     *
+     * opts.coalesce_key：合流通道。默认按页码合流（同一消费方改参数时旧请求作废）；
+     * 侧边栏缩略图这类**独立消费方**必须给单独的 key。否则它与正文对同一页的请求
+     * 共用一条合流记录，互相取消——正文可见页渲染被缩略图取消后静默吞掉、无人重试，
+     * 表现就是滚侧边栏时页面变空白/闪烁。
      * @returns {Promise<{bitmap: ImageBitmap, width: number, height: number, pageW: number, pageH: number}>}
      *   取消时 reject（name=RenderingCancelledException）；其他错误 reject 普通异常。
      */
-    render(pageNum, cssW, dpr, is_prerender = false, rotation = 0) {
+    render(pageNum, cssW, dpr, is_prerender = false, rotation = 0, opts = {}) {
         if (!this.available) {
             return Promise.reject(new Error('render worker unavailable'));
         }
+        // 合流 key：同一通道内同页合流，跨通道互不干扰。cancel_render(pageNum)
+        // 只作用于默认通道（正文），这正是它的语义。
+        const key = opts.coalesce_key ? `${opts.coalesce_key}:${pageNum}` : pageNum;
+        const is_thumb = this._is_thumb_lane(opts);
         const promise = new Promise((resolve, reject) => {
             const reqId = ++this._req_id;
-            const item = { reqId, pageNum, cssW, dpr, is_prerender, rotation };
+            const item = { reqId, pageNum, cssW, dpr, is_prerender, rotation, key };
 
             // 按页合流：同页旧请求立即作废（队列中直接出队；在途中向 worker 发 cancel）。
             // 调用方（document_reader）的 seq 守卫本就会丢弃过期结果，提前取消把
             // 渲染槽位让给最新参数——频繁缩放时不再出现「worker 忙着栅格化
             // 注定被丢弃的过期请求」，最新画面更快就位。
-            const prev_id = this._by_page.get(pageNum);
+            const prev_id = this._by_page.get(key);
             if (prev_id != null) {
-                const qi = this._queue.findIndex(it => it.reqId === prev_id);
-                if (qi >= 0) {
-                    this._queue.splice(qi, 1);
+                // 旧请求可能排在主队列，也可能排在缩略图车道：两条都要找。
+                const main_i = this._queue.findIndex(it => it.reqId === prev_id);
+                const thumb_i = main_i >= 0 ? -1 : this._thumb_queue.findIndex(it => it.reqId === prev_id);
+                if (main_i >= 0) this._queue.splice(main_i, 1);
+                else if (thumb_i >= 0) this._thumb_queue.splice(thumb_i, 1);
+                if (main_i >= 0 || thumb_i >= 0) {
                     const pp = this._pending.get(prev_id);
                     if (pp) {
                         this._pending.delete(prev_id);
@@ -268,46 +311,59 @@ export class PdfRenderWorkerHost {
                 }
             }
 
-            // 优先级抢占：可见页请求到达时若在途槽位全被预渲染占用，取消最新
-            // 插入的一个预渲染在途任务（进度最少、浪费最小），worker 回 cancelled
-            // 后 _drain 会优先派发本请求（unshift 在队首）。否则可见页要排在整页
-            // 栅格化（大页可达数百 ms）之后——多指令并发下翻页升清明显延迟。
-            if (!is_prerender && this._inflight.size >= this._max_inflight) {
+            // 优先级抢占：可见页请求到达时若在途槽位全被预渲染/缩略图占用，
+            // 先牺牲缩略图（它只是缩略图，让开），再牺牲最新插入的预渲染在途任务
+            // （进度最少、浪费最小），worker 回 cancelled 后 _drain 会优先派发本
+            // 请求（unshift 在队首）。否则可见页要排在整页栅格化（大页可达数百 ms）
+            // 之后——多指令并发下翻页升清明显延迟。
+            if (!is_thumb && this._inflight.size >= this._max_inflight) {
                 let preempt_id = null;
                 for (const [id, p] of this._inflight) {
-                    if (p.is_prerender) preempt_id = id; // Map 迭代序=插入序，取最新
+                    if (p.is_thumb) { preempt_id = id; break; }  // 缩略图第一个让位
+                }
+                if (preempt_id == null) {
+                    for (const [id, p] of this._inflight) {
+                        if (p.is_prerender) preempt_id = id; // Map 迭代序=插入序，取最新
+                    }
                 }
                 if (preempt_id != null) {
                     try { this._worker?.postMessage({ type: 'cancel', req: preempt_id }); } catch (_) {}
                 }
             }
 
-            // 预渲染队列上限：长距离滚动时积压的预渲染多数已离开视口（过期），
-            // 保留只会被逐个栅格化浪费线程时间。超限丢最旧的预渲染（push 序最早、
-            // 最可能过期）。被丢请求按取消语义 reject——调用方的预渲染链路
-            // 对 RenderingCancelledException 有专门处理，不会卡队列。
-            if (is_prerender) {
+            // 预渲染/缩略图队列上限：长距离滚动时积压的预渲染多数已离开视口
+            // （过期），保留只会被逐个栅格化浪费线程时间。超限丢最旧的那个
+            // （push 序最早、最可能过期）。被丢请求按取消语义 reject——调用方的
+            // 后台链路对 RenderingCancelledException 有专门处理，不会卡队列。
+            const cap_queue = is_thumb ? this._thumb_queue : this._queue;
+            if (is_prerender || is_thumb) {
+                const limit = is_thumb ? this._thumb_max_inflight * 2 : this._prerender_queue_max;
                 let count = 0, oldest = null;
-                for (const it of this._queue) {
-                    if (!it.is_prerender) continue;
+                for (const it of cap_queue) {
+                    // 主队列里可见页请求是 unshift 到队首的，它可能是「最新」的
+                    // 请求而不是最旧的预渲染。只把预渲染计入上限，否则队列一满
+                    // 就会误杀刚翻到的那一页（占位路径还留着 _dr_placeholder_done，
+                    // 整段手势期白屏）。缩略图车道里的项全是缩略图，无需过滤。
+                    if (!is_thumb && !it.is_prerender) continue;
                     count++;
                     if (!oldest) oldest = it;
                 }
-                if (count >= this._prerender_queue_max && oldest) {
-                    const oi = this._queue.indexOf(oldest);
-                    if (oi >= 0) this._queue.splice(oi, 1);
+                if (count >= limit && oldest) {
+                    const oi = cap_queue.indexOf(oldest);
+                    if (oi >= 0) cap_queue.splice(oi, 1);
                     const op = this._pending.get(oldest.reqId);
                     this._pending.delete(oldest.reqId);
-                    if (this._by_page.get(oldest.pageNum) === oldest.reqId) {
-                        this._by_page.delete(oldest.pageNum);
+                    if (this._by_page.get(oldest.key) === oldest.reqId) {
+                        this._by_page.delete(oldest.key);
                     }
                     if (op) op.reject(_cancelled_error());
                 }
             }
 
-            this._pending.set(reqId, { resolve, reject, pageNum, is_prerender });
-            this._by_page.set(pageNum, reqId);
-            if (is_prerender) this._queue.push(item);
+            this._pending.set(reqId, { resolve, reject, pageNum, is_prerender, is_thumb, key });
+            this._by_page.set(key, reqId);
+            if (is_thumb) this._thumb_queue.push(item);
+            else if (is_prerender) this._queue.push(item);
             else this._queue.unshift(item);
             this._drain();
         });
@@ -339,29 +395,15 @@ export class PdfRenderWorkerHost {
 
     _drain() {
         if (!this._worker) return;
+        // 1) 主队列：正文可见页（unshift）+ 预渲染（push），优先吃满槽位。
         while (this._inflight.size < this._max_inflight && this._queue.length > 0) {
-            const item = this._queue.shift();
-            const p = this._pending.get(item.reqId);
-            if (!p) continue; // 已被取消
-            this._pending.delete(item.reqId);
-            this._inflight.set(item.reqId, p);
-            try {
-                this._worker.postMessage({
-                    type: 'render',
-                    req: item.reqId,
-                    pageNum: item.pageNum,
-                    cssW: item.cssW,
-                    dpr: item.dpr,
-                    rotation: item.rotation
-                });
-            } catch (e) {
-                this._inflight.delete(item.reqId);
-                p.reject(e);
-            }
+            this._dispatch(this._queue.shift());
         }
-        // 低优先级：仅当没有在途/排队的渲染任务时，才派发尺寸测量。
-        // 这样滚动/翻页时的栅格化不会被尺寸回填抢占线程。
-        if (this._inflight.size === 0 && this._queue.length === 0) {
+        // 2) 缩略图车道：主队列空了才派发，且只拿余量槽位。
+        //    这保证「侧边栏图片渲染不阻塞主画布渲染」。
+        this._drain_thumbs();
+        // 3) 低优先级尺寸测量：三条车道全空且没有在途时才派发。
+        if (this._inflight.size === 0 && this._queue.length === 0 && this._thumb_queue.length === 0) {
             while (this._measure_pending.size < this._measure_max_inflight && this._measure_queue.length > 0) {
                 const item = this._measure_queue.shift();
                 const p = this._measure_pending.get(item.reqId);
@@ -376,6 +418,45 @@ export class PdfRenderWorkerHost {
                     p.reject(e);
                 }
             }
+        }
+    }
+
+    /** 派发一条 render 请求（主队列与缩略图车道共用）。 */
+    _dispatch(item) {
+        const p = this._pending.get(item.reqId);
+        if (!p) return false; // 已被取消
+        this._pending.delete(item.reqId);
+        this._inflight.set(item.reqId, p);
+        try {
+            this._worker.postMessage({
+                type: 'render',
+                req: item.reqId,
+                pageNum: item.pageNum,
+                cssW: item.cssW,
+                dpr: item.dpr,
+                rotation: item.rotation
+            });
+        } catch (e) {
+            this._inflight.delete(item.reqId);
+            p.reject(e);
+        }
+        return true;
+    }
+
+    _drain_thumbs() {
+        if (this._thumb_queue.length === 0) return;
+        // 正文还有活：缩略图一律让路（哪怕槽位空着也不抢跑，免得
+        // 正文下一帧到达时又要多等一次缩略图栅格化）。
+        if (this._queue.length > 0) return;
+        let thumb_inflight = 0;
+        for (const p of this._inflight.values()) {
+            if (p?.is_thumb) thumb_inflight++;
+        }
+        let budget = Math.min(this._thumb_max_inflight, this._max_inflight - this._inflight.size) - thumb_inflight;
+        while (budget > 0 && this._thumb_queue.length > 0) {
+            const item = this._thumb_queue.shift();
+            if (!this._dispatch(item)) continue;
+            budget--;
         }
     }
 
@@ -407,10 +488,38 @@ export class PdfRenderWorkerHost {
         }
     }
 
+    /**
+     * 取消缩略图车道的一页请求（侧边栏虚拟窗口滚走后及时清理队列）。
+     * 与 cancel_render 分开：缩略图的合流 key 是 `thumb:<pageNum>`，主队列的
+     * cancel_render 只认默认通道，拿它取消缩略图会静默失效 —— 请求照样栅格化完，
+     * 位图申请后又无人接收，正是要治的那类浪费。
+     */
+    cancel_thumb(pageNum) {
+        const key = `thumb:${pageNum}`;
+        const reqId = this._by_page.get(key);
+        if (reqId == null) return false;
+        const idx = this._thumb_queue.findIndex(it => it.reqId === reqId);
+        if (idx >= 0) {
+            this._thumb_queue.splice(idx, 1);
+            const p = this._pending.get(reqId);
+            if (p) { this._pending.delete(reqId); p.reject(_cancelled_error()); }
+            this._by_page.delete(key);
+            return true;
+        }
+        if (this._inflight.has(reqId)) {
+            try { this._worker?.postMessage({ type: 'cancel', req: reqId }); } catch (_) {}
+            return true;
+        }
+        return false;
+    }
+
     /** 关闭当前文档（丢弃渲染线程侧字节与解析缓存、取消全部在途请求），worker 保留复用 */
     close_document() {
         this._cur_doc = null;
         this._open_failed_doc = null;
+        // 代号必须先加：_fail_all 会让在途 open 的等待者在微任务里 reject，
+        // 其 catch 靠代号认出「这次只是被关闭」，不再把文档钉成永久失败。
+        this._doc_generation++;
         this._fail_all(_cancelled_error());
         try { this._worker?.postMessage({ type: 'close' }); } catch (_) {}
     }
