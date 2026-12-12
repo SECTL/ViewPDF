@@ -22,11 +22,17 @@ function eq(label, got, want) {
 }
 
 function makeButton() {
+    const span = { textContent: '有可用更新' };
     return {
         style: { display: 'none' },
+        title: '',
+        ariaLabel: '',
         handlers: [],
         addEventListener(ev, fn) { this.handlers.push([ev, fn]); },
         click() { for (const [, fn] of this.handlers) fn(); },
+        // 真实 <button> 上这两个一定存在；入口文案就走它们。
+        querySelector: (sel) => (sel === 'span' ? span : null),
+        setAttribute(name, value) { if (name === 'aria-label') this.ariaLabel = value; },
     };
 }
 function makeDoc(button) {
@@ -99,6 +105,67 @@ console.log('\n=== 2. 控制器 ===');
     eq('无更新时入口隐藏', btn.style.display, 'none');
 }
 
+/* ══════════ 2b. 自动更新控制器驱动（apply_result / set_ready） ══════════
+   一次检查只发一份请求：控制器把结论推给入口渲染，两边不各查一次。 */
+{
+  // 控制器已经查过一次时，入口不再重复请求。window 上必须有 autoUpdate 且
+  // checkedOnce 才跳过 —— 否则关掉控制器会让入口永远不检查。
+  let calls = 0;
+  const btn = makeButton();
+  const c = create_home_update_controller({
+    document: makeDoc(btn),
+    check: async () => { calls++; return { has_update: true }; },
+  });
+  globalThis.window = { autoUpdate: { get_state: () => ({ checkedOnce: true }) } };
+  c.start({ autoCheckUpdate: true });
+  await new Promise(r => setTimeout(r, 0));
+  eq('控制器已查过时不重复请求', calls, 0);
+  // 结论由控制器异步推过来（init.js 先启动它）：推到时开关状态已经就位，
+  // 入口照常显示。推之前保持隐藏是对的 —— 那一刻还没有任何结论。
+  eq('结论未到之前入口保持隐藏', btn.style.display, 'none');
+  c.apply_result({ has_update: true });
+  eq('控制器结论到达后入口显示', btn.style.display, '');
+
+  globalThis.window = undefined;
+  c.start({ autoCheckUpdate: true });
+  await new Promise(r => setTimeout(r, 0));
+  eq('没有控制器时入口自己查', calls, 1);
+}
+
+console.log('\n=== 2b. apply_result / set_ready ===');
+{
+    const btn = makeButton();
+    const c = create_home_update_controller({
+        document: makeDoc(btn),
+        check: async () => ({ has_update: false }),
+        translate: (k, fb) => fb,
+    });
+    c.start({ autoCheckUpdate: true });
+    await new Promise(r => setTimeout(r, 0));
+    eq('自己检查没更新时不显示', btn.style.display, 'none');
+
+    eq('apply_result 有更新 → 显示', c.apply_result({ has_update: true, latest_version: '0.7.0' }), true);
+    eq('入口显示', btn.style.display, '');
+    eq('文案是「有可用更新」', btn.querySelector('span').textContent, '有可用更新');
+    eq('title 与 span 一致（否则悬停提示和看到的不是一个东西）', btn.title, '有可用更新');
+
+    c.set_ready(true);
+    eq('就绪后文案变成可安装', btn.querySelector('span').textContent, '更新已就绪，点击安装');
+    eq('就绪态仍然显示', btn.style.display, '');
+
+    eq('apply_result 空结果 → 不显示', c.apply_result({ has_update: false }), false);
+    eq('无更新时入口隐藏', btn.style.display, 'none');
+    eq('无更新时 ready 被清掉（否则文案停在「可安装」而按钮是隐藏的）',
+        btn.querySelector('span').textContent, '有可用更新');
+
+    c.apply_result({ has_update: true });
+    c.set_ready(false);
+    eq('取消 ready 回到「有可用更新」', btn.querySelector('span').textContent, '有可用更新');
+
+    c.on_settings_changed({ autoCheckUpdate: false });
+    eq('关开关后隐藏', btn.style.display, 'none');
+}
+
 /* ══════════ 3. 接线与隔离 ══════════ */
 console.log('\n=== 3. 接线 ===');
 {
@@ -108,6 +175,15 @@ console.log('\n=== 3. 接线 ===');
     const main = strip(read('src/main.js'));
     ok('settings-changed 通知入口', /homeUpdateEntry\?\.on_settings_changed\(settings\)/.test(main));
     ok('启动 start 在 init.js', /homeUpdateEntry\?\.start\(settings\)/.test(strip(read('src/init.js'))));
+  // 顺序是load-bearing：控制器先启动，它的一次检查结论推给入口；
+  // 反过来（入口先启动）两边会各发一次请求。
+  {
+    const initSrc = strip(read('src/init.js'));
+    const iAuto = initSrc.indexOf('window.autoUpdate?.start(settings)');
+    const iHome = initSrc.indexOf('window.homeUpdateEntry?.start(settings)');
+    ok('init.js 先启动 autoUpdate，再启动 homeUpdateEntry（否则重复请求）',
+      iAuto > 0 && iHome > iAuto);
+  }
     ok('入口点击走独立跳转函数', /open_update_settings:\s*\(\)\s*=>\s*main_open_update_settings\(\)/.test(main));
     ok('跳转函数等待 settings 初始化', /settings_open_update_page\?\.\(\)/.test(main));
 

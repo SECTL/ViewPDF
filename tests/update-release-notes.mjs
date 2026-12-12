@@ -122,21 +122,30 @@ console.log('\n=== 2b. _showUpdateResult 分支执行 ===');
         _upd: upd,
         _show_notes: (r) => { calls.push(r); },
         _show_build_identity: () => {},
+        // 后台静默下载的就绪态由独立函数反映（见 auto-update 控制器接线）；
+        // 这里只要求「有更新时也会去看一眼自动更新状态」。
+        _apply_auto_update_state: (st) => { autoStates.push(st); },
+        _auto_state: { phase: 'idle' },
         window: {},
         document: mkEl(),
     };
     const calls = [];
+    const autoStates = [];
     const show = new Function(
-        '_upd', '_show_notes', '_show_build_identity', 'window', 'document',
+        '_upd', '_show_notes', '_show_build_identity', '_apply_auto_update_state', '_auto_state',
+        'window', 'document',
         'return function(result) {\n' + body + '\n};'
-    )(ctx._upd, ctx._show_notes, ctx._show_build_identity, ctx.window, ctx.document);
+    )(ctx._upd, ctx._show_notes, ctx._show_build_identity,
+        ctx._apply_auto_update_state, ctx._auto_state, ctx.window, ctx.document);
 
     show({ has_update: true, release_notes: 'n' });
     ok('有更新分支渲染更新日志', calls.length === 1);
+    ok('有更新时会查询自动更新就绪态（后台已下完则按钮变安装）', autoStates.length === 1);
     show({ has_update: false, release_notes: 'n' });
     ok('已最新分支渲染更新日志', calls.length === 2);
     show({ channel_empty: true });
     ok('空通道走同一出口（清空并隐藏）', calls.length === 3);
+    ok('无更新 / 空通道不查自动更新态', autoStates.length === 1);
     ok('更新日志不再被 display:none 尾巴挡掉（两处均由 _show_notes 负责）',
         !/\.notes\.style\.display = 'none'/.test(body));
 }

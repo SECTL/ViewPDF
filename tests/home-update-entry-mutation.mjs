@@ -31,8 +31,22 @@ const M = [
         label: '入口恒显示（忽略开关）',
         expect: '默认关闭时入口隐藏',
         file: 'src/modules/update/home-update-entry.js',
-        from: '        if (b) b.style.display = (enabled && hasUpdate) ? \'\' : \'none\';',
-        to: "        if (b) b.style.display = '';",
+        from: '        b.style.display = (enabled && hasUpdate) ? \'\' : \'none\';',
+        to: "        b.style.display = '';",
+    },
+    {
+        label: '就绪文案与 span 不一致（悬停看到的和界面上的不是一件事）',
+        expect: 'title 与 span 一致',
+        file: 'src/modules/update/home-update-entry.js',
+        from: '        b.title = label;',
+        to: '        b.title = label + \'(x)\';',
+    },
+    {
+        label: '无更新时不清 ready（按钮隐藏却停�?�可安装�?文案）',
+        expect: '无更新时 ready 被清掉',
+        file: 'src/modules/update/home-update-entry.js',
+        from: '            hasUpdate = should_show_entry(result);\n            if (!hasUpdate) ready = false;',
+        to: '            hasUpdate = should_show_entry(result);',
     },
     {
         label: '检查失败不隐藏入口',
@@ -52,8 +66,8 @@ const M = [
         label: '通道切换不再重新检查',
         expect: '通道切换后按新通道重新请求',
         file: 'src/modules/update/home-update-entry.js',
-        from: '            if (enabled && (!prevEnabled || prevChannel !== channel)) check();',
-        to: '            if (enabled && !prevEnabled) check();',
+        from: '            if (enabled && !alreadyChecked && (!prevEnabled || prevChannel !== channel)) check();',
+        to: '            if (enabled && !alreadyChecked && !prevEnabled) check();',
     },
     {
         label: 'main.js 不再通知设置变更',
@@ -63,11 +77,41 @@ const M = [
         to: '        /* no notify */',
     },
     {
+        // 两个控制器都要改：只改 homeUpdateEntry 那一处，autoUpdate 里同样的回调
+        // 会让「入口点击走独立跳转函数」这条守卫照样命中——变异就成了空操作。
         label: '跳转回调被去掉',
         expect: '入口点击走独立跳转函数',
         file: 'src/main.js',
-        from: '    open_update_settings: () => main_open_update_settings(),',
-        to: '    /* no callback */',
+        from: [
+            'const homeUpdateEntry = create_home_update_controller({',
+            '    open_update_settings: () => main_open_update_settings(),',
+            '});',
+            'homeUpdateEntry.bind();',
+            'window.homeUpdateEntry = homeUpdateEntry;',
+            '',
+            '// 自动更新控制器：周期检查 + 后台静默下载。按钮的显隐仍归 homeUpdateEntry',
+            '// （一次检查的结论通过 apply_result 交给它），这里只负责「查 / 下 / 装」。',
+            '// 定时器只活在主窗口：OOBE 与设置面板都是短生命周期窗口，定时器等不到下一次触发。',
+            'const autoUpdate = create_auto_update_controller({',
+            '    home: homeUpdateEntry,',
+            '    open_update_settings: () => main_open_update_settings(),',
+            '});',
+        ].join('\n'),
+        to: [
+            'const homeUpdateEntry = create_home_update_controller({',
+            '    /* no callback */',
+            '});',
+            'homeUpdateEntry.bind();',
+            'window.homeUpdateEntry = homeUpdateEntry;',
+            '',
+            '// 自动更新控制器：周期检查 + 后台静默下载。按钮的显隐仍归 homeUpdateEntry',
+            '// （一次检查的结论通过 apply_result 交给它），这里只负责「查 / 下 / 装」。',
+            '// 定时器只活在主窗口：OOBE 与设置面板都是短生命周期窗口，定时器等不到下一次触发。',
+            'const autoUpdate = create_auto_update_controller({',
+            '    home: homeUpdateEntry,',
+            '    /* no callback */',
+            '});',
+        ].join('\n'),
     },
     {
         label: '跳转不再等 settings 初始化',
@@ -77,6 +121,33 @@ const M = [
         to: '        /* not awaited */',
     },
     {
+        // the guard only holds when BOTH halves are in place: without it the entry
+        // issues a second request at every launch.
+        label: '入口不再复用控制器的检查结论',
+        expect: '控制器已查过时不重复请求',
+        file: 'src/modules/update/home-update-entry.js',
+        from: `            const ctlState = (typeof window !== 'undefined')
+                ? window.autoUpdate?.get_state?.() : null;
+            // checkedOnce 要等网络返回；checkStarted 是 check() 同步置位的。
+            // 只看 checkedOnce 会让入口在控制器请求还在飞时再发一条同样的请求。
+            const alreadyChecked = ctlState && (ctlState.checkedOnce === true || ctlState.checkStarted === true);
+            if (enabled && !alreadyChecked) check();`,
+        to: `            if (enabled) check();`,
+      },
+      {
+        // the order is load-bearing: the controller pushes its result to the entry,
+        // so it has to start first. Reversing the two lines is invisible in review.
+        label: '启动顺序反了（两边各发一次请求）',
+        expect: 'init.js 先启动 autoUpdate，再启动 homeUpdateEntry',
+        file: 'src/init.js',
+        from: `            window.autoUpdate?.start(settings);
+            // 主页更新入口：默认关闭，只有开启后才静默检查
+            window.homeUpdateEntry?.start(settings);`,
+        to: `            // 主页更新入口：默认关闭，只有开启后才静默检查
+            window.homeUpdateEntry?.start(settings);
+            window.autoUpdate?.start(settings);`,
+      },
+      {
         label: 'init.js 不再启动入口',
         expect: '启动 start 在 init.js',
         file: 'src/init.js',

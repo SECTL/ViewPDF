@@ -99,9 +99,12 @@ const M = [
   { label: '改成两段式缓存 state', expect: '无 state 缓存 Update',
     file: 'src-tauri/src/lib.rs',
     from: 'let mut downloaded: usize = 0;', to: 'let _state = Mutex<Option<Update>>::new(None); let mut downloaded: usize = 0;' },
+  // lib.rs 里现在有两处 emit（updater_download + updater_install_and_restart）。
+  // 只改一处另一处还在发，事件名守卫 `includes('"updater-progress"')` 仍然命中 —
+  // 变异就成了空操作。所以这里用 replaceAll 语义一次全改。
   { label: '进度事件名改掉', expect: '进度事件 updater-progress',
     file: 'src-tauri/src/lib.rs',
-    from: 'app.emit("updater-progress", pct)', to: 'app.emit("other-progress", pct)' },
+    fromAll: 'app.emit("updater-progress", pct)', to: 'app.emit("other-progress", pct)' },
   { label: '去掉 updater 的下载 timeout', expect: 'timeout 已设置',
     file: 'src-tauri/src/lib.rs',
     from: '.timeout(std::time::Duration::from_secs(300))\n        .build()\n        .map_err(|e| e.to_string())?\n        .check()',
@@ -166,12 +169,14 @@ for (const m of M) {
   }
   const target = path.join(tmpDir, m.file);
   const src = fs.readFileSync(target, 'utf8');
-  if (!src.includes(m.from)) {
+  if (!src.includes(m.fromAll || m.from)) {
     console.log(`FAIL  ${m.label}  (变异锚点未找到)`);
     fail++;
     continue;
   }
-  fs.writeFileSync(target, src.replace(m.from, m.to));
+  fs.writeFileSync(target, m.fromAll
+    ? src.split(m.fromAll).join(m.to)
+    : src.replace(m.from, m.to));
 
   let out = '';
   let code = 0;

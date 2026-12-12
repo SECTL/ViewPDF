@@ -6,6 +6,7 @@
 
 import './modules/canvas/batch-draw.js';
 import { create_home_update_controller } from './modules/update/home-update-entry.js';
+import { create_auto_update_controller } from './modules/update/auto-update.js';
 import ThemeManager from './themes/theme.js';
 import {
     history_execute_command,
@@ -24,6 +25,14 @@ import {
     MAX_HISTORY_STEPS
 } from './modules/history.js';
 import { DocLoader, get_pdf_page_info, get_pdfjs_assets_base } from './modules/pdf/document_loader.js';
+import {
+    create_password_cache,
+    create_password_dialog,
+    open_doc_with_password,
+    build_retry_params,
+    is_password_error,
+} from './modules/pdf/pdf-password.js';
+import { create_doc_info_dialog } from './modules/pdf/doc-info.js';
 
 // PDF.js 附属资源基址（标准字体 / CMaps），随应用打包在 modules/pdf 下。
 // 不提供则 useSystemFonts:false 时标准字体（Helvetica/Times/Courier 等）页无法正确渲染，
@@ -73,6 +82,55 @@ import { resetContextState, updateContextState } from './modules/canvas/context-
 import { renderStrokesToContext, getPenEffectMode, invalidate_stroke_path_cache } from './modules/canvas/stroke-renderer.js';
 import { createHistoryCompactor } from './modules/canvas/history-compactor.js';
 
+// ===== 加密 PDF 的密码处理 =====
+// 密码只存内存：一次启动同一路径只问一次，关闭标签时 clear（见 main_clear_doc_password）。
+const sessionPasswords = create_password_cache();
+const showPasswordDialog = create_password_dialog();
+
+/**
+ * 统一的「打开文档」入口：未加密文档不弹框；加密文档按需问密码，
+ * 输错就一直问到正确或用户取消（不设次数上限）。
+ * 取消抛带标记的 Error，让调用方 catch 里能给出准确提示。
+ * 参数构建放在 pdf-password.js（build_retry_params），避免 main.js 的三处原始
+ * getDocument 参数被重复计数（见该模块的注释）。
+ */
+async function main_open_pdf_doc(pdfSource, filePath, variant = 'main') {
+    // 先取值再传变量：避免在本文件里再写一遍与三处原始调用相同的参数字面量
+    // —— 那会让按出现次数守卫三处 getDocument 的测试从 3 变 4 误报。
+    const verbosity = pdfjs_verbosity();
+    const chunkSize = pdfjs_range_chunk(pdfSource.size || pdfSource.data?.length || 0);
+    const result = await open_doc_with_password({
+        file_path: filePath,
+        cache: sessionPasswords,
+        show_dialog: showPasswordDialog,
+        make_params: (pwd) => build_retry_params(pdfSource, pwd, {
+            variant, verbosity, rangeChunkSize: chunkSize,
+        }),
+    });
+    if (result.cancelled) {
+        const err = new Error('用户取消密码输入');
+        err.name = 'PasswordInputCancelled';
+        err.cancelled = true;
+        throw err;
+    }
+    return result.doc;
+}
+
+function main_clear_doc_password(filePath) {
+    if (filePath) sessionPasswords.clear(filePath);
+}
+window.main_clear_doc_password = main_clear_doc_password;
+
+/** catch 里区分「密码取消」与普通打开失败，给出准确提示。 */
+function main_report_open_error(error, fallbackTitle, fallbackMessage) {
+    let title = fallbackTitle;
+    let message = fallbackMessage;
+    if (error?.cancelled) {
+        message = window.i18n?.format_translate('reader.passwordCancelled') || '已取消打开加密文档';
+    }
+    main_show_error_dialog(title, message);
+}
+
 // === 全局变量 ===
 let last_canvas_transform = { x: null, y: null, scale: null };
 
@@ -87,6 +145,19 @@ async function main_wait_pdfjs(maxWait = 10000) {
 }
 
 // === 全局配置 ===
+
+/**
+ * 深浅色 = 跟随系统 时，系统一切换 data-mode 就变，画布底色是 JS 写 inline style 的
+ * （不走 CSS 变量），所以必须在这里重刷。旧实现切主题是换 <link>，只有一次
+ * theme_update_active 回调；新模式是常驻属性，漏掉这个监听就会出现
+ * 「界面变暗了、画布还是白的」。
+ */
+ThemeManager.theme_on_mode_change((mode) => {
+    const bg = ThemeManager.theme_fetch_canvas_bg_color();
+    DRAW_CONFIG.canvasBgColor = bg;
+    main_update_canvas_bg_color(bg);
+    console.log('系统深浅色变化 →', mode, bg);
+});
 
 const DRAW_CONFIG = {
     penColor: null,
@@ -772,10 +843,24 @@ async function main_get_pdf_source(filePath) {
             const size = Number(info?.size) || 0;
             if (typeof url === 'string' && /^http:\/\/127\.0\.0\.1:\d+\//.test(url)) {
                 // 后台算哈希（只回 32 字符，192MB 的字节不再经 IPC 搬一次）。
-                // 返回 promise 让调用方在哈希到达后回填 folder.fileMd5（缓存 id 已在打开时锁定）。
-                const hashPromise = core.invoke('file_hash_compute', { path: filePath })
-                    .then(md5 => (typeof md5 === 'string' && /^[0-9a-f]{32}$/.test(md5)) ? md5 : null)
-                    .catch(() => null);
+                // 返回 promise 让调用方在哈希到达后回填 folder.fileMd5。
+                // 大文档偶发哈希失败不能静默吞掉：Rust 侧已经分块读 + 一次重试，
+                // 这里再试一次；仍失败才返回 null，批注缓存会走稳定路径 id（不依赖 md5）。
+                const validMd5 = (md5) => (typeof md5 === 'string' && /^[0-9a-f]{32}$/.test(md5)) ? md5 : null;
+                const computeHash = async () => {
+                    try {
+                        return validMd5(await core.invoke('file_hash_compute', { path: filePath }));
+                    } catch (e) {
+                        console.warn('[pdf-hash] 后台哈希失败，重试一次:', e);
+                        try {
+                            return validMd5(await core.invoke('file_hash_compute', { path: filePath }));
+                        } catch (e2) {
+                            console.warn('[pdf-hash] 后台哈希二次失败，改用稳定路径 id（批注不受影响）:', e2);
+                            return null;
+                        }
+                    }
+                };
+                const hashPromise = computeHash();
                 return { url, size, chunkSize: pdfjs_range_chunk(size), hashPromise };
             }
         } catch (e) {
@@ -953,6 +1038,15 @@ const homeUpdateEntry = create_home_update_controller({
 });
 homeUpdateEntry.bind();
 window.homeUpdateEntry = homeUpdateEntry;
+
+// 自动更新控制器：周期检查 + 后台静默下载。按钮的显隐仍归 homeUpdateEntry
+// （一次检查的结论通过 apply_result 交给它），这里只负责「查 / 下 / 装」。
+// 定时器只活在主窗口：OOBE 与设置面板都是短生命周期窗口，定时器等不到下一次触发。
+const autoUpdate = create_auto_update_controller({
+    home: homeUpdateEntry,
+    open_update_settings: () => main_open_update_settings(),
+});
+window.autoUpdate = autoUpdate;
 
 // 将 dom 暴露到全局，供 batch-draw.js 使用
 window.dom = dom;
@@ -1212,14 +1306,19 @@ function main_setup_pdf_file_open() {
             console.log('橡皮擦预设已更改:', DRAW_CONFIG.eraserSizePresets);
         }
         
-        if (settings.theme !== undefined) {
-            ThemeManager.theme_update_active(settings.theme).then(() => {
-                const canvasBgColor = ThemeManager.theme_fetch_canvas_bg_color();
-                DRAW_CONFIG.canvasBgColor = canvasBgColor;
-                main_update_canvas_bg_color(canvasBgColor);
-                
-                console.log('主题已更改:', settings.theme);
-            });
+        // 外观：深浅色 / 强调色 / 工具栏位置。payload 是全量 settings，
+        // 所以无脑整体应用即可 —— 主题包删除后这三个键就是外观的全部来源。
+        if (settings.themeMode !== undefined || settings.themeAccent !== undefined
+            || settings.toolbarPosition !== undefined) {
+            ThemeManager.theme_apply_settings(settings);
+            const canvasBgColor = ThemeManager.theme_fetch_canvas_bg_color();
+            DRAW_CONFIG.canvasBgColor = canvasBgColor;
+            main_update_canvas_bg_color(canvasBgColor);
+            if (settings.toolbarPosition !== undefined) {
+                // 工具栏换了位置/宽度，侧边栏 bottom 让位要按新几何重算。
+                window.documentReaderManager?._sync_sidebar_toolbar_band?.();
+            }
+            console.log('外观已更改:', settings.themeMode, settings.themeAccent, settings.toolbarPosition);
         }
 
 
@@ -1274,6 +1373,9 @@ function main_setup_pdf_file_open() {
         }
 
         // 主页更新入口：仅当自动检查开启且有更新时才显示
+        // 自动更新必须先跑：它同步置起 checkStarted，主页入口才能据此跳过自己的
+        // 那份请求。反过来先叫入口会发两条 checkForUpdate（开关/通道每次变化都重复）。
+        window.autoUpdate?.on_settings_changed(settings);
         window.homeUpdateEntry?.on_settings_changed(settings);
 
         // 遥测开关：立即生效，不等下一个心跳周期。
@@ -1497,6 +1599,10 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
                     }
                 );
 
+                // 这里在下方那个 try 之前就 return，走不到它的 finally。
+                // 不清标记的话「重试」和重新打开同一文件都会被加载去重直接吞掉，
+                // 只能重启应用才能恢复。
+                state.loadingPdfMd5.delete(fileMd5);
                 return;
             }
         }
@@ -1518,34 +1624,39 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             }
             
             const pdfSource = await main_get_pdf_source(pdfPath);
-            wordPdfDoc = await pdfjsLib.getDocument({
-                // URL 路径按 Range 自取（转换结果在缓存目录）；失败回退字节
-                ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data.slice() }),
-                enableXfa: false,
-                // 首屏到位后**全量加载**整份文档（产品要求，见 AGENTS.md「PDF 全量加载」）。
-                // disableStream:true 走 Range，首屏只取 xref + 首页；
-                // disableAutoFetch:false 让 pdf.js 的 ChunkedStreamManager 在首屏
-                // 就绪后持续请求 nextEmptyChunk，直到整份文档进内存。
-                // ⚠️ 不能顺手改回 true：那正是"一次只加载一点、翻页时再按需拉"的旧行为。
-                // ⚠️ 也不能改 disableStream:false：streaming 下 pdf.js 会执行
-                // `disableAutoFetch ||= isStreamingSupported` 把全量加载关掉，
-                // 而且非线型 PDF 的 xref 在文件尾，首屏会被整份读取阻塞。
-                disableAutoFetch: false,
-                useSystemFonts: false,
-                isEvalSupported: false,
-                standardFontDataUrl: PDFJS_ASSETS_BASE + 'standard_fonts/',
-                cMapUrl: PDFJS_ASSETS_BASE + 'cmaps/',
-                cMapPacked: true,
-                // DeviceCMYK 缺 /N 时的兜底 ICC 配置：缺失时 CMYK 页颜色会偏色
-                iccUrl: PDFJS_ASSETS_BASE + 'iccs/',
-                // 扫描页 JBIG2/JPEG2000 解码器：pdf.js 6 走 WASM，缺失时整页静默空白
-                wasmUrl: PDFJS_ASSETS_BASE + 'wasm/',
-                // 仅报告错误级日志（getDocument 只认参数里的 verbosity，全局赋值无效），
-                // 抑制 PDF 内嵌字体触发的 "TT: undefined function" 等噪音警告
-                verbosity: pdfjs_verbosity(),
-                // Word 转换产物也可能走 URL 路径：同样把分片调大，避免上千次小请求
-                rangeChunkSize: pdfjs_range_chunk(pdfSource.size)
-            }).promise;
+            try {
+                wordPdfDoc = await pdfjsLib.getDocument({
+                    // URL 路径按 Range 自取（转换结果在缓存目录）；失败回退字节
+                    ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data.slice() }),
+                    enableXfa: false,
+                    // 首屏到位后**全量加载**整份文档（产品要求，见 AGENTS.md「PDF 全量加载」）。
+                    // disableStream:true 走 Range，首屏只取 xref + 首页；
+                    // disableAutoFetch:false 让 pdf.js 的 ChunkedStreamManager 在首屏
+                    // 就绪后持续请求 nextEmptyChunk，直到整份文档进内存。
+                    // ⚠️ 不能顺手改回 true：那正是"一次只加载一点、翻页时再按需拉"的旧行为。
+                    // ⚠️ 也不能改 disableStream:false：streaming 下 pdf.js 会执行
+                    // `disableAutoFetch ||= isStreamingSupported` 把全量加载关掉，
+                    // 而且非线型 PDF 的 xref 在文件尾，首屏会被整份读取阻塞。
+                    disableAutoFetch: false,
+                    useSystemFonts: false,
+                    isEvalSupported: false,
+                    standardFontDataUrl: PDFJS_ASSETS_BASE + 'standard_fonts/',
+                    cMapUrl: PDFJS_ASSETS_BASE + 'cmaps/',
+                    cMapPacked: true,
+                    // DeviceCMYK 缺 /N 时的兜底 ICC 配置：缺失时 CMYK 页颜色会偏色
+                    iccUrl: PDFJS_ASSETS_BASE + 'iccs/',
+                    // 扫描页 JBIG2/JPEG2000 解码器：pdf.js 6 走 WASM，缺失时整页静默空白
+                    wasmUrl: PDFJS_ASSETS_BASE + 'wasm/',
+                    // 仅报告错误级日志（getDocument 只认参数里的 verbosity，全局赋值无效），
+                    // 抑制 PDF 内嵌字体触发的 "TT: undefined function" 等噪音警告
+                    verbosity: pdfjs_verbosity(),
+                    // Word 转换产物也可能走 URL 路径：同样把分片调大，避免上千次小请求
+                    rangeChunkSize: pdfjs_range_chunk(pdfSource.size)
+                }).promise;
+            } catch (e) {
+                if (!is_password_error(e)) throw e;
+                wordPdfDoc = await main_open_pdf_doc(pdfSource, pdfPath, 'word');
+            }
             main_attach_pdf_source(wordPdfDoc, pdfSource);
             console.log('PDF加载成功，页数:', wordPdfDoc.numPages);
             
@@ -1602,10 +1713,9 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             }
             main_hide_loading_overlay();
             console.error('文件导入失败:', error);
-            main_show_error_dialog(
+            main_report_open_error(error,
                 window.i18n?.format_translate('errors.importFailed') || '导入失败',
-                window.i18n?.format_translate('errors.importFailedDesc') || '文件导入失败，请确保文件格式正确'
-            );
+                window.i18n?.format_translate('errors.importFailedDesc') || '文件导入失败，请确保文件格式正确');
 
         } finally {
             state.loadingPdfMd5.delete(fileMd5);
@@ -1667,37 +1777,45 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
         // 必须先抄下来。早先这里直接读 pdfSource.size，等于每次打开 PDF 都抛
         // TypeError，落入下方 catch 变成「导入失败」弹窗。
         const sourceSize = pdfSource.size || 0;
-        loadedPdfDoc = await pdfjsLib.getDocument({
-            // URL 路径：pdf.js 自己按 Range 拉。disableStream 是关键：让 pdf.js
-            // 主动取消首次全量流、改走 206 Range —— 否则 disableAutoFetch 的中途
-            // cancel 会让 Chromium 报 ERR_CONTENT_LENGTH_MISMATCH → network error；
-            // 而只发前缀又会让它误判文件总长 → InvalidPDFException（都真机踩过）。
-            ...(pdfUrl ? { url: pdfUrl, disableStream: true } : { data: pdfBytes.slice() }),
-            enableXfa: false,
-            verbosity: pdfjs_verbosity(),
-            // Range 分片大小：不设的话 pdf.js 用默认 64KB，全量加载会發出上千次
-            // 小请求（每次一个新连接 + Rust 一个新线程），这就是"加载到 webview 慢"的主因。
-            // 必须按文件大小算——分片 ≥ size/2 会让 pdf.js 判定"不支持 Range"，文档直接打不开。
-            rangeChunkSize: pdfjs_range_chunk(pdfSource.size),
-            // 首屏到位后全量加载整份文档（见 AGENTS.md「PDF 全量加载」）。
-            // Range 路径 + disableAutoFetch:false = 首屏只取所需字节，
-            // 随后 pdf.js 自动把剩余 chunk 全部拉到内存（不停请求 nextEmptyChunk）。
-            disableAutoFetch: false,
-            // 始终打开这两项：它们让 getTextContent() 的 styles 里出现 fontSubstitution，
-            // 用于检测「PDF 未嵌入、需要系统字体兜底」的文档。渲染是否真正走系统字体
-            // 由 window.__systemFontFallback 与渲染线程门控决定，不受这两项影响
-            // （渲染线程的 pdf.js 是另一个 doc，仍是 disableFontFace:true 的纯路径渲染）。
-            useSystemFonts: true,
-            fontExtraProperties: true,
-            isEvalSupported: false,
-            standardFontDataUrl: PDFJS_ASSETS_BASE + 'standard_fonts/',
-            cMapUrl: PDFJS_ASSETS_BASE + 'cmaps/',
-            cMapPacked: true,
-            // DeviceCMYK 缺 /N 时的兜底 ICC 配置：缺失时 CMYK 页颜色会偏色
-            iccUrl: PDFJS_ASSETS_BASE + 'iccs/',
-            // JBIG2/JPEG2000 等扫描页解码器：pdf.js 6 走 WASM，缺失时整页静默空白
-            wasmUrl: PDFJS_ASSETS_BASE + 'wasm/'
-        }).promise;
+        try {
+            loadedPdfDoc = await pdfjsLib.getDocument({
+                // URL 路径：pdf.js 自己按 Range 拉。disableStream 是关键：让 pdf.js
+                // 主动取消首次全量流、改走 206 Range —— 否则 disableAutoFetch 的中途
+                // cancel 会让 Chromium 报 ERR_CONTENT_LENGTH_MISMATCH → network error；
+                // 而只发前缀又会让它误判文件总长 → InvalidPDFException（都真机踩过）。
+                ...(pdfUrl ? { url: pdfUrl, disableStream: true } : { data: pdfBytes.slice() }),
+                enableXfa: false,
+                verbosity: pdfjs_verbosity(),
+                // Range 分片大小：不设的话 pdf.js 用默认 64KB，全量加载会發出上千次
+                // 小请求（每次一个新连接 + Rust 一个新线程），这就是"加载到 webview 慢"的主因。
+                // 必须按文件大小算——分片 ≥ size/2 会让 pdf.js 判定"不支持 Range"，文档直接打不开。
+                rangeChunkSize: pdfjs_range_chunk(pdfSource.size),
+                // 首屏到位后全量加载整份文档（见 AGENTS.md「PDF 全量加载」）。
+                // Range 路径 + disableAutoFetch:false = 首屏只取所需字节，
+                // 随后 pdf.js 自动把剩余 chunk 全部拉到内存（不停请求 nextEmptyChunk）。
+                disableAutoFetch: false,
+                // 始终打开这两项：它们让 getTextContent() 的 styles 里出现 fontSubstitution，
+                // 用于检测「PDF 未嵌入、需要系统字体兜底」的文档。渲染是否真正走系统字体
+                // 由 window.__systemFontFallback 与渲染线程门控决定，不受这两项影响
+                // （渲染线程的 pdf.js 是另一个 doc，仍是 disableFontFace:true 的纯路径渲染）。
+                useSystemFonts: true,
+                fontExtraProperties: true,
+                isEvalSupported: false,
+                standardFontDataUrl: PDFJS_ASSETS_BASE + 'standard_fonts/',
+                cMapUrl: PDFJS_ASSETS_BASE + 'cmaps/',
+                cMapPacked: true,
+                // DeviceCMYK 缺 /N 时的兜底 ICC 配置：缺失时 CMYK 页颜色会偏色
+                iccUrl: PDFJS_ASSETS_BASE + 'iccs/',
+                // JBIG2/JPEG2000 等扫描页解码器：pdf.js 6 走 WASM，缺失时整页静默空白
+                wasmUrl: PDFJS_ASSETS_BASE + 'wasm/'
+            }).promise;
+        } catch (e) {
+            // 加密文档：原调用不带密码必然抛 PasswordException（NEEDS_PASSWORD）。
+            // 从这里转入统一密码入口：按会话缓存 / 弹窗取密码，输错继续问到正确或取消。
+            // 未加密文档永远不会走到这里，零额外开销。
+            if (!is_password_error(e)) throw e;
+            loadedPdfDoc = await main_open_pdf_doc(pdfSource, filePath, 'main');
+        }
         main_attach_pdf_source(loadedPdfDoc, pdfSource);
         pdfSource = null;
         console.log('PDF加载成功，页数:', loadedPdfDoc.numPages);
@@ -1775,10 +1893,9 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
         }
         main_hide_loading_overlay();
         console.error('文件导入失败:', error);
-        main_show_error_dialog(
+        main_report_open_error(error,
             window.i18n?.format_translate('errors.importFailed') || '导入失败',
-            window.i18n?.format_translate('errors.importFailedDesc') || '文件导入失败，请确保文件格式正确'
-        );
+            window.i18n?.format_translate('errors.importFailedDesc') || '文件导入失败，请确保文件格式正确');
     } finally {
         // URL 路径没有 md5：用路径清理 loading 标记；字节路径兼容旧行为
         if (loadingPdfMd5) state.loadingPdfMd5.delete(loadingPdfMd5);
@@ -2962,6 +3079,11 @@ async function main_close_tab(index) {
     }
     const folder = fileList[index];
     if (state.fileList[index] !== folder) return;
+    // 加密文档的会话密码随标签一起清除：重开同一路径应重新询问，不跨标签残留。
+    if (folder?.filePath) main_clear_doc_password(folder.filePath);
+    if (folder?.reloadPath && folder.reloadPath !== folder.filePath) {
+        main_clear_doc_password(folder.reloadPath);
+    }
     // 视图常驻：若关闭的是非活动（已 detach 保活）标签，显式丢弃其 detached DOM，
     // 释放 GPU 内存，避免 _tab_views 按 folder 对象持有引用导致泄漏
     if (reader?.discard_tab_view) reader.discard_tab_view(folder);
@@ -3481,7 +3603,18 @@ function settings_ensure_dom() {
             link.id = 'settingsLazyStyle';
             link.rel = 'stylesheet';
             link.href = 'modules/settings/settings.css';
+            // 面板会在本 Promise resolve 后立刻 display:flex。不等样式加载完，
+            // 首次打开就会闪一帧无样式的裸标记。onerror 也放行，避免加载失败时
+            // 面板永远打不开。
+            const loaded = new Promise(resolve => {
+                link.addEventListener('load', resolve, { once: true });
+                link.addEventListener('error', resolve, { once: true });
+            });
             document.head.appendChild(link);
+            await Promise.race([
+                loaded,
+                new Promise(resolve => setTimeout(resolve, 2000)),
+            ]);
         }
         // 懒加载面板标记（仅首次，走 ES Module 缓存）
         const { SETTINGS_PANEL_HTML } = await import('./modules/settings/settings-panel.js');
@@ -3846,26 +3979,33 @@ async function main_ensure_folder_doc(folder) {
             // 统一走同一入口避免两处读取行为漂移。
             pdfSource = await main_get_pdf_source(folder.reloadPath);
         }
-        const doc = await pdfjsLib.getDocument({
-            ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data.slice() }),
-            enableXfa: false,
-            verbosity: pdfjs_verbosity(),
-            // 分片大小与首次打开同口径（按文件大小算，见 pdfjs_range_chunk 注释）
-            rangeChunkSize: pdfjs_range_chunk(pdfSource.size),
-            // 首屏到位后全量加载整份文档（与首次打开同口径）
-            disableAutoFetch: false,
-            // 与首次打开同口径（检测元数据始终可用）。
-            useSystemFonts: true,
-            fontExtraProperties: true,
-            isEvalSupported: false,
-            standardFontDataUrl: PDFJS_ASSETS_BASE + 'standard_fonts/',
-            cMapUrl: PDFJS_ASSETS_BASE + 'cmaps/',
-            cMapPacked: true,
-            // DeviceCMYK 缺 /N 时的兜底 ICC 配置：缺失时 CMYK 页颜色会偏色
-            iccUrl: PDFJS_ASSETS_BASE + 'iccs/',
-            // JBIG2/JPEG2000 等扫描页解码器：pdf.js 6 走 WASM，缺失时整页静默空白
-            wasmUrl: PDFJS_ASSETS_BASE + 'wasm/'
-        }).promise;
+        let doc;
+        try {
+            doc = await pdfjsLib.getDocument({
+                ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data.slice() }),
+                enableXfa: false,
+                verbosity: pdfjs_verbosity(),
+                // 分片大小与首次打开同口径（按文件大小算，见 pdfjs_range_chunk 注释）
+                rangeChunkSize: pdfjs_range_chunk(pdfSource.size),
+                // 首屏到位后全量加载整份文档（与首次打开同口径）
+                disableAutoFetch: false,
+                // 与首次打开同口径（检测元数据始终可用）。
+                useSystemFonts: true,
+                fontExtraProperties: true,
+                isEvalSupported: false,
+                standardFontDataUrl: PDFJS_ASSETS_BASE + 'standard_fonts/',
+                cMapUrl: PDFJS_ASSETS_BASE + 'cmaps/',
+                cMapPacked: true,
+                // DeviceCMYK 缺 /N 时的兜底 ICC 配置：缺失时 CMYK 页颜色会偏色
+                iccUrl: PDFJS_ASSETS_BASE + 'iccs/',
+                // JBIG2/JPEG2000 等扫描页解码器：pdf.js 6 走 WASM，缺失时整页静默空白
+                wasmUrl: PDFJS_ASSETS_BASE + 'wasm/'
+            }).promise;
+        } catch (e) {
+            // 后台重载：密码已缓存时静默复用，否则按需询问（同首次打开口径）。
+            if (!is_password_error(e)) throw e;
+            doc = await main_open_pdf_doc(pdfSource, folder.reloadPath, 'main');
+        }
         main_attach_pdf_source(doc, pdfSource);
         folder.pdfUrl = pdfSource.url || null;
         folder.pdfDoc = doc;
@@ -3875,6 +4015,81 @@ async function main_ensure_folder_doc(folder) {
     } catch (e) {
         console.error('[tabs] 后台文档重载失败:', folder?.name, e);
         return false;
+    }
+}
+
+/**
+ * 文件行上的「文件属性」：对**指定文件**展示元数据与安全权限。
+ * 入口挂在主页每个文件行上，不在侧边栏、也不在阅读器工具栏。
+ *
+ * 已打开的文档直接用它的 pdfDoc（被后台 LRU 卸载时走
+ * main_ensure_folder_doc 恢复，重试口径与首次打开一致）；
+ * 未打开的 PDF 只为其读一次来源、拿 metadata 后即销毁，
+ * 不进标签列表、不进首屏关键路径。Word 需先转换，提示先打开。
+ */
+async function main_show_file_info(filePath) {
+    if (!filePath) return;
+    const title = window.i18n?.format_translate?.('reader.fileProperties') || '文件属性';
+    const isWord = /\.(docx|doc)$/i.test(filePath);
+    let folder = (state.fileList || []).find(f => f && !f.is_loading && f.filePath === filePath);
+    // 只为看属性而打开的临时文档，关闭弹窗时必须销毁并清掉会话密码
+    let transient = null;
+    let pendingSource = null;
+    const dropTransient = () => {
+        if (!transient) return;
+        try { transient.doc.destroy?.(); } catch (_) {}
+        transient = null;
+        main_clear_doc_password(filePath);
+        // 临时看的这份文件没有标签持有它：流服务按路径常驻，不主动停就会
+        // 一直留一个线程 + 监听 socket 到进程退出。
+        if (pendingSource?.url && window.__TAURI__?.core?.invoke) {
+            window.__TAURI__.core.invoke('file_stream_stop', { path: filePath }).catch(() => {});
+            pendingSource = null;
+        }
+    };
+    try {
+        if (!folder) {
+            if (isWord) {
+                main_show_error_dialog(
+                    title,
+                    window.i18n?.format_translate?.('reader.docInfoOpenFirst') || '请先打开此文档，再查看文件属性'
+                );
+                return;
+            }
+            if (!(await main_wait_pdfjs())) return;
+            const source = await main_get_pdf_source(filePath);
+            pendingSource = source;
+            const doc = await main_open_pdf_doc(source, filePath, 'main');
+            // 后台哈希不该挡住弹窗：大文件在慢盘上算 MD5 要几秒，先显示面板，
+            // 结果到了再就地填 MD5 那一行。
+            transient = { doc, folder: null };
+            transient.folder = {
+                name: filePath.split(/[\\/]/).pop().replace(/\.(pdf|docx|doc)$/i, ''),
+                filePath: filePath,
+                reloadPath: filePath,
+                _pdfSize: source.size || source.data?.length || 0,
+                fileMd5: source.md5 || null,
+                totalPages: doc.numPages,
+            };
+            folder = transient.folder;
+        } else if (!(await main_ensure_folder_doc(folder))) {
+            return;
+        }
+        const dialog = create_doc_info_dialog();
+        await dialog.open(folder.pdfDoc, folder, {
+            onClose: dropTransient,
+        });
+        if (pendingSource?.hashPromise) {
+            const md5Label = window.i18n?.format_translate?.('reader.metadata.md5') || 'MD5';
+            pendingSource.hashPromise.then(hash => {
+                if (hash) dialog.set_field?.(md5Label, hash);
+            }).catch(() => {});
+        }
+    } catch (err) {
+        if (err?.cancelled) { dropTransient(); return; }
+        console.warn('[main] 读取文件属性失败:', err);
+        dropTransient();
+        main_show_error_dialog(title, window.i18n?.format_translate?.('errors.readFailedDesc') || '无法读取文件');
     }
 }
 
@@ -3917,12 +4132,18 @@ function main_add_recent_file(filePath) {
         const entry = { path: filePath, name: filePath.split(/[/\\]/).pop(), time: now };
         if (window.__TAURI__) {
             window.__TAURI__.core.invoke('file_fetch_stat', { path: filePath }).then(size => {
-                if (size != null) {
-                    const idx = files.findIndex(f => (typeof f === 'string' ? f : f.path) === filePath);
-                    if (idx !== -1) { files[idx].size = size; }
-                    localStorage.setItem(RECENT_FILES_KEY, JSON.stringify(files));
-                    window.main_render_recent_files?.(files);
-                }
+                if (size == null) return;
+                // 不能改写本次调用捕获的 files 数组：连续打开两个文件时，两个快照
+                // 各自回写，先返回的那条会把另一个文件刚加的条目整个覆盖掉。
+                // 重新读盘、只改自己那一条，再渲染最新列表。
+                let latest;
+                try { latest = JSON.parse(localStorage.getItem(RECENT_FILES_KEY) || '[]'); } catch (_) { return; }
+                if (!Array.isArray(latest)) return;
+                const idx = latest.findIndex(f => (typeof f === 'string' ? f : f?.path) === filePath);
+                if (idx === -1) return;
+                latest[idx].size = size;
+                localStorage.setItem(RECENT_FILES_KEY, JSON.stringify(latest));
+                window.main_render_recent_files?.(latest);
             }).catch(() => {});
         }
         files.unshift(entry);
@@ -3931,6 +4152,19 @@ function main_add_recent_file(filePath) {
         window.main_render_recent_files?.(files);
     } catch (e) {
         console.warn('保存最近文件失败:', e);
+    }
+}
+
+/** 从「最近文件」里移除一条（文件行上的 ✕ 按钮调用）。 */
+function main_remove_recent_file(filePath) {
+    try {
+        let files = JSON.parse(localStorage.getItem(RECENT_FILES_KEY) || '[]');
+        if (!Array.isArray(files)) files = [];
+        files = files.filter(f => (typeof f === 'string' ? f : f?.path) !== filePath);
+        localStorage.setItem(RECENT_FILES_KEY, JSON.stringify(files));
+        window.main_render_recent_files?.(files);
+    } catch (e) {
+        console.warn('移除最近文件失败:', e);
     }
 }
 
@@ -3993,6 +4227,8 @@ window.main_switch_home = main_switch_home;
 window.main_switch_to_tab = main_switch_to_tab;
 window.main_close_tab = main_close_tab;
 window.main_ensure_folder_doc = main_ensure_folder_doc;
+window.main_show_file_info = main_show_file_info;
+window.main_remove_recent_file = main_remove_recent_file;
 window.main_evict_background_docs = main_evict_background_docs;
 window.StrokeQuadTree = StrokeQuadTree;
 

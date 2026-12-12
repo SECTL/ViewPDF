@@ -45,3 +45,22 @@ export async function onUpdaterProgress(callback) {
   const { listen } = window.__TAURI__.event;
   return await listen(UPDATER_PROGRESS_EVENT, (event) => callback(event.payload));
 }
+
+/**
+ * 只 check + 下载 + 验签，不安装（Rust: updater_download）。
+ * 自动更新的「后台静默下载」走这条：下载阶段就完成签名校验，成功后安装包驻留 Rust 侧，
+ * 安装由 updaterInstallStashed 取出执行。
+ */
+export async function updaterDownload() {
+  const { invoke } = window.__TAURI__.core;
+  return await invoke('updater_download');
+}
+
+/**
+ * 安装已下载并验签的更新包（Rust: updater_install_stashed）。
+ * 没有存档时抛错 —— 调用方（设置面板）据此回退到「点一次按钮走完整下载安装」。
+ */
+export async function updaterInstallStashed() {
+  const { invoke } = window.__TAURI__.core;
+  await invoke('updater_install_stashed');
+}

@@ -4,6 +4,9 @@
  * 独立于设置面板：默认关闭（autoCheckUpdate=false），开启后启动时静默检查，
  * 仅在明确 has_update 时显示侧边栏底部的入口。失败 / 通道为空一律不显示、
  * 不打扰用户。所有外部依赖通过 deps 注入，便于 node 测试真跑。
+ *
+ * 自动更新（auto-update.js）开启后，「查」由它负责：一次检查的结论通过
+ * apply_result 推到这里渲染。两边不各查一次，也就不会出现两套真相。
  */
 import { checkForUpdate } from './update.js';
 
@@ -14,8 +17,13 @@ export function should_show_entry(result) {
 
 export function create_home_update_controller(deps = {}) {
     const doc = deps.document || globalThis.document;
+    const translate = deps.translate || ((key, fallback) => {
+        const v = (typeof window !== 'undefined') ? window.i18n?.format_translate?.(key) : undefined;
+        return (typeof v === 'string' && v && v !== key) ? v : fallback;
+    });
     let enabled = false;
     let hasUpdate = false;
+    let ready = false;
     let checking = false;
     let channel = 'stable';
 
@@ -25,7 +33,17 @@ export function create_home_update_controller(deps = {}) {
 
     function apply() {
         const b = button();
-        if (b) b.style.display = (enabled && hasUpdate) ? '' : 'none';
+        if (!b) return;
+        b.style.display = (enabled && hasUpdate) ? '' : 'none';
+        // 「已下载完，可安装」与「有新版本」是两件事：前者要点一下就能装，
+        // 后者还要等下载。标签必须能区分，否则用户会以为点了就能装。
+        const label = ready
+            ? translate('settings.updateReadyInstall', '更新已就绪，点击安装')
+            : translate('settings.updateAvailable', '有可用更新');
+        const span = b.querySelector('span');
+        if (span && span.textContent !== label) span.textContent = label;
+        b.title = label;
+        b.setAttribute('aria-label', label);
     }
 
     async function check() {
@@ -50,8 +68,16 @@ export function create_home_update_controller(deps = {}) {
             enabled = settings?.autoCheckUpdate === true;
             channel = settings?.updateChannel === 'prerelease' ? 'prerelease' : 'stable';
             hasUpdate = false;
+            ready = false;
             apply();
-            if (enabled) check();
+            // 自动更新控制器已经查过一次并把结论推了过来（init.js 先启动它）——
+            // 这里再查就是同一次启动里的重复请求。
+            const ctlState = (typeof window !== 'undefined')
+                ? window.autoUpdate?.get_state?.() : null;
+            // checkedOnce 要等网络返回；checkStarted 是 check() 同步置位的。
+            // 只看 checkedOnce 会让入口在控制器请求还在飞时再发一条同样的请求。
+            const alreadyChecked = ctlState && (ctlState.checkedOnce === true || ctlState.checkStarted === true);
+            if (enabled && !alreadyChecked) check();
         },
 
         /** 设置变更：开关本身或通道变化都可能影响入口。 */
@@ -60,13 +86,34 @@ export function create_home_update_controller(deps = {}) {
             const prevChannel = channel;
             if (typeof settings?.autoCheckUpdate === 'boolean') {
                 enabled = settings.autoCheckUpdate === true;
-                if (!enabled) hasUpdate = false;
+                if (!enabled) { hasUpdate = false; ready = false; }
             }
             if (settings?.updateChannel) {
                 channel = settings.updateChannel === 'prerelease' ? 'prerelease' : 'stable';
             }
             apply();
-            if (enabled && (!prevEnabled || prevChannel !== channel)) check();
+            const ctlState = (typeof window !== 'undefined')
+                ? window.autoUpdate?.get_state?.() : null;
+            const alreadyChecked = ctlState && (ctlState.checkedOnce === true || ctlState.checkStarted === true);
+            if (enabled && !alreadyChecked && (!prevEnabled || prevChannel !== channel)) check();
+        },
+
+        /**
+         * 自动更新控制器的检查结论。有 has_update 才点亮入口 —— 通道为空、
+         * 没有新版本、检查失败都不显示。
+         */
+        apply_result(result) {
+            hasUpdate = should_show_entry(result);
+            if (!hasUpdate) ready = false;
+            apply();
+            return hasUpdate;
+        },
+
+        /** 后台静默下载完成的「可安装」态。 */
+        set_ready(next) {
+            ready = next === true;
+            apply();
+            return ready;
         },
 
         /** 点击入口：由 main.js 提供"打开设置并跳到更新页"的回调。 */
@@ -78,7 +125,7 @@ export function create_home_update_controller(deps = {}) {
         },
 
         get_state() {
-            return { enabled, hasUpdate, channel, checking };
+            return { enabled, hasUpdate, ready, channel, checking };
         },
     };
 }

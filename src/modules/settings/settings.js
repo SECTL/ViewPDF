@@ -15,6 +15,7 @@
  */
 
 import { checkForUpdate, startDownload, installDownload, onProgress, offProgress } from '../update/update.js';
+import { THEME_MODES, TOOLBAR_POSITIONS } from '../../themes/theme.js';
 import { create_legacy_install_controller } from '../update/legacy-install.js';
 import { resolve_build_identity, on_build_identity_change } from '../build-identity.js';
 
@@ -27,7 +28,14 @@ let _open_update_page = null;
  * @returns {Promise<void>}
  */
 export function init_settings_panel() {
-    if (!_init_promise) _init_promise = initSettings();
+    if (!_init_promise) {
+        // 失败必须清掉 Promise，否则一次 i18n 加载失败会让本次会话里
+        // 所有设置页打开（含主页更新入口跳转）永久 reject。
+        _init_promise = initSettings().catch(err => {
+            _init_promise = null;
+            throw err;
+        });
+    }
     return _init_promise;
 }
 
@@ -479,12 +487,11 @@ async function initSettings() {
                     }
                 }
 
-                // 主题设置 — 卡片模式
-                const savedTheme = settings.theme || 'com.viewstage.theme.simplify';
-                settings_load_user_themes(savedTheme);
-                if (window.ThemeManager) {
-                    window.ThemeManager.theme_update_active(savedTheme);
+                // 外观设置 — 深浅色 / 强调色 / 工具栏位置（写 <html> 属性，立即生效）
+                if (window.ThemeManager?.theme_apply_settings) {
+                    window.ThemeManager.theme_apply_settings(settings);
                 }
+                _reflect_appearance_settings(settings);
                 
                 const defaultRotationSelected = document.getElementById('defaultRotationSelected');
                 const defaultRotationOptionsContainer = document.getElementById('defaultRotationOptions');
@@ -543,6 +550,12 @@ async function initSettings() {
                 const autoCheckUpdateToggle = document.getElementById('autoCheckUpdateToggle');
                 if (autoCheckUpdateToggle) {
                     autoCheckUpdateToggle.checked = settings.autoCheckUpdate === true;
+                }
+
+                // 自动下载更新：默认关闭。开启后只影响「下载」这一环，安装始终要用户点。
+                const autoDownloadUpdateToggle = document.getElementById('autoDownloadUpdateToggle');
+                if (autoDownloadUpdateToggle) {
+                    autoDownloadUpdateToggle.checked = settings.autoDownloadUpdate === true;
                 }
 
                 // 应用内快捷更新：默认开启，只有显式 false 才回显为关。
@@ -627,7 +640,10 @@ async function initSettings() {
                 const { invoke } = window.__TAURI__.core;
                 const { emit } = window.__TAURI__.event;
                 await invoke('settings_save_all', { settings });
-                
+                // 同步内存快照：默认粗细指示点、更新通道回显等都把它当「当前值」读。
+                // 只写盘不更新快照的话，切完通道再进更新页会被旧值弹回去。
+                _loadedSettings = { ..._loadedSettings, ...settings };
+
                 await emit('settings-changed', settings);
                 
                 return true;
@@ -639,141 +655,6 @@ async function initSettings() {
         return false;
     }
 
-    function settings_load_user_themes(savedTheme) {
-        if (!window.__TAURI__) return;
-
-        const { invoke } = window.__TAURI__.core;
-
-        invoke('theme_list_user').then(themes => {
-            const builtinSuffix = window.i18n?.format_translate('settings.themeBuiltinSuffix') || '（内置主题）';
-            const allThemes = [
-                {
-                    name: 'com.viewstage.theme.dark',
-                    display_name: (window.i18n?.format_translate('settings.themeDark') || '深色') + builtinSuffix,
-                    canvas_bg: '#1a1a1a',
-                    text_color: '#ffffff'
-                },
-                {
-                    name: 'com.viewstage.theme.simplify',
-                    display_name: (window.i18n?.format_translate('settings.themeSimplify') || '浅色') + builtinSuffix,
-                    canvas_bg: '#ffffff',
-                    text_color: '#1a1a1a'
-                },
-                ...themes
-            ];
-            settings_render_all_themes(allThemes, savedTheme);
-        }).catch(e => {
-            console.error('Failed to load user themes:', e);
-        });
-    }
-
-    function settings_render_all_themes(themes, selectedName) {
-        const grid = document.getElementById('themeGrid');
-        if (!grid) return;
-
-        grid.replaceChildren();
-
-        const builtinNames = ['com.viewstage.theme.dark', 'com.viewstage.theme.simplify'];
-        const userThemes = [];
-        // 主题名同时进预览图路径与 IPC 参数：只接受安全文件名字符。
-        const SAFE_THEME_NAME = /^[A-Za-z0-9._-]+$/;
-
-        themes.forEach(({ name, display_name, canvas_bg, text_color }) => {
-            const card = document.createElement('div');
-            card.className = 'sp-theme-card' + (name === selectedName ? ' sp-selected' : '');
-            card.dataset.value = name;
-
-            const isLight = canvas_bg === '#ffffff' || canvas_bg === '#fff';
-            const dotColor = isLight ? '#1a1a1a' : canvas_bg;
-            const bgColor = typeof canvas_bg === 'string' ? canvas_bg : '';
-            const fgColor = typeof text_color === 'string' ? text_color : '';
-
-            const isBuiltin = builtinNames.includes(name);
-
-            const previewBox = document.createElement('div');
-            previewBox.className = 'sp-theme-card-preview';
-            previewBox.style.backgroundColor = bgColor;
-
-            if (isBuiltin && SAFE_THEME_NAME.test(name)) {
-                const img = document.createElement('img');
-                img.className = 'theme-card-preview-img';
-                img.src = 'themes/' + name + '/preview.png';
-                img.alt = display_name == null ? '' : String(display_name);
-                img.loading = 'lazy';
-                previewBox.appendChild(img);
-            } else {
-                const bar = document.createElement('div');
-                bar.className = 'sp-theme-card-preview-bar';
-                bar.style.background = fgColor;
-                const text = document.createElement('span');
-                text.className = 'sp-theme-card-preview-text';
-                text.style.color = fgColor;
-                text.textContent = 'Aa';
-                const dot = document.createElement('div');
-                dot.className = 'sp-theme-card-preview-dot';
-                dot.style.background = dotColor;
-                previewBox.append(bar, text, dot);
-            }
-
-            const info = document.createElement('div');
-            info.className = 'sp-theme-card-info';
-            const infoMain = document.createElement('div');
-            infoMain.className = 'sp-theme-card-info-main';
-            const nameEl = document.createElement('span');
-            nameEl.className = 'sp-theme-card-name';
-            nameEl.textContent = display_name == null ? '' : String(display_name);
-            const check = document.createElement('span');
-            check.className = 'sp-theme-card-check';
-            check.textContent = '✓';
-            infoMain.append(nameEl, check);
-            info.appendChild(infoMain);
-
-            const actions = document.createElement('div');
-            actions.className = 'sp-theme-card-actions';
-            const applyBtn = document.createElement('button');
-            applyBtn.className = 'sp-theme-card-btn sp-theme-card-btn-apply';
-            applyBtn.type = 'button';
-            applyBtn.dataset.action = 'apply';
-            applyBtn.textContent = window.i18n?.format_translate('settings.apply') || '应用';
-            actions.appendChild(applyBtn);
-            if (!isBuiltin) {
-                const deleteBtn = document.createElement('button');
-                deleteBtn.className = 'sp-theme-card-btn sp-theme-card-btn-delete';
-                deleteBtn.type = 'button';
-                deleteBtn.dataset.action = 'delete';
-                deleteBtn.textContent = window.i18n?.format_translate('settings.delete') || '删除';
-                actions.appendChild(deleteBtn);
-            }
-
-            card.append(previewBox, info, actions);
-            grid.appendChild(card);
-
-            if (!isBuiltin) {
-                userThemes.push({ card, name });
-            }
-        });
-
-        // 异步加载用户主题预览图
-        if (userThemes.length > 0 && window.__TAURI__) {
-            const { invoke } = window.__TAURI__.core;
-            userThemes.forEach(({ card, name }) => {
-                invoke('theme_get_preview', { name }).then(b64 => {
-                    if (!b64 || typeof b64 !== 'string' || !b64.startsWith('data:image/')) return;
-                    const preview = card.querySelector('.sp-theme-card-preview');
-                    if (!preview) return;
-                    preview.style.background = '';
-                    const img = document.createElement('img');
-                    img.className = 'sp-theme-card-preview-img';
-                    img.src = b64;
-                    img.alt = '';
-                    img.loading = 'lazy';
-                    preview.replaceChildren(img);
-                }).catch(e => console.warn('加载主题预览失败:', e));
-            });
-        }
-    }
-
-    
     // 横幅与版本号共用这一次构建身份查询，见 settings_load_version 的注释。
     settings_load_version();
     // 开发期覆盖（ViewPDFDev.setVersion）后就地刷新，不必重开设置面板。
@@ -1088,6 +969,7 @@ async function initSettings() {
                         // 说明是「随档位变」的动态文案（无 data-i18n），切语言后必须
                         // 重刷，否则停留在旧语言。
                         window.settings_refresh_perf_tier_hint?.();
+                        window.settings_refresh_dynamic_labels?.();
                     }
                     const restartModal = document.getElementById('restartModal');
                     if (restartModal) settings_show_modal(restartModal);
@@ -1099,6 +981,27 @@ async function initSettings() {
     }
     
     
+    /**
+     * 部分下拉框的「已选文案」是 JS 按当前状态写入的（更新通道、自动清理周期），
+     * 但它们带 data-i18n，语言切换时 render_page_texts() 会把它们重置成静态默认
+     * 文案（例如预发布版被改回「正式版」）。这里按新语言 + 当前值重刷一次。
+     */
+    window.settings_refresh_dynamic_labels = () => {
+        const syncOption = (selectedId, optionsId, value) => {
+            const el = document.getElementById(selectedId);
+            const opts = document.getElementById(optionsId);
+            if (!el || !opts) return;
+            opts.querySelectorAll('.sp-select-option').forEach(opt => {
+                if (parseInt(opt.dataset.value, 10) === value) el.textContent = opt.textContent;
+            });
+        };
+        syncOption('autoClearCacheSelected', 'autoClearCacheOptions', _loadedSettings.autoClearCacheDays ?? 15);
+        syncOption('autoClearWordCacheSelected', 'autoClearWordCacheOptions', _loadedSettings.wordCacheClearDays ?? 30);
+        const chSel = document.getElementById('updateChannelSelected');
+        const chOpt = document.querySelector('#updateChannelOptions .sp-select-option.sp-selected');
+        if (chSel && chOpt) chSel.textContent = chOpt.textContent;
+    };
+
     // DPR 限制选择
     const dprLimitSelect = document.getElementById('dprLimitSelect');
     const dprLimitSelected = document.getElementById('dprLimitSelected');
@@ -1717,71 +1620,159 @@ async function initSettings() {
         });
     }
 
-    // 主题卡片选择
-    const themeGrid = document.getElementById('themeGrid');
-    if (themeGrid) {
-        themeGrid.addEventListener('click', async (e) => {
-            const btn = e.target.closest('.sp-theme-card-btn');
-            const card = e.target.closest('.sp-theme-card');
-            if (!card) return;
-
-            // 处理删除
-            if (btn?.dataset.action === 'delete') {
-                const name = card.dataset.value;
-                const displayName = card.querySelector('.sp-theme-card-name')?.textContent || name;
-                if (!await settings_show_confirm(
-                    window.i18n?.format_translate('settings.deleteTheme') || '删除主题',
-                    window.i18n?.format_translate('settings.deleteThemeConfirm')?.replace('{name}', displayName) || `确定要删除主题"${displayName}"吗？`
-                )) return;
-
-                const { invoke } = window.__TAURI__.core;
-                try {
-                    await invoke('theme_delete', { name });
-                    card.remove();
-                    // 如果删除的是当前选中的主题，切回 simplify
-                    const selectedCard = themeGrid.querySelector('.sp-theme-card.selected');
-                    if (!selectedCard) {
-                        const simplifyCard = themeGrid.querySelector('.sp-theme-card[data-value="com.viewstage.theme.simplify"]');
-                        if (simplifyCard) {
-                            themeGrid.querySelectorAll('.sp-theme-card').forEach(c => c.classList.remove('sp-selected'));
-                            simplifyCard.classList.add('sp-selected');
-                            await settings_save_all_local({ theme: 'com.viewstage.theme.simplify' });
-                        }
-                    }
-                } catch (e) {
-                    console.error('Failed to delete theme:', e);
-                    settings_show_dialog(
-                        window.i18n?.format_translate('settings.deleteFailed') || '删除失败',
-                        window.i18n?.format_translate('settings.deleteThemeError')?.replace('{error}', e) || `删除主题失败: ${e}`,
-                        'error'
-                    );
-                }
-                return;
-            }
-
-            // 处理应用 — 仅点击"应用"按钮
-            if (!btn || btn.dataset.action !== 'apply') return;
-            if (card.classList.contains('sp-selected')) return;
-
-            const value = card.dataset.value;
-
-            themeGrid.querySelectorAll('.sp-theme-card').forEach(c => c.classList.remove('sp-selected'));
-            card.classList.add('sp-selected');
-
-            const saved = await settings_save_all_local({ theme: value });
-            if (saved) {
-                const restartModal = document.getElementById('restartModal');
-                const modalMessage = restartModal?.querySelector('.sp-modal-message');
-                if (modalMessage) {
-                    modalMessage.textContent = window.i18n?.format_translate('settings.themeChanged') || 'Theme changed, restart to apply.';
-                }
-                if (restartModal) {
-                    settings_show_modal(restartModal);
-                }
-            }
+    // ==================== 外观：深浅色 / 强调色 / 工具栏位置 ====================
+    // 三者都写 <html> 属性、theme.css 用属性选择器响应，因此立即生效、无需重启。
+    // 落盘 + emit settings-changed 仍要走（OOBE 之外的窗口靠它同步）。
+    function _appearance_set_group(group, value) {
+        if (!group) return;
+        group.dataset.active = value;
+        group.querySelectorAll('.sp-option-btn').forEach(btn => {
+            const on = btn.dataset.value === value;
+            btn.classList.toggle('sp-active', on);
+            btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+            const check = btn.querySelector('.sp-check');
+            if (check) check.textContent = on ? '✓' : '';
         });
     }
-    
+
+    const themeModeGroup = document.getElementById('themeModeGroup');
+    if (themeModeGroup) {
+        themeModeGroup.addEventListener('click', async (e) => {
+            const btn = e.target.closest('.sp-option-btn');
+            if (!btn) return;
+            const mode = btn.dataset.value;
+            if (!THEME_MODES.includes(mode)) return;
+            _appearance_set_group(themeModeGroup, mode);
+            await settings_save_all_local({ themeMode: mode });
+            window.ThemeManager?.theme_apply_settings?.({ themeMode: mode });
+        });
+    }
+
+    const toolbarPosGroup = document.getElementById('toolbarPosGroup');
+    if (toolbarPosGroup) {
+        toolbarPosGroup.addEventListener('click', async (e) => {
+            const btn = e.target.closest('.sp-option-btn');
+            if (!btn) return;
+            const pos = btn.dataset.value;
+            if (!TOOLBAR_POSITIONS.includes(pos)) return;
+            _appearance_set_group(toolbarPosGroup, pos);
+            await settings_save_all_local({ toolbarPosition: pos });
+            window.ThemeManager?.theme_apply_settings?.({ toolbarPosition: pos });
+            // 工具栏换了位置（底部居中时还会变宽），侧边栏的 bottom 让位要按新几何重算。
+            window.documentReaderManager?._sync_sidebar_toolbar_band?.();
+        });
+    }
+
+    /** 强调色选中态 + 自定义行展开/回填。 */
+    function _appearance_set_accent(value) {
+        const row = document.getElementById('accentRow');
+        if (row) {
+            row.querySelectorAll('.sp-accent-swatch').forEach(sw => {
+                sw.setAttribute('aria-pressed', sw.dataset.value === value ? 'true' : 'false');
+            });
+        }
+        const customRow = document.getElementById('accentCustomRow');
+        if (customRow) customRow.style.display = (value === 'custom') ? '' : 'none';
+        if (value === 'custom') {
+            const cur = window.ThemeManager?.theme_fetch_accent_hex?.() || '#3b82f6';
+            const colorInput = document.getElementById('accentCustomColor');
+            const hexInput = document.getElementById('accentCustomHex');
+            if (colorInput) colorInput.value = cur;
+            // 正在输入时不抢焦点/改值，否则每敲一个字符都被重置。
+            if (hexInput && document.activeElement !== hexInput) hexInput.value = cur;
+        }
+    }
+
+    /** 把 settings 里的外观值回填到控件（面板每次打开都调用）。 */
+    function _reflect_appearance_settings(settings) {
+        const modeGroup = document.getElementById('themeModeGroup');
+        if (modeGroup) {
+            const mode = THEME_MODES.includes(settings?.themeMode) ? settings.themeMode : 'light';
+            _appearance_set_group(modeGroup, mode);
+        }
+        const posGroup = document.getElementById('toolbarPosGroup');
+        if (posGroup) {
+            const pos = TOOLBAR_POSITIONS.includes(settings?.toolbarPosition) ? settings.toolbarPosition : 'right-bottom';
+            _appearance_set_group(posGroup, pos);
+        }
+        // 强调色以 **settings 的值**为准，不能读 ThemeManager 的当前值：
+        // 另一个窗口改过配置时，界面显示的和配置存的会是两回事。
+        // 预设清单从 markup 的色块上取，避免在 JS 里再抄一份。
+        const accentRowEl = document.getElementById('accentRow');
+        const presets = accentRowEl
+            ? Array.from(accentRowEl.querySelectorAll('.sp-accent-swatch')).map(s => s.dataset.value)
+            : [];
+        if (settings?.themeAccent === 'custom') {
+            _appearance_set_accent('custom');
+        } else if (presets.includes(settings?.themeAccent)) {
+            _appearance_set_accent(settings.themeAccent);
+        } else {
+            _appearance_set_accent(window.ThemeManager?.theme_fetch_accent?.() || 'blue');
+        }
+    }
+
+    const accentRow = document.getElementById('accentRow');
+    if (accentRow) {
+        accentRow.addEventListener('click', (e) => {
+            const sw = e.target.closest('.sp-accent-swatch');
+            if (!sw) return;
+            const value = sw.dataset.value;
+            if (value === 'custom') {
+                // 自定义：只展开输入行，等用户真的给了一个颜色再落盘。
+                _appearance_set_accent('custom');
+                const hexInput = document.getElementById('accentCustomHex');
+                hexInput?.focus();
+                hexInput?.select();
+                return;
+            }
+            _appearance_set_accent(value);
+            settings_save_all_local({ themeAccent: value });
+            window.ThemeManager?.theme_apply_settings?.({ themeAccent: value });
+        });
+    }
+
+    /**
+     * 自定义强调色：取色器 input 与 Hex 输入双向同步。
+     * 非法 Hex 一律还原成当前生效值 —— 写坏值进配置的话用户界面会停在一个
+     * 「看起来选了自定义、实际谁也没应用」的状态。
+     */
+    function _appearance_apply_custom_accent(hex, persist = true) {
+        const norm = window.ThemeManager?.theme_normalize_hex?.(hex);
+        if (!norm) return false;
+        _appearance_set_accent('custom');
+        // persist=false 只做实时预览：settings_save_all_local 会发 settings-changed，
+        // main.js 收到后又应用一遍主题（含全文档图标扫描 + 两轮 querySelectorAll）。
+        // 取色器每拖一格都走两遍这条链，开着文档时就是连续掉帧。落盘只在 change。
+        if (persist) settings_save_all_local({ themeAccent: 'custom', themeAccentCustom: norm });
+        window.ThemeManager?.theme_apply_settings?.({ themeAccent: 'custom', themeAccentCustom: norm });
+        return true;
+    }
+
+    const accentCustomColor = document.getElementById('accentCustomColor');
+    if (accentCustomColor) {
+        accentCustomColor.addEventListener('input', () => {
+            const hexInput = document.getElementById('accentCustomHex');
+            if (hexInput) hexInput.value = accentCustomColor.value;
+            _appearance_apply_custom_accent(accentCustomColor.value, false);
+        });
+        // 松手（或选完颜色）才落盘一次；原生取色器在拖动时只发 input。
+        accentCustomColor.addEventListener('change', () => {
+            _appearance_apply_custom_accent(accentCustomColor.value, true);
+        });
+    }
+
+    const accentCustomHex = document.getElementById('accentCustomHex');
+    if (accentCustomHex) {
+        accentCustomHex.addEventListener('change', () => {
+            const hex = accentCustomHex.value.trim();
+            if (!window.ThemeManager?.theme_normalize_hex?.(hex)) {
+                accentCustomHex.value = window.ThemeManager?.theme_fetch_accent_hex?.() || '#3b82f6';
+                return;
+            }
+            _appearance_apply_custom_accent(hex);
+        });
+    }
+
     // 默认旋转角度选择
     const defaultRotationSelect = document.getElementById('defaultRotationSelect');
     const defaultRotationSelected = document.getElementById('defaultRotationSelected');
@@ -2123,6 +2114,22 @@ async function initSettings() {
         });
     }
 
+    // 自动下载更新：开启了但「自动检查」关着时没有意义 —— 保存时一并把检查打开，
+    // 否则用户会得到一个「看起来开了、其实永远不触发」的组合。
+    const autoDownloadUpdateToggle = document.getElementById('autoDownloadUpdateToggle');
+    if (autoDownloadUpdateToggle) {
+        autoDownloadUpdateToggle.addEventListener('change', async () => {
+            const downloading = autoDownloadUpdateToggle.checked;
+            const payload = { autoDownloadUpdate: downloading };
+            const checkToggle = document.getElementById('autoCheckUpdateToggle');
+            if (downloading && checkToggle && !checkToggle.checked) {
+                checkToggle.checked = true;
+                payload.autoCheckUpdate = true;
+            }
+            await settings_save_all_local(payload);
+        });
+    }
+
     // 应用内快捷更新开关：保存后 settings-changed 同步 window.__inAppUpdateEnabled，
     // 下一次点更新即按新路径走（无需重启）。
     const inAppUpdateToggle = document.getElementById('inAppUpdateToggle');
@@ -2373,6 +2380,11 @@ async function initSettings() {
     let _updateChecked = false;
     let _updateResult = null;
     let _channel_bound = false;
+    // 更新检查单飞：快速重复进更新页 / 检查中切通道时，不能让旧通道的结果
+    // 后到覆盖新通道，也不能并发发两条 checkForUpdate。
+    let _updateChecking = false;
+    let _checkPending = false;
+    let _checkSeq = 0;
 
     const _upd = {
         banner: document.getElementById('updateBanner'),
@@ -2396,7 +2408,56 @@ async function initSettings() {
         _downloadCancelled = false;
         _latestRelease = null;
         _downloadFilePath = null;
-        _upd.btnDownload.onclick = _startDownload;
+        // 不要在这里给按钮再挂 onclick：下载点击已经在下方用 addEventListener
+        // 绑过一次。onclick 不会替换那个监听器，而 _startDownload 里的
+        // .click() 会同时触发两者 → 同步无限递归（切过通道后必现栈溢出 +
+        // 每层挂起的监听器各自再下载一次）。
+    }
+
+    /**
+     * 后台静默下载已完成（updater 路径的暂存包）时，「下载更新」按钮直接变
+     * 「立即安装」，点它调 autoUpdate.install() —— 绝不再走一次完整下载。
+     * 这个哨兵不是文件路径，不能传给 update_install_release。
+     */
+    const AUTO_READY_MARK = 'auto:ready';
+    let _auto_state = null;
+
+    /** 把自动更新控制器的状态反映到更新页（下载中 / 已就绪 / 回到可下载）。 */
+    function _apply_auto_update_state(st) {
+        if (!st || !_latestRelease?.has_update) return;
+        if (st.phase === 'downloading') {
+            _upd.progress.style.display = '';
+            _upd.btnDownload.style.display = 'none';
+            _upd.progressBar.value = st.progress || 0;
+            _upd.progressText.textContent = Math.round(st.progress || 0) + '%';
+            return;
+        }
+        if (st.phase === 'ready') {
+            _upd.progress.style.display = 'none';
+            _downloadFilePath = AUTO_READY_MARK;
+            _upd.btnDownload.style.display = '';
+            _upd.btnDownload.disabled = false;
+            _upd.btnDownload.textContent = window.i18n?.format_translate('settings.installNow') || '立即安装';
+            _upd.banner.className = 'sp-update-banner banner-latest';
+            _upd.banner.textContent = window.i18n?.format_translate('settings.updateDownloadedHint') || '新版本已下载完成，点击「立即安装」重启后生效';
+            _upd.banner.style.display = '';
+            return;
+        }
+        // 其它阶段（idle / 检查失败后重试等）：回到「可下载」状态，清掉哨兵，
+        // 否则按钮会一直以为有就绪的包可装。
+        if (_downloadFilePath === AUTO_READY_MARK) {
+            _downloadFilePath = null;
+            _upd.btnDownload.textContent = window.i18n?.format_translate('settings.downloadUpdate') || '下载更新';
+        }
+    }
+
+    // 控制器是 main.js 建的，面板初始化时可能已经在跑了；订阅越晚，状态越新。
+    if (window.autoUpdate?.subscribe) {
+        _auto_state = window.autoUpdate.get_state?.() || null;
+        window.autoUpdate.subscribe((st) => {
+            _auto_state = st;
+            _apply_auto_update_state(st);
+        });
     }
 
     /**
@@ -2443,6 +2504,8 @@ async function initSettings() {
             // 通道变了，之前的结论作废，重新检查
             _updateChecked = false;
             _updateResult = null;
+            // 让在途的旧通道检查失效（其结论即使后到也不能写进 UI）。
+            _checkSeq++;
             _resetUpdateUI();
             setupCheckUpdate();
         });
@@ -2486,16 +2549,26 @@ async function initSettings() {
     };
 
     async function _doCheckUpdate() {
+        if (_updateChecking) {
+            // 通道可能刚被切走：记下待办，上一轮结束后按新通道重新查。
+            _checkPending = true;
+            return;
+        }
+        _updateChecking = true;
+        const seq = ++_checkSeq;
         try {
             // ⚠️ 不能写 `const { result } = await ...` —— checkForUpdate 直接
             // 返回结果对象，没有外层 result 字段，解构出来恒为 undefined，
             // `if (!result)` 会把每次检查都判成失败。verify/update-resolve.mjs
             // 有对应守卫（真跑 checkForUpdate 并比对调用点的读法）。
-            const result = await checkForUpdate({ channel: _update_channel() });
+            const channel = _update_channel();
+            const result = await checkForUpdate({ channel });
+            if (seq !== _checkSeq) return; // 期间切了通道：旧结论作废
             _updateChecked = true;
             _updateResult = result;
             _showUpdateResult(result);
         } catch (err) {
+            if (seq !== _checkSeq) return;
             console.warn('Update check failed:', err);
             _updateChecked = true;
             _updateResult = null;
@@ -2505,6 +2578,12 @@ async function initSettings() {
                 ? String(err)
                 : (window.i18n?.format_translate('settings.updateCheckFailedDetail') || '检查更新失败，请稍后重试');
             _upd.banner.style.display = '';
+        } finally {
+            _updateChecking = false;
+            if (_checkPending) {
+                _checkPending = false;
+                _doCheckUpdate();
+            }
         }
     }
 
@@ -2684,6 +2763,8 @@ async function initSettings() {
             } else {
                 _upd.btnDownload.style.display = '';
                 _upd.btnDownload.textContent = window.i18n?.format_translate('settings.downloadUpdate') || '下载更新';
+                // 后台可能已经静默下载完了：按钮要直接变「立即安装」。
+                _apply_auto_update_state(_auto_state);
             }
         } else {
             _upd.banner.className = 'update-banner banner-latest';
@@ -2749,15 +2830,24 @@ async function initSettings() {
         }
     });
 
-    async function _startDownload() {
-        _upd.btnDownload.click();
-    }
-
     async function _startInstall() {
         if (!_downloadFilePath) return;
         try {
             _upd.btnDownload.disabled = true;
             _upd.btnDownload.textContent = window.i18n?.format_translate('settings.installing') || '正在安装...';
+            // 后台静默下载已完成：装暂存包，不再重下。
+            // 暂存包不在时（进程重启过）install() 抛错，下面回落到完整流程。
+            if (_downloadFilePath === AUTO_READY_MARK && window.autoUpdate?.install) {
+                try {
+                    await window.autoUpdate.install();
+                    return;
+                } catch (e) {
+                    console.warn('暂存安装包不可用，回退到完整下载安装:', e);
+                    _downloadFilePath = null;
+                    _upd.btnDownload.click();
+                    return;
+                }
+            }
             await installDownload(_downloadFilePath);
         } catch (error) {
             console.error('安装更新失败:', error);

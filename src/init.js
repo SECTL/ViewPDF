@@ -96,8 +96,7 @@ function dom_init_all() {
     dom.sideStarred = document.getElementById('sideStarred');
     dom.sideSettings = document.getElementById('sideSettings');
     
-    // 顶栏按钮
-    dom.btnToggleTheme = document.getElementById('btnToggleTheme');
+    // 顶栏按钮（「切换主题」按钮随主题包模型一起取消，不再有对应 DOM 与 API）
     dom.btnGlobalSettings = document.getElementById('btnGlobalSettings');
 
     // 文档阅读器面板
@@ -164,6 +163,11 @@ async function settings_load_config() {
             // 应用内快捷更新开关：默认开启，只有显式 false 才回退到完整安装包路径。
             // 唯一消费者是 update.js 的 resolve_update_route（经 startDownload 传入）。
             window.__inAppUpdateEnabled = settings.inAppUpdate !== false;
+            // 自动更新控制器：周期复查 + 后台静默下载。定时器只存在于主窗口 ——
+            // OOBE / 设置面板都是短生命周期窗口，定时器活不到下一次触发。
+            // 必须先于 homeUpdateEntry 启动：一次检查的结论由它推给主页入口，
+            // 主页入口只负责渲染，不再各自发一次请求。
+            window.autoUpdate?.start(settings);
             // 主页更新入口：默认关闭，只有开启后才静默检查
             window.homeUpdateEntry?.start(settings);
             window.documentReaderManager?.apply_perf_tier?.(
@@ -260,17 +264,10 @@ function main_setup_events() {
             window.main_show_settings_window();
         });
     }
-    if (dom.btnToggleTheme) {
-        dom.btnToggleTheme.addEventListener('click', () => {
-            if (window.ThemeManager) {
-                const themes = window.ThemeManager.theme_list?.() || [];
-                const cur = window.ThemeManager.current_theme_id;
-                const idx = themes.findIndex(t => t.id === cur);
-                const next = themes[(idx + 1) % themes.length];
-                if (next) window.ThemeManager.theme_apply(next.id);
-            }
-        });
-    }
+    // 顶栏「切换主题」按钮已随主题包模型一起取消：index.html 里没有 #btnToggleTheme，
+    // 这段监听器从来没有注册过，且调用的 theme_list / theme_apply / current_theme_id
+    // 在当前 ThemeManager 上根本不存在（真被点到就是 ReferenceError）。
+    // 深浅色现在有设置面板「外观」页 + OOBE 一步，不再需要顶栏快捷切换。
     
     // 标题栏按钮事件
     if (window.main_setup_all_events) {
@@ -321,6 +318,9 @@ function main_setup_events() {
                 g.style.display = groupHasMatch ? '' : 'none';
             });
         };
+        // 列表重渲染后必须重放：main_render_recent_files 只重放了视图/工具栏筛选，
+        // 不重放搜索的话，搜索框里还有字，列表却全部显示出来。
+        window.apply_file_search_filter = doFilter;
         fileSearch.addEventListener('input', doFilter);
         if (clearBtn) {
             clearBtn.addEventListener('click', () => {
@@ -586,6 +586,32 @@ function main_setup_dragdrop() {
             }
         }
     });
+
+    // Tauri v2 在 Windows 上默认 dragDropEnabled=true：原生层接管拖拽，
+    // HTML5 的 drop 根本不会触发，而且 File.path 也不再提供（会把裸文件名
+    // 当路径传给打开函数，必然失败）。必须走 webview 事件拿绝对路径。
+    if (window.__TAURI__?.webview?.getCurrentWebview) {
+        try {
+            const webview = window.__TAURI__.webview.getCurrentWebview();
+            webview.onDragDropEvent((event) => {
+                const p = event?.payload;
+                if (!p) return;
+                if (p.type === 'enter' || p.type === 'over') {
+                    dropZone.classList.add('drag-over');
+                } else if (p.type === 'leave') {
+                    dropZone.classList.remove('drag-over');
+                } else if (p.type === 'drop') {
+                    dropZone.classList.remove('drag-over');
+                    const path = Array.isArray(p.paths) ? p.paths[0] : null;
+                    if (!path) return;
+                    const ext = String(path).split('.').pop()?.toLowerCase();
+                    if (ext === 'pdf' || ext === 'doc' || ext === 'docx') {
+                        window.main_load_pdf_from_path?.(path, true);
+                    }
+                }
+            }).catch(() => {});
+        } catch (_) { /* 老 WebView / 无 API：保留上面的 HTML5 回退 */ }
+    }
 }
 
 // 渲染最近打开文件列表
@@ -674,6 +700,11 @@ window.main_render_recent_files = (files) => {
     dom.recentFileList.replaceChildren();
 
     if (!files || files.length === 0) {
+        // replaceChildren 把 index.html 里的静态空态节点也一并移除了；
+        // 不挂回去的话，新装/清空最近列表后主页就是一块空白。
+        if (dom.recentFileEmpty && !dom.recentFileEmpty.isConnected) {
+            dom.recentFileList.appendChild(dom.recentFileEmpty);
+        }
         return;
     }
 
@@ -796,16 +827,28 @@ window.main_render_recent_files = (files) => {
                 if (currentView === 'starred') window.apply_view_filter?.();
             });
 
+            // 文件属性：每个文件行都有，不需要先打开文档
+            const btnInfo = document.createElement('button');
+            btnInfo.className = 'row-action';
+            btnInfo.innerHTML = 'ⓘ';
+            btnInfo.title = window.i18n?.format_translate?.('reader.fileProperties') || '文件属性';
+            btnInfo.setAttribute('aria-label', btnInfo.title);
+            btnInfo.addEventListener('click', (e) => {
+                e.stopPropagation();
+                window.main_show_file_info?.(entry.path);
+            });
+
             const btnDelete = document.createElement('button');
             btnDelete.className = 'row-action';
             btnDelete.innerHTML = '✕';
             btnDelete.title = '删除';
             btnDelete.addEventListener('click', (e) => {
                 e.stopPropagation();
-                console.log('删除:', entry.path);
+                window.main_remove_recent_file?.(entry.path);
             });
 
             actionsDiv.appendChild(btnStar);
+            actionsDiv.appendChild(btnInfo);
             actionsDiv.appendChild(btnDelete);
 
             row.appendChild(icon);
@@ -830,8 +873,9 @@ window.main_render_recent_files = (files) => {
     
     // 渲染后根据当前视图过滤
     if (currentView !== 'recent') window.apply_view_filter?.();
-    // 渲染后应用工具栏筛选
+    // 渲染后应用工具栏筛选与文件名搜索
     window.apply_toolbar_filters?.();
+    window.apply_file_search_filter?.();
 };
 
 // 黑板懒加载函数
@@ -894,13 +938,12 @@ async function main_init_all() {
         // 标题栏窗口控件样式（macOS 红绿灯默认开启，关闭后为 Windows 经典右置）
         window.main_apply_titlebar_style?.(settings?.macosTitleBar !== false);
 
-        // DOM 就绪后应用主题（theme_update_toolbar_text_visibility 等依赖 DOM 元素）
-        if (settings?.theme) {
-            try {
-                await ThemeManager.theme_update_active(settings.theme);
-            } catch (e) {
-                console.warn('[init] 主题应用失败:', e);
-            }
+        // DOM 就绪后应用外观（深浅色 / 强调色 / 工具栏位置 / 工具栏文字 / 光标图标）。
+        // theme_update_toolbar_text_visibility 与主题包时代一样依赖 DOM 元素。
+        try {
+            await ThemeManager.theme_apply_settings(settings);
+        } catch (e) {
+            console.warn('[init] 外观应用失败:', e);
         }
 
         // 初始化文档阅读器
