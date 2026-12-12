@@ -93,6 +93,10 @@ export function collect_metadata(t) {
     if (t.fileSize) file.push({ label: L('reader.metadata.fileSize', '文件大小'), value: format_bytes(t.fileSize) });
     if (t.fileMd5 && /^[0-9a-f]{32}$/.test(t.fileMd5)) {
         file.push({ label: L('reader.metadata.md5', 'MD5'), value: t.fileMd5 });
+    } else if (t.md5Pending) {
+        // 后台哈希还在算：先留出这一行，调用方拿到 hash 后按 label 回填。
+        // URL 路径默认没有现成 md5，不画这一行的话回填永远找不到目标节点。
+        file.push({ label: L('reader.metadata.md5', 'MD5'), value: '…' });
     }
 
     const groups = [
@@ -171,6 +175,7 @@ export function create_doc_info_dialog(deps = {}) {
             encrypted: !!(pdfDoc._vpPassword || info?.info?.IsEncrypted),
             fileSize,
             fileMd5: folder?.fileMd5,
+            md5Pending: !!folder?._md5Pending,
             pageCount: pdfDoc.numPages,
             translate,
         });

@@ -4070,8 +4070,13 @@ async function main_show_file_info(filePath) {
                 name: filePath.split(/[\\/]/).pop().replace(/\.(pdf|docx|doc)$/i, ''),
                 filePath: filePath,
                 reloadPath: filePath,
+                // dialog.open 读的是 folder.pdfDoc；漏掉它时未打开的文档会静默不弹窗，
+                // 而且 onClose 不触发 → 临时 doc / 密码 / loopback 流服务全泄漏。
+                pdfDoc: doc,
                 _pdfSize: source.size || source.data?.length || 0,
                 fileMd5: source.md5 || null,
+                // URL 路径的 MD5 在后台算：先画占位行，hashPromise 到达后 set_field 回填。
+                _md5Pending: !!(source.hashPromise),
                 totalPages: doc.numPages,
             };
             folder = transient.folder;

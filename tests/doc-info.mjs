@@ -63,6 +63,13 @@ console.log('--- 元数据归纳 ---');
     eq('md5', g[2].rows[1].value, 'a'.repeat(32));
 }
 {
+    // URL 路径的 MD5 后台才算：必须预留行，set_field 才有目标节点可回填。
+    const g = collect_metadata({ info: {}, folder: {}, translate: (k, fb) => fb, md5Pending: true });
+    const md5Row = g[2].rows.find(r => r.label === 'MD5');
+    ok('后台哈希待定时仍有 MD5 行', !!md5Row);
+    eq('MD5 占位值', md5Row?.value, '…');
+}
+{
     const g = collect_metadata({ info: {}, folder: {}, translate: (k, fb) => fb });
     eq('空值用破折号', g[0].rows[0].value, '—');
     eq('只有两组（无文件信息）', g.length, 2);

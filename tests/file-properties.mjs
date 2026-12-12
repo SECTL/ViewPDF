@@ -160,6 +160,10 @@ const run = async (o, p) => { const { fn, log } = mkFn(o); await fn(p); return l
     eq('未打开：读了一次来源', log.getSource.length, 1);
     eq('未打开：走密码入口', log.openDoc.length, 1);
     eq('未打开：弹窗 1 次', log.dialogs.length, 1);
+    // doc-info.open() 第一件事就是 `if (!pdfDoc || !doc.body) return`：
+    // 漏传 pdfDoc 会静默不弹窗，连 onClose 都不触发（临时文档/流服务全泄漏）。
+    eq('未打开：弹窗拿到临时 pdfDoc', log.dialogs[0]?.pdfDoc === doc, true);
+    eq('未打开：告诉弹窗后台哈希待回填', log.dialogs[0]?.folder?._md5Pending, true);
     eq('未打开：弹窗不等后台哈希（folder 里 MD5 可为空）', log.dialogs[0]?.folder?.fileMd5, null);
     eq('未打开：后台哈希到达后就地回填 MD5', log.fields.some(f => f.value === 'a'.repeat(32)), true);
     eq('未打开：文件大小带进 folder', log.dialogs[0]?.folder?._pdfSize, 2048);
