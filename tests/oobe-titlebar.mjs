@@ -223,8 +223,8 @@ for (const s of SWITCHES) {
     querySelector: (sel) => (sel.includes('data-step="1"') ? panel : null),
     getElementById: (id) => (SWITCHES.some((s) => s.el === id) ? { addEventListener: () => {} } : null),
   };
-  new Function('document', 'state', 'window', '$$', `${setupAppearanceSrc}\nreturn setupAppearance;`)(
-    themeDoc, make_state(), { ThemeManager: null }, () => [],
+  new Function('document', 'state', 'window', '$$', 'STEP', `${setupAppearanceSrc}\nreturn setupAppearance;`)(
+    themeDoc, make_state(), { ThemeManager: null }, () => [], STEP,
   )();
   eq('setupAppearance 不再绑定任何开关（它们已各自独占一步）', grid.addEventListener === undefined, false);
 }
@@ -246,6 +246,13 @@ console.log('--- 步骤表结构（插入步骤时最容易被漏掉的地方）
   }
 
   ok('STEPS 由 STEP 派生', /const STEPS = Object\.keys\(STEP\)\.map/.test(body));
+
+  // 步骤号只能来自 STEP 表。写死 `data-step="1"` 在插入步骤后会静默找不到面板：
+  // setupAppearance 直接 return，用户点外观卡什么都不会发生，保存的还是默认值。
+  // body 已剥注释（注释里也在讲这条规则，不剥会恒绿）。
+  const bareStepPanels = [...body.matchAll(/querySelector(?:All)?\(\s*['"`]\[data-step="(\d+)"\]/g)]
+    .map((m) => m[1]);
+  eq('没有写死的 data-step 面板序号', bareStepPanels.join(' | '), '');
 
   // STEP_TPL 条数必须与步骤数一致：少一条 = 末步空白，多一条 = 永远走不到。
   // ⚠️ 必须数**原文** SRC —— body 是剥掉注释的，而模板序号恰好只存在于注释里。

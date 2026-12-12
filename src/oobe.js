@@ -620,16 +620,16 @@ function setupLanguage() {
   select.addEventListener('change', async () => {
     const locale = select.value;
     if (window.i18n && locale !== state.language) {
-      state.language = locale;
       const scrollTop = select.scrollTop;
-      await window.i18n.load_messages(locale);
-      window.i18n.render_page_texts();
-      localStorage.setItem('language', locale);
-      document.documentElement.lang = locale;
+      // OOBE 在最后一步统一保存全量配置，这里只让 i18n 做加载/渲染/
+      // localStorage/lang，不再复制那一套调用；save 回调表示「不单独落盘」。
+      await window.i18n.update_locale(locale, { save: async () => true });
+      // 语言文件缺失回落 zh-CN 时，用实际生效的语言，而不是请求的语言。
+      state.language = window.i18n.current_locale || locale;
       renderStepContent(STEP.language);
       const newSelect = document.getElementById('languageSelect');
       if (newSelect) {
-        newSelect.value = locale;
+        newSelect.value = state.language;
         newSelect.scrollTop = scrollTop;
       }
     }
@@ -642,7 +642,7 @@ function setupLanguage() {
  * 不必等「重启后生效」。
  */
 function setupAppearance() {
-  const panel = document.querySelector('[data-step="1"]');
+  const panel = document.querySelector(`[data-step="${STEP.appearance}"]`);
   if (!panel) return;
 
   // 深浅色：radio change
@@ -1135,115 +1135,6 @@ async function performFinalSave() {
   await invoke('settings_save_all', { settings: finalSettings });
 }
 
-// ==================== Custom Selects ====================
-function setupCustomSelects() {
-  function closeOneSelect(s) {
-    s.classList.remove('open');
-    const opts = document.querySelector('body > .select-options[data-owner="' + s.dataset.selectId + '"]');
-    if (opts) {
-      opts.style.opacity = '0';
-      opts.style.visibility = 'hidden';
-      setTimeout(() => {
-        if (!s.classList.contains('open')) {
-          s.appendChild(opts);
-          opts.classList.remove('up');
-          opts.style.position = '';
-          opts.style.left = '';
-          opts.style.top = '';
-          opts.style.bottom = '';
-          opts.style.minWidth = '';
-          opts.style.transform = '';
-        }
-      }, 200);
-    }
-  }
-
-  function closeAllSelects() {
-    $$('.custom-select.open').forEach(s => closeOneSelect(s));
-  }
-
-  document.removeEventListener('click', closeAllSelects);
-  document.addEventListener('click', closeAllSelects);
-
-  let selectId = 0;
-  $$('.custom-select').forEach(select => {
-    const selected = select.querySelector('.select-selected');
-    if (!selected || select.dataset.selectInitialized) return;
-    select.dataset.selectInitialized = 'true';
-    const id = 'sel_' + (selectId++);
-    select.dataset.selectId = id;
-    const opts = select.querySelector('.select-options');
-    if (opts) opts.dataset.owner = id;
-
-    selected.addEventListener('click', (e) => {
-      e.stopPropagation();
-      $$('.custom-select.open').forEach(s => {
-        if (s !== select) closeOneSelect(s);
-      });
-      const isOpen = select.classList.toggle('open');
-      if (opts) {
-        if (isOpen) {
-          const rect = selected.getBoundingClientRect();
-          if (opts.parentNode !== document.body) {
-            document.body.appendChild(opts);
-          }
-          opts.style.visibility = 'hidden';
-          opts.style.opacity = '1';
-          void opts.offsetHeight;
-          const spaceBelow = window.innerHeight - rect.bottom;
-          const spaceAbove = rect.top;
-          const needed = opts.scrollHeight || 180;
-          const showUp = select.dataset.selectUp === 'always' || (spaceBelow < needed && spaceAbove > spaceBelow);
-          opts.classList.toggle('up', showUp);
-          opts.style.position = 'fixed';
-          opts.style.left = rect.left + 'px';
-          if (showUp) {
-            opts.style.top = '';
-            opts.style.bottom = (window.innerHeight - rect.top + 4) + 'px';
-          } else {
-            opts.style.top = (rect.bottom + 4) + 'px';
-            opts.style.bottom = '';
-          }
-          opts.style.minWidth = rect.width + 'px';
-          opts.style.opacity = '1';
-          opts.style.visibility = 'visible';
-          opts.style.transform = 'translateY(0)';
-        } else {
-          if (opts.parentNode !== select) {
-            select.appendChild(opts);
-          }
-          opts.classList.remove('up');
-          opts.style.position = '';
-          opts.style.left = '';
-          opts.style.top = '';
-          opts.style.bottom = '';
-          opts.style.minWidth = '';
-          opts.style.opacity = '';
-          opts.style.visibility = '';
-          opts.style.transform = '';
-        }
-      }
-    });
-
-    opts?.addEventListener('click', async (e) => {
-      const opt = e.target.closest('.select-option');
-      if (!opt) return;
-      selected.textContent = opt.textContent;
-      $$('.select-option', opts).forEach(o => o.classList.remove('selected'));
-      opt.classList.add('selected');
-      closeOneSelect(select);
-    });
-  });
-}
-
-function initCustomSelects() {
-  setupCustomSelects();
-}
-
-document.addEventListener('click', () => {
-  $$('.custom-select.open').forEach(s => s.classList.remove('open'));
-});
-
 // ==================== Config Import ====================
 async function importConfig() {
   try {
@@ -1324,7 +1215,10 @@ function mergeSettings() {
     showToolbarText: state.showToolbarText,
     renderPerfTier: ['low', 'balanced', 'high'].includes(state.renderPerfTier)
       ? state.renderPerfTier : 'balanced',
-    penColors: PEN_COLORS,
+    // 用 state 而非模块常量：importConfig 会把导入配置里的 penColors 接进 state，
+    // 直接写 PEN_COLORS 会把用户导入的自定义笔色静默改回默认 15 色。
+    // state.penColors 初始不存在（首次安装），回退到 base（默认或导入值）即可。
+    penColors: state.penColors || base.penColors || PEN_COLORS.map(c => ({ r: c.r, g: c.g, b: c.b })),
     oobeCompleted: true,
   };
 }

@@ -174,8 +174,8 @@ console.log('\n=== 3. setupAppearance wires both groups (real listeners) ===');
   };
   const win = { ThemeManager: { theme_apply_settings: (s) => applied.push(s) } };
   const state = makeState();
-  new Function('document', 'state', 'window', '$$', `${setupSrc}\nreturn setupAppearance;`)(
-    doc, state, win, () => [],
+  new Function('document', 'state', 'window', '$$', 'STEP', `${setupSrc}\nreturn setupAppearance;`)(
+    doc, state, win, () => [], { appearance: 1 },
   )();
 
   ok('mode group has a change listener', typeof handlers.change === 'function');

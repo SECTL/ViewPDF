@@ -79,24 +79,37 @@ const i18n = {
     },
 
     /**
-     * 切换语言：加载翻译 → 渲染页面 → 持久化保存到配置和 localStorage
+     * 切换语言的**唯一入口**：加载翻译 → 渲染页面 → 持久化 → 同步 lang 属性。
+     * 主窗口设置页与 OOBE 都走这里，不再各自复制一遍这四步。
      * @param {string} locale - 语言代码（如 'zh-CN'）
+     * @param {Object} [opts]
+     * @param {Function} [opts.save] - 自定义持久化（OOBE 在最后统一保存配置，
+     *   这里只写 localStorage）；不传则走 settings_save_all。
+     * @returns {Promise<boolean>} 保存是否成功（调用方据此决定是否提示重试）
      */
-    async update_locale(locale) {
+    async update_locale(locale, opts = {}) {
         await this.load_messages(locale);
         this.render_page_texts();
 
-        if (window.__TAURI__) {
+        // 用实际加载到的语言：locale 文件缺失回落 zh-CN 时不能把 failed locale
+        // 当作已生效语言写进配置/localStorage/document.lang。
+        const applied = this.current_locale || locale;
+        let saved = true;
+        if (typeof opts.save === 'function') {
+            try { saved = (await opts.save(applied)) !== false; }
+            catch (e) { console.error('Failed to save locale:', e); saved = false; }
+        } else if (window.__TAURI__) {
             try {
                 const { invoke } = window.__TAURI__.core;
-                await invoke('settings_save_all', { settings: { language: locale } });
+                await invoke('settings_save_all', { settings: { language: applied } });
             } catch (e) {
                 console.error('Failed to save locale:', e);
+                saved = false;
             }
         }
-        localStorage.setItem('language', locale);
-
-        document.documentElement.lang = locale;
+        localStorage.setItem('language', applied);
+        document.documentElement.lang = applied;
+        return saved;
     },
 
     // 遍历 DOM，替换 [data-i18n] 等属性对应的文本内容
