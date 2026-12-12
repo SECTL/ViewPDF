@@ -4149,6 +4149,12 @@ function main_add_recent_file(filePath) {
                 if (!Array.isArray(latest)) return;
                 const idx = latest.findIndex(f => (typeof f === 'string' ? f : f?.path) === filePath);
                 if (idx === -1) return;
+                // 老版本 recent 列表里可能还有纯字符串条目；ES 模块是严格模式，
+                // 直接给字符串挂 .size 会抛 TypeError 并被 .catch 吞掉，
+                // 结果是大小和列表重渲染都静默丢失。
+                if (typeof latest[idx] === 'string') {
+                    latest[idx] = { path: latest[idx], name: latest[idx].split(/[/\\]/).pop(), time: Date.now() };
+                }
                 latest[idx].size = size;
                 localStorage.setItem(RECENT_FILES_KEY, JSON.stringify(latest));
                 window.main_render_recent_files?.(latest);
