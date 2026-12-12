@@ -43,6 +43,9 @@ const FIELD = {
   prerender_urgent_span: '_prerender_urgent_span',
   render_max: '_RENDER_MAX',
   canvas_pool_max: '_canvas_pool_max',
+  display_canvas_pool_bytes: '_display_canvas_pool_max_bytes',
+  display_canvas_pool_count: '_display_canvas_pool_max_count',
+  canvas_budget_bytes: '_canvas_budget_bytes',
   sidebar_thumbnail_cache_max: '_sidebar_thumbnail_cache_max',
 };
 
@@ -51,6 +54,9 @@ const mkReader = (is_open, poolLen) => {
   return {
     is_open, _canvas_pool: new Array(poolLen).fill({}), _render_host: null,
     _bitmap_cache_max_bytes: 0, _bitmap_cache_max_entries: 0,
+    // 显示画布池：默认塞 3 块 100×100 画布（每块 40KB）
+    _display_canvas_pool: [1, 2, 3].map(() => ({ width: 100, height: 100, __pooled: true })),
+    _display_canvas_pool_bytes: 3 * 100 * 100 * 4,
     _calls: calls,
     _bitmap_cache_clear: () => calls.push('cache_clear'),
     _cleanup_hidden_page_gpu: () => calls.push('cleanup'),
@@ -102,6 +108,20 @@ for (const bad of ['ultra', '', null, undefined, 'LOW', 0, {}]) {
   const r2 = mkReader(true, 3);
   apply.call(r2, 'high');
   eq('canvas 池上限内的档位不裁剪（不会凭空丢弃已有画布）', r2._canvas_pool.length, 3);
+}
+
+// --- 5b. 显示画布池超编要裁到新档位上限（此前写死、切档不生效） ---
+{
+  const r = mkReader(false, 3);   // 池里 3 块，low 档上限 2
+  apply.call(r, 'low');
+  eq('显示画布池被裁到 low 档数量上限', r._display_canvas_pool.length, T.low.display_canvas_pool_count);
+  eq('显示画布池字节计数同步扣减',
+     r._display_canvas_pool_bytes, T.low.display_canvas_pool_count * 100 * 100 * 4);
+  const r2 = mkReader(false, 3);
+  apply.call(r2, 'high');         // high 档上限 6：3 块全部保留
+  eq('显示画布池在上限内不裁剪', r2._display_canvas_pool.length, 3);
+  eq('被裁掉的画布清掉 __pooled（可被 GC 回收）',
+     r._display_canvas_pool.every((c) => c.__pooled), true);
 }
 
 // --- 6. 渲染线程并发与手势限流同口径：切档必须解除限流 ---

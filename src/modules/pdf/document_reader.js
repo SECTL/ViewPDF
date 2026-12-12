@@ -192,6 +192,11 @@ const RENDER_PERF_TIERS = {
         prerender_urgent_span: 10,
         render_max: 1,              // 渲染线程并发：1
         canvas_pool_max: 1,
+        // 显示画布池（虚拟化卸载归还的全尺寸画布）与瓦片像素预算。
+        // 这三项此前写死在构造函数里，档位切换完全不生效。
+        display_canvas_pool_bytes: 24 * 1024 * 1024,
+        display_canvas_pool_count: 2,
+        canvas_budget_bytes: 96 * 1024 * 1024,
         sidebar_thumbnail_cache_max: 12,
     },
     balanced: {
@@ -207,6 +212,10 @@ const RENDER_PERF_TIERS = {
         prerender_urgent_span: 16,
         render_max: 2,
         canvas_pool_max: 2,
+        // 显示画布池 / 瓦片像素预算：中档即原构造函数里的写死值
+        display_canvas_pool_bytes: 48 * 1024 * 1024,
+        display_canvas_pool_count: 4,
+        canvas_budget_bytes: 192 * 1024 * 1024,
         sidebar_thumbnail_cache_max: 24,
     },
     high: {
@@ -222,6 +231,10 @@ const RENDER_PERF_TIERS = {
         prerender_urgent_span: 22,
         render_max: 2,
         canvas_pool_max: 3,
+        // 高配：画布池与瓦片预算放开（独显/高分屏，纹理吞吐是瓶颈时多常驻几页更划算）
+        display_canvas_pool_bytes: 64 * 1024 * 1024,
+        display_canvas_pool_count: 6,
+        canvas_budget_bytes: 256 * 1024 * 1024,
         sidebar_thumbnail_cache_max: 30,
     },
 };
@@ -7184,6 +7197,10 @@ class DocumentReaderManager {
         this._bitmap_cache_max_entries = p.bitmap_cache_entries * mul;
         this._RENDER_MAX = p.render_max;
         this._canvas_pool_max = p.canvas_pool_max;
+        // 显示画布池与瓦片像素预算：此前写死在构造函数，切档不生效
+        this._display_canvas_pool_max_bytes = p.display_canvas_pool_bytes * mul;
+        this._display_canvas_pool_max_count = p.display_canvas_pool_count;
+        this._canvas_budget_bytes = p.canvas_budget_bytes * mul;
         this._sidebar_thumbnail_cache_max = p.sidebar_thumbnail_cache_max;
         // 渲染线程并发与手势期限流同口径（set_throttled 的 on 分支写 1）
         if (this._render_host) this._render_host.set_throttled?.(false);
@@ -7193,6 +7210,18 @@ class DocumentReaderManager {
         this._bitmap_cache_clear();
         if (this._canvas_pool.length > p.canvas_pool_max) {
             this._canvas_pool.length = p.canvas_pool_max;
+        }
+        // 显示画布池超编（降档）时立即裁掉：与位图缓存同理，留着等于降档没生效。
+        while (this._display_canvas_pool.length > this._display_canvas_pool_max_count) {
+            const c = this._display_canvas_pool.shift();
+            this._display_canvas_pool_bytes -= c.width * c.height * 4;
+            c.__pooled = false;
+        }
+        while (this._display_canvas_pool_bytes > this._display_canvas_pool_max_bytes &&
+               this._display_canvas_pool.length) {
+            const c = this._display_canvas_pool.shift();
+            this._display_canvas_pool_bytes -= c.width * c.height * 4;
+            c.__pooled = false;
         }
         if (this.is_open) {
             this._cleanup_hidden_page_gpu();      // 按新 keep 窗口立即回收
