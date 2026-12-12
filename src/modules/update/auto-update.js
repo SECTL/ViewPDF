@@ -26,8 +26,6 @@ export const AUTO_UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 export const AUTO_UPDATE_PHASES = ['idle', 'checking', 'downloading', 'ready', 'failed'];
 
 export function create_auto_update_controller(deps = {}) {
-    const doc = deps.document || globalThis.document;
-
     let enabled = false;
     let autoDownload = false;
     let channel = 'stable';
@@ -40,6 +38,9 @@ export function create_auto_update_controller(deps = {}) {
     // 同步标记：check() 一发起就置位（checkedOnce 要等网络返回才置位）。
     // 主页入口靠它认出「本轮检查已经有人在跑了」，不再发第二份请求。
     let checkStarted = false;
+    // 检查/下载在飞时用户改了通道：那次 check 用的是旧通道，结果必须作废，
+    // 并在当前阶段退出后按新通道重查一次（否则只能等 6 小时定时器兜底）。
+    let checkPending = false;
 
     const run_check = deps.check || checkForUpdate;
     const run_download = deps.download || startDownload;          // 完整安装包路径
@@ -113,8 +114,18 @@ export function create_auto_update_controller(deps = {}) {
         timer = set_timer(() => { check(); }, AUTO_UPDATE_CHECK_INTERVAL_MS);
     }
 
+    function drain_pending_check() {
+        if (!checkPending) return;
+        checkPending = false;
+        if (enabled) check();
+    }
+
     async function check() {
-        if (!enabled || phase === 'checking' || phase === 'downloading') return;
+        if (!enabled) { checkPending = false; return; }
+        if (phase === 'checking' || phase === 'downloading') {
+            checkPending = true;
+            return;
+        }
         // 新一轮结论到达前，上一轮的「已下载就绪」先摘下来。版本没变就原样放回
         // （否则每 6 小时都会把同一个安装包重下一遍），变了才作废重下 ——
         // 留着旧包会让用户装到一个不是最新的版本。
@@ -134,14 +145,15 @@ export function create_auto_update_controller(deps = {}) {
             result = r;
             error = '';
             checkedOnce = true;
-            if (wasReady && readyPath && (r.latest_version || '') === readyVersion) {
+            if (!checkPending && wasReady && readyPath && (r.latest_version || '') === readyVersion) {
                 filePath = readyPath;
                 set_phase('ready');
                 progress = 100;
                 emit();
                 return;
             }
-            if (r && r.has_update) {
+            // 通道在检查途中变了：旧结论不能触发下载，先让位给新通道的重查。
+            if (r && r.has_update && !checkPending) {
                 if (autoDownload) {
                     await download();
                     return;
@@ -159,6 +171,7 @@ export function create_auto_update_controller(deps = {}) {
             set_phase('idle');
         }
         emit();
+        drain_pending_check();
     }
 
     /**
@@ -206,6 +219,9 @@ export function create_auto_update_controller(deps = {}) {
             filePath = null;
         }
         emit();
+        // 下载途中改过通道时 check() 只是置位 checkPending；这里下载结束、
+        // phase 已离开 downloading，才能安全按新通道重查。
+        drain_pending_check();
     }
 
     /** UI 调用：安装已就绪的更新。没有就绪的包时抛错，由 UI 回退到手动流程。 */
@@ -266,13 +282,6 @@ export function create_auto_update_controller(deps = {}) {
         },
 
         /** 主页入口点击：打开设置并跳到更新页（由 main.js 提供回调）。 */
-        bind() {
-            const b = doc?.getElementById ? doc.getElementById('sideUpdate') : null;
-            if (!b || b._autoBound) return;
-            b._autoBound = true;
-            b.addEventListener('click', () => deps.open_update_settings?.());
-        },
-
         /** 就绪后重新检查（新周期到来时重置 ready，避免一直显示「可安装」）。 */
         reset_ready() {
             if (phase === 'ready') { set_phase('idle'); filePath = null; emit(); }

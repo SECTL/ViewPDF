@@ -21,6 +21,7 @@ import { resolve_build_identity, on_build_identity_change } from '../build-ident
 
 let _init_promise = null;
 let _open_update_page = null;
+let _auto_unsub = null;   // 面板初始化失败重试时，先退订旧监听再重新订阅
 
 /**
  * 初始化设置面板（幂等：重复调用返回同一个 Promise，避免"正在初始化时
@@ -960,11 +961,18 @@ async function initSettings() {
                 languageOptions.forEach(opt => opt.classList.remove('sp-selected'));
                 option.classList.add('sp-selected');
                 closeSelect(languageSelect);
-                const saved = await settings_save_all_local({ language: value });
+                // 语言切换统一走 i18n.update_locale：加载/渲染/持久化/localStorage/
+                // document.lang 五步只有一处实现，OOBE 与设置页不再各抄一份。
+                let saved;
+                if (window.i18n?.update_locale) {
+                    saved = await window.i18n.update_locale(value, {
+                        save: (l) => settings_save_all_local({ language: l }),
+                    });
+                } else {
+                    saved = await settings_save_all_local({ language: value });
+                }
                 if (saved) {
                     if (window.i18n) {
-                        await window.i18n.load_messages(value);
-                        window.i18n.render_page_texts();
                         // render_page_texts 只能填 data-i18n 静态文案；渲染档位的
                         // 说明是「随档位变」的动态文案（无 data-i18n），切语言后必须
                         // 重刷，否则停留在旧语言。
@@ -1743,8 +1751,16 @@ async function initSettings() {
         // persist=false 只做实时预览：settings_save_all_local 会发 settings-changed，
         // main.js 收到后又应用一遍主题（含全文档图标扫描 + 两轮 querySelectorAll）。
         // 取色器每拖一格都走两遍这条链，开着文档时就是连续掉帧。落盘只在 change。
-        if (persist) settings_save_all_local({ themeAccent: 'custom', themeAccentCustom: norm });
-        window.ThemeManager?.theme_apply_settings?.({ themeAccent: 'custom', themeAccentCustom: norm });
+        if (persist) {
+            settings_save_all_local({ themeAccent: 'custom', themeAccentCustom: norm });
+            // 落盘路径仍走完整应用：还要刷新图标别名 / 工具栏文字显隐。
+            window.ThemeManager?.theme_apply_settings?.({ themeAccent: 'custom', themeAccentCustom: norm });
+        } else {
+            // 拖动预览只改强调色变量。theme_apply_settings 会无条件跑
+            // theme_load_icons()（全文档 [data-icon] 扫描）和工具栏文字扫描，
+            // 取色器每拖一格都跑一遍会直接卡住拖动。
+            window.ThemeManager?.theme_apply_accent?.('custom', norm);
+        }
         return true;
     }
 
@@ -2452,12 +2468,18 @@ async function initSettings() {
     }
 
     // 控制器是 main.js 建的，面板初始化时可能已经在跑了；订阅越晚，状态越新。
+    // init_settings_panel 失败会重置 Promise、下次打开重跑本函数；不退订
+    // 就会每重试一次多一个 _apply_auto_update_state 闭包写同一批 DOM。
+    if (_auto_unsub) {
+        try { _auto_unsub(); } catch (_) {}
+        _auto_unsub = null;
+    }
     if (window.autoUpdate?.subscribe) {
         _auto_state = window.autoUpdate.get_state?.() || null;
-        window.autoUpdate.subscribe((st) => {
+        _auto_unsub = window.autoUpdate.subscribe((st) => {
             _auto_state = st;
             _apply_auto_update_state(st);
-        });
+        }) || null;
     }
 
     /**
@@ -2573,7 +2595,7 @@ async function initSettings() {
             _updateChecked = true;
             _updateResult = null;
             _upd.status.replaceChildren();
-            _upd.banner.className = 'update-banner banner-error';
+            _upd.banner.className = 'sp-update-banner banner-error';
             _upd.banner.textContent = err
                 ? String(err)
                 : (window.i18n?.format_translate('settings.updateCheckFailedDetail') || '检查更新失败，请稍后重试');
@@ -2731,7 +2753,7 @@ async function initSettings() {
         _upd.status.replaceChildren();
 
         if (!result) {
-            _upd.banner.className = 'update-banner banner-error';
+            _upd.banner.className = 'sp-update-banner banner-error';
             _upd.banner.textContent = window.i18n?.format_translate('settings.updateCheckFailedDetail') || '检查更新失败，请稍后重试';
             _upd.banner.style.display = '';
             return;
@@ -2742,7 +2764,7 @@ async function initSettings() {
 
         // 该通道没有版本（例如没有领先的预发布版）—— 不是失败，别弹红色横幅
         if (result.channel_empty) {
-            _upd.banner.className = 'update-banner banner-latest';
+            _upd.banner.className = 'sp-update-banner banner-latest';
             _upd.banner.textContent = window.i18n?.format_translate('settings.noVersionOnChannel') || '该通道当前没有可用版本';
             _upd.banner.style.display = '';
             _show_notes(result);
@@ -2757,7 +2779,7 @@ async function initSettings() {
             // 否则用户点下载才报错，且不知道是分发侧的问题
             if (result.package_missing) {
                 _upd.btnDownload.style.display = 'none';
-                _upd.banner.className = 'update-banner banner-error';
+                _upd.banner.className = 'sp-update-banner banner-error';
                 _upd.banner.textContent = window.i18n?.format_translate('settings.updateNoPackage') || '发现新版本，但服务端暂未提供当前平台的安装包';
                 _upd.banner.style.display = '';
             } else {
@@ -2767,7 +2789,7 @@ async function initSettings() {
                 _apply_auto_update_state(_auto_state);
             }
         } else {
-            _upd.banner.className = 'update-banner banner-latest';
+            _upd.banner.className = 'sp-update-banner banner-latest';
             _upd.banner.textContent = window.i18n?.format_translate('settings.alreadyLatest') || '当前已是最新版本';
             _upd.banner.style.display = '';
             _show_notes(result);

@@ -56,7 +56,7 @@ const MUTATIONS = [
                 if (timer !== null) { clear_timer(timer); timer = null; }
                 emit();
             }`],
-      [`        if (!enabled || phase === 'checking' || phase === 'downloading') return;`,
+      [`        if (!enabled) { checkPending = false; return; }`,
         `        if (phase === 'checking' || phase === 'downloading') return;`],
     ],
   },
@@ -81,7 +81,7 @@ const MUTATIONS = [
     label: 'auto-download silently bypasses the switch',
     expect: 'no download without the auto-download switch',
     file: FILES.ctrl,
-    from: `            if (r && r.has_update) {
+    from: `            if (r && r.has_update && !checkPending) {
                 if (autoDownload) {`,
     to: `            if (r && r.has_update) {
                 if (true) {`,
@@ -93,29 +93,25 @@ const MUTATIONS = [
     from: `            error = String(e || '');
             set_phase('idle');
             filePath = null;
-        }
-        emit();
-    }`,
+        }`,
     to: `            error = String(e || '');
             set_phase('idle');
             filePath = null;
             result = null;
-        }
-        emit();
-    }`,
+        }`,
   },
   {
     label: 'a new version reuses the stale ready package',
     expect: 'new version was downloaded again',
     file: FILES.ctrl,
-    from: `            if (wasReady && readyPath && (r.latest_version || '') === readyVersion) {`,
+    from: `            if (!checkPending && wasReady && readyPath && (r.latest_version || '') === readyVersion) {`,
     to: `            if (wasReady && readyPath) {`,
   },
   {
     label: 'same version re-downloads every cycle (bandwidth waste)',
     expect: 'same version: the downloaded package is kept, not re-downloaded',
     file: FILES.ctrl,
-    from: `            if (wasReady && readyPath && (r.latest_version || '') === readyVersion) {`,
+    from: `            if (!checkPending && wasReady && readyPath && (r.latest_version || '') === readyVersion) {`,
     to: `            if (false) {`,
   },
   {

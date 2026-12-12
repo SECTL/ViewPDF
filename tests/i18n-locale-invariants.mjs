@@ -118,10 +118,14 @@ const stripped = stripComments(i18nSrc);
 ok('源码含缺失键回退 return key', /return\s+key\s*;/.test(stripped));
 ok('源码含缺失键 warn', /console\.warn\s*\(\s*`Translation not found/.test(stripped));
 ok('update_locale 仍在（语言切换的唯一入口）', /async update_locale\(/.test(stripped));
-// 真实调用点必须走唯一入口，否则又会各自复制 load/render/持久化四步。
-// 设置页那一条随 settings.js 的改动一起提交（OOBE 这里先落地）。
-ok('OOBE 的语言切换走 i18n.update_locale',
-  /i18n\?\.update_locale\(|i18n\.update_locale\(/.test(fs.readFileSync(path.join(SRC, 'oobe.js'), 'utf8')));
+// 两个真实调用点必须都走唯一入口，否则又会各自复制 load/render/持久化四步。
+for (const [label, f] of [
+  ['设置页', path.join(SRC, 'modules', 'settings', 'settings.js')],
+  ['OOBE', path.join(SRC, 'oobe.js')],
+]) {
+  const s = fs.readFileSync(f, 'utf8');
+  ok(`${label}的语言切换走 i18n.update_locale`, /i18n\?\.update_locale\(|i18n\.update_locale\(/.test(s));
+}
 
 function defaultFetch(url) {
   const m = /^locales\/([\w-]+)\.json$/.exec(String(url));
