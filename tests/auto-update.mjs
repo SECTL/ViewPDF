@@ -110,6 +110,40 @@ console.log('\n=== 2. one check at launch, then the interval ===');
   eq('stop clears the timer', clock.timers.length, 0);
 }
 
+console.log('\n=== 2b. channel switch during an in-flight check is re-run, not dropped ===');
+{
+  // 检查在飞时改通道：那次 check 用的是旧通道，结果必须作废，
+  // 并在此次阶段结束后按新通道重查（否则用户只能等 6 小时定时器）。
+  let release;
+  const gate = new Promise(r => { release = r; });
+  const channels = [];
+  const { deps, log, clock } = makeDeps({
+    check: async (opts) => {
+      log.checks++;
+      channels.push(opts && opts.channel);
+      await gate;
+      return { has_update: false, latest_version: '', latest_tag: '' };
+    },
+  });
+  const flush = async () => { for (let i = 0; i < 10; i++) await tick(); };
+  const c = create_auto_update_controller(deps);
+  c.start({ autoCheckUpdate: true });
+  await tick();
+  eq('first check uses stable', channels[0], 'stable');
+
+  c.on_settings_changed({ autoCheckUpdate: true, updateChannel: 'prerelease' });
+  await tick();
+  eq('in-flight channel change does not start a second parallel check', log.checks, 1);
+
+  release();
+  await flush();
+  eq('after the in-flight check settles, a check runs again', log.checks, 2);
+  eq('the re-check uses the new channel', channels[1], 'prerelease');
+  eq('no download was triggered from the stale result', log.download, 0);
+  eq('phase ends idle', c.get_state().phase, 'idle');
+  eq('still one interval', clock.timers.length, 1);
+}
+
 console.log('\n=== 3. silent download (full-installer path) ===');
 {
   const { deps, log, clock } = makeDeps();
