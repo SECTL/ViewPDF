@@ -9,6 +9,7 @@ import { DocumentReaderPageManager } from './document_reader_page.js';
 // 实验性分层混合渲染：独立管线，与下方旧栅格路径完全隔离。
 // 旧路径只有一个总入口（_render_pdf_page_direct 顶部的 _hybrid.render）。
 import { create_hybrid_pipeline } from './hybrid/pipeline.js';
+import { create_outline_controller } from './outline.js';
 import {
     history_execute_command,
     history_init_manager,
@@ -108,6 +109,21 @@ const PDF_RASTER_MAX_DEV_W_DEFAULT = 2048;
  * 那是架构级改动，不在本次范围。
  */
 const PDF_RASTER_ZOOM_HEADROOM = 2;
+
+/**
+ * 侧边栏缩略图的逻辑宽上限（CSS px），与高宽比。
+ *
+ * 两道降分辨率的闸门：
+ *  1) 宽封顶：缩略图不是阅读对象，侧边栏再宽也不涨，矢量成本随宽度线性涨；
+ *  2) DPR 恒为 1：缩略图走渲染线程 UI 档 calc_ui_dpr(1,1)，不再按屏幕 DPR=2
+ *     双倍栅格化（那是 4 倍像素），显示时再由 CSS 放大到条目宽度。
+ * 竖版 3:4 而不是早先的 16:9：PDF 页面本就竖版，16:9 把一页压成窄条，
+ * 等于把最窄的那一维作为宽度上限，白费一次栅格化。
+ */
+// 与 .dr-page-sidebar 300px 减去内边距后的实际条目宽（≈282 CSS px）对齐：
+// 240 时缩略图总被 CSS 放大一截，1x 栅格化再放大就是肉眼可见的糊。
+const SIDEBAR_THUMB_MAX_W = 280;
+const SIDEBAR_THUMB_ASPECT = 3 / 4;
 
 /**
  * ===== 渲染性能档位（settings.renderPerfTier）=====
@@ -347,8 +363,9 @@ class DocumentReaderManager {
         this._dr_prerender_pumping = false;     // 紧急预渲染泵是否运转
         this._dr_prerender_pump_raf = null;     // 紧急预渲染泵 rAF ID
         this._sidebar_virtual_threshold = 160;
-        this._sidebar_item_height = 128;
+        this._sidebar_item_height = 386;   // 条目步长：缩略图 282(宽)×4/3 + 边框 + 间距，见 styles.css
         this._sidebar_overscan = 8;
+        this._sidebar_gen = 0;                  // 条目缓存代号：释放后自增，迫使虚拟窗口重建
         this._max_history_steps = 15;
         this._sidebar_thumbnail_cache = new Map(); // 缩略图缓存：page_index -> blob URL
         this._sidebar_thumbnail_cache_max = 30; // LRU 上限：保留最近 30 个缩略图
@@ -362,6 +379,23 @@ class DocumentReaderManager {
 
         this._thumbnail_observer = null;            // 侧边栏缩略图 IntersectionObserver
         this._thumbnail_observer_root = null;       // observer 当前绑定的滚动容器
+
+        // 缩略图加载的唯一入口：所有来源（活动页 / IntersectionObserver / 兜底 /
+        // 失败重试）都必须进这一条队列，串行消费。
+        // 原因：每条缩略图链的末端都会 new 一个 canvas backing store + 收一个
+        // ImageBitmap + toBlob。老代码里 priority 队列虽然限到 1，observer 却
+        // 对 200px margin 内的 ~10 个条目**直接**调 _load_page_sidebar_thumbnail，
+        // 等于并发十来条渲染链：位图/画布/GPU 纹理同时申请，偶发把窗口渲染过程
+        // 拖崩（黑窗）。generation 在关侧边栏 / 关文档 / 旋转时自增，旧队列里的
+        // 结果到达后直接丢弃并 close 位图，不再往已移除的 DOM 上画。
+        this._sidebar_thumb_queue = [];             // 待加载项 {page_index, img, page, gen}
+        this._sidebar_thumb_queued = new Set();     // 已入队页（去重，防重复栅格化）
+        this._sidebar_thumb_draining = false;       // 单飞：只有一个 drain 在跑
+        this._sidebar_thumb_gen = 0;                // 代号：生命周期重置时自增
+        this._sidebar_thumb_active = null;          // 当前正在渲染的页（prune 时要取消它）
+        this._sidebar_thumb_cancelled = new Set();  // 已作废的页：结果到达后丢弃位图、不写 DOM
+        this._sidebar_thumb_root = null;            // 侧边栏内容容器（prune 判断节点是否还在树上）
+        this._sidebar_thumb_exit_timers = new Map(); // img -> 离场延迟撤销的定时器（前后留缓冲）
 
         // 分块渲染相关
         this.batch_draw = null;
@@ -390,6 +424,9 @@ class DocumentReaderManager {
         this._show_fullscreen_btn = true;    // 全屏按钮是否显示（设置面板 showFullscreenButton）
         this._fullscreen_sync_bound = false; // isFullscreen 状态同步是否已挂上窗口事件
         this._fullscreen_sync_token = 0;     // 同步代次：丢弃过期回包，避免图标来回闪
+
+        // 大纲控制器（懒建，只在首次打开文档时实例化）。文档信息入口已移到主页。
+        this._outline_ctrl = null;
 
         // 缩放状态（Blackboard 风格：CSS transform translate3d + scale）
         this.dr_scale = 1;
@@ -1624,10 +1661,9 @@ class DocumentReaderManager {
         const panel = document.getElementById('documentReaderPanel');
         if (panel) panel.classList.remove('active');
 
-        // 清理页面侧边栏
-        const page_sidebar = document.getElementById('drPageSidebar');
-        if (page_sidebar) page_sidebar.remove();
-        this._sidebar_last_synced_page = undefined;
+        // 清理页面侧边栏（含旋转菜单 document 监听 / 搜索高亮浮层）
+        this._close_page_sidebar();
+        this._outline_ctrl?.clear();
 
         // 断开缩略图 IntersectionObserver（root 一并清掉：再打开侧边栏是新的容器）
         if (this._thumbnail_observer) {
@@ -1938,23 +1974,36 @@ class DocumentReaderManager {
         if (!config_dir && !cache_dir) return null;
         const cache_id = this._get_annotations_cache_id();
         if (!cache_id) return null;
+        const folder = this._get_active_folder();
+        const ids = folder?._annotations_cache_aliases?.length
+            ? folder._annotations_cache_aliases : [cache_id];
 
         try {
             const { readTextFile } = window.__TAURI__.fs;
-            let json_str;
-            // 优先从 config_dir/doc_state 读取
-            if (config_dir) {
-                try {
-                    json_str = await readTextFile(`${config_dir}/doc_state/doc_annotations_${cache_id}.json`);
-                } catch (_) {}
-            }
-            // 兼容旧版：从缓存目录读取
-            if (!json_str && cache_dir) {
-                try {
-                    json_str = await readTextFile(`${cache_dir}/doc_annotations_${cache_id}.json`);
-                } catch (_) {}
+            let json_str = null;
+            let used_id = null;
+            for (const id of ids) {
+                // 优先从 config_dir/doc_state 读取
+                if (config_dir) {
+                    try {
+                        json_str = await readTextFile(`${config_dir}/doc_state/doc_annotations_${id}.json`);
+                        if (json_str) { used_id = id; break; }
+                    } catch (_) {}
+                }
+                // 兼容旧版：从缓存目录读取
+                if (!json_str && cache_dir) {
+                    try {
+                        json_str = await readTextFile(`${cache_dir}/doc_annotations_${id}.json`);
+                        if (json_str) { used_id = id; break; }
+                    } catch (_) {}
+                }
             }
             if (!json_str) return null;
+            // 命中别名（这次 md5 已就绪、上次只有路径 id / 旧 index id）：
+            // 把主 id 切到真实存在的那份，后续保存继续写它，不产生两份分裂的批注。
+            if (used_id && folder && used_id !== folder._annotations_cache_id) {
+                folder._annotations_cache_id = used_id;
+            }
             // parse 在维护线程执行（大缓存文件 JS 级 parse 会阻塞打开流程的主线程）
             const cache_data = await this._maint_parse(json_str);
             if (!cache_data || !cache_data.pages) return null;
@@ -2084,13 +2133,31 @@ class DocumentReaderManager {
     _get_annotations_cache_id() {
         const folder = this._get_active_folder();
         if (!folder) return null;
-        // 阶段 B：URL 路径打开时 md5 在后台计算，稍后才回填到 folder.fileMd5。
-        // 缓存 id 必须在打开那一刻锁定，否则保存用 md5_xxx、下次加载用 index_N，
+        // 缓存 id 必须在打开那一刻锁定，否则保存用 md5_xxx、下次加载用另一种 id，
         // 会丢一次批注。锁定后整个会话读写同一 id，稳定可复现。
         if (folder._annotations_cache_id) return folder._annotations_cache_id;
-        const id = folder.fileMd5 ? `md5_${folder.fileMd5}`
-            : (this.folder_index >= 0 ? `index_${this.folder_index}` : null);
-        if (id) folder._annotations_cache_id = id;
+        // 大文档的 md5 在后台算，也可能失败。绝不能退化成 index_N：标签顺序一变
+        // 就会读到**别的文档**的批注缓存（翻页时笔迹张冠李戴）。路径 id 对同一
+        // 文档恒定，与 md5 是否算完、标签排第几个都无关。
+        const ids = [];
+        if (folder.fileMd5) ids.push(`md5_${folder.fileMd5}`);
+        const p = folder.filePath || folder.reloadPath;
+        if (p) {
+            const norm = String(p).replace(/\\/g, '/').toLowerCase();
+            let h = 0x811c9dc5;
+            for (let i = 0; i < norm.length; i++) {
+                h = Math.imul(h ^ norm.charCodeAt(i), 0x01000193) >>> 0;
+            }
+            ids.push('path_' + h.toString(16).padStart(8, '0'));
+        }
+        if (this.folder_index >= 0) ids.push(`index_${this.folder_index}`);
+        const id = ids[0] || null;
+        if (id) {
+            folder._annotations_cache_id = id;
+            // 别名供加载时兜底：换了一条打开路径（字节路径立刻拿到 md5 / URL 路径
+            // 只有路径 id）时仍能找到上次那份缓存，随后统一写到主 id 上。
+            folder._annotations_cache_aliases = ids;
+        }
         return id;
     }
 
@@ -2801,8 +2868,13 @@ class DocumentReaderManager {
                 img.src = img.dataset.src;
             }
 
-            // PDF 页面预加载
-            if (!pd.loaded && this.folder_index >= 0) {
+            // PDF 页面不在这里加载：_load_pdf_page 对 pdfjs 页会以「可见页」身份
+            // 紧急栅格化（worker 队首），而该页此刻并不在视口，提交时会被
+            // `!is_visible && !is_prerender` 整帧丢弃——打开文档一圈 ±keep_distance
+            // 的页全部白栅格化一遍，还插到真正可见页请求前面。
+            // 离屏页统一交给 _schedule_prerender / 紧急预渲染泵（is_prerender=true，
+            // 结果会进位图缓存），这里只负责图片页。
+            if (pd.render_mode !== 'pdfjs' && !pd.loaded && this.folder_index >= 0) {
                 this._load_pdf_page(i);
             }
         }
@@ -3325,6 +3397,9 @@ class DocumentReaderManager {
         // 下次渲染重新从池取画布即可。
         const canvas = page_data.pdf_canvas;
         if (canvas) {
+            // 必须在还池之前留档：还池后画布可能被复用/清空，且 pdf_canvas 置 null
+            // 会让 _virtualize_page → _release_pdf_page_render 里的留档完全失效。
+            this._archive_page_bitmap(page_index);
             this._release_display_canvas(canvas);
             page_data.pdf_canvas = null;
             page_data.pdf_render_css_width = 0;
@@ -3777,8 +3852,11 @@ class DocumentReaderManager {
         if (!canvas) {
             canvas = document.createElement('canvas');
         }
-        canvas.width = Math.ceil(width);
-        canvas.height = Math.ceil(height);
+        // 同尺寸不重赋：canvas.width/height 赋值会重新分配 backing store，
+        // 与 _pdf_commit_render_result 的「同尺寸守卫」同一条口径。
+        const w = Math.ceil(width), h = Math.ceil(height);
+        if (canvas.width !== w) canvas.width = w;
+        if (canvas.height !== h) canvas.height = h;
         return canvas;
     }
 
@@ -3822,6 +3900,7 @@ class DocumentReaderManager {
         // 默认 300×150 / 空画布没有可复用 backing store，入池只会用零字节
         // 占满数量上限、把真正有用的全尺寸画布挤出去
         if (!(c.width > 0) || !(c.height > 0)) return;
+        if (c.__vp_default_canvas) return;
         if (c.parentNode) c.parentNode.removeChild(c);
         const bytes = c.width * c.height * 4;
         if (bytes > this._display_canvas_pool_max_bytes ||
@@ -3844,6 +3923,10 @@ class DocumentReaderManager {
         if (!page_el.querySelector('.doc-reader-pdf-canvas')) {
             const canvas = document.createElement('canvas');
             canvas.className = 'doc-reader-pdf-canvas';
+            // 默认 300×150 画布没有有效 backing store：首次渲染的预尺寸化会把它
+            // 换掉并送进显示画布池。若它也入池，几页之后池就被这些废画布占满
+            // （数量上限 4），真正全尺寸的画布反而无处可放。
+            canvas.__vp_default_canvas = true;
             canvas.setAttribute('aria-label', `第 ${page_data.page_num} 页`);
             page_el.appendChild(canvas);
             page_data.pdf_canvas = canvas;
@@ -4136,13 +4219,19 @@ class DocumentReaderManager {
             const stale = this._bitmap_cache_peek(page_index, css_w);
             if (stale) {
                 const c0 = page_data.pdf_canvas;
-                if (c0.width !== stale.bitmap.width || c0.height !== stale.bitmap.height) {
+                // 绝不把刚按目标 DPR 预分配好的画布缩小去迁就旧位图：随后到来的
+                // 全量提交还要把它放大回来，一次回翻就是两次 backing store 重分配。
+                // 旧位图本就是低清占位，按现有画布尺寸拉伸绘制即可（视觉等价，
+                // 零重分配）。只有画布确实无 backing store 时才按位图尺寸分配。
+                if (!(c0.width > 0) || !(c0.height > 0)) {
                     c0.width = stale.bitmap.width;
                     c0.height = stale.bitmap.height;
                 }
                 const ctx0 = c0.getContext('2d', { alpha: false });
                 ctx0.setTransform(1, 0, 0, 1, 0, 0);
-                ctx0.drawImage(stale.bitmap, 0, 0);
+                ctx0.fillStyle = '#fff';
+                ctx0.fillRect(0, 0, c0.width, c0.height);
+                ctx0.drawImage(stale.bitmap, 0, 0, c0.width, c0.height);
                 c0.style.width = Math.ceil(css_w) + 'px';
                 c0.style.height = Math.ceil(css_w / this._get_page_aspect(page_data)) + 'px';
                 // 占位请求到此为止：缓存位图密度必然 >= 0.5x 占位目标，
@@ -4498,7 +4587,7 @@ class DocumentReaderManager {
         this._note_render_success();
 
         if (cacheable && src_w > 0) {
-            this._bitmap_cache_put(page_index, source, css_w, target_dpr, src_w, src_h);
+            this._bitmap_cache_put(page_index, source, css_w, target_dpr, src_w, src_h, is_placeholder);
         }
 
         // 真实页面宽高已确定（渲染前赋值），按真实宽高比校页盒：
@@ -4757,7 +4846,7 @@ class DocumentReaderManager {
         if (job.cacheable && job.src_w > 0 && job.src_h > 0 &&
             typeof ImageBitmap !== 'undefined' && job.source instanceof ImageBitmap) {
             this._bitmap_cache_put(job.page_index, job.source, job.css_w, job.target_dpr,
-                job.src_w, job.src_h);
+                job.src_w, job.src_h, job.is_placeholder === true);
         } else {
             try { job.source.close?.(); } catch (_) {}
         }
@@ -4961,13 +5050,22 @@ class DocumentReaderManager {
         return e;
     }
 
-    _bitmap_cache_put(page_index, bitmap, css_w, dpr, width, height) {
+    _bitmap_cache_put(page_index, bitmap, css_w, dpr, width, height, is_placeholder = false) {
         if (!bitmap || !(width > 0) || !(height > 0)) return;
+        const prev = this._page_bitmap_cache.get(page_index);
+        // 0.5x 占位图不能顶替同页已有的全清位图：否则回翻那一页会拿到糊图。
+        // 这里直接收掉位图（调用方以 committed=true 认定所有权已转移）。
+        if (is_placeholder && prev && !prev.placeholder) {
+            try { bitmap.close?.(); } catch (_) {}
+            return;
+        }
         // 同页旧条目作废（参数已变化，保留无意义）
         this._bitmap_cache_delete(page_index);
         const bytes = width * height * 4;
         this._page_bitmap_cache.set(page_index, {
-            bitmap, css_w, dpr, bytes, last_use: performance.now()
+            bitmap, css_w, dpr, bytes, last_use: performance.now(),
+            // 占位/运动期低密度位图在 LRU 中优先被驱逐，别挤掉可用的全清图。
+            placeholder: is_placeholder || dpr <= 0.5
         });
         this._bitmap_cache_bytes += bytes;
         this._bitmap_cache_evict();
@@ -5021,7 +5119,9 @@ class DocumentReaderManager {
             || this._page_bitmap_cache.size > this._bitmap_cache_max_entries;
         if (!over_budget()) return;
         const entries = [...this._page_bitmap_cache.entries()]
-            .sort((a, b) => a[1].last_use - b[1].last_use);
+            // 先按质量分档：占位/低密度位图排在前面优先被淘汰，同样质量再按 LRU。
+            .sort((a, b) => (Number(b[1].placeholder) - Number(a[1].placeholder))
+                || (a[1].last_use - b[1].last_use));
         // 两轮驱逐：先跳过可见页/活动页（回访概率最高），仍超预算才动它们
         for (const pass of [0, 1]) {
             for (const [idx] of entries) {
@@ -5420,6 +5520,30 @@ class DocumentReaderManager {
         }
     }
 
+    /**
+     * 卸载/隐藏前把已渲染内容收进位图缓存，回翻走缓存快速路径。
+     * 必须在释放显示画布**之前**调用：_on_page_hidden 会先把 pdf_canvas 还池并
+     * 置 null，等 _virtualize_page → _release_pdf_page_render 再看时画布早已不在，
+     * 那段留档对真正看过的页（含主线程渲染的页）形同虚设。
+     */
+    _archive_page_bitmap(page_index) {
+        const page_data = this.page_manager.pages_list[page_index];
+        const canvas = page_data?.pdf_canvas;
+        if (!canvas || !(canvas.width > 0) || !(canvas.height > 0)) return;
+        if (!(page_data.pdf_render_css_width > 0) || !(page_data.pdf_render_dpr > 0)) return;
+        if (this._bitmap_cache_peek(page_index, page_data.pdf_render_css_width)) return;
+        // 运动期 createImageBitmap 是 GPU→CPU 同步回读，滑行中翻回概率极低，不值。
+        if (this._pdf_motion_dpr_active()) return;
+        const css_w = page_data.pdf_render_css_width;
+        const dpr = page_data.pdf_render_dpr;
+        const w = canvas.width, h = canvas.height;
+        try {
+            createImageBitmap(canvas).then(bm => {
+                this._bitmap_cache_put(page_index, bm, css_w, dpr, w, h, dpr <= 0.5);
+            }).catch(() => { /* 快照失败按无缓存处理 */ });
+        } catch (_) { /* createImageBitmap 不可用：按无缓存处理 */ }
+    }
+
     _release_pdf_page_render(page_index) {
         const page_data = this.page_manager.pages_list[page_index];
         if (!page_data) return;
@@ -5444,29 +5568,10 @@ class DocumentReaderManager {
             page_data._dr_render_worker_active = false;
         }
 
-        // 位图留档：虚拟化卸载前把已渲染内容收进字节预算缓存，
-        // 翻回该页时直接回贴（零重栅格化）——卸载不再意味着重渲染。
-        // 同参数条目已存在时跳过（复用缓存，不产生第二份位图）
-        //
-        // ⚠️ 运动期一律不留档（2026-10-02 真机 trace）：createImageBitmap(canvas)
-        // 是 GPU→CPU 同步回读，会 flush 管线。快速滑动时每页滑出 keep 窗口
-        // 都会走这里，等于每页一次回读；而滑动中翻回这些页的概率极低，
-        // 留档的命中率与代价严重不成比例。停稳后不再有卸载事件，
-        // 真正"滑远处再回来"的场景由停止后新发生的卸载覆盖。
+        // 位图留档（画布仍在本方法里时才走得到；看过的页早在 _on_page_hidden
+        // 里留过档，这里再调用是幂等的）
+        this._archive_page_bitmap(page_index);
         const canvas = page_data.pdf_canvas;
-        if (canvas && canvas.width > 0 && canvas.height > 0
-            && page_data.pdf_render_css_width > 0 && page_data.pdf_render_dpr > 0
-            && !this._bitmap_cache_peek(page_index, page_data.pdf_render_css_width)
-            && !this._pdf_motion_dpr_active()) {
-            const css_w = page_data.pdf_render_css_width;
-            const dpr = page_data.pdf_render_dpr;
-            const w = canvas.width, h = canvas.height;
-            try {
-                createImageBitmap(canvas).then(bm => {
-                    this._bitmap_cache_put(page_index, bm, css_w, dpr, w, h);
-                }).catch(() => { /* 快照失败按无缓存处理 */ });
-            } catch (_) { /* createImageBitmap 不可用：按无缓存处理 */ }
-        }
 
         // 归还池而非把 width/height 置 0（那本身是一次重分配，翻回还要再分配回来）
         if (canvas) this._release_display_canvas(canvas);
@@ -7893,14 +7998,7 @@ class DocumentReaderManager {
     _toggle_page_sidebar() {
         const existing_sidebar = document.getElementById('drPageSidebar');
         if (existing_sidebar) {
-            existing_sidebar.remove();
-            this._sidebar_last_synced_page = undefined;
-            // 菜单的 document 级收口监听是为这个侧边栏装的，侧边栏没了就必须摘掉，
-            // 否则每次开关都往 document 上叠一个捕获监听（长会话下无界增长）。
-            if (this._rotate_menu_close) {
-                document.removeEventListener('click', this._rotate_menu_close, true);
-                this._rotate_menu_close = null;
-            }
+            this._close_page_sidebar();
             return;
         }
 
@@ -7915,23 +8013,49 @@ class DocumentReaderManager {
         const pages = this.page_manager.pages_list;
         const current_index = this.page_manager.current_index;
 
-        // 创建头部
+        // 创建头部：标题在左，标签页（目录 / 书签）与旋转按钮在右 ——
+        // 切换放右侧才不把标题挤成一条，300px 宽度下也放得下两个中文标签。
+        const T = (key, fb) => window.i18n?.format_translate?.(key) || fb;
         const header = document.createElement('div');
         header.className = 'dr-page-sidebar-header';
-        // 头部改为「左：标题 + 右：旋转按钮」两栏。标题文本仍由 textContent 写入，
-        // 但不能写在 header 自身上 —— 那会把按钮一起抹掉。
-        const rot_btn = document.createElement('button');
-        rot_btn.className = 'dr-sidebar-rotate-btn';
-        rot_btn.type = 'button';
-        rot_btn.title = '旋转页面';
-        rot_btn.setAttribute('aria-haspopup', 'true');
-        rot_btn.setAttribute('aria-expanded', 'false');
-        rot_btn.innerHTML = '<img data-icon="arrow-clockwise" width="16" height="16" alt="">';
+
+        const tabs = document.createElement('div');
+        tabs.className = 'dr-sidebar-tabs';
+        tabs.setAttribute('role', 'tablist');
+        const TAB_DEFS = [
+            ['thumbs', T('reader.sidebar.thumbs', '目录')],
+            ['outline', T('reader.sidebar.outline', '书签')],
+        ];
+        for (const [name, label] of TAB_DEFS) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'dr-sidebar-tab' + (name === 'thumbs' ? ' active' : '');
+            b.dataset.tab = name;
+            b.setAttribute('role', 'tab');
+            b.setAttribute('aria-selected', name === 'thumbs' ? 'true' : 'false');
+            b.textContent = label;
+            tabs.appendChild(b);
+        }
+
+        // 标题文本仍由 textContent 写入 header_title，不能写在 header 自身上 —— 那会把按钮一起抹掉。
         const header_title = document.createElement('span');
         header_title.className = 'dr-page-sidebar-title';
         header_title.textContent = `页面 (${current_index + 1}/${pages.length})`;
         header.appendChild(header_title);
-        header.appendChild(rot_btn);
+        // 标签页放标题之后（右侧）：与旋转按钮同一侧，切换不再占满整行。
+        header.appendChild(tabs);
+
+        const actions = document.createElement('div');
+        actions.className = 'dr-sidebar-actions';
+        const rot_btn = document.createElement('button');
+        rot_btn.className = 'dr-sidebar-rotate-btn';
+        rot_btn.type = 'button';
+        rot_btn.title = T('reader.rotateTitle', '旋转页面');
+        rot_btn.setAttribute('aria-haspopup', 'true');
+        rot_btn.setAttribute('aria-expanded', 'false');
+        rot_btn.innerHTML = '<img data-icon="arrow-clockwise" width="16" height="16" alt="">';
+        actions.appendChild(rot_btn);
+        header.appendChild(actions);
         sidebar.appendChild(header);
 
         // 旋转选项弹层挂在 header 内：随侧边栏一起被 overflow:hidden 裁剪，
@@ -7984,9 +8108,14 @@ class DocumentReaderManager {
         };
         document.addEventListener('click', this._rotate_menu_close, true);
 
-        // 创建内容区域
+        // 内容区：三块面板叠放，靠 [hidden] 切换。缩略图沿用原 .dr-page-sidebar-content
+        // 类名与结构（_sync_page_sidebar / 虚拟化 / 缩略图加载全依赖它），不受影响。
+        const body = document.createElement('div');
+        body.className = 'dr-page-sidebar-body';
+
         const content = document.createElement('div');
         content.className = 'dr-page-sidebar-content';
+        content.dataset.tab = 'thumbs';
 
         const use_virtual_sidebar = pages.length > this._sidebar_virtual_threshold;
         if (use_virtual_sidebar) {
@@ -8001,7 +8130,14 @@ class DocumentReaderManager {
             }
         }
 
-        sidebar.appendChild(content);
+        const outline_panel = document.createElement('div');
+        outline_panel.className = 'dr-sidebar-panel dr-outline-panel';
+        outline_panel.dataset.tab = 'outline';
+        outline_panel.hidden = true;
+
+        body.appendChild(content);
+        body.appendChild(outline_panel);
+        sidebar.appendChild(body);
         document.body.appendChild(sidebar);
         // 主题图标是启动时扫全文档 [data-icon] 一次性加载的，而侧边栏是动态插入的
         // —— 不补这一次，旋转按钮的 <img data-icon> 会停在无 src 的空白。
@@ -8018,6 +8154,22 @@ class DocumentReaderManager {
         }
         this._sync_page_sidebar();
 
+        // ── 双标签页切换 ──
+        const panels = { thumbs: content, outline: outline_panel };
+        const activate_tab = (name) => {
+            for (const b of tabs.querySelectorAll('.dr-sidebar-tab')) {
+                const on = b.dataset.tab === name;
+                b.classList.toggle('active', on);
+                b.setAttribute('aria-selected', on ? 'true' : 'false');
+            }
+            for (const [k, el] of Object.entries(panels)) el.hidden = k !== name;
+            if (name === 'outline') this._load_sidebar_outline(outline_panel);
+        };
+        tabs.addEventListener('click', (e) => {
+            const b = e.target.closest('.dr-sidebar-tab');
+            if (b) activate_tab(b.dataset.tab);
+        });
+
         // 绑定点击事件
         content.addEventListener('click', (event) => {
             const item = event.target.closest('.dr-page-sidebar-item');
@@ -8028,19 +8180,53 @@ class DocumentReaderManager {
             this.active_page_index = page_index;
             this._update_page_indicator();
             this._sync_page_buttons();
-            sidebar.remove();
-            this._sidebar_last_synced_page = undefined;
+            this._close_page_sidebar();
         });
 
         // 点击外部关闭
         const close_handler = (e) => {
             if (!sidebar.contains(e.target) && e.target.id !== 'drPageIndicator') {
-                sidebar.remove();
-                this._sidebar_last_synced_page = undefined;
+                this._close_page_sidebar();
                 document.removeEventListener('click', close_handler);
             }
         };
         setTimeout(() => document.addEventListener('click', close_handler), 100);
+    }
+
+    /** 侧边栏「书签」标签：懒加载 pdfDoc.getOutline() 并渲染树。 */
+    async _load_sidebar_outline(panel) {
+        if (!panel || panel.dataset.loaded === '1') return;
+        if (!this._active_folder?.pdfDoc) return;
+        panel.dataset.loaded = '1';
+        if (!this._outline_ctrl) this._outline_ctrl = create_outline_controller();
+        await this._outline_ctrl.load(this._active_folder.pdfDoc);
+        this._outline_ctrl.render(panel, (page) => {
+            this._close_page_sidebar();
+            this._scroll_to_page(page);
+            this.page_manager.current_index = page;
+            this.active_page_index = page;
+            this._update_page_indicator();
+            this._sync_page_buttons();
+        });
+    }
+
+    /** 关侧边栏的统一收口（清 document 级监听）。 */
+    _close_page_sidebar() {
+        const sidebar = document.getElementById('drPageSidebar');
+        if (sidebar) sidebar.remove();
+        // 关侧边栏是统一收口：作废代号 + 清空队列，旧位图到达后自行 close 丢弃
+        this._sidebar_thumb_reset();
+        // observer 的根是旧 content，节点移除后仍挂着会回调到已分离条目；一并断开，
+        // 下次打开因 _thumbnail_observer_root 变化自然重建（不影响滚动时不重建）。
+        this._thumbnail_observer?.disconnect();
+        this._thumbnail_observer = null;
+        this._thumbnail_observer_root = null;
+        this._sidebar_thumb_root = null;
+        this._sidebar_last_synced_page = undefined;
+        if (this._rotate_menu_close) {
+            document.removeEventListener('click', this._rotate_menu_close, true);
+            this._rotate_menu_close = null;
+        }
     }
 
     _create_page_sidebar_item(page, index, current_index) {
@@ -8087,7 +8273,28 @@ class DocumentReaderManager {
 
     _setup_virtual_page_sidebar(content, pages, current_index) {
         let render_raf = null;
-        const render_window = () => {
+        let thumb_timer = null;
+        // 上一次真正重建的窗口范围 + 文档代号。滚动一像素也重建整窗
+        // （replaceChildren + 缩略图调度）是白白放大下面那些并发问题的元凶。
+        let last_start = -1, last_end = -1, last_gen = -1;
+
+        // 缩略图加载在滚动中先压住：每帧都发新请求会把渲染队列塞满，
+        // 挤掉正文预渲染。滚动空闲 120ms 后再按当前窗口补。
+        const schedule_thumbs = (immediate) => {
+            if (thumb_timer !== null) { clearTimeout(thumb_timer); thumb_timer = null; }
+            if (immediate) {
+                this._setup_page_sidebar_thumbnail_loading(content);
+                return;
+            }
+            thumb_timer = setTimeout(() => {
+                thumb_timer = null;
+                // 侧边栏可能已被关闭（content 脱离文档树）：不能再往旧节点上派活
+                if (!content.isConnected) return;
+                this._setup_page_sidebar_thumbnail_loading(content);
+            }, 120);
+        };
+
+        const render_window = (from_scroll = false) => {
             render_raf = null;
             const item_h = this._sidebar_item_height;
             const viewport_h = content.clientHeight || 480;
@@ -8096,6 +8303,12 @@ class DocumentReaderManager {
                 pages.length,
                 Math.ceil((content.scrollTop + viewport_h) / item_h) + this._sidebar_overscan
             );
+
+            // 窗口没变就不重建：条目复用后位置/尺寸/缩略图都已就位。
+            // 代号变了（旋转/换文档调过 _release_sidebar_items）必须重建，
+            // 否则旧朝向的条目会一直留在屏幕上。
+            if (start === last_start && end === last_end && this._sidebar_gen === last_gen) return;
+            last_start = start; last_end = end; last_gen = this._sidebar_gen;
 
             const spacer = document.createElement('div');
             spacer.className = 'dr-page-sidebar-virtual-spacer';
@@ -8112,12 +8325,14 @@ class DocumentReaderManager {
             }
 
             content.replaceChildren(spacer);
-            this._setup_page_sidebar_thumbnail_loading(content);
+            schedule_thumbs(!from_scroll);
         };
 
         const schedule_render = () => {
             if (render_raf !== null) return;
-            render_raf = requestAnimationFrame(render_window);
+            // 显式箭头：rAF 会给回调传时间戳，直接传 render_window 会让
+            // from_scroll 恒为真（首帧也被当成滚动）。
+            render_raf = requestAnimationFrame(() => render_window(true));
         };
 
         content.addEventListener('scroll', schedule_render, { passive: true });
@@ -8172,49 +8387,200 @@ class DocumentReaderManager {
 
     /** 作废旧朝向/旧文档的缩略图与条目缓存（旋转、关闭文档、重建侧边栏） */
     _release_sidebar_items() {
+        // 旧朝向/旧文档的在途缩略图必须作废：它们稍后 resolve 时会往已移除的
+        // 条目节点上画，且位图已经申请好了——黑窗的那一类竞态就发生在这里。
+        this._sidebar_thumb_reset();
         this._sidebar_item_cache.clear();
+        // 虚拟窗口按代号判断是否需要重建：缓存清空后旧窗口里的条目
+        // 可能还带着旧朝向，下一次滚动必须强制重来。
+        this._sidebar_gen++;
         this._release_sidebar_thumbnail_cache();
     }
 
+    /**
+     * 缩略图加载的唯一入队口。所有来源（活动页优先、IntersectionObserver、
+     * 无 IO 兜底、失败重试）都必须走这里，由 _sidebar_thumb_drain 串行消费。
+     * 同页去重：条目复用/重复 observe 不会让同一页栅格化两遍。
+     */
+    _sidebar_thumb_enqueue(page_index, img) {
+        if (!img || !Number.isInteger(page_index)) return;
+        // 懒加载队列必须只装「用户还会看到的页」：已滚出虚拟窗口的节点从 DOM 移除，
+        // 已缓存/已渲染的页没必要再排。先清理再入队，避免队列被永远不会消费的页撑满。
+        if (!img.isConnected || img.dataset.rendered === 'true') return;
+        // 这里不能再按 cancelled 标记拒绝入队：标记要等旧渲染在 drain 的 finally
+        // 里才清，而期间 IntersectionObserver 不会再次触发（节点仍 intersecting）。
+        // 用户快速滚回同一页时那一项就被静默丢掉，缩略图永久空白，直到再次滚出/滚入。
+        // 重复请求由 worker 的 coalesce_key('thumb:N') 合流：新请求会取消旧的，安全。
+        if (this._sidebar_thumb_queued.has(page_index)) return;
+        const page = this.page_manager.pages_list[page_index];
+        if (!page) return;
+        if (this._sidebar_thumbnail_cache.has(page_index)) return;
+        this._sidebar_thumb_prune();
+        this._sidebar_thumb_queued.add(page_index);
+        this._sidebar_thumb_queue.push({ page_index, img, page, gen: this._sidebar_thumb_gen });
+        this._sidebar_thumb_drain();
+    }
+
+    /**
+     * 队列及时清理：滚动/翻页后虚拟窗口会移走条目节点，旧队列项若继续等着被消费，
+     * 就会白发一串渲染（位图/GPU 纹理申请后又被丢）。这里在每次入队前把已失效的
+     * 项摘掉；正在渲染的那一项如果也失效，直接取消 worker 侧请求并标记作废。
+     */
+    _sidebar_thumb_prune() {
+        const root = this._sidebar_thumb_root;
+        // 根已脱离树（侧边栏关了）→ 整条队列都失效，靠 isConnected 一并摘掉
+        const in_root = (img) => !root || !root.isConnected || root.contains(img);
+        // 1) 队列里的旧项：节点已脱离侧边栏、页对象已换、已有结果 → 出队
+        for (let i = this._sidebar_thumb_queue.length - 1; i >= 0; i--) {
+            const it = this._sidebar_thumb_queue[i];
+            const stale = it.gen !== this._sidebar_thumb_gen ||
+                !it.img.isConnected || !in_root(it.img) ||
+                this.page_manager.pages_list[it.page_index] !== it.page ||
+                this._sidebar_thumbnail_cache.has(it.page_index);
+            if (stale) {
+                this._sidebar_thumb_queue.splice(i, 1);
+                this._sidebar_thumb_queued.delete(it.page_index);
+            }
+        }
+        // 2) 正在渲染的项：用户已经滚走/侧边栏关了/旋转了 → 取消在途渲染
+        const active = this._sidebar_thumb_active;
+        if (active) {
+            const stale = active.gen !== this._sidebar_thumb_gen ||
+                !active.img.isConnected || !in_root(active.img) ||
+                this.page_manager.pages_list[active.page_index] !== active.page;
+            if (stale) this._sidebar_thumb_cancel_render(active.page_index, active.page);
+        }
+    }
+
+    /**
+     * 离场不能立刻撤销：快速滚动时条目会反复进出预加载带，立刻取消会让 worker
+     * 一直在「取消 → 重排」之间抖动，反而更慢。给一个延迟缓冲，期间再次进入
+     * 视口就撤销这次取消；超时后仍在场外才真正摘队列/取消在途渲染。
+     */
+    _sidebar_thumb_defer_cancel(page_index, img) {
+        if (!img) return;
+        this._sidebar_thumb_cancel_defer(img); // 同一节点多次离场，以最后一次为准
+        const gen = this._sidebar_thumb_gen;
+        const timer = setTimeout(() => {
+            this._sidebar_thumb_exit_timers.delete(img);
+            if (gen !== this._sidebar_thumb_gen) return; // 关/换/旋转已由 reset 处理
+            this._sidebar_thumb_cancel_queued(page_index, img);
+        }, 500);
+        this._sidebar_thumb_exit_timers.set(img, timer);
+    }
+
+    /** 重新进入视口：撤销待执行的离场取消 */
+    _sidebar_thumb_cancel_defer(img) {
+        const timer = this._sidebar_thumb_exit_timers.get(img);
+        if (timer) {
+            clearTimeout(timer);
+            this._sidebar_thumb_exit_timers.delete(img);
+        }
+    }
+
+    /** 按页 + 节点摘掉队列项；正在渲染的同页同节点一并取消 */
+    _sidebar_thumb_cancel_queued(page_index, img) {
+        for (let i = this._sidebar_thumb_queue.length - 1; i >= 0; i--) {
+            const it = this._sidebar_thumb_queue[i];
+            if (it.page_index === page_index && (!img || it.img === img)) {
+                this._sidebar_thumb_queue.splice(i, 1);
+                this._sidebar_thumb_queued.delete(it.page_index);
+            }
+        }
+        const active = this._sidebar_thumb_active;
+        if (active && active.page_index === page_index && (!img || active.img === img)) {
+            this._sidebar_thumb_cancel_render(page_index, active.page);
+        }
+    }
+
+    /** 作废一页在途缩略图：render-worker 侧发 cancel，结果到达后丢弃位图、不写 DOM */
+    _sidebar_thumb_cancel_render(page_index, page) {
+        if (!Number.isInteger(page_index)) return;
+        this._sidebar_thumb_cancelled.add(page_index);
+        if (!page) page = this.page_manager.pages_list[page_index];
+        const host = this._render_host;
+        if (page && host && host.available && typeof host.cancel_thumb === 'function') {
+            try { host.cancel_thumb(page.page_num); } catch (_) {}
+        }
+    }
+
+    /** 单飞消费：同一时刻只有一条缩略图渲染链在跑（canvas/bitmap/toBlob 不并发） */
+    async _sidebar_thumb_drain() {
+        if (this._sidebar_thumb_draining) return;
+        this._sidebar_thumb_draining = true;
+        try {
+            while (this._sidebar_thumb_queue.length > 0) {
+                // prune 只在该次入队时跑过；drain 期间条目又可能滚走，故这里也判一次
+                this._sidebar_thumb_prune();
+                if (this._sidebar_thumb_queue.length === 0) break;
+                const item = this._sidebar_thumb_queue.shift();
+                this._sidebar_thumb_active = item;
+                try {
+                    // 不再按 cancelled 标记跳过：该标记可能是上一条同页请求留下的，
+                    // 新入队的这一项应当照常渲染（旧请求已被 coalesce_key 取消）。
+                    await this._load_page_sidebar_thumbnail(item.page_index, item.img);
+                } catch (_) {
+                    // _load 内部已区分取消/失败并清理加载态，这里只保证队列继续走
+                } finally {
+                    this._sidebar_thumb_queued.delete(item.page_index);
+                    // 被取消的页结果已丢弃；清标记，允许它下次滚回来重新入队
+                    this._sidebar_thumb_cancelled.delete(item.page_index);
+                    if (this._sidebar_thumb_active === item) this._sidebar_thumb_active = null;
+                }
+            }
+        } finally {
+            this._sidebar_thumb_draining = false;
+        }
+        // drain 期间可能又有新项入队（失败重试），继续排空
+        if (this._sidebar_thumb_queue.length > 0) this._sidebar_thumb_drain();
+    }
+
+    /** 生命周期重置：作废旧代号与去重集合，取消在途渲染，防止位图写回已移除的 DOM */
+    _sidebar_thumb_reset() {
+        // 只增代号、清去重集合；旧项留在队列里由 prune/drain 按代号逐条跳过。
+        // 不能在 reset 里直接清空队列：旋转后新侧边栏会立刻入队，若此刻旧
+        // drain 还在 await，一次清空会把新项也一起清掉（缩略图永不加载）。
+        this._sidebar_thumb_gen++;
+        this._sidebar_thumb_queued.clear();
+        for (const timer of this._sidebar_thumb_exit_timers.values()) clearTimeout(timer);
+        this._sidebar_thumb_exit_timers.clear();
+        const active = this._sidebar_thumb_active;
+        if (active) this._sidebar_thumb_cancel_render(active.page_index, active.page);
+    }
+
     _setup_page_sidebar_thumbnail_loading(content) {
+        this._sidebar_thumb_root = content;
         const unloaded_imgs = Array.from(content.querySelectorAll('.dr-page-sidebar-thumb.is-loading'));
         if (unloaded_imgs.length === 0) return;
 
-        // 优先加载可见页面和当前活动页面附近的缩略图
+        // 优先加载当前活动页的缩略图。
+        // 不再把「正文可见页」拉进来：那是正文正在栅格化的页，侧边栏缩略图
+        // 跟它们抢同一个渲染线程只会拖慢首屏；其余条目由下方 IntersectionObserver
+        // 按侧边栏自身视口加载（root 是 content）。
         const priority_imgs = unloaded_imgs
-            .filter(img => {
-                const page_index = parseInt(img.dataset.page);
-                const page = this.page_manager.pages_list[page_index];
-                return page?.is_visible || page_index === this.active_page_index;
-            })
+            .filter(img => parseInt(img.dataset.page) === this.active_page_index)
             .sort((a, b) => {
                 const ai = parseInt(a.dataset.page);
                 const bi = parseInt(b.dataset.page);
                 return Math.abs(ai - this.active_page_index) - Math.abs(bi - this.active_page_index);
             });
 
-        // 批量加载优先图片（限制并发数为3）
-        const max_concurrent = 3;
-        let loading_count = 0;
-        const load_next = () => {
-            while (loading_count < max_concurrent && priority_imgs.length > 0) {
-                const img = priority_imgs.shift();
-                loading_count++;
-                this._load_page_sidebar_thumbnail(parseInt(img.dataset.page), img).finally(() => {
-                    loading_count--;
-                    load_next();
-                });
-            }
-        };
-        load_next();
+        // 所有来源统一走 _sidebar_thumb_enqueue（单飞串行队列）。
+        // 老代码这里还有一个闭包版 load_next（max_concurrent=1），但下面的
+        // observer 回调直接调 _load_page_sidebar_thumbnail，把那条限流整个绕过：
+        // 200px margin 内十来个条目同时起渲染链 → 位图/画布/GPU 纹理并发申请，
+        // 偶发黑窗。现在优先级只决定入队顺序，不再决定并发度。
+        for (const img of priority_imgs) {
+            this._sidebar_thumb_enqueue(parseInt(img.dataset.page), img);
+        }
 
         const deferred_imgs = unloaded_imgs.filter(img => !priority_imgs.includes(img));
         if (deferred_imgs.length === 0) return;
 
         if (!window.IntersectionObserver) {
-            // 不支持IntersectionObserver时，加载前8个
+            // 不支持 IntersectionObserver 时同样入队（先前是直接并发调 8 个）
             deferred_imgs.slice(0, 8).forEach(img => {
-                this._load_page_sidebar_thumbnail(parseInt(img.dataset.page), img);
+                this._sidebar_thumb_enqueue(parseInt(img.dataset.page), img);
             });
             return;
         }
@@ -8228,14 +8594,27 @@ class DocumentReaderManager {
             // 使用IntersectionObserver加载可见区域的缩略图
             this._thumbnail_observer = new IntersectionObserver((entries) => {
                 for (const entry of entries) {
-                    if (!entry.isIntersecting) continue;
                     const img = entry.target;
-                    this._thumbnail_observer?.unobserve(img);
-                    this._load_page_sidebar_thumbnail(parseInt(img.dataset.page), img);
+                    const page_index = parseInt(img.dataset.page);
+                    if (!entry.isIntersecting) {
+                        // 滚出「视口 + 前后预留带」的页用户短期不会再看到，但**不立刻**
+                        // 取消：快速滚动会反复进出边界，立刻撤销会让 worker 在
+                        // 取消↔重排之间抖动。延迟 500ms 再摘队列/取消在途渲染；
+                        // 期间重新进入就由下面的分支撤销这次延迟。
+                        // 不能在 intersect 时 unobserve —— 那样收不到离场事件。
+                        this._sidebar_thumb_defer_cancel(page_index, img);
+                        continue;
+                    }
+                    this._sidebar_thumb_cancel_defer(img); // 回来了，撤销待执行的取消
+                    // 入队而不是直接渲染：一批 entry 可能同时十几个 intersecting，
+                    // 直接调会瞬间叠起十几条渲染链（黑窗的根因）。
+                    this._sidebar_thumb_enqueue(page_index, img);
                 }
             }, {
                 root: content,
-                rootMargin: '200px 0px', // 增加预加载区域
+                // 前后各留一页多的余量：用户来回滚一小段时条目始终算「在场」，
+                // 不会刚出视口就被排进取消流程（配合上面的 500ms 时间缓冲）。
+                rootMargin: '480px 0px',
                 threshold: 0.01
             });
         }
@@ -8263,6 +8642,13 @@ class DocumentReaderManager {
                 await this._render_page_sidebar_pdf_thumbnail(page_index, img);
                 page._thumb_retry = 0;
             } catch (error) {
+                // 队列清理主动取消：用户已经滚走，不要重试（否则每 1.2s 又排一次，
+                // 队列永远清不干净）；直接清加载态，等真正滚回来再入队。
+                if (this._sidebar_thumb_cancelled.has(page_index)) {
+                    img.classList.remove('is-loading');
+                    img.closest('.dr-page-sidebar-item')?.classList.remove('loading');
+                    return;
+                }
                 // 快速滚动时缩略图渲染被取消属预期，静默处理
                 if (error?.name !== 'RenderingCancelledException') {
                     console.error(`渲染 PDF 缩略图 ${page_index + 1} 失败:`, error);
@@ -8272,10 +8658,14 @@ class DocumentReaderManager {
                     // 避免快速滚侧边栏后留下永久空白缩略图
                     page._thumb_retry = (page._thumb_retry || 0) + 1;
                     if (page._thumb_retry <= 3) {
+                        const gen = this._sidebar_thumb_gen;
                         setTimeout(() => {
+                            if (gen !== this._sidebar_thumb_gen) return; // 关/换/旋转后不再重试
                             if (!this._sidebar_thumbnail_cache.has(page_index) &&
-                                this.page_manager.pages_list[page_index] === page) {
-                                this._load_page_sidebar_thumbnail(page_index, img);
+                                this.page_manager.pages_list[page_index] === page &&
+                                img.isConnected) {
+                                // 重试同样入队：直接调会让取消重试与 observer 新条目叠加并发
+                                this._sidebar_thumb_enqueue(page_index, img);
                             }
                         }, 1200);
                         return; // finally 会清 loading 标志，重试自行重置
@@ -8338,24 +8728,38 @@ class DocumentReaderManager {
         if (worker_host) {
             const opened = await worker_host.ensure_document(folder.pdfDoc);
             if (opened) {
+                const render_gen = this._sidebar_thumb_gen;
+                let bitmap = null; // 任何路径拿到位图后都必须在 finally 里 close
                 try {
-                    const css_w = Math.max(120, Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || 180));
-                    const res = await worker_host.render(page.page_num, css_w, 1, true, this._page_rotation);
+                    const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
+                        Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || 180)));
+                    // coalesce_key：缩略图是独立消费方，不能与正文共用按页合流记录
+                    // （共用时它会取消正文可见页的在途渲染，而那个取消无人重试 → 空白）。
+                    // lane:'thumb' 让它进宿主的缩略图专用车道（只吃余量槽位），
+                    // 侧边栏图片渲染不再与正文抢渲染槽位。
+                    const res = await worker_host.render(
+                        page.page_num, css_w, 1, true, this._page_rotation,
+                        { coalesce_key: 'thumb', lane: 'thumb' });
+                    bitmap = res?.bitmap || null;
+                    // 渲染期间关了侧边栏 / 换了文档 / 旋转了：位图直接丢弃，
+                    // 不再申请画布 backing store，也不往已移除的 DOM 上画。
+                    if (render_gen !== this._sidebar_thumb_gen) return;
                     // 渲染期间缓存已被其他路径填充：直接用缓存，丢弃位图
                     if (this._sidebar_thumbnail_cache.has(page_index)) {
-                        try { res.bitmap.close(); } catch (_) {}
                         this._set_sidebar_thumbnail_src(canvas, page_index, this._sidebar_thumbnail_cache.get(page_index));
                         return;
                     }
+                    // 降分辨率：缩略图恒按 1x 栅格化（calc_ui_dpr(1,1)），不随屏幕
+                    // DPR 翻倍（那是 4 倍像素）；竖版 3:4 目标框，显示由 CSS 放大。
                     const res_ctrl = window.ResolutionController;
-                    const dpr = res_ctrl && res_ctrl.calc_ui_dpr ? res_ctrl.calc_ui_dpr(1, 2) : 1;
-                    const css_h = Math.round(css_w * 9 / 16);
+                    const dpr = res_ctrl && res_ctrl.calc_ui_dpr ? res_ctrl.calc_ui_dpr(1, 1) : 1;
+                    const css_h = Math.round(css_w / SIDEBAR_THUMB_ASPECT);
                     const canvas_w = Math.ceil(css_w * dpr);
                     const canvas_h = Math.ceil(css_h * dpr);
                     canvas.width = canvas_w;
                     canvas.height = canvas_h;
                     canvas.style.width = '100%';
-                    canvas.style.height = css_h + 'px';
+                    canvas.style.height = '100%';
                     const ctx = canvas.getContext('2d', { alpha: false });
                     ctx.setTransform(1, 0, 0, 1, 0, 0);
                     ctx.fillStyle = '#fff';
@@ -8365,10 +8769,9 @@ class DocumentReaderManager {
                         const fit = Math.min(canvas_w / res.width, canvas_h / res.height);
                         const dw = Math.max(1, Math.round(res.width * fit));
                         const dh = Math.max(1, Math.round(res.height * fit));
-                        ctx.drawImage(res.bitmap,
+                        ctx.drawImage(bitmap,
                             Math.round((canvas_w - dw) / 2), Math.round((canvas_h - dh) / 2), dw, dh);
                     }
-                    try { res.bitmap.close(); } catch (_) {}
                     const blob_url = await new Promise(resolve => {
                         canvas.toBlob(blob => {
                             resolve(blob ? URL.createObjectURL(blob) : null);
@@ -8389,6 +8792,14 @@ class DocumentReaderManager {
                         throw err; // 取消属预期路径，交给上层统一吞掉
                     }
                     console.warn('[DocumentReader] 缩略图渲染线程失败，回退主线程:', err);
+                } finally {
+                    // 位图只在这里释放：resolve 后任何异常/提前 return（缓存命中、
+                    // 代号变更、drawImage/toBlob 抛错）都不会再漏 ImageBitmap。
+                    // 漏一个位图就少释放一份 GPU 纹理，攒够几个足以把渲染进程拖崩。
+                    if (bitmap) {
+                        try { bitmap.close(); } catch (_) {}
+                        bitmap = null;
+                    }
                 }
             }
         }
@@ -8405,13 +8816,12 @@ class DocumentReaderManager {
             // 少了 /Rotate，缩略图会和正文朝向不一致——正文倒的页缩略图却是正的。
             const rot = this._page_view_rot(pdf_page);
             const base_viewport = pdf_page.getViewport({ scale: 1, rotation: rot });
-            // 使用更小的渲染尺寸以提高性能
-            const css_w = Math.max(120, Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || 180));
-            const css_h = Math.round(css_w * 9 / 16);
-            // 缩略图只需「够显示 + 有上限」，不随缩放提升，走控制器的小尺寸 UI 档。
-            // 控制器缺失时退 1x：缩略图宁可粗一点，也不在此复刻一份公式。
+            // 与渲染线程路径同口径：宽封顶 + 竖版框 + DPR 恒 1（见模块顶部常量）
+            const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
+                Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || 180)));
+            const css_h = Math.round(css_w / SIDEBAR_THUMB_ASPECT);
             const res = window.ResolutionController;
-            const dpr = res && res.calc_ui_dpr ? res.calc_ui_dpr(1, 2) : 1;
+            const dpr = res && res.calc_ui_dpr ? res.calc_ui_dpr(1, 1) : 1;
             const canvas_w = Math.ceil(css_w * dpr);
             const canvas_h = Math.ceil(css_h * dpr);
             const page_scale = Math.min(canvas_w / base_viewport.width, canvas_h / base_viewport.height);
@@ -8422,7 +8832,7 @@ class DocumentReaderManager {
             canvas.width = canvas_w;
             canvas.height = canvas_h;
             canvas.style.width = '100%';
-            canvas.style.height = css_h + 'px';
+            canvas.style.height = '100%';
 
             const ctx = canvas.getContext('2d', { alpha: false });
             ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -8496,6 +8906,8 @@ class DocumentReaderManager {
 
     _set_sidebar_thumbnail_src(thumb_el, page_index, src) {
         if (!thumb_el || !src) return;
+        // 缩略图已经就位：不再观察这个节点（条目复用/替换后 observer 不该继续持有它）
+        this._thumbnail_observer?.unobserve(thumb_el);
         let img = thumb_el;
         if (thumb_el.tagName !== 'IMG') {
             img = document.createElement('img');

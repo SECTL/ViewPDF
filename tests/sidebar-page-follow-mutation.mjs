@@ -30,8 +30,8 @@ const M = [
     {
         label: '打开时不再同步一次',
         expect: '打开时强制同步一次',
-        from: '        this._sync_page_sidebar();\n\n        // 绑定点击事件',
-        to: '\n        // 绑定点击事件',
+        from: '        this._sync_page_sidebar();\n\n        // ── 双标签页切换 ──',
+        to: '\n        // ── 双标签页切换 ──',
     },
     {
         label: '非虚拟化路径绕过条目缓存入口（每次开侧边栏重建 DOM）',
@@ -60,8 +60,8 @@ const M = [
     {
         label: '旋转不作废条目缓存（缩略图停在旧朝向）',
         expect: '旋转作废旧缩略图与条目缓存',
-        from: '        this._sidebar_item_cache.clear();\n        this._release_sidebar_thumbnail_cache();',
-        to: '        this._release_sidebar_thumbnail_cache();',
+        from: '        this._sidebar_item_cache.clear();',
+        to: '        // MUT: 条目缓存不作废',
     },
     {
         label: '标题不跟随当前页',
