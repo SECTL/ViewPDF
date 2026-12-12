@@ -90,14 +90,14 @@ const M = [
   {
     label: 'delete_all 不清 redo 栈（清空后仍能重做出旧笔画）',
     file: HISTORY, expect: 'delete_all 清空 redo 栈',
-    from: 'export function history_delete_all() {\n    history_state.undo_list = [];\n    history_state.redo_list = [];',
-    to: 'export function history_delete_all() {\n    history_state.undo_list = [];',
+    from: 'export function history_delete_all() {\n    _history_generation++;   // 在途命令不再回填新栈\n    history_state.undo_list = [];\n    history_state.redo_list = [];',
+    to: 'export function history_delete_all() {\n    _history_generation++;   // 在途命令不再回填新栈\n    history_state.undo_list = [];',
   },
   {
     label: 'reset_executing 变成空操作（异常后永久卡在执行锁）',
     file: HISTORY, expect: 'reset_executing 解锁',
-    from: 'export function history_reset_executing() {\n    history_state.is_executing = false;\n}',
-    to: 'export function history_reset_executing() {\n    /* 不解锁 */\n}',
+    from: 'export function history_reset_executing() {\n    _history_generation++;   // 外部切页解锁：旧页的在途/排队命令全部作废\n    history_state.is_executing = false;\n}',
+    to: 'export function history_reset_executing() {\n    _history_generation++;   // 外部切页解锁：旧页的在途/排队命令全部作废\n    /* 不解锁 */\n}',
   },
   {
     label: 'trim_undo_front 从 pop 尾端裁剪（留下的不是最新步数）',

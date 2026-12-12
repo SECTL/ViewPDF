@@ -16,6 +16,8 @@ let history_state = {
  * @param {Object} [options] - 配置项，on_state_change: 状态变化回调
  */
 export function history_init_manager(options = {}) {
+    // 切文档 / 首次打开：在途命令属于旧状态，作废但不让它的等待方挂起。
+    _history_generation++;
     history_state.undo_list = [];
     history_state.redo_list = [];
     history_state.is_executing = false;
@@ -169,6 +171,9 @@ export class SnapshotCommand extends Command {
 }
 
 const _history_pending_queue = [];
+// 代次：切源 / 切页 / 清空历史时 +1。在途或排队的命令带着旧代次，
+// 恢复执行时只结算 Promise、不再写进新栈（它们的 strokeHistoryRef 指向旧页）。
+let _history_generation = 0;
 
 /**
  * 执行命令并压入 undo 栈，清空 redo 栈
@@ -191,40 +196,54 @@ export function history_execute_command(command, needRedraw = true) {
         } else {
             promise = new Promise((res, rej) => { resolve = res; reject = rej; });
         }
-        _history_pending_queue.push({ command, needRedraw, resolve, reject });
+        _history_pending_queue.push({ command, needRedraw, gen: _history_generation, resolve, reject });
         return promise;
     }
-    return _history_run_command(command, needRedraw);
+    return _history_run_command(command, needRedraw, _history_generation);
 }
 
-async function _history_run_command(command, needRedraw) {
+async function _history_run_command(command, needRedraw, gen = _history_generation) {
+    let error = null;
     history_state.is_executing = true;
+    // 排队期间发生了切源/切页/清空：这条命令的 strokeHistoryRef 指向旧页，
+    // 根本不能执行（执行了就会把笔画写进旧数组/新栈），只结算 Promise。
+    const stale = gen !== _history_generation;
     try {
-        await command.execute(needRedraw);
-        history_state.undo_list.push(command);
-        history_state.redo_list = [];
+        if (!stale) {
+            await command.execute(needRedraw);
+            // await 期间又发生了切换：同样不能回填新栈。
+            if (gen === _history_generation) {
+                history_state.undo_list.push(command);
+                history_state.redo_list = [];
 
-        const HARD_LIMIT = MAX_HISTORY_STEPS * 2;
-        if (history_state.undo_list.length > HARD_LIMIT) {
-            console.warn(`undoStack 超过硬性上限(${HARD_LIMIT}), 强制裁剪`);
-            const excessCount = history_state.undo_list.length - MAX_HISTORY_STEPS;
-            history_state.undo_list.splice(0, excessCount);
+                const HARD_LIMIT = MAX_HISTORY_STEPS * 2;
+                if (history_state.undo_list.length > HARD_LIMIT) {
+                    console.warn(`undoStack 超过硬性上限(${HARD_LIMIT}), 强制裁剪`);
+                    const excessCount = history_state.undo_list.length - MAX_HISTORY_STEPS;
+                    history_state.undo_list.splice(0, excessCount);
+                }
+            }
         }
+    } catch (err) {
+        error = err;
     } finally {
         history_state.is_executing = false;
     }
 
     history_handle_state_change();
 
+    // 无论本条成功、失败还是已过期，都要结算队列里的下一条：
+    // 调用方是 `await history_execute_command(...)`，漏掉一个就永久挂起。
     if (_history_pending_queue.length > 0) {
         const next = _history_pending_queue.shift();
         try {
-            await _history_run_command(next.command, next.needRedraw);
+            await _history_run_command(next.command, next.needRedraw, next.gen);
             next.resolve();
         } catch (err) {
             next.reject(err);
         }
     }
+    if (error) throw error;
 }
 
 /**
@@ -260,8 +279,9 @@ export async function history_handle_undo() {
         command = history_state.undo_list.pop();
         history_state.redo_list.push(command);
         // redo 栈同样设硬上限：它会被序列化进缓存文件，不能无界增长。
-        // 超限时丢弃队首 —— redo 队首是「第一个被 undo、此刻位于 undo 栈顶、
-        // 即最近执行」的那条命令（撤销得最浅、最应优先重做），而非撤销最深的一条。
+        // 超限时丢弃队首：redo_list 是 push 进来的，队首是**最早被撤销**的那条，
+        // 队尾才是刚撤销、下一次 redo 会先拿到的那条。丢队首保留队尾，
+        // 才不会让用户刚撤销的东西无法重做。
         const REDO_HARD_LIMIT = MAX_HISTORY_STEPS * 2;
         if (history_state.redo_list.length > REDO_HARD_LIMIT) {
             history_state.redo_list.shift();
@@ -315,6 +335,7 @@ export async function history_handle_redo() {
  * 清空 undo/redo 栈
  */
 export function history_delete_all() {
+    _history_generation++;   // 在途命令不再回填新栈
     history_state.undo_list = [];
     history_state.redo_list = [];
     history_handle_state_change();
@@ -384,6 +405,7 @@ export function history_format_compact(snapshotCommand, explicitCount) {
  * 外部模块（如 blackboard 切换页面）需解锁时调用此方法而非直接修改 history_state
  */
 export function history_reset_executing() {
+    _history_generation++;   // 外部切页解锁：旧页的在途/排队命令全部作废
     history_state.is_executing = false;
 }
 
