@@ -1121,10 +1121,14 @@ function main_fetch_offscreen_canvas() {
         w = Math.round(w * s);
         h = Math.round(h * s);
     }
-    let entry;
+    let entry = null, reused = false;
+    // 与瓦片离屏池同一口径：只有尺寸完全相同才复用。「>=」命中后再赋
+    // width/height 会重分配 backing store，等于白找一遍。
     for (let i = _offscreenPool.length - 1; i >= 0; i--) {
-        if (_offscreenPool[i].canvas.width >= w && _offscreenPool[i].canvas.height >= h) {
+        const e = _offscreenPool[i];
+        if (e.canvas.width === w && e.canvas.height === h) {
             entry = _offscreenPool.splice(i, 1)[0];
+            reused = true;
             break;
         }
     }
@@ -1135,9 +1139,8 @@ function main_fetch_offscreen_canvas() {
         const ctx = canvas.getContext('2d', { alpha: true });
         entry = { canvas, ctx };
     }
-    entry.canvas.width = w;
-    entry.canvas.height = h;
     entry.ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (reused) entry.ctx.clearRect(0, 0, w, h);
     entry.ctx.scale(w / DRAW_CONFIG.canvasW, h / DRAW_CONFIG.canvasH);
     return entry;
 }

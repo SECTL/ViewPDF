@@ -1141,20 +1141,29 @@ class TileRenderer {
         // 从池中获取或创建 offscreen canvas
         const offscreen_w = Math.ceil(sw * mainDpr);
         const offscreen_h = Math.ceil(sh * mainDpr);
-        let offscreen;
+        let offscreen = null, reused = false;
+        // 只有尺寸**完全相同**才复用。原实现按「>=」找，找到后又赋值 width/height
+        // 改成精确尺寸 —— 而给 canvas 赋尺寸必然重分配 backing store，于是池
+        // 一次也没真正省到分配，还白扫一遍并白占内存。
         for (let i = this._offscreen_pool.length - 1; i >= 0; i--) {
             const c = this._offscreen_pool[i];
-            if (c.width >= offscreen_w && c.height >= offscreen_h) {
+            if (c.width === offscreen_w && c.height === offscreen_h) {
                 offscreen = this._offscreen_pool.splice(i, 1)[0];
+                reused = true;
                 break;
             }
         }
         if (!offscreen) {
             offscreen = document.createElement('canvas');
+            offscreen.width = offscreen_w;
+            offscreen.height = offscreen_h;
         }
-        offscreen.width = offscreen_w;
-        offscreen.height = offscreen_h;
         const offCtx = offscreen.getContext('2d');
+        if (reused) {
+            // 复用节点要清掉上一笔的像素；clearRect 不重分配 backing store。
+            offCtx.setTransform(1, 0, 0, 1, 0, 0);
+            offCtx.clearRect(0, 0, offscreen_w, offscreen_h);
+        }
         offCtx.setTransform(mainDpr, 0, 0, mainDpr, -sx * mainDpr, -sy * mainDpr);
         window.main_render_strokes_to_context(offCtx, [stroke]);
 

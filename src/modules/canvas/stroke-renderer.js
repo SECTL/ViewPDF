@@ -254,12 +254,11 @@ export async function renderStrokesToContext(ctx, strokes, options = {}) {
             const lastPt = pts[pts.length - 1];
             batchPrevMidX = (lastPt.fromX + lastPt.toX) / 2;
             batchPrevMidY = (lastPt.fromY + lastPt.toY) / 2;
-            // 开一条待合并路径：后续同色同宽的笔画由 else 分支追加，最后统一
-            // stroke 一次。原实现这里不置 batchActive，else 分支自己的
-            // `if (!batchActive)` 又永远为真 → 合并逻辑完全不可达。
-            batchActive = true;
-            ctx.beginPath();
-            ctx.moveTo(batchPrevMidX, batchPrevMidY);
+            // ⚠️ 这里**绝不能**置 batchActive=true 去"激活"下面的 else 分支：
+            // 那条分支是按「同一笔的连续段」写的，拿它拼接**不同笔画**会
+            //  1) 用 lineTo 把上一笔末点连到本笔首点（两笔间出现直线）；
+            //  2) 整批只在最后一次 stroke() 上色，换色的笔会被最后一种颜色吞掉。
+            // 每笔各走一次缓存 Path2D 才是正确且更快的路径（没有逐段 JS 建路径）。
         } else {
             const pts = stroke.points;
             if (!batchActive) {
