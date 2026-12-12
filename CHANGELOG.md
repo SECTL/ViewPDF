@@ -1,5 +1,86 @@
 # 更新日志
 
+## 未发布（2026-12-09）
+
+### 新增
+
+- **自动更新（后台静默下载 + 就绪提示）**：`autoDownloadUpdate` 开启后，发现新版本即在后台下载，完成后主页入口变成「更新已就绪，点击安装」，点一下就装并重启。安装永远要用户点一下 —— 不自动退出、不自动装。
+  - `autoCheckUpdate` 的口径从「启动时查一次」升级为「启动 + 每 6 小时复查一次」（`AUTO_UPDATE_CHECK_INTERVAL_MS`）。检查只发两个小请求，真正的带宽消耗在下载，而下载只在真有新版本时发生。
+  - 走哪条下载路径与手动下载**同一套判据**（`resolve_update_route`）：stable + Windows + 应用内更新开 → updater（增量、下载阶段即验签）；其余 → 完整安装包落盘 `updates/`。静默的意思是「不弹窗、不要用户点」，不是「绕过安全校验」—— 地址白名单与 302 后复校验仍在 Rust 的 `url_validate_update_source`。
+  - Rust 新增 `updater_download` / `updater_install_stashed`：把 plugin 的一段式 `download_and_install` 拆成「下载+验签后暂存」与「就地安装」。暂存的是**已验证的字节**，所以安装阶段不再重复下载；进程重启后暂存丢失，调用方回退到完整流程（设置面板已实现该回退）。
+  - 同版本复查**不重下**：新一轮结论到达时若 `latest_version` 与已就绪的包一致，原样放回；版本变了才作废重下 —— 否则每 6 小时都会把同一个安装包重下一遍，而且会把一个已被顶替的版本留给用户装。
+  - 主页入口的归属收敛为「控制器查、入口渲染」：`home-update-entry` 只负责 `#sideUpdate` 的显隐/文案/点击，`auto-update.js` 的一次检查结论通过 `apply_result` 推给它，两边不各发一次请求。`init.js` 必须先启动控制器（顺序由测试守住）。
+  - 「自动下载」开启时会一并打开「自动检查」：只开前者没有任何意义，而用户会得到一个看起来开了、其实永远不触发的组合。
+  - 下载失败**不吞掉「有新版本」**：回 idle 并保留 result，主页入口继续显示，用户在设置里还能手动下载。
+
+### 变更
+
+- **主题系统重构：删除主题包，改成三个正交维度**。旧模型一个「主题包」同时决定深浅色、背景色、图标集，切换 = 运行时再 append 一个 `<link>`（会叠加，且每次保存设置都会再 append 一次）。
+  - 新模型写在 `<html>` 上：`data-mode="light|dark"`（深浅色，含跟随系统）、`data-accent="blue|…|custom"`（强调色，8 预设 + 自定义取色）、`data-toolbar-pos="right-bottom|left-bottom|bottom-center"`（阅读器工具栏位置）。唯一样式表 `src/themes/theme.css` 由 `index.html` / `oobe.html` 静态引入。
+  - **`src/themes/` 下只剩三个文件**：`theme.css`、`theme.js`、`icons/`。旧的 `com.viewstage.theme.{simplify,dark}/` 整包删除，Rust 侧用户主题命令（`dir_fetch_theme` / `theme_list_user` / `theme_delete` / `theme_get_preview` / `theme_import_vst`）一并移除，`.vst` 导入能力随之取消。
+  - 旧配置键 `theme` 一次性迁移为 `themeMode`（`simplify`→light、`dark`→dark，其余回落 light），迁移后从 `config.json` 删除。新键 `themeMode` / `themeAccent` / `themeAccentCustom` / `toolbarPosition` 全部放进 Rust `settings_defaults`，才吃得到 `config_validate_and_merge` 的类型校验。
+  - 图标收敛到单一 `src/themes/icons/`。`theme.json` 的 icons 映射表搬进 `theme.js` 的 `ICON_ALIASES`（仍是别名解析的唯一来源，删掉它就是 6 个按钮静默空白）；「移动」→ `move-cursor` 的重定向留在解析口不变。
+  - 深浅色令牌的差异（旧两份 CSS 里同一条规则写死不同 alpha / 阴影）全部收敛成 `--tint-*` / `--shadow-*` / `--overlay-scrim` 等模式差异 token：`:root` 放**浅色**值（`styles.css` 是暗色基准、本文件后加载），`:root[data-mode="dark"]` 只写差异。合并后两种模式的观感与合并前逐条对齐。
+  - 强调色只有两个入口变量：`--color-brand-accent` 与 `--color-brand-accent-rgb`。自定义色由 JS 写 inline style（inline 胜过属性选择器），切回预设时必须撤掉这三个 inline 属性，否则自定义色会永久压过所有预设。
+  - 深浅色 = 跟随系统 时监听 `prefers-color-scheme`：画布底色是 JS 写 inline style 的，漏掉这个监听就会出现「界面变暗了、画布还是白的」。离开 system 时摘掉监听。
+  - **开关选中色统一跟随强调色**（旧亮色主题用 `--color-primary`、暗色用 accent）：这让「颜色切换」真的能改变开关观感，代价是浅色模式下开关从黑变蓝。
+  - 侧边栏宽度按浅色主题的 288px 统一（旧暗色包是 270px）。
+
+- **阅读器工具栏位置可切换**（设置 → 外观）：右下 / 左下 / 底部居中。位置规则与基础规则同在 `@layer utilities` —— 属性选择器只加特异性、不加层，放到 theme 层会被基础规则压过去，切换就没有任何效果。
+  - `.dr-page-sidebar` 的 bottom 让位仍由 `_sync_sidebar_toolbar_band()` 实测工具栏上沿得出，因此换位置后必须重算（`main.js` 与设置面板的点击回调都调它）。
+
+- **OOBE 主题步骤改为外观步骤**：原来二选一主题包卡片，现在是深浅色三选（浅色/深色/跟随系统）+ 强调色色块，两者都做即时预览（OOBE 与主窗口共用同一份 theme.css）。
+
+### 测试
+
+新增 4 个执行型守卫与对应变异自检：`tests/theme-mode.mjs`、`tests/toolbar-position.mjs`、`tests/auto-update.mjs`、`tests/oobe-appearance.mjs`。`tests/icon-refs-resolve.mjs` 改为按 `ICON_ALIASES` 解析后核对单一图标目录；`tests/move-cursor-icon.mjs`、`tests/fullscreen-button.mjs`、`tests/home-update-entry.mjs`、`tests/oobe-titlebar.mjs`、`tests/i18n-locale-invariants.mjs` 等同步适配新模型。
+
+### 新增
+
+- **加密 PDF 密码**：遇到设置了口令的文档不再直接报「导入失败」，而是弹出密码框，输对即打开。输错继续问，**不设次数上限**，直到输对或用户取消。密码只在内存里按文件路径缓存（关标签即清除），**绝不写盘**；未加密文档不会弹框（首次尝试不带密码，只有 pdf.js 抛 `PasswordException` 才问）。
+  - 三处 `getDocument` 保持原样，只在 catch 里识别密码异常后转到统一入口 `main_open_pdf_doc` 重试。参数构建拆到 `pdf-password.js` 的 `build_retry_params`，**不在 main.js 里重复出现** `verbosity` / `rangeChunkSize` / `disableStream` 等字面量 —— 那会让按出现次数守卫三处 getDocument 的测试从 3 变 4 误报。
+  - 取消与普通打开失败走同一个 catch，但给出各自准确的提示（`main_report_open_error`）。提示文案与 9 个语言包都去掉了「最多可尝试 N 次」。
+- **文件属性（入口在主页每个文件行上）**：文件列表的每一行都有「文件属性」按钮（与星标、删除并列），展示标题 / 作者 / 主题 / 关键字 / 创建工具 / 生成器 / 创建与修改时间 / PDF 版本 / 页数 / 文件大小 / MD5，以及加密状态与 8 项权限位。阅读器工具栏与侧边栏里没有此入口，主页侧边栏也没有全局按钮。已打开的文档直接复用它的文档实例（被后台卸载时走既有重载入口恢复）；未打开过的 PDF 只为读元数据临时打开一次，关闭弹窗即销毁并清掉会话密码，不进标签列表、不写进任何缓存。Word / Excel 需先转换，提示先打开。Info 字典键名大小写不敏感（`Title` 与 `TITLE` 都见过）；PDF 的 `D:20240102123456` 转本地时间；空值统一显示「—」。
+- **侧边栏双标签页（缩略图 / 书签）**：缩略图逻辑与选择器不变（`_sync_page_sidebar`、虚拟化、缩略图加载全靠它），外包一层 `dr-page-sidebar-body` 用 `[hidden]` 切换两块面板。
+  - **书签**：`getOutline()` 递归渲染树，点击经 `getDestination` → `getPageIndex` 解析成 0-based 页码后跳页；多级可折叠；解析不到时静默忽略（不让一页坏掉整棵树）。
+  - 不做文档内全文搜索（阅读器里没有搜索标签页，也没有 `pdf-search.js`）；主页的文件名搜索是另一回事，保留不变。
+  - 侧边栏关闭统一收口到 `_close_page_sidebar`：旋转菜单的 document 监听与书签控制器都从这里清，长会话不累积。
+
+### 优化（侧边栏）
+
+- **侧边栏加宽并重新设计**：220px → 300px，缩略图格子从 16:9 横条改为竖版格（一页 PDF 终于能看清），页码角标移到左下角药丸，条目加了投影与悬停微抬升。
+- **缩略图渲染移到渲染线程的独立车道**：宿主里新增 `_thumb_queue`（与正文队列、尺寸测量队列并列为三条车道），只吃主队列空出来的余量槽位，最多 1 个在途；正文排队时一律让路，正文到来先牺牲缩略图。滚侧边栏不再占满正文的渲染槽位，滚动/翻页掉帧随之减少。
+- **侧边栏渲染分辨率下调**：缩略图按 1x 栅格化（原来是按屏幕 DPR 2 档栅格化，4 倍像素），宽度封顶 240px，格子显示放大交给 CSS。
+- 侧边栏宽度、条目高度、条目间距与 JS 的 `_sidebar_item_height` 步长是一组耦合常量，测试钉死三者一致（漂了会让长文档滚动位置错位）。
+
+### 优化（侧边栏，续）
+
+- **「缩略图」标签改名「目录」**：9 个语言包同步（`reader.sidebar.thumbs`），只改文案不改 `data-tab`。
+- **目录/书签切换移到侧边栏右侧**：标题独占左侧并可省略，标签与旋转按钮同侧，标签改为内容宽度不再均分整行。
+- **缩略图加载态瘦身**：删掉每条目的无限 shimmer（动画 `background-position` 是**非合成属性**，一屏近十个条目在等栅格化时每帧重绘十几次，正是滚动卡顿的来源之一）与居中旋转 spinner；改成静态「文字行」骨架 + 条目底部一条 2px 进度条（只动 `transform`，合成器处理，不触发重绘），并尊重系统「减少动态」设置。
+
+### 修复（缩略图加载偶发黑窗）
+
+- **所有缩略图加载统一走单飞队列**。原先只有「活动页优先」那条闭包队列限到 1，IntersectionObserver 对 200px margin 内的十来个条目、无 IO 兜底、失败重试都直接调渲染，并发十几条链同时申请画布/位图/GPU 纹理，偶发把渲染进程拖崩（窗口黑掉）。现在四类来源全部 `_sidebar_thumb_enqueue`，`_sidebar_thumb_drain` 串行消费、按页去重。
+- **生命周期作废在途队列**：关侧边栏（统一收口）、关文档、旋转时 `_sidebar_thumb_reset()` 只增代号并清去重集合；旧项由 drain 按 `item.gen` 逐条跳过（不清整条队列——旋转后新侧边栏会立刻入队，旧 drain 回到 while 时会连新项一起清掉，缩略图永不加载）。旧结果到达后直接丢弃，不再往已移除/已复用的条目节点上画，也不再申请新的画布 backing store。
+- **ImageBitmap 只在 `finally` 里 close**：原先 close 只在成功分支，缓存命中、`drawImage`/`toBlob` 抛错等路径会漏位图（每漏一个就少释放一份 GPU 纹理）；现在任何路径拿到位图都保证释放。
+- 新增执行型守卫 `sidebar-thumb-singleflight.mjs`（33 项，真跑队列：一批 10 条 entry 只起一条链 / 去重 / 分离条目跳过 / reset 作废且新项不被误清 / 队列及时清理 / 离场前后缓冲）+ 变异自检 21 项；`sidebar-thumb-render-lane.mjs` 的「并发收到 1」静态守卫同步换成「observer 无并发旁路」。
+
+### 优化（侧边栏懒加载队列）
+
+- **队列只留用户还会看的页**：入队前拒绝已分离/已渲染/已缓存的条目，并跑 `_sidebar_thumb_prune()` 摘掉滚出虚拟窗口的排队项；正在渲染的那页失效时经 `render-worker-host.cancel_thumb()` 取消 worker 侧请求（缩略图有独立的 `thumb:<pageNum>` 合流 key，正文的 `cancel_render` 取消不到它）。被主动取消的页结果到达后丢弃位图、且不再走 1.2s 重试，避免队列永远清不干净。
+- **前后留空间、离场不立刻退出**：IntersectionObserver 的 `rootMargin` 从 200px 提到 480px（前后各留一页多的余量）；条目离开预留带后延迟 500ms 才撤销，期间重新进入就取消这次撤销。快速滚动反复进出边界时不会再「取消↔重排」抖动。也不再在 intersect 时就 `unobserve`（那样收不到离场事件），改为缩略图真正就位后才解除观察。
+
+### 修复
+
+- **大文档 MD5 异常导致的笔迹翻页还原错误**：后台哈希原先整份读进内存（192MB 时还再复制一份补齐缓冲），多标签并发偶发失败 → `file_md5` 永久为 null → 批注缓存 id 退化成 `index_N`，标签顺序一变就读到别的文档的笔迹。
+  - Rust 改为 1MB 分块读取 + 增量 `Md5::update`（常量内存），读失败短重试一次；前端在失败时再试一次，仍失败才放弃。
+  - 缓存 id 在 md5 缺失时改用**归一化文件路径的稳定哈希**而非标签序号；打开时锁定，md5 迟到不改，并把 md5/path/index 候选存下来供加载兜底，命中后切回同一份缓存，不产生两份分裂的批注。
+
+### 测试
+
+新增 3 个执行型守卫 + 1 个变异自检：`tests/pdf-password.mjs`（不弹框 / 问一次 / 连错 10 次仍可解开 / 取消 / 会话缓存）、`tests/doc-info.mjs`、`tests/outline.mjs`、`tests/pdf-view-features-mutation.mjs`（12 项变异）。文件属性从主页侧边栏改为每个文件行的入口，改为 `tests/file-properties.mjs`（入口位置 + 真实执行：已打开复用 / 未打开临时开销毁 / Word 提示 / 取消不误报）与 `tests/file-properties-mutation.mjs`（12 项变异）。MD5 / 缓存 id 修复另加 `tests/doc-cache-id.mjs`（执行选 id + 哈希重试）与 `tests/doc-cache-id-mutation.mjs`（9 项变异）。侧边栏改动另加 `tests/sidebar-thumb-lane-res.mjs`（33 项：车道隔离 / 正文优先 / 抢占 / 降分辨率 / 宽度步长一致）与 `tests/sidebar-thumb-lane-res-mutation.mjs`（12 项变异）；`render-cancel-exec`、`large-doc-harness`、`native-file-io`（`main_get_pdf_source` 计数 3 → 4，第四条来自文件属性入口）、`perf-tier-mutation`、`large-doc-mutation` 的锚点同步适配。`fullscreen-button.mjs` 的 click 绑定守卫从宽泛的 `addEventListener('click')` 收紧到 `fs_btn.addEventListener`（旁边新增按钮会让宽泛正则漏掉「删掉绑定」的变异）；`native-file-io` / `open-stress` / `worker-source-bytes` / `pdfjs-assets` / `sidebar-page-follow` 等 8 个既有守卫的锚点与计数同步适配新结构。
+
 ## v0.4.0（2026-10-04）
 
 ### 新增

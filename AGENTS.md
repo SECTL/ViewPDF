@@ -60,6 +60,7 @@ node tests/run-all.mjs --group=core     # 只跑一组：core / mutation / sim /
 ```
 - `legacy` 组的 `stroke-width-invariant*.mjs` 期望的是已废弃的 `drawnScale/renderScale` 设计，与当前口径冲突（19 failed），保留作历史记录但不跑。
 - `tests/` 是普通入库目录（无需 `.gitignore` 例外）；`.github/workflows/rust.yml` 的 `test` job 在 `build` 前跑 `--skip-slow`。
+- `build-identity-mutation.mjs` 单跑约 14 分钟（14 次 `cargo build`），**超过 run-all 单个测试 600s 的超时**。CI 用 `--skip-slow` 所以不卡流水线；本地要跑就单独跑并留足超时。
 
 Individual verification is:
 
@@ -158,6 +159,162 @@ Invariants they collectively defend (edit the table, not the field list):
 - The heartbeat cadence must stay **below** the server's 5-minute online window, not equal to it. `setInterval` drift plus request RTT guarantees the real gap between two received heartbeats exceeds the period; at 1:1 the device drops out of the window every cycle and the peak under-reports. `telemetry-heartbeat.mjs` enforces ≥20% margin.
 - `telemetry_post` in `telemetry-api.js` is the **only** send path and the only place the user toggle is checked. Keep the switch check there, not in individual reporters — that is why `reportVersion` didn't need a second copy, and why the dpr-harness guard counts `telemetry_http_post` call sites.
 - `_tick_inflight` must be cleared in a `finally`. Clearing it only on the success path converts one failed heartbeat into "no heartbeat ever again", which is indistinguishable from the original bug.
+
+## PDF view features (2026-12-09)
+
+Two features, no new settings key: encrypted-PDF password and a doc-info dialog on
+the homepage, plus a two-tab reader sidebar (thumbnails / bookmarks). The app only
+opens and annotates documents — **no form filling, no editing, no OCR, and no
+in-document full-text search** (the homepage's file-name search is unrelated and
+stays).
+
+- **Password never touches disk.** `sessionPasswords` (`create_password_cache()` in
+  `pdf-password.js`) is a session `Map<filePath, password>`; `main_close_tab` clears it.
+  The retry loop (`open_doc_with_password`) first tries the cached password or `''`,
+  so **unencrypted documents never see a dialog**; only a `PasswordException`
+  (checked both by `err.name` and `err.code` 1/2) prompts. **There is no attempt
+  limit**: a wrong password just asks again until it is right or the user cancels.
+  The `enterPassword` copy has no "(at most N attempts)" suffix, and no
+  `max_attempts` / `exceeded` / `PasswordAttemptsExceeded` path remains. Cancellation
+  is thrown as a typed error out of `main_open_pdf_doc` so each call site's catch can
+  tell it apart from a plain open failure. `tests/pdf-password.mjs` runs 10 wrong
+  answers then succeeds; `tests/doc-cache-id.mjs` guards the absence of any limit.
+- **The three original `getDocument({...})` calls in `main.js` must stay inline.**
+  They are guarded by occurrence counts in `native-file-io.mjs` /
+  `pdfjs-wasm-assets.mjs` / `worker-source-bytes.mjs` / `large-doc-harness.mjs`
+  (`await main_get_pdf_source(` = 4 — Word 转换产物 / PDF 首次打开 / 后台 LRU 重载 /
+  主页「文件属性」的临时读取；前三条是历史三条，第四条为文件属性新增，
+  `verbosity: pdfjs_verbosity()` = 3, `rangeChunkSize: pdfjs_range_chunk(` = 3,
+  `disableStream: true` = 3, `data: X.slice()` = 3, `useSystemFonts: true` = 2 …).
+  The password retry therefore goes through `catch (e) { if (!is_password_error(e)) throw e; ... }`
+  and builds its params in **`pdf-password.js`'s `build_retry_params`** — never
+  re-type those option literals in `main.js` (not even in a comment: the harnesses
+  count raw source text). Values that must be computed per-document (`verbosity`,
+  `rangeChunkSize`) are assigned to locals first in `main_open_pdf_doc`.
+- **Metadata reads are case-insensitive and never throw.** `pdfDoc.getMetadata()`'s
+  `info` keys vary in case; `pick()` in `doc-info.js` lowercases both sides.
+  `format_pdf_date` handles the PDF `D:YYYYMMDDHHmmSS` form and falls back to the raw
+  string on a parse failure — a broken date must not break the dialog. Permissions are
+  the 8 pdf.js `PermissionFlag` bits (PRINT=4 … PRINT_HIGH_QUALITY=2048).
+- **「文件属性」挂在每个文件行上，不在侧边栏、也不在阅读器工具栏。** There is no
+  `drBtnDocInfo` / `dr-sidebar-info-btn` / `_show_doc_info` in `document_reader.js`
+  and no `#sideDocInfo` in the homepage sidebar. `init.js`'s file-row builder appends
+  `btnInfo` into the same `.file-row-actions` container as star / delete, and calls
+  `window.main_show_file_info(entry.path)` — so **every file row has it**, opened or
+  not. That function (`main_show_file_info`) first looks the file up in
+  `state.fileList`: a hit goes through `main_ensure_folder_doc` (which already carries
+  password / chunking), a miss opens a **transient** pdfDoc via
+  `main_get_pdf_source` + `main_open_pdf_doc`, shows `create_doc_info_dialog()`, and
+  destroys it in an `onClose` hook (plus `main_clear_doc_password`) so nothing is
+  left resident and no password is cached for a file the user only inspected.
+  `.docx`/`.doc` needs conversion first, so it shows `reader.docInfoOpenFirst`
+  instead of trying to read it as PDF. Word docs that are already open still work
+  (they hit the `state.fileList` branch). `tests/file-properties.mjs` executes the
+  real function; `tests/file-properties-mutation.mjs` proves each guard can fail.
+- **The sidebar's two tabs share one DOM, and the thumbnails panel keeps its old
+  class/structure.** `_toggle_page_sidebar` builds `#drPageSidebar >
+  .dr-page-sidebar-body > { .dr-page-sidebar-content[data-tab=thumbs],
+  .dr-sidebar-panel[data-tab=outline] }` and switches with `[hidden]`. Every existing
+  selector that mattered (`_sync_page_sidebar`, `_setup_virtual_page_sidebar`,
+  `_setup_page_sidebar_thumbnail_loading`, `#drPageSidebar .dr-page-sidebar-thumb`)
+  still resolves unchanged — **do not rename `.dr-page-sidebar-content`**. The
+  virtualization threshold still applies to thumbnails only. There is **no search
+  tab** and no `pdf-search.js`: no `search_document` import, no `.dr-search-*` /
+  `flashHighlight` CSS, no `reader.search.*` i18n keys in any locale. The homepage
+  `#fileSearch` is a separate file-name filter and must not be confused with it.
+- **One close path: `_close_page_sidebar()`.** It removes the sidebar and the rotate
+  menu's `document`-level capture listener (adding one per open is an unbounded
+  leak). `close()`, the thumb click, and the outside click all go through it.
+- **侧边栏宽度与条目步长是一对常量，改一个必须改另一个。** `.dr-page-sidebar` 宽
+  300px、条目高 380px（竖版格）、内容区间距 6px，于是虚拟窗口的步长是
+  `_sidebar_item_height = 386`（380 + 6）。CSS 用**固定高度**而不是 aspect-ratio：
+  非虚拟文档的条目没有内联高度，两种模式的步长必须一致，否则长文档往下滚会累积
+  漂移（每页差 1px，五百页就差半个视口）。`tests/sidebar-thumb-lane-res.mjs`
+  把这三处一起钉死；`-mutation` 证明每条守卫能失败。
+- **侧边栏图片走渲染线程的独立车道（第三优先级），不再与正文抢槽位。**
+  `render-worker-host.js` 里有 `_queue`（正文可见页 unshift / 预渲染 push）、
+  `_thumb_queue`（缩略图，只吃主队列空出来的余量槽位，最多 1 个在途）、
+  `_measure_queue`（尺寸回填，三条全空才派发）。三条规则：主队列非空时缩略图一律
+  让路；正文请求到达而槽位满时**先牺牲缩略图**再牺牲预渲染；缩略图文档在
+  `lane: 'thumb'`（`coalesce_key` 以 thumb 开头同样判定）。缩略图继续传
+  `coalesce_key: 'thumb'`（独立合流通道，否则会取消正文在途渲染 → 空白页），
+  那两条既有守卫一条都没动。
+- **缩略图栅格化恒 1x 且宽度封顶（`SIDEBAR_THUMB_MAX_W`）。** 早先按
+  `calc_ui_dpr(1, 2)` 栅格化，DPR=2 的屏幕上是 4 倍像素；现在缩略图走
+  `calc_ui_dpr(1, 1)`，宽 ≤ 240，格子放大交给 CSS。渲染框也从 16:9 改成竖版
+  3:4 —— 16:9 把一页 PDF 压成窄条，等于拿最短边当宽度上限，白栅格化一次。
+- **「缩略图」标签已改名「目录」**（`reader.sidebar.thumbs`，9 个语言包同步），
+  目录/书签两个标签靠右侧排布（标题 `flex:1` 在左，标签与旋转按钮同侧）。
+  标签选择器仍是 `.dr-sidebar-tab[data-tab=thumbs|outline]`，**改名只改文案，
+  不改 data-tab**，否则 `_toggle_page_sidebar` 的面板切换会失效。
+- **缩略图加载态只留合成器友好的动画。** 早先是「每条目一个无限 shimmer
+  （动画 `background-position`，**非合成属性**）+ 一个居中旋转 spinner」，
+  一屏近十个条目等栅格化时每帧重绘十几次，正好撞在滚动卡顿上。现在骨架是
+  静态纹样（`repeating-linear-gradient` 文字行），只保留条目底部一条 2px
+  进度条，动 `transform/scaleX`（合成属性，不触发重绘），并有
+  `prefers-reduced-motion` 兜底。页码角标本来就已经告诉用户在等哪一页。
+- **缩略图加载必须单飞：所有来源只走 `_sidebar_thumb_enqueue` 一条队列。**
+  偶发黑窗的根因不是单条渲染慢，而是并发：老代码只有「活动页优先」那条闭包
+  队列限到 1，IntersectionObserver 对 200px margin 内的 ~10 个条目**直接**调
+  `_load_page_sidebar_thumbnail`，无 IO 兜底和失败重试也是直接调——限流被整个
+  绕过。每条链末端都申请 canvas backing store + 收 ImageBitmap + `toBlob`，
+  十几条同时跑顶爆渲染进程的位图/纹理预算。现在 observer / 兜底 / 重试全部入队，
+  `_sidebar_thumb_drain` 串行消费并按页去重；`_sidebar_thumb_reset()` 在关侧边栏、
+  关文档、旋转时**只增代号并清去重集合**（不清整条队列——旋转后新侧边栏会立刻
+  入队，旧 drain 若在这时回到 while 会连新项一起清掉，缩略图永不加载）；旧项由
+  drain 按 `item.gen` 逐条跳过，位图到达后直接丢弃（不再往已移除的条目上画）。
+  ImageBitmap 只在 `finally` 里 close：早先 close 只在成功分支，缓存命中/`drawImage`
+  抛错等路径会漏位图，漏几个就足以拖崩渲染进程。
+  `tests/sidebar-thumb-singleflight.mjs` 把队列方法切出来配 mock 真跑（一批 10 条
+  entry 同时只有一条链、去重、reset 作废），`-mutation.mjs` 证明每条守卫可失败。
+- **懒加载队列只装「用户还会看到的页」，且离场要留前后空间 + 延迟撤销。**
+  虚拟窗口滚走后条目节点被移除，旧队列项若继续等着消费，就会白发一串渲染
+  （位图/GPU 纹理申请后又被丢）。`_sidebar_thumb_enqueue` 入队前拒绝已分离/
+  已渲染/已缓存的页并跑 `_sidebar_thumb_prune()`：摘掉失效排队项，正在渲染的
+  那一项失效时经 `_sidebar_thumb_cancel_render()` → `render-worker-host.cancel_thumb`
+  取消 worker 侧请求（**必须认 `thumb:<pageNum>` 合流 key**，用正文的
+  `cancel_render` 会静默失效），结果到达后按 `_sidebar_thumb_cancelled` 丢位图、
+  且不再走 1.2s 重试（否则队列永远清不干净）。
+  离场用 `rootMargin: '480px 0px'`（前后各留一页多的余量）+ 500ms 延迟撤销
+  `_sidebar_thumb_defer_cancel`：快速滚动反复进出边界时不会在「取消↔重排」之间
+  抖动，期间重新进入由 `_sidebar_thumb_cancel_defer` 撤销该次取消。
+  **不能在 intersect 时就 unobserve**，否则收不到离场事件；缩略图真正就位后
+  才在 `_set_sidebar_thumbnail_src` 里 unobserve。同一个执行守卫已覆盖这部分
+  （33 项），变异 21 项全红。
+- **Outline dest resolution is `getDestination` → `getPageIndex`, not `dest` as a
+  page number.** `getDestination` yields `[ref, ...]` with a 1-based `ref`; skipping
+  `getPageIndex` hands pdf.js the wrong thing and jumping lands on page 1 or nothing.
+  Any unresolvable dest returns `-1` and the click is silently ignored — one broken
+  node must not take the whole tree down.
+- **Strip comments before any source-text assertion in the new tests.** The explanatory
+  comments in `pdf-password.js` and the retry block in `main.js` literally name the
+  option literals they warn about; counting raw source text counts the comment too.
+
+## Appearance (theme refactor, 2026-12)
+
+The theme packages are gone. `src/themes/` now holds exactly `theme.css`, `theme.js`, `icons/`.
+
+- **One stylesheet, three attributes on `<html>`.** `src/themes/theme.css` is linked **statically** by `index.html` and `oobe.html`; nothing appends `<link>` at runtime any more (the old code re-appended a link on *every* settings save, because `settings-changed` carries the full settings object). Mode lives in `:root` (light) + `:root[data-mode="dark"]`, accent in `:root[data-accent="…"]`, toolbar position in `:root[data-toolbar-pos="…"]` — all written by `ThemeManager`, never by components.
+- **`styles.css` is the dark base and must keep loading first.** It ships dark tokens; `theme.css` loads after it and its `:root` (light) overrides them. Swapping the order makes light mode render dark. `index.html` also seeds `data-mode="light"` so the first paint is not a dark flash before `theme.js` runs.
+- **Every light/dark difference between the two old packages is a token now** (`--tint-*`, `--shadow-*`, `--overlay-scrim`, `--control-*`, `--slider-hover-overlay`). If a rule needs a different alpha in dark mode, add a token with both values — do not add a second copy of the rule. `tests/theme-mode.mjs` pins that `:root[data-mode="dark"]` really carries the tokens.
+- **Accent has exactly two entry variables**: `--color-brand-accent` and `--color-brand-accent-rgb`. A custom colour is written as inline style on `<html>` (inline beats the attribute selectors), so switching back to a preset **must** `removeProperty` all three inline properties, otherwise the custom colour silently wins over every preset forever. `theme_hex_to_rgb` is the only producer of the `R G B` triplet form.
+- **`ICON_ALIASES` in `theme.js` is the icon-name mapping** (it used to live in each package's `theme.json`). `data-icon="about"/"undo"/"update"/"canvas"/"theme-icon"/"app-settings"` only resolve through it; dropping it blanks six buttons with a 404 and no console error. `tests/icon-refs-resolve.mjs` asserts every reference resolves through it.
+- **The reader toolbar position rules must stay in `@layer utilities`**, next to the base `.dr-toolbar` rule in `styles.css`. An attribute selector adds specificity but never layer priority, so moving them into `@layer theme` makes the switch a no-op.
+- **`--dr-toolbar-band` stays a runtime measurement.** `_sync_sidebar_toolbar_band()` measures the toolbar's real top edge, so it still works for any bottom position — but it must be re-run after a move (`main.js`'s `settings-changed` branch and the settings panel's click handler both do; a centred toolbar is also *wider*). Three positions only: `right-bottom` / `left-bottom` / `bottom-center`.
+- **`theme_apply_settings(settings)` is the single entry point.** It takes the whole settings object and keeps the previous value for absent keys, so a partial payload cannot reset the appearance. `settings-changed`, panel open, startup and OOBE all go through it.
+- **The old `theme` key is migrated once, in Rust** (`settings_fetch_all`): `com.viewstage.theme.simplify` → `themeMode: light`, `…dark` → `dark`, anything else → `light`; the key is then removed from `config.json`. The user-theme commands (`dir_fetch_theme`, `theme_list_user`, `theme_delete`, `theme_get_preview`, `theme_import_vst`) and the `zip` dependency are gone — do not "restore" `.vst` import without also restoring a package format.
+- **Aurora stays off.** Both old packages had `showAuroraEffect: false`; it is now the `THEME_AURORA_EFFECT` constant. Flipping it to `true` makes every settings-panel open animate.
+
+## Auto update (2026-12)
+
+- **One owner per job.** `auto-update.js` checks/downloads/installs; `home-update-entry.js` only renders `#sideUpdate` (visibility, label, click) and receives conclusions through `apply_result` / `set_ready`. Two controllers touching one button is how the two drift apart.
+- **`init.js` starts the controller BEFORE the entry** (`tests/home-update-entry.mjs` pins the order). The entry then skips its own request when the controller has already checked (`checkedOnce`), so one launch sends one check — not two.
+- **The timer lives only in the main window** (`init.js`), for the same reason as the telemetry heartbeat: OOBE and the settings panel are short-lived windows whose timers would never fire again.
+- **The toggle is honoured at every exit**, not only at construction: `start()` and `on_settings_changed()` both bail out of the disabled branch (clearing the timer and dropping state) before anything else.
+- **Silent download uses the same route decision as the manual path** (`resolve_update_route`): stable + Windows + in-app-update on → the updater, everything else → the full installer. Rust splits the plugin's one-shot `download_and_install` into `updater_download` (download + verify, stash the bytes) and `updater_install_stashed` (install from the stash). The stash holds **verified** bytes, so install does not re-download; it is in-memory only, and a lost stash falls back to the manual flow.
+- **A same-version re-check keeps the ready package; a new version invalidates it.** Without the version comparison every 6-hour tick re-downloads the same installer, and a stale package can install a version the user was told was superseded.
+- **Download failure keeps `has_update`.** Phase goes back to idle with the error recorded and the entry still lit, so the manual path remains available. Check failure is silent (no banner, no entry).
+- **`UPDATER_MARK` and the new `AUTO_READY_MARK` are sentinels, never paths.** `installDownload` dispatches on the former; the settings panel dispatches on the latter and must never hand either to `update_install_release`.
 
 ## Updates / distribution
 
@@ -272,6 +429,22 @@ and will time out.
   null、写进 config.json 的 `file_md5` 也是 null。**哈希到达后必须重写一次
   last-doc 状态**（`reader._save_last_doc_state()`），否则重启后按 md5 定位文档的
   分支全部失效，只能退回 `folder_index`——而它会随标签顺序变化。
+- **批注缓存 id 绝不能退化成 `index_N`。** 大文档的后台 MD5 偶发失败时
+  `folder.fileMd5` 会永久为 null；早先 `_get_annotations_cache_id()` 就退回
+  `index_${folder_index}`，标签一重排就读写到**别的文档**的缓存，表现为翻页时
+  笔迹张冠李戴/丢失。现在主 id 依次取 `md5_<md5>`（打开时已知）、
+  `path_<归一化路径的 FNV 哈希>`（稳定，与 md5 和标签顺序都无关）、最后才
+  `index_N`（仅无路径无 md5 的测试桩）。id 在打开那一刻锁定，md5 迟到也不改；
+  同时把候选 id 存进 `folder._annotations_cache_aliases`，加载时按候选兜底读取，
+  命中别名就把主 id 切过去，避免同一份文档出现两份分裂缓存。
+- **大文档 MD5 必须流式算 + 重试。** `file_hash_compute` 不再 `std::fs::read`
+  整份进内存（192MB 时再复制一份补齐缓冲，多标签并发会偶发失败），改为
+  `hash_file_streaming`：1MB 固定缓冲 + `md5::Md5::update` 增量哈希，常量内存；
+  读失败短重试一次（Windows 文件被短暂锁住是常见原因）。前端 `computeHash()`
+  在失败时再试一次，两次都失败才返回 null——此时靠上面的 path id，批注照样正确。
+  `tests/doc-cache-id.mjs` 执行选 id 与哈希重试；`tests/doc-cache-id-mutation.mjs`
+  证明每条守卫可失败；`md5.rs` 的 `padding_boundaries` 还逐项校验分块喂入结果与
+  一次性 MD5 完全一致。
 - **预渲染队列深度必须跟档位窗口同源。** 窗口是 `prerender_distance` 屏
   （balanced=10 屏、滑动时前倾 12 屏），而 `_schedule_prerender` 曾经写死
   `slice(0, 5)`——窗口里九成的页进不了队列，只能等用户快滑到了才现场栅格化。

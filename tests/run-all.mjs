@@ -31,7 +31,11 @@ const GROUPS = {
     'flip-prerender-layout.mjs',
     'display-canvas-pool.mjs',
     'gesture-page-state-reset.mjs',  // 缩放/移动偶发白屏：离屏复位 gesture-pending 状态
-    'sidebar-page-follow.mjs',       // 页面侧边栏跟随当前页（高亮/标题/滚动）
+    'sidebar-page-follow.mjs',
+    'sidebar-thumb-render-lane.mjs',
+    'sidebar-thumb-lane-res.mjs',       // 侧边栏加宽 + 缩略图独立车道 + 降分辨率（执行型）       // 页面侧边栏跟随当前页（高亮/标题/滚动）
+    'sidebar-thumb-singleflight.mjs',   // 缩略图加载单飞队列：并发收 1 / 去重 / reset 作废 / 位图 close（执行型）
+    'sidebar-thumb-render-lane.mjs',  // 侧边栏缩略图与正文渲染通道隔离 + 虚拟窗口重建
     'update-release-notes.mjs',      // 更新页更新日志：标题/空态/GitHub Release 链接
     'reader-rotation.mjs',
     'reader-confirm.mjs',
@@ -52,6 +56,15 @@ const GROUPS = {
     'worker-source-bytes.mjs',       // 渲染 Worker 直传原始字节（省两次全量拷贝）
     'experimental-text-layer.mjs',   // 实验性分层混合渲染：管线/隔离/设置接线的执行守卫
     'home-update-entry.mjs',         // 主页更新入口：默认关闭/显示条件/跳转接线
+    'theme-mode.mjs',                // 外观重构：深浅/强调色/工具栏位置 + 旧 theme 键迁移
+    'toolbar-position.mjs',          // 阅读器工具栏三位置：侧边栏让位实跑 + CSS/接线
+    'auto-update.mjs',               // 自动更新：周期检查/后台静默下载/就绪安装（执行型）
+    'pdf-password.mjs',              // 加密 PDF：不弹框/问一次/重试/取消/次数用尽/会话缓存
+    'doc-info.mjs',                  // 文档信息：元数据/日期/权限位/字节格式
+    'outline.mjs',                   // 书签大纲：dest 解析/递归计数/渲染控制
+    'file-properties.mjs',           // 文件属性：每个文件行都有入口（执行型）
+    'doc-cache-id.mjs',              // 批注缓存 id 稳定性 + 大文档 MD5 可靠性（执行型）
+    'oobe-appearance.mjs',           // OOBE 外观步：模式/强调色两组卡 + 落盘键
     'updater-install.mjs',           // 应用内更新：分流/哨兵/配置/CI 接线的执行守卫
     'inapp-update-toggle.mjs',       // 应用内更新开关：默认开启/可关闭回退旧路径的执行守卫
     'legacy-install.mjs',            // 旧 perMachine 残留提示：检测/平台门禁/9 locale 守卫
@@ -97,6 +110,9 @@ const GROUPS = {
     'display-canvas-pool-mutation.mjs',
     'gesture-page-state-reset-mutation.mjs',  // 白屏守卫的变异自检
     'sidebar-page-follow-mutation.mjs',       // 侧边栏跟随守卫的变异自检
+    'sidebar-thumb-render-lane-mutation.mjs', // 缩略图/正文通道隔离守卫的变异自检（10 项）
+    'sidebar-thumb-lane-res-mutation.mjs',    // 加宽/车道/降分辨率守卫的变异自检（12 项）
+    'sidebar-thumb-singleflight-mutation.mjs', // 单飞队列守卫的变异自检（12 项）
     'update-release-notes-mutation.mjs',      // 更新日志守卫的变异自检
     'oobe-skip-check-mutation.mjs',
     // 严格形式化验证：新增模块的变异测试
@@ -109,6 +125,13 @@ const GROUPS = {
     'pdfjs-assets-mutation.mjs',     // 资源完整性守卫的变异自检（13 项）
     'experimental-text-layer-mutation.mjs', // 分层渲染守卫的变异自检（35 项）
     'home-update-entry-mutation.mjs', // 主页更新入口守卫的变异自检（19 项）
+    'pdf-view-features-mutation.mjs', // 新增 PDF 三个模块守卫的变异自检（12 项）
+    'file-properties-mutation.mjs',  // 文件属性入口守卫的变异自检（12 项）
+    'doc-cache-id-mutation.mjs',     // 缓存 id / 大文档哈希守卫的变异自检（9 项）
+    'theme-mode-mutation.mjs',       // 外观守卫的变异自检
+    'toolbar-position-mutation.mjs', // 工具栏位置守卫的变异自检
+    'auto-update-mutation.mjs',      // 自动更新守卫的变异自检（20 项）
+    'oobe-appearance-mutation.mjs',  // OOBE 外观步守卫的变异自检（15 项）
     'updater-install-mutation.mjs',  // 应用内更新守卫的变异自检（38 项）
     'inapp-update-toggle-mutation.mjs', // 更新开关守卫的变异自检（9 项）
     'legacy-install-mutation.mjs',   // 旧安装残留提示守卫的变异自检（12 项）
