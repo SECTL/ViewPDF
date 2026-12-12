@@ -175,6 +175,31 @@ function begin(ctxPinch) {
   eq('  重复 finish 不再发射', c.completes.length, 1);
 }
 
+/* ══════════ 6. 抬起手指时补射最后一帧（rAF 未跑的那帧不能被吞） ══════════ */
+{
+  const c = makePinch();
+  begin(c);
+  // 建参考距离 130，不发射
+  c.input.set([{ id: 1, x: -15, y: 0 }, { id: 2, x: 115, y: 0 }]);
+  c.p._emit_pinch_frame();
+  eq('建参考帧不发射', c.deltas.length, 0);
+
+  // 最后一次 move 把距离拉到 200，rAF 被调度但还没跑（mock 不回调）
+  c.input.set([{ id: 1, x: 0, y: 0 }, { id: 2, x: 200, y: 0 }]);
+  c.p._onInputMove({});
+  eq('有待发射的 rAF', c.p._emitRafId !== null, true);
+
+  // inputUp 会先从 activeEvents 删掉那根手指，随后派发监听器
+  c.input.set([{ id: 1, x: 0, y: 0 }]);
+  c.p._onInputUp({ id: 2 });
+  ok('抬起时补射了最后一帧增量', c.deltas.length === 1, 'n=' + c.deltas.length);
+  ok('补射用最后位置 200/130',
+    c.deltas.length === 1 && Math.abs(c.deltas[0].scale - 200 / 130) < 1e-9,
+    'scale=' + (c.deltas[0] && c.deltas[0].scale));
+  eq('完成事件仍只有一次', c.completes.length, 1);
+  eq('rAF 已清', c.p._emitRafId, null);
+}
+
 console.log('');
 console.log('==== ' + pass + ' passed, ' + fail + ' failed ====');
 process.exit(fail ? 1 : 0);

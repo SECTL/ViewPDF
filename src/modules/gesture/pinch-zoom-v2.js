@@ -203,6 +203,21 @@ export class PinchZoomSourceV2 {
             return;
         }
 
+        // 每个 move 都记下两指的最新位置：抬起手指时 inputUp 会先把指针从
+        // activeEvents 删掉，而这一帧的 rAF 可能还没跑。_finishPinch 补射时
+        // 只能靠这里存下的位置还原最后一帧的增量。
+        const moves = this._input.activeEvents;
+        for (let i = 0; i < moves.length; i++) {
+            const e = moves[i];
+            if (e.id === this._pinchIds[0]) {
+                this._finger0.x = e.position.x;
+                this._finger0.y = e.position.y;
+            } else if (e.id === this._pinchIds[1]) {
+                this._finger1.x = e.position.x;
+                this._finger1.y = e.position.y;
+            }
+        }
+
         // 帧对齐发射：本帧稍后用两指最新位置统一计算
         this._schedule_pinch_emit();
     }
@@ -222,7 +237,6 @@ export class PinchZoomSourceV2 {
     _emit_pinch_frame() {
         this._emitRafId = null;
         if (!this._isPinching) return;
-        if (this._input.activeCount < 2) return;
 
         const events = this._input.activeEvents;
         let f0Ev = null, f1Ev = null;
@@ -231,16 +245,18 @@ export class PinchZoomSourceV2 {
             if (e.id === this._pinchIds[0]) f0Ev = e;
             else if (e.id === this._pinchIds[1]) f1Ev = e;
         }
-        if (!f0Ev || !f1Ev) {
-            this._finishPinch(VirtualDeviceType.Device);
-            return;
-        }
+        // 抬起手指时 activeEvents 已删掉那根手指，但最后一帧的 move 可能还没发射。
+        // 用上一帧存下的位置补射；若两指都还没记录过（距离 0），下面的最小距离守卫会跳过。
+        const pos0 = f0Ev ? f0Ev.position : this._finger0;
+        const pos1 = f1Ev ? f1Ev.position : this._finger1;
+        if (f0Ev) { this._finger0.x = pos0.x; this._finger0.y = pos0.y; }
+        if (f1Ev) { this._finger1.x = pos1.x; this._finger1.y = pos1.y; }
 
-        const dx = f0Ev.position.x - f1Ev.position.x;
-        const dy = f0Ev.position.y - f1Ev.position.y;
+        const dx = pos0.x - pos1.x;
+        const dy = pos0.y - pos1.y;
         const currentDist = Math.sqrt(dx * dx + dy * dy);
-        const midX = (f0Ev.position.x + f1Ev.position.x) / 2;
-        const midY = (f0Ev.position.y + f1Ev.position.y) / 2;
+        const midX = (pos0.x + pos1.x) / 2;
+        const midY = (pos0.y + pos1.y) / 2;
 
         // 最小距离冻结：两指几乎并拢/交叉时距离不可信（微小抖动即产生巨大增量比），
         // 冻结期间不发射 delta、不更新参考距离，跨越该区间后自动恢复链式一致。
@@ -285,10 +301,6 @@ export class PinchZoomSourceV2 {
         this._lastEmitMidY = midY;
 
         if (this.onPinchDelta) {
-            this._finger0.x = f0Ev.position.x;
-            this._finger0.y = f0Ev.position.y;
-            this._finger1.x = f1Ev.position.x;
-            this._finger1.y = f1Ev.position.y;
             const p = this._deltaPayload;
             p.scale = incrementalRatio;
             p.centerX = midX;
@@ -328,6 +340,14 @@ export class PinchZoomSourceV2 {
 
     _finishPinch(virtualType) {
         if (!this._isPinching) return;
+        // 最后一帧 move 只是调度了 rAF，手指抬起时 inputUp 已把指针从
+        // activeEvents 删掉。先把待发射的增量补射出去（用存下的手指位置），
+        // 再收尾；否则 _cancel_pinch_emit 会静默丢掉最后一段缩放。
+        if (this._emitRafId !== null) {
+            cancelAnimationFrame(this._emitRafId);
+            this._emitRafId = null;
+            this._emit_pinch_frame();
+        }
         this._isPinching = false;
         this._pinchIds = [];
         this._cancel_pinch_emit();

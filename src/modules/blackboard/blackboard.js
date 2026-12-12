@@ -693,6 +693,13 @@ class BlackboardManager {
                         this.tile_renderer.add_stroke?.(stroke);
                     }
                 }
+                // 笔画已提交到**旧**文档的历史：此刻才安全切换到等待中的新文档。
+                // 若在笔画进行中切换，未提交的 strokeHistoryRef 会落进新板。
+                if (this._bb_pending_md5 !== undefined) {
+                    const target = this._bb_pending_md5;
+                    this._bb_pending_md5 = undefined;
+                    this._bb_switch_md5(target);
+                }
             }
         });
 
@@ -963,6 +970,9 @@ class BlackboardManager {
     /** 切换当前板到指定 md5（先快照旧 md5，再恢复/清空新 md5） */
     _bb_switch_md5(md5) {
         if (this._bb_current_md5 && this._bb_current_md5 !== md5) {
+            // Map.set 对已存在的键不改变插入顺序。先删再插才刷新新近度，
+            // 否则反复回看的文档反而是最早被 _bb_evict_lru 淘汰的那一个。
+            this._per_doc_bb.delete(this._bb_current_md5);
             this._per_doc_bb.set(this._bb_current_md5, this._bb_snapshot_state());
             this._bb_evict_lru();
         }
@@ -981,10 +991,16 @@ class BlackboardManager {
     /** 由 PDF 标签切换钩子调用：板打开则即时切换，关闭则仅记录目标 md5 */
     _bb_set_active_md5(md5) {
         if (!this._bb_per_doc()) return;
-        if (this.is_open) {
-            this._bb_switch_md5(md5);
-        } else {
+        if (!this.is_open) {
+            this._bb_pending_md5 = undefined;
             this._bb_current_md5 = md5;
+        } else if (this.drawing_engine?.is_drawing) {
+            // 笔画还没提交：等 on_stroke_finalized 落定到旧板后再切，
+            // 否则新笔的 strokeHistoryRef 指向旧页、undo 栈却被换成新页的。
+            this._bb_pending_md5 = md5;
+        } else {
+            this._bb_pending_md5 = undefined;
+            this._bb_switch_md5(md5);
         }
     }
 
