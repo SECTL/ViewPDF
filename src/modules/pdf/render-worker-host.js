@@ -243,7 +243,7 @@ export class PdfRenderWorkerHost {
         try {
             if (gen !== this._doc_generation) {
                 // 期间被 close：字节还没 transfer，还回去供下次打开再用。
-                if (from_source) { try { pdfDoc._vpSourceBytes = bytes; } catch (_) {} }
+                if (from_source && bytes.byteLength > 0) { try { pdfDoc._vpSourceBytes = bytes; } catch (_) {} }
                 return false;
             }
             this._ensure_worker();
@@ -255,8 +255,11 @@ export class PdfRenderWorkerHost {
             this._cur_doc = pdfDoc;
             return true;
         } catch (e) {
-            // postMessage 抛错时 transfer 并未发生，把原始字节还回去以便下次再试
-            if (from_source) {
+            // postMessage 同步抛错时 transfer 没发生 → 还回去供下次再试。
+            // 但 catch 也覆盖「postMessage 之后、worker 回复之前 close_document()：
+            // _fail_all 拒绝 waiter」—— 那时 buffer 已被 detach（byteLength===0），
+            // 回写它会在下次打开时把空 buffer 当完整来源投递，把文档永久钉成失败。
+            if (from_source && bytes.byteLength > 0) {
                 try { pdfDoc._vpSourceBytes = bytes; } catch (_) {}
             }
             console.warn('[render-worker-host] 文档投递失败，回退主线程渲染:', e);
@@ -282,8 +285,12 @@ export class PdfRenderWorkerHost {
         }
         // 合流 key：同一通道内同页合流，跨通道互不干扰。cancel_render(pageNum)
         // 只作用于默认通道（正文），这正是它的语义。
-        const key = opts.coalesce_key ? `${opts.coalesce_key}:${pageNum}` : pageNum;
         const is_thumb = this._is_thumb_lane(opts);
+        // lane:'thumb' 但没给 coalesce_key 时也必须落到 thumb 合流通道：
+        // 否则和正文共用 key，cancel_thumb 按 `thumb:<page>` 查找会静默失效。
+        const key = opts.coalesce_key
+            ? `${opts.coalesce_key}:${pageNum}`
+            : (is_thumb ? `thumb:${pageNum}` : pageNum);
         const promise = new Promise((resolve, reject) => {
             const reqId = ++this._req_id;
             const item = { reqId, pageNum, cssW, dpr, is_prerender, rotation, key };

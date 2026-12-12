@@ -86,8 +86,8 @@ const M = [
     {
         label: '投递失败不再恢复原始字节',
         file: 'src/modules/pdf/render-worker-host.js', expect: 'postMessage 失败时恢复原始字节',
-        from: '            // postMessage 抛错时 transfer 并未发生，把原始字节还回去以便下次再试\n            if (from_source) {',
-        to: '            // postMessage 抛错时 transfer 并未发生，把原始字节还回去以便下次再试\n            if (false) {',
+        from: '            // 回写它会在下次打开时把空 buffer 当完整来源投递，把文档永久钉成失败。\n            if (from_source && bytes.byteLength > 0) {',
+        to: '            // 回写它会在下次打开时把空 buffer 当完整来源投递，把文档永久钉成失败。\n            if (false) {',
     },
 ];
 

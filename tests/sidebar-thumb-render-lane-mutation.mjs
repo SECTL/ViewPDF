@@ -20,8 +20,8 @@ const M = [
         label: '合流 key 退回裸页码（缩略图又取消正文）',
         file: 'src/modules/pdf/render-worker-host.js',
         expect: '缩略图请求不取消同页的正文请求',
-        from: 'const key = opts.coalesce_key ? `${opts.coalesce_key}:${pageNum}` : pageNum;',
-        to: 'const key = pageNum;',
+        from: "        const key = opts.coalesce_key\n            ? `${opts.coalesce_key}:${pageNum}`\n            : (is_thumb ? `thumb:${pageNum}` : pageNum);",
+        to: '        const key = pageNum;',
     },
     {
         label: '完成清理用页码而不是记录的 key',

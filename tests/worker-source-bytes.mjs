@@ -182,8 +182,8 @@ await runCase('postMessage 失败时恢复原始字节并快速失败', async ()
         /postMessage\(\{ type: 'open', id, data: bytes \}, \[bytes\.buffer\]\)/.test(HOST));
     ok('getData 复制回退仍在（原生快路径不承担正确性）',
         /getData\(\)[\s\S]{0,120}?new Uint8Array\(raw\.length\)[\s\S]{0,80}?bytes\.set\(raw\)/.test(HOST));
-    ok('postMessage 失败时恢复原始字节',
-        /if \(from_source\)[\s\S]{0,120}?pdfDoc\._vpSourceBytes = bytes/.test(HOST));
+    ok('postMessage 失败时恢复原始字节（且只还回未 detach 的字节）',
+        /from_source && bytes\.byteLength > 0[\s\S]{0,180}?pdfDoc\._vpSourceBytes = bytes/.test(HOST));
 }
 
 console.log('\n==== ' + pass + ' passed, ' + fail + ' failed ====');

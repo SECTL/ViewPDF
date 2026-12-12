@@ -5568,9 +5568,9 @@ class DocumentReaderManager {
             page_data._dr_render_worker_active = false;
         }
 
-        // 位图留档（画布仍在本方法里时才走得到；看过的页早在 _on_page_hidden
-        // 里留过档，这里再调用是幂等的）
-        this._archive_page_bitmap(page_index);
+        // 位图留档只在 _on_page_hidden 做一次（画布仍挂着内容、尚未还池）。
+        // 这里不再重复调用：离开视口的页 pdf_canvas 早已置 null，重复调用
+        // 只会白走一遍无效守卫；预渲染页的留档由它自己的路径负责。
         const canvas = page_data.pdf_canvas;
 
         // 归还池而非把 width/height 置 0（那本身是一次重分配，翻回还要再分配回来）
