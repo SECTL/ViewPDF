@@ -396,10 +396,13 @@ and will time out.
 ### 首屏后全量加载 / Range 分片大小（2026-12-06 产品硬性要求）
 
 - **PDF 必须「首屏到位后全量加载」，不能一次只加载一点。** 口径是
-  `disableStream: true` + `disableAutoFetch: false`（四处：主线程三处 getDocument +
-  渲染线程 `BASE_OPTIONS`）。前者让首屏只取 xref + 首页；后者让 pdf.js 的
-  `ChunkedStreamManager` 在首屏后持续请求 `nextEmptyChunk`，直到整份进内存。
-  - ⚠️ `disableAutoFetch` 改回 `true` = 回到旧行为（翻到哪页拉哪页，扫描件滑到就白）。
+  `disableStream: true` + **渲染 worker 的 `disableAutoFetch: false`**（全量加载的唯一负责人）。
+  前者让首屏只取 xref + 首页；后者让 pdf.js 的 `ChunkedStreamManager` 在首屏后持续请求
+  `nextEmptyChunk`，直到整份进内存。
+  - 主线程三处 getDocument + 密码重试是 `disableAutoFetch: true`（按需取 xref/元数据/首页/
+    大纲/文字层）。这不是"一次只加载一点"的旧行为：全文只由 worker 拉一次，主线程的按需
+    Range 命中 OS page cache。两实例都 false 会让 sent 达 2×（实测 192MB），白费一份解析与内存。
+  - ⚠️ 渲染 worker 的 `disableAutoFetch` 改回 `true` = 没人做全量加载（扫描件滑到就白）。
   - ⚠️ `disableStream` 改回 `false` 也不行：pdf.js 会执行
     `f.disableAutoFetch ||= u.isStreamingSupported` 把全量加载**关掉**，且非线型
     PDF 的 xref 在文件尾，首屏会被整份读取阻塞。
@@ -475,8 +478,9 @@ and will time out.
 
 ### Loopback 流服务（`src-tauri/src/pdf_stream.rs`）与渲染取消
 
-- **accept 出来的子 socket 必须显式 `set_nonblocking(false)`。** listener 为了轮询停止旗标
-  必须非阻塞，而 **Windows 上 accept 出的 socket 会继承非阻塞标志** → 写出缓冲区一满就拿到
+- **accept 出来的子 socket 必须显式 `set_nonblocking(false)`。** 监听器如今是阻塞 accept
+  （进程级常驻、无停止旗标），但这条不变量不能删：一旦监听路径改回非阻塞轮询，
+  **Windows 上 accept 出的 socket 会继承非阻塞标志** → 写出缓冲区一满就拿到
   `WouldBlock` → 提前 return → body 被截断 → Chromium 报 `net::ERR_CONTENT_LENGTH_MISMATCH`
   → pdf.js 抛 `UnknownErrorException: network error`，文档直接打不开。小文件因 socket
   缓冲区吸收而**侥幸通过**，192MB 满量流必现——这也是它躲过全部单测的原因（测试的
@@ -484,6 +488,19 @@ and will time out.
   `accepted_socket_is_blocking_slow_reader_gets_full_body` 在**读之前先睡 1.5s** 强制触发
   背压；`tests/native-file-io.mjs` 另有一条源码守卫 + 变异自检。
   教训：**「服务端能跑通小请求」完全不能证明「大响应不被截断」**，压测必须造背压。
+- **Keep-Alive 是默认行为，不要改回每请求 `Connection: close`。** 138MB 文档全量加载约
+  65 个 Range 请求，每请求一次 TCP 握手/挥手 + 一个新线程是「加载慢」里除字节搬运外的
+  剩余固定成本。`handle_client` 在同一连接上循环服务（HTTP/1.1 默认复用，`Connection:
+  close` 才关闭），空闲连接靠 30s 读超时回收。守卫：`native-file-io.mjs` 的 Keep-Alive 断言
+  + 单测 `keep_alive_serves_two_requests_on_one_connection`。
+- **全进程只有一个监听端口，按 URL 里的 token 路由。** `PORT: OnceLock<u16>` +
+  `TOKENS`（token → FileEntry）+ `BY_PATH`（路径 → token）。`PdfStreamServer` 只是登记句柄，
+  **Drop 时摘除自己的路由项**（且只摘仍指向自己的映射，防止并发重开同路径时误删新登记）。
+  别再退回「每文件一个 TcpListener」：端口/线程数会随文档数线性增长，多标签共享不了连接。
+- **零拷贝发送的两条约束。** Windows 走 `TransmitFile`（8MB 分块），失败必须回退
+  `copy_buffered`；**两条路径都要累加 `sent`**，否则 `file_stream_progress` 进度条在一条
+  路径上永远不动（守卫统计 fetch_add 出现次数 ≥2）。零拷贝依赖阻塞 socket 的背压语义，
+  与上面的 `set_nonblocking(false)` 是同一条命。
 - **URL 路径必须 `disableStream: true`。** pdf.js `PDFFetchStreamReader` 首次 fetch 不带
   Range、`disableAutoFetch` 又让它在读够后 cancel；若服务端按真实 `Content-Length` 写满，
   Chromium 也报 mismatch。所以三处 `getDocument`（主线程 / Word 转换产物 / 后台重载）与
@@ -496,6 +513,13 @@ and will time out.
   worker 明明 46ms 就绪」的真相。回退原因现在由 `_render_fallback_reasons` 记结构化记录，
   探针读得到（`_note_render_fallback`），但 `system-font-fallback-opted-in` 只
   `console.info` 一次：那是用户显式开的慢路径，每页 warn 会把真问题埋掉。
+  ⚠️ **这个开关是全局持久化的**（`config.json.systemFontFallback`），一旦启用会影响所有后续文档。
+  **历史 bug（2026-12-12 修复）**：旧实现里开启它会让 `document_reader.js` 跳过 worker 路径、
+  每页回主线程栅格化 → 交互期帧间隔 p95 从 16.8ms 飙到 49.9ms、>50ms 卡顿帧 10 个、长任务 13 次
+  （"加载后点击/批注/滑动都卡"的真凶；"开发机测不到"是因为没启用过该开关）。
+  **现已根治**：worker 用 `_fontDocumentShim`（FontFace/FontFaceSet 在 worker 实测可用）+ FontFace 路径
+  渲染未嵌入字体，`_vpUseSystemFonts` 随 open 消息传给 worker，**不再回主线程**。修复后交互期 p95=16.8ms、
+  卡顿帧 0、长任务 0，截图确认数学符号/特殊字符渲染正确。探针：`dev-tools/perf/stream-load-probe.js`。
 - **缩略图渲染必须显式 `annotationMode: 0`。** pdf.js 的默认值是 ENABLE，于是缩略图会让
   worker 处理整页批注——滚侧边栏时几十行 `AnnotationBorderStyle.setWidth - ignoring
   width: 1.5` 刷屏，且纯属缩略图不需要的工作。
