@@ -46,7 +46,7 @@ const body = strip(SRC);
 
 const gatherSrc = extract('gatherStepData');
 const mergeSrc = extract('mergeSettings');
-const setupThemeSrc = extract('setupTheme');
+const setupAppearanceSrc = extract('setupAppearance');
 // importConfig 走 Tauri 的 dialog/fs，没法在 node 里跑，只能抠出源码做结构断言。
 // ⚠️ 这里必须锚在 **importConfig 的函数体内**：全文搜 `typeof settings.X === 'boolean'`
 // 会被别的函数里的同名写法满足，等于没有守卫。
@@ -99,6 +99,11 @@ function make_doc(elStates) {
   const els = new Map(Object.entries(elStates || {}));
   const panel = {
     querySelector: (sel) => (sel.includes('card.selected') ? { dataset: { theme: 'com.viewstage.theme.dark' } } : null),
+    // 外观步（原主题步）：深浅色 / 强调色两张卡组各有一张选中卡
+    querySelectorAll: (sel) => (sel.includes('card.selected') ? [
+      { dataset: { theme: 'mode', value: 'dark' } },
+      { dataset: { theme: 'accent', value: 'green' } },
+    ] : []),
   };
   return {
     getElementById: (id) => (els.has(id) ? { checked: els.get(id) } : null),
@@ -111,7 +116,7 @@ const $ = () => null;   // gatherStepData 里语言步才用得到
 
 function make_state(over) {
   return Object.assign({
-    step: STEP.language, language: 'zh-CN', theme: 'com.viewstage.theme.dark',
+    step: STEP.language, language: 'zh-CN', themeMode: 'light', themeAccent: 'blue',
     penEffectMode: 'full', dynamicDprEnabled: true, frameRateMode: 'high',
     renderPerfTier: 'balanced', blackboardEnabled: true, restoreLastDoc: true,
     macosTitleBar: true, showToolbarText: false, importedSettings: null,
@@ -207,17 +212,21 @@ for (const s of SWITCHES) {
   }
 }
 {
-  // 开关不在「外观」步 anymore —— 若监听仍留在 setupTheme，这几步就没人注册
+  // 开关不在「外观」步 anymore —— 若监听仍留在 setupAppearance，这几步就没人注册
+  // （行为断言的完整版在 tests/oobe-appearance.mjs，这里只守住「没被放回去」）
   const grid = { addEventListener: () => {} };
-  const panel = { querySelector: (sel) => (sel.includes('card-grid') ? grid : null) };
+  const panel = {
+    querySelector: (sel) => (sel.includes('card-grid') ? grid : null),
+    querySelectorAll: () => [],
+  };
   const themeDoc = {
     querySelector: (sel) => (sel.includes('data-step="1"') ? panel : null),
     getElementById: (id) => (SWITCHES.some((s) => s.el === id) ? { addEventListener: () => {} } : null),
   };
-  new Function('document', 'state', 'window', '$$', `${setupThemeSrc}\nreturn setupTheme;`)(
+  new Function('document', 'state', 'window', '$$', `${setupAppearanceSrc}\nreturn setupAppearance;`)(
     themeDoc, make_state(), { ThemeManager: null }, () => [],
   )();
-  eq('setupTheme 不再绑定任何开关（它们已各自独占一步）', grid.addEventListener === undefined, false);
+  eq('setupAppearance 不再绑定任何开关（它们已各自独占一步）', grid.addEventListener === undefined, false);
 }
 
 console.log('--- 步骤表结构（插入步骤时最容易被漏掉的地方）---');

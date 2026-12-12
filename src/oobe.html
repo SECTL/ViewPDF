@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-mode="light" data-accent="blue" data-toolbar-pos="right-bottom">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -7,6 +7,9 @@
   <meta name="text-scale" content="scale">
   <title data-i18n="oobe.welcome">欢迎使用 ViewPDF</title>
   <link rel="stylesheet" href="oobe.css">
+  <!-- 与主页同一份主题样式表：OOBE 的深浅色/强调色预览必须和主窗口一致。
+       oobe.css 的 --color-* 令牌在文件末尾按 data-mode 提供暗色值。 -->
+  <link rel="stylesheet" href="themes/theme.css">
   <!-- 选项组（帧率模式 / 渲染档位 / 笔效）与设置面板共用同一套 .sp-option-*
        样式，避免同一个控件在两个窗口里长得不一样。引的是整份 settings.css：
        它的规则全部限定在 .sp- 前缀、#settingsPanel / #settingsSidebar 或具体 id 上，

@@ -54,9 +54,9 @@ const MUTATIONS = [
   ['ko-KR 的 loading.processingPage 丢掉 {total} 占位符（参数永远填不进去）',
     'ko-KR', (j) => { j.loading.processingPage = String(j.loading.processingPage).replace('{total}', 'total'); return true; },
     /占位符在 9 个包中一致/],
-  ['en-US 的 deleteThemeError 把 {error} 改成 {name}（错误详情永远不显示）',
-    'en-US', (j) => { j.settings.deleteThemeError = 'Failed to delete theme: {name}'; return true; },
-    /settings\.deleteThemeError 用 \{error\}|占位符在 9 个包中一致/],
+  ['en-US 的 legacyCleanupFailed 把 {error} 改成 {name}（错误详情永远不显示）',
+    'en-US', (j) => { j.settings.legacyCleanupFailed = 'Cleanup failed: {name}'; return true; },
+    /settings\.legacyCleanupFailed 用 \{error\}|占位符在 9 个包中一致/],
 ];
 
 const before = run();

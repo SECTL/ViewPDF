@@ -8,6 +8,7 @@
 //     打开就发现按钮不见了，而他们从没碰过这个开关
 // 这三样静态正则全都看不出来，所以下面的方法体是从真实源码抠出来执行的。
 import fs from 'node:fs';
+import path from 'node:path';
 
 const READER = 'src/modules/pdf/document_reader.js';
 const MAIN = 'src/main.js';
@@ -471,45 +472,69 @@ const run = async () => {
     ok('权限列在覆盖 main 窗口的 default capability 上', cap.windows.includes('main'));
   }
 
-  // ===== 8. 素材：两个图标 × 两个主题 =====
-  const THEMES = ['com.viewstage.theme.simplify', 'com.viewstage.theme.dark'];
+  // ===== 8. 素材：两枚图标，主题包合并后只有一份 =====
+  // 2026-12 之前在「两个主题包 × theme.json icons 登记」两层各查一遍；主题包删除后
+  // 图标统一在 src/themes/icons/，theme_fetch_icon_path 直接按引用名拼路径，
+  // 因此这里查文件存在 + 取色 + 许可，另外单独确认 data-icon 引用名与文件名一致。
   const svgs = {};
-  for (const t of THEMES) {
+  for (const n of ['fullscreen', 'fullscreen-exit']) {
+    let body = null;
+    try { body = fs.readFileSync(`src/themes/icons/${n}.svg`, 'utf8').trim(); } catch (_) {}
+    ok(`themes/icons 有 ${n}.svg`, body);
+    svgs[n] = body;
+    // 取色必须跟着主题走，且**不能残留任何硬编码颜色**。
+    // 断言写成「用了 currentColor」而不是「stroke=currentColor」：字形是描边还是
+    // 填充与这条不变式无关（Fluent 是纯填充路径），写死某一种就等于把守卫
+    // 绑在素材的当前画法上 —— 换字形库时它会以「守卫失败」的名义误报。
+    // Fluent 原始素材是 fill="#212121"，直接搬进来在深色主题上几乎不可见。
+    // 深色模式下图标不反色，靠 CSS 的 --icon-filter: invert(1)。
+    ok(`  ${n}.svg 跟随主题取色（currentColor 且无硬编码颜色）`,
+      body && /currentColor/.test(body)
+        && !/fill="#[0-9a-f]{3,8}"/i.test(body) && !/stroke="#[0-9a-f]{3,8}"/i.test(body));
+    // 出处随文件走：MIT 要求保留许可声明，而 README / CHANGELOG 里的致谢
+    // 不会跟着被替换掉的文件走 —— 换素材时最容易连注释一起删干净。
+    ok(`  ${n}.svg 注明了出处与许可`, body && /Fluent System Icons/.test(body) && /MIT/.test(body));
+  }
+  // theme.js 的 ICON_ALIASES 不得把这两个名字改掉（改了就会 404），
+  // 且 theme_fetch_icon_path 拼出来的路径必须真的存在。
+  {
+    const themeSrc = fs.readFileSync('src/themes/theme.js', 'utf8');
     for (const n of ['fullscreen', 'fullscreen-exit']) {
-      let body = null;
-      try { body = fs.readFileSync(`src/themes/${t}/icons/${n}.svg`, 'utf8').trim(); } catch (_) {}
-      ok(`${t} 有 ${n}.svg`, body);
-      svgs[t + '/' + n] = body;
-      // 取色必须跟着主题走，且**不能残留任何硬编码颜色**。
-      // 断言写成「用了 currentColor」而不是「stroke=currentColor」：字形是描边还是
-      // 填充与这条不变式无关（Fluent 是纯填充路径），写死某一种就等于把守卫
-      // 绑在素材的当前画法上 —— 换字形库时它会以「守卫失败」的名义误报。
-      // Fluent 原始素材是 fill="#212121"，直接搬进来在深色主题上几乎不可见。
-      ok(`  ${n}.svg 跟随主题取色（currentColor 且无硬编码颜色）`,
-        body && /currentColor/.test(body)
-          && !/fill="#[0-9a-f]{3,8}"/i.test(body) && !/stroke="#[0-9a-f]{3,8}"/i.test(body));
-      // 出处随文件走：MIT 要求保留许可声明，而 README / CHANGELOG 里的致谢
-      // 不会跟着被替换掉的文件走 —— 换素材时最容易连注释一起删干净。
-      ok(`  ${n}.svg 注明了出处与许可`, body && /Fluent System Icons/.test(body) && /MIT/.test(body));
+      ok(`  ICON_ALIASES 未劫持 ${n}`,
+        !new RegExp(`(?:['"]${n}['"]|\\b${n})\\s*:`).test(themeSrc));
     }
-    const j = JSON.parse(fs.readFileSync(`src/themes/${t}/theme.json`, 'utf8'));
-    for (const n of ['fullscreen', 'fullscreen-exit']) {
-      const v = j.icons?.[n];
-      ok(`${t} theme.json.icons.${n} 已登记`, typeof v === 'string' && v !== '');
-      // 登记的值必须指向真实文件：写错名字时 theme_fetch_icon_path 回落到字面名，
-      // <img> 拿到一条 404，图标空白且不报错
-      if (typeof v === 'string') {
-        let exists = false;
-        try { fs.readFileSync(`src/themes/${t}/icons/${v}.svg`); exists = true; } catch (_) {}
-        ok(`  ${t} 的 icons.${n} 指向的文件存在（${v}.svg）`, exists);
+    ok('  深色模式靠 --icon-filter 反色而不是换一套 SVG',
+      /--icon-filter:\s*invert\(1\)/.test(themeSrc) ||
+      /:root\[data-mode="dark"\][\s\S]{0,60000}?--icon-filter:\s*invert\(1\)/
+        .test(fs.readFileSync('src/themes/theme.css', 'utf8')));
+
+    // 把 theme_fetch_icon_path 真跑一遍：别名表、重定向、目录名全靠它。
+    // 静态读一遍 SVG 只能证明「文件在」，证明不了「解析口拼得对」。
+    const m = new RegExp('(?:^|\\n)\\s*theme_fetch_icon_path\\s*\\([^)]*\\)\\s*\\{([\\s\\S]*?)\\n\\s{2,6}\\},?')
+      .exec(themeSrc);
+    ok('  抠出 theme_fetch_icon_path', !!m);
+    if (m) {
+      // ICON_ALIASES 从源码里一并解析出来喂进去 —— 方法体自己引用它，
+      // 不注入就是 ReferenceError，而这个错误看起来像「守卫写错了」。
+      const aliasBlock = /const ICON_ALIASES = \{([\s\S]*?)\n\};/.exec(themeSrc);
+      const aliases = aliasBlock
+        ? new Function(`return {${aliasBlock[1]}};`)()
+        : {};
+      const mgr = {
+        _user_move_cursor_icon: false,
+        theme_fetch_move_cursor_icon() { return this._user_move_cursor_icon === true; },
+      };
+      const resolve = new Function('iconName', 'ICON_ALIASES', m[1])
+        .bind(mgr);
+      for (const n of ['fullscreen', 'fullscreen-exit']) {
+        const rel = resolve(n, aliases);
+        ok(`  theme_fetch_icon_path('${n}') → 存在的文件`,
+          typeof rel === 'string' && fs.existsSync(path.join('src', rel)));
       }
     }
   }
-  for (const n of ['fullscreen', 'fullscreen-exit']) {
-    eq(`两个主题的 ${n}.svg 内容一致`, svgs[THEMES[0] + '/' + n], svgs[THEMES[1] + '/' + n]);
-  }
   ok('两枚图标内容不同（进/退不能是同一张）',
-    svgs[THEMES[0] + '/fullscreen'] !== svgs[THEMES[0] + '/fullscreen-exit']);
+    svgs['fullscreen'] !== svgs['fullscreen-exit']);
 
   // ===== 9. 接线：按钮 =====
   const R = stripComments(READER_SRC);
@@ -534,8 +559,10 @@ const run = async () => {
   {
     const m = /_setup_toolbar_events\(\)\s*\{([\s\S]*?)\n    \}/.exec(R);
     ok('抠到 _setup_toolbar_events', !!m);
+    // 必须钉在 fs_btn 上：旁边新增的 info_btn.addEventListener 会让宽泛的
+    // `addEventListener('click'` 正则在「删掉全屏绑定」的变异下照样通过。
     ok('绑定了 drBtnFullscreen 的 click',
-      m && /getElementById\('drBtnFullscreen'\)[\s\S]{0,200}?addEventListener\('click'/.test(m[1]));
+      m && /getElementById\('drBtnFullscreen'\)[\s\S]{0,200}?fs_btn\.addEventListener\('click'/.test(m[1]));
     ok('注册了全屏状态同步', m && /_setup_fullscreen_state_sync\(\)/.test(m[1]));
     ok('启动时回填开关可见性', m && /_update_fullscreen_btn_visibility\(\)/.test(m[1]));
   }

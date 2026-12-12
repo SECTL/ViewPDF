@@ -107,14 +107,20 @@ for (const g of GROUPS) {
 }
 
 // ===== 6. 变量可用性（OOBE 靠 theme.css 提供，不是 oobe.css）=====
+// 2026-12：主题包合并成单一 theme.css，浅色令牌在 :root、暗色在
+// :root[data-mode="dark"]。OOBE 与主页共用这一份，因此两处都要能拿到这些变量。
 {
-  const theme = fs.readFileSync('src/themes/com.viewstage.theme.simplify/theme.css', 'utf8')
-    + fs.readFileSync('src/themes/com.viewstage.theme.dark/theme.css', 'utf8');
+  const theme = fs.readFileSync('src/themes/theme.css', 'utf8');
   for (const v of ['--color-surface-strong', '--color-surface-elevated', '--color-ink', '--color-muted']) {
-    ok(`两套主题都定义了 ${v}`, new RegExp(v.replace(/-/g, '\\-') + '\\s*:').test(theme));
+    ok(`theme.css 定义了 ${v}`, new RegExp(v.replace(/-/g, '\\-') + '\\s*:').test(theme));
+    ok(`theme.css 为暗色覆盖 ${v}`, new RegExp(':root\\[data-mode="dark"\\][\\s\\S]{0,40000}?' + v.replace(/-/g, '\\-') + '\\s*:').test(theme));
   }
-  ok('OOBE 会加载主题 CSS（ThemeManager.init → load_theme 注入 link）',
-    /ThemeManager\.init\(\)/.test(OOBE_JS));
+  ok('oobe.html 静态引入 theme.css（不再由 JS 注入 link）',
+    /<link[^>]+href="themes\/theme\.css"/.test(OOBE_HTML));
+  ok('index.html 也静态引入 theme.css',
+    fs.readFileSync('src/index.html', 'utf8').includes('href="themes/theme.css"'));
+  ok('OOBE 启动时应用外观（theme_apply_settings，旧 ThemeManager.init 已删）',
+    /theme_apply_settings\(state\)/.test(OOBE_JS));
 }
 
 // ===== 7. 三个组所在的行必须都是「普通 .setting-row」=====

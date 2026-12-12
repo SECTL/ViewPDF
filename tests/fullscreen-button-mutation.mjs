@@ -21,14 +21,12 @@ const PANEL = 'src/modules/settings/settings-panel.js';
 const SETTINGS_JS = 'src/modules/settings/settings.js';
 const LIB_RS = 'src-tauri/src/lib.rs';
 const CAP = 'src-tauri/capabilities/default.json';
-const THEME_JSON = {
-  simplify: 'src/themes/com.viewstage.theme.simplify/theme.json',
-  dark: 'src/themes/com.viewstage.theme.dark/theme.json',
-};
-const ICON = (t, n) => `src/themes/com.viewstage.theme.${t}/icons/${n}.svg`;
+// 2026-12 起图标只有一份（主题包已合并成 src/themes/icons/），别名表在 theme.js
+const THEME_JS = 'src/themes/theme.js';
+const ICON = (n) => `src/themes/icons/${n}.svg`;
 
 const ORIG = {};
-for (const p of [READER, MAIN, CSS, PANEL, SETTINGS_JS, LIB_RS, CAP, ...Object.values(THEME_JSON)]) {
+for (const p of [READER, MAIN, CSS, PANEL, SETTINGS_JS, LIB_RS, CAP, THEME_JS, 'src/themes/theme.css']) {
   ORIG[p] = readNorm(p);
 }
 // 素材不进 ORIG —— 它们是整个 icons 目录一起拷过去的。restore() 认不出来时
@@ -50,8 +48,8 @@ fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
 fs.copyFileSync(HARNESS, path.join(tmpDir, 'tests', 'fullscreen-button.mjs'));
 for (const p of Object.keys(ORIG)) fs.writeFileSync(shadow(p), ORIG[p], 'utf8');
 
-for (const t of ['simplify', 'dark']) {
-  const dir = `src/themes/com.viewstage.theme.${t}/icons`;
+{
+  const dir = 'src/themes/icons';
   fs.mkdirSync(path.join(tmpDir, dir), { recursive: true });
   for (const f of fs.readdirSync(dir)) fs.copyFileSync(`${dir}/${f}`, path.join(tmpDir, dir, f));
 }
@@ -363,31 +361,24 @@ const MUTATIONS = [
   // ---------- 素材 ----------
   // 路径数据的锚点用**字形前缀**而不是整条 path：换字形库（Fluent → 别的）时
   // 整条 path 会整批失效，变异脚本会集体报「锚点出现 0 次」。
+  // （旧版有一条「与另一主题不一致」的路径变异。主题包合并后图标只有一份，
+  //   没有参照物可对，那条变异已删除 —— 留着只会得到假失败。）
   {
-    // 「文件在不在」与「画得对不对」是两条不同的守卫。改图形内容不会让文件消失，
-    // 所以这条的预期标签必须是一致性那条 —— 否则就是「标签写错、变异其实没被测到」。
-    label: 'simplify 的 fullscreen.svg 画错了（与 dark 不一致）',
-    expect: '两个主题的 fullscreen.svg 内容一致',
-    file: ICON('simplify', 'fullscreen'), orig: readNorm(ICON('simplify', 'fullscreen')),
-    from: `M5 6C5 5.44772 5.44772 5 6 5H8C8.55228 5 9 4.55228 9 4C9 3.44772 8.55228 3 8 3`,
-    to: `M5 6C5 5.44772 5.44772 5 6 5H8C8.55228 5 9 4.55228 9 4C9 3.44772 8.55228 3 9 3`,
+    label: 'themes/icons 少一个 fullscreen.svg（图标空白且不报错）',
+    expect: 'themes/icons 有 fullscreen.svg',
+    file: ICON('fullscreen'), del: true,
   },
   {
-    label: 'simplify 主题少一个 fullscreen.svg（图标空白且不报错）',
-    expect: 'simplify 有 fullscreen.svg',
-    file: ICON('simplify', 'fullscreen'), del: true,
-  },
-  {
-    label: 'dark 主题少一个 fullscreen-exit.svg（切到全屏后图标消失）',
-    expect: 'dark 有 fullscreen-exit.svg',
-    file: ICON('dark', 'fullscreen-exit'), del: true,
+    label: 'themes/icons 少一个 fullscreen-exit.svg（切到全屏后图标消失）',
+    expect: 'themes/icons 有 fullscreen-exit.svg',
+    file: ICON('fullscreen-exit'), del: true,
   },
   {
     // Fluent 原始素材就是硬编码的 fill="#212121"，直接搬进来在深色主题上几乎不可见。
     // 这条守的是「取色跟着主题走」，与字形是填充还是描边无关。
     label: '图标钉死 Fluent 原始颜色而不是 currentColor（深色主题上看不见）',
     expect: '跟随主题取色',
-    file: ICON('dark', 'fullscreen-exit'), orig: readNorm(ICON('dark', 'fullscreen-exit')),
+    file: ICON('fullscreen-exit'), orig: readNorm(ICON('fullscreen-exit')),
     from: `fill="currentColor"`,
     to: `fill="#212121"`,
   },
@@ -396,38 +387,39 @@ const MUTATIONS = [
     // 所以这条守卫守的是**法务**，不是功能 —— 但正因为没有任何症状才容易被顺手删掉。
     label: '删掉 SVG 里的出处/许可注释（MIT 声明随文件丢失）',
     expect: '注明了出处与许可',
-    file: ICON('simplify', 'fullscreen'), orig: readNorm(ICON('simplify', 'fullscreen')),
+    file: ICON('fullscreen'), orig: readNorm(ICON('fullscreen')),
     from: `<!-- Fluent System Icons「Full Screen Maximize」24 filled · MIT · © 2020 Microsoft Corporation -->\n`,
     to: ``,
   },
   {
-    label: 'theme.json 里删掉 fullscreen 登记',
-    expect: 'theme.json.icons.fullscreen 已登记',
-    file: THEME_JSON.simplify, orig: ORIG[THEME_JSON.simplify],
-    from: `    "fullscreen": "fullscreen",
-`,
-    to: ``,
-  },
-  {
-    // 写错名字时 theme_fetch_icon_path 回落到字面名，<img> 拿到 404，
-    // 图标空白且**不报错** —— 用户主题缺图时就是这个症状。
-    label: 'theme.json 登记的名字指向不存在的文件（图标空白且不报错）',
-    expect: '指向的文件存在',
-    file: THEME_JSON.dark, orig: ORIG[THEME_JSON.dark],
-    from: `    "fullscreen-exit": "fullscreen-exit"`,
-    to: `    "fullscreen-exit": "fullscreen-exitt"`,
-  },
-  {
-    label: 'dark 的 fullscreen.svg 与 simplify 不一致（换主题图标就变样）',
-    expect: '两个主题的 fullscreen.svg 内容一致',
-    file: ICON('dark', 'fullscreen'), orig: readNorm(ICON('dark', 'fullscreen')),
-    from: `M5 6C5 5.44772 5.44772 5 6 5H8C8.55228 5 9 4.55228 9 4C9 3.44772 8.55228 3 8 3`,
-    to: `M5 6C5 5.44772 5.44772 5 6 5H8C8.55228 5 9 4.55228 9 4C9 3.44772 8.55228 3 9 3`,
+    // 别名表（原 theme.json icons 映射）把 fullscreen 改指向别的名字：
+    // theme_fetch_icon_path 回落到字面名之前先过这张表，于是 <img> 拿到 404。
+    label: 'ICON_ALIASES 劫持 fullscreen 名字',
+    expect: 'ICON_ALIASES 未劫持 fullscreen',
+    file: THEME_JS, orig: ORIG[THEME_JS],
+    from: `    update: 'arrow-repeat',`,
+    to: `    update: 'arrow-repeat',
+    fullscreen: 'weatherMoon',`,
   },
   {
     label: '退出图标整份复制成进入图标（进/退看不出区别）',
     expect: '两枚图标内容不同',
-    file: ICON('simplify', 'fullscreen-exit'), copyOver: ICON('simplify', 'fullscreen'),
+    file: ICON('fullscreen-exit'), copyOver: ICON('fullscreen'),
+  },
+  {
+    // 深色下不反色：图标是单色路径，invert(1) 是唯一让它在深色底上可见的手段。
+    label: '删掉深色的 --icon-filter 反色',
+    expect: '深色模式靠 --icon-filter 反色',
+    file: 'src/themes/theme.css', orig: readNorm('src/themes/theme.css'),
+    from: `    --icon-filter: invert(1);`,
+    to: `    --icon-filter: none;`,
+  },
+  {
+    label: '图标路径改回已删除的主题包目录',
+    expect: "theme_fetch_icon_path('fullscreen') → 存在的文件",
+    file: THEME_JS, orig: ORIG[THEME_JS],
+    from: `        return \`themes/icons/\${name}.svg\`;`,
+    to: `        return \`themes/com.viewstage.theme.simplify/icons/\${name}.svg\`;`,
   },
 
   // ---------- CSS ----------

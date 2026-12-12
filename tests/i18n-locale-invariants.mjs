@@ -106,9 +106,9 @@ if (Object.keys(flatSets).length === LOCALES_FILES.length) {
   eq('带 {param} 的键占位符在 9 个包中一致（' + placeholderKeys.length + ' 个键）', badTokens.length, 0,
     badTokens.slice(0, 8).join('\n         '));
 
-  // 调用 settings.deleteThemeError 时只替换 {error}（settings.js 里的真实写法）
-  eq('settings.deleteThemeError 用 {error} 占位符（调用方只替换它）',
-    tokens(flatSets['en-US']['settings.deleteThemeError']), 'error');
+  // 调用 settings.legacyCleanupFailed 时只替换 {error}（settings.js 里的真实写法）
+  eq('settings.legacyCleanupFailed 用 {error} 占位符（调用方只替换它）',
+    tokens(flatSets['en-US']['settings.legacyCleanupFailed']), 'error');
 }
 
 // ── 2. 真跑 i18n.js ─────────────────────────────────────────────

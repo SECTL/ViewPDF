@@ -11,7 +11,11 @@ const _t = (key) => window.i18n?.format_translate(key) ?? key;
 const state = {
   step: 0,
   language: 'zh-CN',
-  theme: 'com.viewstage.theme.simplify',
+  // 外观：深浅色模式 + 强调色。默认值与 Rust config_fetch_default 一致
+  // （themeMode: light / themeAccent: blue），两边不一致就会出现
+  // 「OOBE 显示选的和你实际看到的相反」。
+  themeMode: 'light',
+  themeAccent: 'blue',
   penEffectMode: 'full',
   dynamicDprEnabled: true,
   frameRateMode: 'high',
@@ -122,6 +126,7 @@ const ICONS = {
   paintBrush: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M5.75 2C5.33579 2 5 2.33579 5 2.75V14.2505C5 15.4932 6.00736 16.5005 7.25 16.5005H9.49976V19.5C9.49976 20.8807 10.619 22 11.9998 22C13.3805 22 14.4998 20.8807 14.4998 19.5V16.5005H16.75C17.9926 16.5005 19 15.4932 19 14.2505V2.75C19 2.33579 18.6642 2 18.25 2H5.75ZM6.5 11.0003V3.5H12.4998V5.25154C12.4998 5.66576 12.8355 6.00154 13.2498 6.00154C13.664 6.00154 13.9998 5.66576 13.9998 5.25154V3.5H14.9998V6.25112C14.9998 6.66534 15.3355 7.00112 15.7498 7.00112C16.164 7.00112 16.4998 6.66534 16.4998 6.25112V3.5H17.5V11.0003H6.5ZM6.5 14.2505V12.5003H17.5V14.2505C17.5 14.6647 17.1642 15.0005 16.75 15.0005H13.7498C13.3355 15.0005 12.9998 15.3363 12.9998 15.7505V19.5C12.9998 20.0523 12.552 20.5 11.9998 20.5C11.4475 20.5 10.9998 20.0523 10.9998 19.5V15.7505C10.9998 15.3363 10.664 15.0005 10.2498 15.0005H7.25C6.83579 15.0005 6.5 14.6647 6.5 14.2505Z" fill="currentColor"/></svg>',
   weatherMoon: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M20.0258 17.0014C17.2639 21.7851 11.1471 23.4241 6.3634 20.6622C5.06068 19.9101 3.964 18.8926 3.12872 17.6797C2.84945 17.2741 3.0301 16.7141 3.49369 16.5482C7.26112 15.1997 9.27892 13.6372 10.4498 11.4021C11.6825 9.04908 12.001 6.47162 11.1387 2.93862C11.0195 2.45008 11.4053 1.98492 11.9075 2.01186C13.4645 2.09539 14.9856 2.54263 16.3649 3.33903C21.1486 6.10088 22.7876 12.2177 20.0258 17.0014ZM11.7785 12.0981C10.5272 14.4867 8.46706 16.1972 4.96104 17.597C5.5693 18.2929 6.29275 18.8894 7.1134 19.3632C11.1796 21.7108 16.3791 20.3176 18.7267 16.2514C21.0744 12.1852 19.6812 6.98571 15.6149 4.63807C14.7379 4.1317 13.7951 3.79168 12.8228 3.62253C13.4699 7.00652 13.0525 9.66622 11.7785 12.0981Z" fill="currentColor"/></svg>',
   weatherSunny: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M12 2C12.4142 2 12.75 2.33579 12.75 2.75V4.25C12.75 4.66421 12.4142 5 12 5C11.5858 5 11.25 4.66421 11.25 4.25V2.75C11.25 2.33579 11.5858 2 12 2ZM12 17C14.7614 17 17 14.7614 17 12C17 9.23858 14.7614 7 12 7C9.23858 7 7 9.23858 7 12C7 14.7614 9.23858 17 12 17ZM12 15.5C10.067 15.5 8.5 13.933 8.5 12C8.5 10.067 10.067 8.5 12 8.5C13.933 8.5 15.5 10.067 15.5 12C15.5 13.933 13.933 15.5 12 15.5ZM21.25 12.75C21.6642 12.75 22 12.4142 22 12C22 11.5858 21.6642 11.25 21.25 11.25H19.75C19.3358 11.25 19 11.5858 19 12C19 12.4142 19.3358 12.75 19.75 12.75H21.25ZM12 19C12.4142 19 12.75 19.3358 12.75 19.75V21.25C12.75 21.6642 12.4142 22 12 22C11.5858 22 11.25 21.6642 11.25 21.25V19.75C11.25 19.3358 11.5858 19 12 19ZM4.25 12.75C4.66421 12.75 5 12.4142 5 12C5 11.5858 4.66421 11.25 4.25 11.25H2.75C2.33579 11.25 2 11.5858 2 12C2 12.4142 2.33579 12.75 2.75 12.75H4.25ZM4.21967 4.22004C4.51256 3.92715 4.98744 3.92715 5.28033 4.22004L6.78033 5.72004C7.07322 6.01294 7.07322 6.48781 6.78033 6.7807C6.48744 7.0736 6.01256 7.0736 5.71967 6.7807L4.21967 5.2807C3.92678 4.98781 3.92678 4.51294 4.21967 4.22004ZM5.28033 19.7807C4.98744 20.0736 4.51256 20.0736 4.21967 19.7807C3.92678 19.4878 3.92678 19.0129 4.21967 18.72L5.71967 17.22C6.01256 16.9271 6.48744 16.9271 6.78033 17.22C7.07322 17.5129 7.07322 17.9878 6.78033 18.2807L5.28033 19.7807ZM19.7803 4.22004C19.4874 3.92715 19.0126 3.92715 18.7197 4.22004L17.2197 5.72004C16.9268 6.01294 16.9268 6.48781 17.2197 6.7807C17.5126 7.0736 17.9874 7.0736 18.2803 6.7807L19.7803 5.2807C20.0732 4.98781 20.0732 4.51294 19.7803 4.22004ZM18.7197 19.7807C19.0126 20.0736 19.4874 20.0736 19.7803 19.7807C20.0732 19.4878 20.0732 19.0129 19.7803 18.72L18.2803 17.22C17.9874 16.9271 17.5126 16.9271 17.2197 17.22C16.9268 17.5129 16.9268 17.9878 17.2197 18.2807L18.7197 19.7807Z" fill="currentColor"/></svg>',
+  contrast: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.6"/><path d="M12 3v18a9 9 0 000-18z" fill="currentColor"/></svg>',
   checkmarkCircle: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M12 2C17.5228 2 22 6.47715 22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2ZM12 3.5C7.30558 3.5 3.5 7.30558 3.5 12C3.5 16.6944 7.30558 20.5 12 20.5C16.6944 20.5 20.5 16.6944 20.5 12C20.5 7.30558 16.6944 3.5 12 3.5ZM10.75 13.4393L15.2197 8.96967C15.5126 8.67678 15.9874 8.67678 16.2803 8.96967C16.5466 9.23594 16.5708 9.6526 16.3529 9.94621L16.2803 10.0303L11.2803 15.0303C11.0141 15.2966 10.5974 15.3208 10.3038 15.1029L10.2197 15.0303L7.71967 12.5303C7.42678 12.2374 7.42678 11.7626 7.71967 11.4697C7.98594 11.2034 8.4026 11.1792 8.69621 11.3971L8.78033 11.4697L10.75 13.4393L15.2197 8.96967L10.75 13.4393Z" fill="currentColor"/></svg>',
   dismiss: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M4.39705 4.55379L4.46967 4.46967C4.73594 4.2034 5.1526 4.1792 5.44621 4.39705L5.53033 4.46967L12 10.939L18.4697 4.46967C18.7626 4.17678 19.2374 4.17678 19.5303 4.46967C19.8232 4.76256 19.8232 5.23744 19.5303 5.53033L13.061 12L19.5303 18.4697C19.7966 18.7359 19.8208 19.1526 19.6029 19.4462L19.5303 19.5303C19.2641 19.7966 18.8474 19.8208 18.5538 19.6029L18.4697 19.5303L12 13.061L5.53033 19.5303C5.23744 19.8232 4.76256 19.8232 4.46967 19.5303C4.17678 19.2374 4.17678 18.7626 4.46967 18.4697L10.939 12L4.46967 5.53033C4.2034 5.26406 4.1792 4.8474 4.39705 4.55379L4.46967 4.46967L4.39705 4.55379Z" fill="currentColor"/></svg>',
 };
@@ -135,9 +140,15 @@ const ICONS = {
  *
  * STEPS 由本表派生，两者不可能对不上。
  */
+/** OOBE 色块用的强调色清单，必须与 themes/theme.css 的 [data-accent] 一致。 */
+const ACCENTS_OOBE = {
+  blue: '#3b82f6', green: '#10b981', orange: '#f59e0b', red: '#ef4444',
+  violet: '#8b5cf6', cyan: '#06b6d4', pink: '#ec4899', slate: '#64748b',
+};
+
 const STEP = {
   language: 0,
-  theme: 1,
+  appearance: 1,
   importConfig: 2,
   performance: 3,
   drawing: 4,
@@ -234,7 +245,7 @@ function renderStepContent(stepIndex, direction) {
   const tpl = STEP_TPL[stepIndex];
   panel.innerHTML = tpl ? tpl() : '';
   if (stepIndex === STEP.language) setupLanguage();
-  else if (stepIndex === STEP.theme) setupTheme();
+  else if (stepIndex === STEP.appearance) setupAppearance();
   else if (stepIndex === STEP.importConfig) setupImportConfig();
   else if (stepIndex === STEP.performance) setupPerformance();
   else if (stepIndex === STEP.drawing) setupDrawing();
@@ -321,10 +332,16 @@ function gatherStepData(step) {
     const sel = document.getElementById('languageSelect');
     if (sel && sel.value) state.language = sel.value;
   }
-  if (step === STEP.theme) {
-    const panel = document.querySelector(`[data-step="${STEP.theme}"]`);
-    const sel = panel?.querySelector('.card.selected[data-theme]');
-    if (sel) state.theme = sel.dataset.theme;
+  if (step === STEP.appearance) {
+    const panel = document.querySelector(`[data-step="${STEP.appearance}"]`);
+    const cards = panel?.querySelectorAll('.card.selected[data-theme]') || [];
+    // 深浅色与强调色是**两张**卡组，同一个回调写两个 state 字段。
+    // 兜底必须跟着 Rust defaults 走（light / blue）：元素缺失时若回落别的值，
+    // 等于把没碰过这两组的用户静默改成了另一种外观。
+    const modeCard = [...cards].find((c) => c.dataset.theme === 'mode');
+    if (modeCard) state.themeMode = modeCard.dataset.value;
+    const accentCard = [...cards].find((c) => c.dataset.theme === 'accent');
+    if (accentCard) state.themeAccent = accentCard.dataset.value;
   }
   if (step === STEP.titleBar) {
     const tbToggle = document.getElementById('macosTitleBarToggle');
@@ -381,24 +398,33 @@ const STEP_TPL = [
       `).join('')}
     </select>
   `,
-  // 1 — Theme
+  // 1 — Appearance（深浅色 + 强调色）
   () => html`
     <div class="step-icon">${ICONS.paintBrush}</div>
-    <div class="step-title">${_t('oobe.selectTheme')}</div>
-    <div class="step-subtitle">${_t('oobe.selectThemeDesc')}</div>
-    <fieldset class="card-grid" id="themeChoices">
-      <legend class="visually-hidden">${_t('oobe.selectTheme')}</legend>
+    <div class="step-title">${_t('oobe.selectAppearance')}</div>
+    <div class="step-subtitle">${_t('oobe.selectAppearanceDesc')}</div>
+    <fieldset class="card-grid" id="modeChoices">
+      <legend class="visually-hidden">${_t('settings.themeMode')}</legend>
       ${[
-        { v: 'com.viewstage.theme.dark', label: _t('settings.themeDark'), icon: ICONS.weatherMoon },
-        { v: 'com.viewstage.theme.simplify', label: _t('settings.themeSimplify'), icon: ICONS.weatherSunny },
+        { v: 'light', label: _t('settings.themeModeLight'), icon: ICONS.weatherSunny },
+        { v: 'dark', label: _t('settings.themeModeDark'), icon: ICONS.weatherMoon },
+        { v: 'system', label: _t('settings.themeModeSystem'), icon: ICONS.contrast },
       ].map(o => html`
-        <label class="card${o.v === state.theme ? ' selected' : ''}" data-theme="${o.v}">
-          <input type="radio" name="theme" class="theme-radio" id="theme-${o.v}" value="${o.v}"${o.v === state.theme ? ' checked' : ''}>
+        <label class="card${o.v === state.themeMode ? ' selected' : ''}" data-theme="mode" data-value="${o.v}">
+          <input type="radio" name="themeMode" class="theme-radio" id="themeMode-${o.v}" value="${o.v}"${o.v === state.themeMode ? ' checked' : ''}>
           <span class="card-icon">${o.icon}</span>
           <span class="card-title">${o.label}</span>
         </label>
       `).join('')}
     </fieldset>
+    <div class="oobe-accent-row">
+      <span class="oobe-accent-label">${_t('settings.accentColor')}</span>
+      <span class="oobe-accent-swatches">
+        ${Object.entries(ACCENTS_OOBE).map(([k, hex]) => html`
+          <button type="button" class="oobe-accent-swatch${k === state.themeAccent ? ' selected' : ''}" data-theme="accent" data-value="${k}" style="--swatch:${hex}" aria-pressed="${k === state.themeAccent}" data-i18n-title="settings.accent${k[0].toUpperCase() + k.slice(1)}"></button>
+        `).join('')}
+      </span>
+    </div>
   `,
   // 2 — Import Config
   () => html`
@@ -610,23 +636,45 @@ function setupLanguage() {
   });
 }
 
-function setupTheme() {
+/**
+ * 外观步：深浅色卡组 + 强调色色块。两者都做**即时预览** —— OOBE 与主窗口共用
+ * 同一份 theme.css，data-mode / data-accent 一改就变，用户点完就能看到结果，
+ * 不必等「重启后生效」。
+ */
+function setupAppearance() {
   const panel = document.querySelector('[data-step="1"]');
   if (!panel) return;
-  const grid = panel.querySelector('.card-grid');
-  if (!grid) return;
-  grid.addEventListener('change', async (e) => {
-    const radio = e.target.closest('input[name="theme"]');
-    if (!radio || !radio.checked) return;
-    const card = radio.closest('.card');
-    $$('.card', grid).forEach(c => c.classList.remove('selected'));
-    if (card) card.classList.add('selected');
-    const themeId = radio.value;
-    if (!themeId) return;
-    state.theme = themeId;
-    if (window.ThemeManager) {
-      await window.ThemeManager.theme_update_active(themeId);
-    }
+
+  // 深浅色：radio change
+  const modeGrid = panel.querySelector('#modeChoices');
+  if (modeGrid) {
+    modeGrid.addEventListener('change', (e) => {
+      const radio = e.target.closest('input[name="themeMode"]');
+      if (!radio || !radio.checked) return;
+      const card = radio.closest('.card');
+      $$('.card', modeGrid).forEach(c => c.classList.remove('selected'));
+      if (card) card.classList.add('selected');
+      const mode = radio.value;
+      if (!['light', 'dark', 'system'].includes(mode)) return;
+      state.themeMode = mode;
+      window.ThemeManager?.theme_apply_settings?.({ themeMode: mode });
+    });
+  }
+
+  // 强调色：按钮 click
+  const swatches = panel.querySelectorAll('.oobe-accent-swatch');
+  swatches.forEach((sw) => {
+    sw.addEventListener('click', () => {
+      const key = sw.dataset.value;
+      if (!key) return;
+      state.themeAccent = key;
+      swatches.forEach((s) => {
+        const on = s === sw;
+        s.classList.toggle('selected', on);
+        s.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+      window.ThemeManager?.theme_apply_settings?.({ themeAccent: key });
+    });
   });
 }
 
@@ -1080,7 +1128,10 @@ async function performFinalSave() {
   gatherStepData(state.step);
 
   const finalSettings = mergeSettings();
-  await invoke('device_detect_all');
+  // 复用已缓存的探测结果（_probeDevice 内部有 _deviceInfo/_deviceProbeDone）：
+  // 这里原本无条件再跑一次完整 WMI 采集并把结果丢弃， finishing OOBE 前
+  // 可能白等数秒。
+  await _probeDevice();
   await invoke('settings_save_all', { settings: finalSettings });
 }
 
@@ -1227,6 +1278,14 @@ async function importConfig() {
     if (typeof settings.showToolbarText === 'boolean') {
       state.showToolbarText = settings.showToolbarText;
     }
+    // 导入后直接跳到「检查更新」，性能/书写/默认应用这几步不会再走，
+    // gatherStepData 不会被调用；但 mergeSettings 一律用 state 的默认值写回，
+    // 于是导入的这些偏好被静默重置。先把它们接进 state（用户之后再手动
+    // 走那几步并改动时，state 自然被覆盖，仍然生效）。
+    for (const key of ['penEffectMode', 'dynamicDprEnabled', 'frameRateMode',
+                       'blackboardEnabled', 'restoreLastDoc', 'penColors']) {
+      if (settings[key] !== undefined) state[key] = settings[key];
+    }
     showImportStatus('success', _t('oobe.importSuccess'));
     setTimeout(() => doTransition(STEP.checkUpdate), 800);
   } catch (err) {
@@ -1246,14 +1305,16 @@ function showImportStatus(type, msg) {
 function mergeSettings() {
   const base = state.importedSettings ? { ...state.importedSettings } : {
     language: 'zh-CN',
-    theme: 'com.viewstage.theme.simplify',
+    themeMode: 'light',
+    themeAccent: 'blue',
     penColors: PEN_COLORS.map(c => ({ r: c.r, g: c.g, b: c.b })),
   };
 
   return {
     ...base,
     language: state.language,
-    theme: state.theme,
+    themeMode: state.themeMode,
+    themeAccent: state.themeAccent,
     penEffectMode: state.penEffectMode,
     dynamicDprEnabled: state.dynamicDprEnabled,
     frameRateMode: state.frameRateMode,
@@ -1280,9 +1341,13 @@ function applySwitchRoles() {
 async function init() {
   if (window.i18n) {
     await window.i18n.init_start();
+    // state.language 的初值是 zh-CN，但 i18n 已从设置/localStorage 载入别的
+    // 语言：界面是英文，下拉框却显示「简体中文」，完成时还会把 zh-CN 写回去。
+    if (window.i18n.current_locale) state.language = window.i18n.current_locale;
   }
   if (window.ThemeManager) {
-    await window.ThemeManager.init();
+    // 旧 init() 读的是已删除的 theme 键；现在外观直接来自全量 settings。
+    window.ThemeManager.theme_apply_settings(state);
   }
 
   render();

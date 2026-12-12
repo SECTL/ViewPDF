@@ -2610,170 +2610,86 @@ dialog.sp-modal-overlay::backdrop {
     font-size: 11px;
 }
 
-/* ===== 主题卡片 ===== */
-.sp-theme-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-    gap: 12px;
-    margin-bottom: 20px;
-}
-
-.sp-theme-card {
-    position: relative;
-    background: var(--color-surface-card, rgba(255, 255, 255, 0.08));
-    border: 2px solid var(--color-hairline, rgba(255, 255, 255, 0.1));
-    border-radius: var(--rounded-lg, 12px);
-    overflow: hidden;
-    cursor: pointer;
-    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease, filter 0.15s ease;
-}
-
-.sp-theme-card:hover {
-    border-color: var(--color-muted, rgba(255, 255, 255, 0.3));
-    transform: translateY(-2px);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
-}
-
-.sp-theme-card.sp-selected {
-    border-color: var(--color-brand-accent, #3b82f6);
-    box-shadow: 0 0 0 1px var(--color-brand-accent, #3b82f6);
-}
-
-.sp-theme-card-preview {
-    width: 100%;
-    height: 100px;
+/* ===== 外观页：强调色 ===== */
+.sp-accent-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    justify-content: center;
     gap: 8px;
-    position: relative;
-    overflow: hidden;
 }
 
-.sp-theme-card-preview-text {
-    font-size: 28px;
-    font-weight: 700;
-    font-family: 'Georgia', serif;
-    opacity: 0.8;
-}
-
-.sp-theme-card-preview-bar {
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 0;
-    height: 4px;
-    opacity: 0.15;
-}
-
-.sp-theme-card-preview-accent {
-    width: 40px;
-    height: 4px;
-    border-radius: 2px;
-    opacity: 0.3;
-    position: absolute;
-    bottom: 16px;
-}
-
-.sp-theme-card-preview-dot {
-    width: 8px;
-    height: 8px;
+.sp-accent-swatch {
+    width: 26px;
+    height: 26px;
+    padding: 0;
     border-radius: 50%;
-    opacity: 0.4;
-    position: absolute;
-    bottom: 16px;
-    right: 16px;
+    border: 2px solid var(--color-hairline, rgba(255, 255, 255, 0.12));
+    background: var(--swatch);
+    cursor: pointer;
+    transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
-.sp-theme-card-info {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 8px 12px;
-    background: var(--color-surface-soft, rgba(255, 255, 255, 0.03));
+.sp-accent-swatch:hover {
+    transform: scale(1.1);
 }
 
-.sp-theme-card-info-main {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    width: 100%;
+/* 选中态用「内圈 + 外圈」而不是只换边框：8 个色块里 slate 和 hairline 太接近，
+   只换边框在浅色模式下几乎看不出来。 */
+.sp-accent-swatch[aria-pressed="true"] {
+    box-shadow: 0 0 0 2px var(--color-canvas, #fff), 0 0 0 4px var(--swatch);
+    border-color: var(--swatch);
 }
 
-.sp-theme-card-actions {
-    display: flex;
-    gap: 4px;
-    padding: 6px 12px 8px;
-    background: var(--color-surface-soft, rgba(255, 255, 255, 0.03));
-    border-top: 1px solid var(--color-hairline-soft, rgba(255, 255, 255, 0.05));
-}
-
-.sp-theme-card-btn {
-    flex: 1;
-    padding: 4px 8px;
-    border: 1px solid var(--color-hairline, rgba(255, 255, 255, 0.12));
-    border-radius: var(--rounded-sm, 6px);
+.sp-accent-swatch.sp-accent-custom {
+    width: auto;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: var(--rounded-pill, 9999px);
+    background: var(--color-surface-card, rgba(255, 255, 255, 0.08));
+    color: var(--color-body, #fff);
     font-size: 11px;
     font-weight: 500;
-    cursor: pointer;
-    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease, filter 0.15s ease;
-    background: transparent;
-    color: var(--color-muted, rgba(255, 255, 255, 0.6));
-    text-align: center;
 }
 
-.sp-theme-card-btn:hover {
+.sp-accent-swatch.sp-accent-custom[aria-pressed="true"] {
+    border-color: var(--color-brand-accent, #3b82f6);
+    color: var(--color-brand-accent, #3b82f6);
+    box-shadow: none;
+}
+
+.sp-accent-custom-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.sp-accent-color-input {
+    width: 40px;
+    height: 26px;
+    padding: 0;
+    border: 1px solid var(--color-hairline, rgba(255, 255, 255, 0.12));
+    border-radius: var(--rounded-sm, 6px);
+    background: transparent;
+    cursor: pointer;
+}
+
+.sp-accent-hex {
+    width: 92px;
+    height: 26px;
+    padding: 0 8px;
+    border: 1px solid var(--color-hairline, rgba(255, 255, 255, 0.12));
+    border-radius: var(--rounded-sm, 6px);
     background: var(--color-surface-card, rgba(255, 255, 255, 0.08));
     color: var(--color-ink, #fff);
-    border-color: var(--color-muted, rgba(255, 255, 255, 0.2));
+    font-family: 'Courier New', monospace;
+    font-size: 12px;
 }
 
-.sp-theme-card-btn-apply {
-    color: var(--color-brand-accent, #3b82f6);
-    border-color: rgb(var(--color-brand-accent-rgb) / 0.2);
+.sp-accent-hex:focus {
+    border-color: var(--color-brand-accent, #3b82f6);
+    outline: none;
 }
 
-.sp-theme-card-btn-apply:hover {
-    background: rgb(var(--color-brand-accent-rgb) / 0.1);
-    border-color: rgb(var(--color-brand-accent-rgb) / 0.3);
-}
-
-.sp-theme-card-btn-delete {
-    color: var(--color-error, #ef4444);
-    border-color: rgb(var(--color-error-rgb) / 0.2);
-}
-
-.sp-theme-card-btn-delete:hover {
-    background: rgb(var(--color-error-rgb) / 0.1);
-    border-color: rgb(var(--color-error-rgb) / 0.3);
-}
-
-.sp-theme-card-name {
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--color-ink, #ffffff);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-.sp-theme-card-check {
-    font-size: 14px;
-    color: var(--color-brand-accent, #3b82f6);
-    opacity: 0;
-    transition: opacity 0.15s ease;
-}
-
-.sp-theme-card-preview-img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    display: block;
-}
-
-.sp-theme-card.sp-selected .sp-theme-card-check {
-    opacity: 1;
-}
 
 .visually-hidden {
     position: absolute;

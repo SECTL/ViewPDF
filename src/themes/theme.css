@@ -1,6 +1,17 @@
+/* ==========================================================================
+   theme.css —— 唯一主题样式表（2026-12 重构）
+   --------------------------------------------------------------------------
+   旧结构：src/themes/com.viewstage.theme.{simplify,dark}/ 两个完整主题包，各一份
+   theme.css，切换 = 运行时再 append 一个 <link>（会叠加，且每次保存设置都会再
+   append 一次——settings-changed 的 payload 是全量 settings）。
+   新结构：单一 stylesheet；模式由 <html data-mode="light|dark"> 决定，强调色由
+   <html data-accent="..."> 决定。styles.css 先加载（暗色基准）且本文件后加载，
+   所以 :root 放**浅色**值，暗色只写差异。
+   ========================================================================== */
+
 /* ===== 设计令牌 ===== */
 :root {
-    color-scheme: only light;
+    color-scheme: light;
     --color-canvas: #ffffff;
     --color-canvas-gradient-start: #ffffff;
     --color-canvas-gradient-end: #f8f9fa;
@@ -72,6 +83,37 @@
     --scrollbar-thumb: #6e6e6e;
     --scrollbar-thumb-hover: #555555;
     --icon-filter: none;
+    /* ===== 模式差异 token（亮色值；暗色值在文末 :root[data-mode="dark"]）=====
+       合并前明暗是两个主题包，同一条规则在两边写死了不同的 alpha / 阴影；
+       合成一份 stylesheet 后这些差异必须收敛成 token，否则深浅色必有一边不对。 */
+    --tint-accent-bg: 0.1;
+    --tint-accent-border: 0.2;
+    --tint-accent-bg-hover: 0.15;
+    --tint-accent-border-hover: 0.3;
+    --tint-accent-bg-hover-soft: 0.2;
+    --tint-accent-border-hover-soft: 0.4;
+    --tint-accent-soft: 0.1;
+    --tint-accent-ring: 0.2;
+    --tint-error-bg: 0.1;
+    --tint-error-border: 0.2;
+    --tint-error-bg-hover: 0.15;
+    --tint-error-border-hover: 0.3;
+    --tint-error-bg-hover-soft: 0.2;
+    --tint-error-border-hover-soft: 0.4;
+    --tint-error-confirm-bg: 0.15;
+    --tint-error-confirm-border: 0.25;
+    --tint-error-confirm-bg-hover: 0.25;
+    --tint-error-confirm-border-hover: 0.45;
+
+    --control-primary-active-bg: #000000;
+    --control-label-on-container: #000000;
+    --slider-hover-overlay: rgba(0, 0, 0, 0.05);
+    --overlay-scrim: rgba(255, 255, 255, 0.9);
+    --shadow-popover: 0 8px 32px rgba(0,0,0,0.12), 0 2px 8px rgba(0,0,0,0.06);
+    --shadow-card: 0 1px 4px rgba(0,0,0,0.08);
+    --shadow-slider-thumb: 0 2px 8px rgba(0,0,0,0.12), 0 1px 3px rgba(0,0,0,0.08);
+    --shadow-slider-thumb-hover: 0 3px 12px rgba(0,0,0,0.18), 0 2px 4px rgba(0,0,0,0.1);
+    --shadow-slider-thumb-active: 0 1px 4px rgba(0,0,0,0.1);
 }
 
 /* ===== 基础覆盖 ===== */
@@ -112,7 +154,7 @@ body {
 }
 
 .btn-primary:active {
-    background: #000000;
+    background: var(--control-primary-active-bg);
 }
 
 .btn-primary:disabled {
@@ -259,9 +301,9 @@ body {
     gap: var(--spacing-xs);
     padding: var(--spacing-xs) var(--spacing-md);
     height: var(--btn-height-sm);
-    background: rgb(var(--color-brand-accent-rgb) / 0.1);
+    background: rgb(var(--color-brand-accent-rgb) / var(--tint-accent-bg));
     color: var(--color-brand-accent);
-    border: 1px solid rgb(var(--color-brand-accent-rgb) / 0.2);
+    border: 1px solid rgb(var(--color-brand-accent-rgb) / var(--tint-accent-border));
     border-radius: var(--rounded-md);
     font-size: 12px;
     font-weight: 500;
@@ -271,8 +313,8 @@ body {
 }
 
 .btn-action:hover {
-    background: rgb(var(--color-brand-accent-rgb) / 0.15);
-    border-color: rgb(var(--color-brand-accent-rgb) / 0.3);
+    background: rgb(var(--color-brand-accent-rgb) / var(--tint-accent-bg-hover));
+    border-color: rgb(var(--color-brand-accent-rgb) / var(--tint-accent-border-hover));
 }
 
 .btn-action:disabled {
@@ -288,9 +330,9 @@ body {
     gap: var(--spacing-xs);
     padding: var(--spacing-xs) var(--spacing-md);
     height: var(--btn-height-sm);
-    background: rgb(var(--color-error-rgb) / 0.1);
+    background: rgb(var(--color-error-rgb) / var(--tint-error-bg));
     color: var(--color-error);
-    border: 1px solid rgb(var(--color-error-rgb) / 0.2);
+    border: 1px solid rgb(var(--color-error-rgb) / var(--tint-error-border));
     border-radius: var(--rounded-md);
     font-size: 12px;
     font-weight: 500;
@@ -300,8 +342,8 @@ body {
 }
 
 .btn-reset:hover {
-    background: rgb(var(--color-error-rgb) / 0.15);
-    border-color: rgb(var(--color-error-rgb) / 0.3);
+    background: rgb(var(--color-error-rgb) / var(--tint-error-bg-hover));
+    border-color: rgb(var(--color-error-rgb) / var(--tint-error-border-hover));
 }
 
 .btn-back {
@@ -391,8 +433,8 @@ body {
 }
 
 .sidebar-btn.active {
-    background: rgb(var(--color-brand-accent-rgb) / 0.1);
-    border-color: rgb(var(--color-brand-accent-rgb) / 0.2);
+    background: rgb(var(--color-brand-accent-rgb) / var(--tint-accent-bg));
+    border-color: rgb(var(--color-brand-accent-rgb) / var(--tint-accent-border));
     color: var(--color-brand-accent);
 }
 
@@ -437,8 +479,8 @@ body {
 }
 
 .btn-clear-cache:hover {
-    background: rgb(var(--color-error-rgb) / 0.1);
-    border-color: rgb(var(--color-error-rgb) / 0.2);
+    background: rgb(var(--color-error-rgb) / var(--tint-error-bg));
+    border-color: rgb(var(--color-error-rgb) / var(--tint-error-border));
     color: var(--color-error);
 }
 
@@ -541,7 +583,7 @@ body {
 }
 
 .toggle-switch input:checked + .toggle-slider {
-    background-color: var(--color-primary);
+    background-color: var(--color-brand-accent);
 }
 
 .toggle-switch input:checked + .toggle-slider:before {
@@ -565,7 +607,8 @@ body {
 }
 
 .toolbar-left,
-.toolbar-center {
+.toolbar-center,
+.toolbar-right {
     display: inline-flex;
     align-items: center;
     gap: 2px;
@@ -576,13 +619,6 @@ body {
     box-shadow: var(--shadow-md);
     flex: none;
     transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, opacity 0.2s ease, box-shadow 0.2s ease, transform 0.2s ease, filter 0.2s ease;
-    pointer-events: auto;
-}
-
-.toolbar-right {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
     pointer-events: auto;
 }
 
@@ -819,7 +855,7 @@ body {
 
 .sidebar-image-item.active {
     border-color: var(--color-brand-accent);
-    box-shadow: 0 0 0 2px rgb(var(--color-brand-accent-rgb) / 0.2);
+    box-shadow: 0 0 0 2px rgb(var(--color-brand-accent-rgb) / var(--tint-accent-ring));
 }
 
 .sidebar-thumbnail {
@@ -1102,7 +1138,7 @@ body {
     background: var(--color-surface-elevated);
     border-radius: var(--rounded-xl);
     border: 1px solid var(--color-hairline);
-    box-shadow: 0 8px 32px rgba(0,0,0,0.12), 0 2px 8px rgba(0,0,0,0.06);
+    box-shadow: var(--shadow-popover);
     opacity: 0;
     visibility: hidden;
     transform: translateY(10px);
@@ -1186,7 +1222,7 @@ body {
     width: 36px;
     text-align: center;
     font-variant-numeric: tabular-nums;
-    background: rgb(var(--color-brand-accent-rgb) / 0.1);
+    background: rgb(var(--color-brand-accent-rgb) / var(--tint-accent-soft));
     padding: 2px 6px;
     border-radius: var(--rounded-sm);
     line-height: 1;
@@ -1208,7 +1244,7 @@ body {
 }
 
 .settings-slider-row input[type="range"]:focus {
-    background: rgba(0,0,0,0.05);
+    background: var(--slider-hover-overlay);
 }
 
 /* WebKit 滑块进度条 */
@@ -1216,6 +1252,7 @@ body {
     height: 8px;
     border-radius: var(--rounded-pill);
     background: var(--color-surface-strong);
+    position: relative;
 }
 
 .settings-slider-row input[type="range"]::-webkit-slider-thumb {
@@ -1224,21 +1261,21 @@ body {
     width: 28px;
     height: 20px;
     border-radius: 10px;
-    background: var(--color-on-primary);
+    background: #ffffff;
     border: 2px solid var(--color-brand-accent);
-    box-shadow: 0 2px 8px rgba(0,0,0,0.12), 0 1px 3px rgba(0,0,0,0.08);
+    box-shadow: var(--shadow-slider-thumb);
     cursor: pointer;
     margin-top: -6px;
     transition: transform 0.15s ease, box-shadow 0.15s ease;
 }
 
 .settings-slider-row input[type="range"]::-webkit-slider-thumb:hover {
-    box-shadow: 0 3px 12px rgba(0,0,0,0.18), 0 2px 4px rgba(0,0,0,0.1);
+    box-shadow: var(--shadow-slider-thumb-hover);
 }
 
 .settings-slider-row input[type="range"]::-webkit-slider-thumb:active {
     transform: scale(1.1);
-    box-shadow: 0 1px 4px rgba(0,0,0,0.1);
+    box-shadow: var(--shadow-slider-thumb-active);
 }
 
 /* Firefox */
@@ -1252,15 +1289,15 @@ body {
     width: 28px;
     height: 20px;
     border-radius: 10px;
-    background: var(--color-on-primary);
+    background: #ffffff;
     border: 2px solid var(--color-brand-accent);
-    box-shadow: 0 2px 8px rgba(0,0,0,0.12);
+    box-shadow: var(--shadow-slider-thumb);
     cursor: pointer;
     transition: transform 0.15s ease, box-shadow 0.15s ease;
 }
 
 .settings-slider-row input[type="range"]::-moz-range-thumb:hover {
-    box-shadow: 0 3px 12px rgba(0,0,0,0.18);
+    box-shadow: var(--shadow-slider-thumb-hover);
 }
 
 .settings-slider-row input[type="range"]::-moz-range-thumb:active {
@@ -1310,7 +1347,7 @@ body {
     background: var(--color-surface-card);
     color: var(--color-ink);
     border-color: var(--color-hairline);
-    box-shadow: 0 1px 4px rgba(0,0,0,0.08);
+    box-shadow: var(--shadow-card);
 }
 
 .settings-btn:active {
@@ -1336,7 +1373,7 @@ body {
     bottom: 3px;
     left: 3px;
     width: calc((100% - 6px) / 2);
-    background: var(--color-surface-elevated);
+    background: #ffffff;
     border-radius: 4px;
     transition: transform 0.2s ease;
     z-index: 0;
@@ -1371,7 +1408,7 @@ body {
 }
 
 .option-btn.active {
-    color: var(--color-ink);
+    color: #111111;
     opacity: 1;
 }
 
@@ -1402,7 +1439,7 @@ body {
     border: 1px solid var(--color-hairline);
     border-radius: 6px;
     background: var(--color-surface-strong);
-    color: #000000;
+    color: var(--control-label-on-container);
     font-size: 11px;
     cursor: pointer;
     transition: background 0.15s, border-color 0.15s;
@@ -1471,7 +1508,7 @@ body {
 
 /* ===== 加载/颜色/错误覆盖 ===== */
 .loading-overlay {
-    background: rgba(255, 255, 255, 0.9);
+    background: var(--overlay-scrim);
 }
 
 .loading-content {
@@ -1985,36 +2022,36 @@ body {
 }
 
 .sp-btn-action {
-    background: rgb(var(--color-brand-accent-rgb) / 0.1);
-    border-color: rgb(var(--color-brand-accent-rgb) / 0.2);
+    background: rgb(var(--color-brand-accent-rgb) / var(--tint-accent-bg));
+    border-color: rgb(var(--color-brand-accent-rgb) / var(--tint-accent-border));
     color: var(--color-brand-accent);
 }
 
 .sp-btn-action:hover {
-    background: rgb(var(--color-brand-accent-rgb) / 0.2);
-    border-color: rgb(var(--color-brand-accent-rgb) / 0.4);
+    background: rgb(var(--color-brand-accent-rgb) / var(--tint-accent-bg-hover-soft));
+    border-color: rgb(var(--color-brand-accent-rgb) / var(--tint-accent-border-hover-soft));
 }
 
 .sp-btn-action.delete {
-    background: rgb(var(--color-error-rgb) / 0.1);
-    border-color: rgb(var(--color-error-rgb) / 0.2);
+    background: rgb(var(--color-error-rgb) / var(--tint-error-bg));
+    border-color: rgb(var(--color-error-rgb) / var(--tint-error-border));
     color: var(--color-error);
 }
 
 .sp-btn-action.delete:hover {
-    background: rgb(var(--color-error-rgb) / 0.2);
-    border-color: rgb(var(--color-error-rgb) / 0.4);
+    background: rgb(var(--color-error-rgb) / var(--tint-error-bg-hover-soft));
+    border-color: rgb(var(--color-error-rgb) / var(--tint-error-border-hover-soft));
 }
 
 .sp-btn-reset {
-    background: rgb(var(--color-error-rgb) / 0.1);
-    border-color: rgb(var(--color-error-rgb) / 0.2);
+    background: rgb(var(--color-error-rgb) / var(--tint-error-bg));
+    border-color: rgb(var(--color-error-rgb) / var(--tint-error-border));
     color: var(--color-error);
 }
 
 .sp-btn-reset:hover {
-    background: rgb(var(--color-error-rgb) / 0.2);
-    border-color: rgb(var(--color-error-rgb) / 0.4);
+    background: rgb(var(--color-error-rgb) / var(--tint-error-bg-hover-soft));
+    border-color: rgb(var(--color-error-rgb) / var(--tint-error-border-hover-soft));
 }
 
 .sp-btn-clear-cache {
@@ -2024,8 +2061,8 @@ body {
 }
 
 .sp-btn-clear-cache:hover {
-    background: rgb(var(--color-error-rgb) / 0.1);
-    border-color: rgb(var(--color-error-rgb) / 0.2);
+    background: rgb(var(--color-error-rgb) / var(--tint-error-bg));
+    border-color: rgb(var(--color-error-rgb) / var(--tint-error-border));
     color: var(--color-error);
 }
 
@@ -2052,14 +2089,14 @@ body {
 }
 
 .sp-modal-btn-confirm {
-    background: rgb(var(--color-error-rgb) / 0.15);
-    border-color: rgb(var(--color-error-rgb) / 0.25);
+    background: rgb(var(--color-error-rgb) / var(--tint-error-confirm-bg));
+    border-color: rgb(var(--color-error-rgb) / var(--tint-error-confirm-border));
     color: var(--color-error);
 }
 
 .sp-modal-btn-confirm:hover {
-    background: rgb(var(--color-error-rgb) / 0.25);
-    border-color: rgb(var(--color-error-rgb) / 0.45);
+    background: rgb(var(--color-error-rgb) / var(--tint-error-confirm-bg-hover));
+    border-color: rgb(var(--color-error-rgb) / var(--tint-error-confirm-border-hover));
 }
 
 .sp-color-picker-btn {
@@ -2085,7 +2122,7 @@ body {
 }
 
 .sp-model-progress .sp-progress-fill {
-    background: linear-gradient(90deg, var(--color-brand-accent), #6bb3ff);
+    background: linear-gradient(90deg, var(--color-brand-accent), var(--color-brand-accent-light, #6bb3ff));
 }
 
 .sp-model-progress .sp-progress-text {
@@ -2103,7 +2140,7 @@ body {
 }
 
 .sp-select-option.sp-selected {
-    background: rgb(var(--color-brand-accent-rgb) / 0.1);
+    background: rgb(var(--color-brand-accent-rgb) / var(--tint-accent-bg));
 }
 
 .sp-modal-dialog {
@@ -2194,7 +2231,118 @@ body {
     transform: translateZ(0);
 }
 
-/* ===== 高对比度 / 强制颜色偏好 ===== */
+/* ===== 强调色（accent）=====
+   --color-brand-accent / --color-brand-accent-rgb 是全库唯一入口，组件只消费这两个
+   变量；预设之外的「自定义」色由 theme_apply_accent 直接写 inline style。 */
+:root[data-accent="blue"] { --color-brand-accent: #3b82f6; --color-brand-accent-rgb: 59 130 246; --color-brand-accent-light: #6bb3ff; }
+:root[data-accent="green"] { --color-brand-accent: #10b981; --color-brand-accent-rgb: 16 185 129; --color-brand-accent-light: #4ade80; }
+:root[data-accent="orange"] { --color-brand-accent: #f59e0b; --color-brand-accent-rgb: 245 158 11; --color-brand-accent-light: #fbbf24; }
+:root[data-accent="red"] { --color-brand-accent: #ef4444; --color-brand-accent-rgb: 239 68 68; --color-brand-accent-light: #f87171; }
+:root[data-accent="violet"] { --color-brand-accent: #8b5cf6; --color-brand-accent-rgb: 139 92 246; --color-brand-accent-light: #a78bfa; }
+:root[data-accent="cyan"] { --color-brand-accent: #06b6d4; --color-brand-accent-rgb: 6 182 212; --color-brand-accent-light: #22d3ee; }
+:root[data-accent="pink"] { --color-brand-accent: #ec4899; --color-brand-accent-rgb: 236 72 153; --color-brand-accent-light: #f472b6; }
+:root[data-accent="slate"] { --color-brand-accent: #64748b; --color-brand-accent-rgb: 100 116 139; --color-brand-accent-light: #94a3b8; }
+
+/* ===== 深色模式令牌 ===== */
+:root[data-mode="dark"] {
+    color-scheme: dark;
+    --color-canvas: #1a1a1a;
+    --color-canvas-gradient-start: #1a1a1a;
+    --color-canvas-gradient-end: #2a2a2a;
+    --color-primary: #ffffff;
+    --color-primary-active: #e5e5e5;
+    --color-brand-accent: #3b82f6;
+    --color-surface-soft: #2a2a2a;
+    --color-surface-card: #2a2a2a;
+    --color-surface-strong: #3a3a3a;
+    --color-surface-elevated: #3a3a3a;
+    --color-hairline: rgba(255, 255, 255, 0.1);
+    --color-hairline-soft: rgba(255, 255, 255, 0.05);
+    --color-ink: #ffffff;
+    --color-body: #e5e5e5;
+    --color-muted: rgba(255, 255, 255, 0.6);
+    --color-muted-soft: rgba(255, 255, 255, 0.5);
+    --color-on-primary: #111111;
+    --color-success: #10b981;
+    --color-warning: #f59e0b;
+    --color-error: #ef4444;
+    --color-muted-2: #a3a3a3;
+    --color-muted-3: #8a8a8a;
+    --color-brand-accent-rgb: 59 130 246;
+    --color-error-rgb: 239 68 68;
+    --color-badge-star: #f1c40f;
+    --blackboard-bg: #111;
+    --blackboard-canvas-bg: #1a1a1a;
+    --color-primary-active-strong: #d4d4d4;
+    --color-danger-bg: rgb(var(--color-error-rgb) / 0.1);
+    --color-danger-hover: #dc2626;
+    --color-danger-active: #b91c1c;
+    --switch-track: #313033;
+    --switch-track-active: #3a4b39;
+    --switch-thumb: #aeaaae;
+    --switch-active: #84da89;
+    --color-badge-orange: #fb923c;
+    --color-badge-pink: #ec4899;
+    --color-badge-violet: #8b5cf6;
+    --color-badge-emerald: #34d399;
+    --rounded-xs: 4px;
+    --rounded-sm: 6px;
+    --rounded-md: 8px;
+    --rounded-lg: 12px;
+    --rounded-xl: 16px;
+    --rounded-pill: 9999px;
+    --spacing-xxs: 4px;
+    --spacing-xs: 8px;
+    --spacing-sm: 12px;
+    --spacing-md: 16px;
+    --spacing-lg: 24px;
+    --spacing-xl: 32px;
+    --spacing-xxl: 48px;
+    --font-display: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    --font-body: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
+    --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.08);
+    --shadow-lg: 0 8px 32px rgba(0, 0, 0, 0.12);
+    --btn-height: 40px;
+    --btn-height-sm: 32px;
+    --btn-height-lg: 48px;
+    --scrollbar-track: rgba(255, 255, 255, 0.05);
+    --scrollbar-thumb: #6e6e6e;
+    --scrollbar-thumb-hover: #858585;
+    --icon-filter: invert(1);
+    /* ===== 模式差异 token（暗色值，与 :root 的亮色值一一对应）===== */
+    --tint-accent-bg: 0.15;
+    --tint-accent-border: 0.3;
+    --tint-accent-bg-hover: 0.25;
+    --tint-accent-border-hover: 0.5;
+    --tint-accent-bg-hover-soft: 0.25;
+    --tint-accent-border-hover-soft: 0.5;
+    --tint-accent-soft: 0.12;
+    --tint-accent-ring: 0.3;
+    --tint-error-bg: 0.15;
+    --tint-error-border: 0.3;
+    --tint-error-bg-hover: 0.25;
+    --tint-error-border-hover: 0.5;
+    --tint-error-bg-hover-soft: 0.25;
+    --tint-error-border-hover-soft: 0.5;
+    --tint-error-confirm-bg: 0.2;
+    --tint-error-confirm-border: 0.35;
+    --tint-error-confirm-bg-hover: 0.3;
+    --tint-error-confirm-border-hover: 0.55;
+
+    --control-primary-active-bg: var(--color-primary-active-strong);
+    --control-label-on-container: var(--color-body);
+    --slider-hover-overlay: rgba(255, 255, 255, 0.05);
+    --overlay-scrim: rgba(26, 26, 26, 0.9);
+    --shadow-popover: 0 8px 32px rgba(0,0,0,0.4), 0 2px 8px rgba(0,0,0,0.2);
+    --shadow-card: 0 1px 4px rgba(0,0,0,0.15);
+    --shadow-slider-thumb: 0 2px 10px rgba(0,0,0,0.35), 0 0 0 1px rgba(255,255,255,0.06);
+    --shadow-slider-thumb-hover: 0 3px 14px rgba(0,0,0,0.45), 0 0 0 1px rgba(255,255,255,0.08);
+    --shadow-slider-thumb-active: 0 1px 5px rgba(0,0,0,0.25);
+
+}
+
+/* ===== 高对比度 / 强制颜色：明暗两套 ===== */
 @media (prefers-contrast: more) {
     :root {
         --scrollbar-thumb: #000;
@@ -2202,9 +2350,16 @@ body {
         --scrollbar-track: #fff;
         --color-hairline: #000;
     }
+    :root[data-mode="dark"] {
+        --scrollbar-thumb: #fff;
+        --scrollbar-thumb-hover: #fff;
+        --scrollbar-track: #000;
+        --color-hairline: #fff;
+    }
 }
 @media (forced-colors: active) {
-    :root {
+    :root,
+    :root[data-mode="dark"] {
         --color-canvas: Canvas;
         --color-canvas-gradient-start: Canvas;
         --color-canvas-gradient-end: Canvas;

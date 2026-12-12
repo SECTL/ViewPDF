@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-mode="light" data-accent="blue" data-toolbar-pos="right-bottom">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -8,6 +8,10 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <title>ViewPDF</title>
     <link rel="stylesheet" href="styles.css">
+    <!-- 唯一主题样式表：深浅色（data-mode）/ 强调色（data-accent）/ 工具栏位置
+         （data-toolbar-pos）都在 <html> 上，由 ThemeManager 维护。
+         必须晚于 styles.css：后者是暗色基准，本文件覆写它。 -->
+    <link rel="stylesheet" href="themes/theme.css">
     <script src="modules/i18n.js" defer></script>
     <script src="modules/renderMarkdown.js" defer></script>
     <script>
