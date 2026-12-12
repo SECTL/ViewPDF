@@ -133,9 +133,11 @@ fn allowed_doc_path(path: &str) -> Result<std::path::PathBuf, String> {
 ///
 /// 阶段 B 的核心：字节不再作为一次 IPC 载荷搬进 WebView（192MB 实测 5.1s），
 /// 而是 pdf.js 自己按 Range/流式从本机拉取，首屏只消费所需字节。
-/// 同一时刻只服务一份文件：换文档直接替换，旧连接自然失效。
+/// 多份文档可同时登记：全局单监听端口按 URL 里的一次性 token 路由。
 // 按路径缓存：多标签场景里后台文档的 pdf.js 仍会按需 Range 读它，
-// 单例替换会把旧 URL 打死，切回标签就是白屏。每个文件一个服务，退出时统一释放。
+// 单例替换会把旧 URL 打死，切回标签就是白屏。退出时统一释放。
+// 监听器本身是全局单端口（见 pdf_stream::ensure_listener），这里只持有
+// 每份文件的登记句柄（token/进度计数器）；句柄 Drop 即从全局路由表移除。
 static PDF_STREAM: Lazy<Mutex<HashMap<std::path::PathBuf, pdf_stream::PdfStreamServer>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
@@ -201,11 +203,29 @@ fn file_stream_progress(path: String) -> Result<Option<(u64, u64)>, String> {
     }
 }
 
-/// 停止某份文件的本地流服务并释放线程/监听端口。
+/// 探针专用：返回**未钳制**的真实 sent/total（file_stream_progress 会把 sent 钳到
+/// total 供 UI 用，导致无法从进度条判断字节到底被拉了几遍）。仅 VP_PERF_BENCH=1 时
+/// 返回真值，生产构建恒返回 None，不暴露额外信息。
+#[tauri::command]
+fn file_stream_progress_raw(path: String) -> Result<Option<(u64, u64)>, String> {
+    if !perf_bench_enabled() {
+        return Ok(None);
+    }
+    let canonical = allowed_doc_path(&path)?;
+    let guard = PDF_STREAM.lock()
+        .map_err(|e| format!("流服务缓存锁失败: {}", e))?;
+    match guard.get(&canonical) {
+        Some(srv) => Ok(Some((srv.sent(), srv.total))),
+        None => Ok(None),
+    }
+}
+
+/// 停止某份文件的本地流登记（从全局路由表移除 token）。
 ///
-/// 只为「看文件属性」临时打开的文档没有标签持有它：pdfDoc 销毁后流服务仍在
-/// PDF_STREAM 里常驻（线程每 100ms 醒来查停止旗标 + 一个监听 socket）。
-/// 看很多文件的属性会一路累积到进程退出，所以临时文档关闭时必须主动停掉。
+/// 只为「看文件属性」临时打开的文档没有标签持有它：pdfDoc 销毁后登记仍在
+/// PDF_STREAM 里常驻（token 路由项 + 进度计数器）。看很多文件的属性会一路
+/// 累积到进程退出，所以临时文档关闭时必须主动停掉。
+/// 全局监听线程是进程级常驻、不随文档停止（它只是一次 accept 阻塞）。
 /// 已打开的标签不会调这里（它们的路径由标签持有，不能误停）。
 #[tauri::command]
 fn file_stream_stop(path: String) -> Result<(), String> {
@@ -405,12 +425,23 @@ fn perf_bench_inject(window: &tauri::WebviewWindow) {
     let settle = std::env::var("VP_BENCH_SETTLE_MS").unwrap_or_else(|_| "1200".to_string());
     let ready = std::env::var("VP_BENCH_READY_MS").unwrap_or_else(|_| "2000".to_string());
     let file = std::env::var("VP_BENCH_FILE").unwrap_or_default();
+    // 流式加载探针：VP_STREAM_PROBE=1 时改注入 stream-load-probe.js（测首屏之后的全量加载期），
+    // 复用同一套回报通道；两者互斥，避免同一窗口里两个驱动脚本互相抢 main_load_pdf_from_path。
+    let stream_probe = std::env::var("VP_STREAM_PROBE").as_deref() == Ok("1");
+    let sample_ms = std::env::var("VP_STREAM_SAMPLE_MS").unwrap_or_else(|_| "90000".to_string());
+    let idle_ms = std::env::var("VP_STREAM_IDLE_MS").unwrap_or_else(|_| "12000".to_string());
+    let flips = std::env::var("VP_STREAM_FLIPS").unwrap_or_else(|_| "12".to_string());
+    let flip_gap = std::env::var("VP_STREAM_FLIP_GAP_MS").unwrap_or_else(|_| "350".to_string());
+    // 截图开关：抓一页 PNG 验证特殊字符（1=开，VP_STREAM_SNAP_PAGE 指定页号，默认活动页）
+    let snap = std::env::var("VP_STREAM_SNAP").unwrap_or_else(|_| "0".to_string());
+    let snap_page = std::env::var("VP_STREAM_SNAP_PAGE").unwrap_or_else(|_| "-1".to_string());
     // 编译期锚定路径：cargo tauri dev 的 cwd 是 src-tauri，相对路径读不到仓库根的 dev-tools。
+    let script_name = if stream_probe { "stream-load-probe.js" } else { "app-open-bench.js" };
     let script_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("dev-tools")
         .join("perf")
-        .join("app-open-bench.js");
+        .join(script_name);
     let script = match std::fs::read_to_string(&script_path) {
         Ok(s) => s,
         Err(e) => {
@@ -418,15 +449,29 @@ fn perf_bench_inject(window: &tauri::WebviewWindow) {
             return;
         }
     };
-    let boot = format!(
-        "window.__VP_BENCH={{n:{},file:{},settleMs:{},readyMs:{}}};",
-        serde_json::to_string(n.trim()).unwrap_or_else(|_| "\"1\"".to_string()),
-        serde_json::to_string(&file).unwrap_or_else(|_| "\"\"".to_string()),
-        serde_json::to_string(settle.trim()).unwrap_or_else(|_| "\"1200\"".to_string()),
-        serde_json::to_string(ready.trim()).unwrap_or_else(|_| "\"2000\"".to_string()),
-    );
+    let boot = if stream_probe {
+        format!(
+            "window.__VP_STREAM={{file:{},readyMs:{},sampleMs:{},idleMs:{},flips:{},flipGapMs:{},snap:{},snapPage:{}}};",
+            serde_json::to_string(&file).unwrap_or_else(|_| "\"\"".to_string()),
+            serde_json::to_string(ready.trim()).unwrap_or_else(|_| "\"2500\"".to_string()),
+            serde_json::to_string(sample_ms.trim()).unwrap_or_else(|_| "\"90000\"".to_string()),
+            serde_json::to_string(idle_ms.trim()).unwrap_or_else(|_| "\"12000\"".to_string()),
+            serde_json::to_string(flips.trim()).unwrap_or_else(|_| "\"12\"".to_string()),
+            serde_json::to_string(flip_gap.trim()).unwrap_or_else(|_| "\"350\"".to_string()),
+            serde_json::to_string(snap.trim()).unwrap_or_else(|_| "\"0\"".to_string()),
+            serde_json::to_string(snap_page.trim()).unwrap_or_else(|_| "\"-1\"".to_string()),
+        )
+    } else {
+        format!(
+            "window.__VP_BENCH={{n:{},file:{},settleMs:{},readyMs:{}}};",
+            serde_json::to_string(n.trim()).unwrap_or_else(|_| "\"1\"".to_string()),
+            serde_json::to_string(&file).unwrap_or_else(|_| "\"\"".to_string()),
+            serde_json::to_string(settle.trim()).unwrap_or_else(|_| "\"1200\"".to_string()),
+            serde_json::to_string(ready.trim()).unwrap_or_else(|_| "\"2000\"".to_string()),
+        )
+    };
     match window.eval(&format!("{}{}", boot, script)) {
-        Ok(()) => println!("[perf] 已注入打开链路探针 VP_BENCH_N={}", n),
+        Ok(()) => println!("[perf] 已注入探针 {} file={}", script_name, file),
         Err(e) => println!("[perf] 注入探针失败: {}", e),
     }
 }
@@ -4158,6 +4203,7 @@ pub fn app_init_run() {
             file_hash_take,
             file_stream_start,
             file_stream_progress,
+            file_stream_progress_raw,
             file_stream_stop,
             file_hash_compute,
             perf_bench_report,

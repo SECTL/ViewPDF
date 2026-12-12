@@ -5,29 +5,121 @@
 //! `getDocument({ url })` 后，pdf.js 用自己的 worker 经 loopback HTTP 按需拉取：
 //! 首屏只需 XRef + 首页内容，其余按页滚动时流式加载，完全不占 IPC 大载荷。
 //!
+//! 架构（2026-12 优化后）：
+//! - **全进程一个监听端口**（首次使用时绑定，进程存活期常驻），按 URL 里的
+//!   一次性 token 路由到已登记文件。多文档/多标签共享同一端口与连接，
+//!   端口与线程数不再随文档数线性增长。
+//! - **HTTP Keep-Alive**：同一 TCP 连接上循环处理多个请求。pdf.js 全量加载一份
+//!   138MB 文档约 65 个 Range 请求，原先每请求一次握手/挥手 + 一个新线程，
+//!   这些固定开销正是「加载到 webview 慢」里除字节搬运外的剩余部分。
+//! - **Windows 零拷贝发送**：`TransmitFile` 直接从文件句柄向 socket 发送，
+//!   省掉「内核页缓存 → 用户缓冲 → socket 缓冲」中的用户态拷贝；
+//!   失败时回退到 1MB 缓冲的普通复制，正确性不依赖零拷贝。
+//!
 //! 安全性：
 //! - 只监听 127.0.0.1（随机端口）
-//! - 每个 URL 带一次性 token，且只能取当前登记的这一份文件
+//! - 每个 URL 带一次性 token，且只能取当前登记的那一份文件
 //! - 路径由 Rust 侧 allowed_doc_path 校验后才登记，前端不能指定任意路径
 
-use std::io::{Read, Write};
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+/// 普通复制路径的读缓冲。与 Range 分片上限同阶（4MB），1MB 是「系统调用次数
+/// 减少 4 倍」与「每连接常驻内存」的折中。
+const READ_BUF_BYTES: usize = 1024 * 1024;
+/// Keep-Alive 空闲连接的最长等待（读下一个请求头）。到点关连接。
+const KEEPALIVE_IDLE_SECS: u64 = 30;
+/// 单连接最多服务多少个请求后主动关闭（防止极端长命连接累积状态）。
+const KEEPALIVE_MAX_REQUESTS: u32 = 200;
+/// 零拷贝单次发送上限（TransmitFile 的字节数是 u32）。
+const ZERO_COPY_CHUNK: u64 = 8 * 1024 * 1024;
 
-/// 一个正在服务的文件。Drop/close 后线程会在下一个 accept 退出。
+/// 一个已登记文件的全局记录：accept 出来的连接线程按 token 找到它。
+struct FileEntry {
+    path: PathBuf,
+    size: u64,
+    /// 已推送出去的字节数（所有连接累加）。`disableAutoFetch:false` 时 pdf.js
+    /// 会把整份文档按 chunk 拉完，这个计数器就是「全量加载进度」的真值。
+    sent: Arc<AtomicU64>,
+}
+
+/// token → 文件记录。
+static TOKENS: OnceLock<Mutex<HashMap<String, Arc<FileEntry>>>> = OnceLock::new();
+/// 路径 → token（同路径复用同一登记）。
+static BY_PATH: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+/// 全局监听端口（只绑定一次）。
+static PORT: OnceLock<u16> = OnceLock::new();
+/// ensure_listener 的初始化互斥（PORT 的 get-then-set 有竞态）。
+static LISTENER_INIT: Mutex<()> = Mutex::new(());
+
+fn tokens() -> &'static Mutex<HashMap<String, Arc<FileEntry>>> {
+    TOKENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn by_path() -> &'static Mutex<HashMap<PathBuf, String>> {
+    BY_PATH.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 确保全局监听器已启动，返回端口。
+///
+/// 监听线程阻塞在 accept 上、永不退出：它服务整个进程，没有「停止」语义
+/// （旧实现是每文件一个监听线程 + 200ms 轮询停止旗标）。app 退出时随进程终止。
+fn ensure_listener() -> Result<u16, String> {
+    if let Some(port) = PORT.get() {
+        return Ok(*port);
+    }
+    let _guard = LISTENER_INIT.lock().map_err(|e| format!("流服务初始化锁失败: {}", e))?;
+    if let Some(port) = PORT.get() {
+        return Ok(*port);
+    }
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("启动本地流服务失败: {}", e))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("获取端口失败: {}", e))?
+        .port();
+    // 先确保 token 表已存在，再启动 accept 线程：连接一到就要能查到登记项。
+    let _ = tokens();
+    thread::Builder::new()
+        .name("vp-pdf-stream".into())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                match stream {
+                    Ok(stream) => {
+                        // 关键：accept 出来的 socket **必须显式设回阻塞**。
+                        // Windows 上子 socket 会继承 listener 的非阻塞标志，
+                        // 写出循环在 socket 缓冲区填满后会立刻拿到 WouldBlock
+                        // → 提前 return → 连接带着未写完的 body 关闭 →
+                        // Chromium 报 ERR_CONTENT_LENGTH_MISMATCH（200/206 都中招，
+                        // 192MB 满量流必现，小文件因缓冲区吸收而侥幸通过）。
+                        let _ = stream.set_nonblocking(false);
+                        thread::spawn(move || {
+                            let _ = handle_client(stream);
+                        });
+                    }
+                    Err(_) => break, // 监听器错误：不再 accept（进程仍可继续，连接全部失败）
+                }
+            }
+        })
+        .map_err(|e| format!("启动流服务线程失败: {}", e))?;
+    let _ = PORT.set(port);
+    Ok(port)
+}
+
+/// 一个正在服务的文件的句柄。Drop 时从全局登记表移除。
 pub struct PdfStreamServer {
     pub url: String,
     /// 文件总长（登记那一刻的 size），进度查询用
     pub total: u64,
-    /// 已推送出去的字节数（所有连接累加）。`disableAutoFetch:false` 时 pdf.js
-    /// 会把整份文档按 chunk 拉完，这个计数器就是「全量加载进度」的真值。
-    pub sent: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
+    sent: Arc<AtomicU64>,
+    token: String,
+    path: PathBuf,
 }
 
 impl PdfStreamServer {
@@ -35,57 +127,36 @@ impl PdfStreamServer {
         let size = std::fs::metadata(path)
             .map_err(|e| format!("读取文件属性失败: {}", e))?
             .len();
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| format!("启动本地流服务失败: {}", e))?;
-        let port = listener.local_addr()
-            .map_err(|e| format!("获取端口失败: {}", e))?
-            .port();
+        let port = ensure_listener()?;
+        let path = path.to_path_buf();
+
+        // 同路径复用已有登记（与旧实现的语义一致：一个文件一个服务）
+        let existing = by_path().lock().ok().and_then(|m| m.get(&path).cloned());
+        if let Some(token) = existing {
+            let entry = tokens().lock().ok().and_then(|m| m.get(&token).cloned());
+            if let Some(entry) = entry {
+                return Ok(Self {
+                    url: format!("http://127.0.0.1:{}/{}/document.pdf", port, token),
+                    total: entry.size,
+                    sent: Arc::clone(&entry.sent),
+                    token,
+                    path,
+                });
+            }
+        }
+
         let token = uuid::Uuid::new_v4().to_string();
-        let url = format!("http://127.0.0.1:{}/{}/document.pdf", port, token);
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
-        let file = path.to_path_buf();
-        // 发送进度计数器：每个连接线程都往同一个计数上加
         let sent = Arc::new(AtomicU64::new(0));
-        // 线程里用的副本：Arc::clone 后 move 进 closure，原值留给结构体
-        let sent_thread = Arc::clone(&sent);
-        // token 只在 accept 线程里校验请求用，前端拿到的 URL 已含它；结构体不再持有副本
-        let server_token = token;
-
-        thread::Builder::new()
-            .name("vp-pdf-stream".into())
-            .spawn(move || {
-                // 非阻塞 accept：每 200ms 看一次停止旗标，关文档时能及时退出
-                let _ = listener.set_nonblocking(true);
-                while !flag.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            // 关键：accept 出来的 socket **必须显式设回阻塞**。
-                            // Windows 上子 socket 会继承 listener 的非阻塞标志，
-                            // 于是写出循环在 socket 缓冲区填满后立刻拿到 WouldBlock
-                            // → 提前 return → 连接带着未写完的 body 关闭 →
-                            // Chromium 报 ERR_CONTENT_LENGTH_MISMATCH（200/206 都中招，
-                            // 192MB 满量流必现，小文件因缓冲区吸收而侥幸通过）。
-                            // 设回阻塞后 write_all 才会做真正的背压等待。
-                            let _ = stream.set_nonblocking(false);
-                            let f = file.clone();
-                            let t = server_token.clone();
-                            let sz = size;
-                            let counter = Arc::clone(&sent_thread);
-                            thread::spawn(move || {
-                                let _ = handle_client(stream, &f, &t, sz, &counter);
-                            });
-                        }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(std::time::Duration::from_millis(100));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            })
-            .map_err(|e| format!("启动流服务线程失败: {}", e))?;
-
-        Ok(Self { url, total: size, sent, stop })
+        let entry = Arc::new(FileEntry { path: path.clone(), size, sent: Arc::clone(&sent) });
+        tokens().lock().map_err(|e| e.to_string())?.insert(token.clone(), entry);
+        by_path().lock().map_err(|e| e.to_string())?.insert(path.clone(), token.clone());
+        Ok(Self {
+            url: format!("http://127.0.0.1:{}/{}/document.pdf", port, token),
+            total: size,
+            sent,
+            token,
+            path,
+        })
     }
 
     pub fn url(&self) -> &str { &self.url }
@@ -96,10 +167,17 @@ impl PdfStreamServer {
 
 impl Drop for PdfStreamServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut m) = tokens().lock() { m.remove(&self.token); }
+        if let Ok(mut m) = by_path().lock() {
+            // 只删除仍指向自己的映射：并发重开同路径时新登记不能被旧句柄的 Drop 抹掉
+            if m.get(&self.path).map(|t| t == &self.token).unwrap_or(false) {
+                m.remove(&self.path);
+            }
+        }
     }
 }
 
+/// 读一个完整请求头（到 \r\n\r\n 为止）。连接被关闭时返回空串。
 fn read_request(stream: &mut TcpStream) -> std::io::Result<String> {
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
@@ -123,6 +201,17 @@ fn header_value(req: &str, name: &str) -> Option<String> {
     None
 }
 
+/// 该请求是否希望复用连接。
+/// HTTP/1.1 默认 keep-alive，`Connection: close` 才关闭；
+/// HTTP/1.0 默认关闭，只有 `Connection: keep-alive` 才复用。
+fn want_keep_alive(req: &str) -> bool {
+    let conn = header_value(req, "Connection").unwrap_or_default();
+    let conn = conn.to_ascii_lowercase();
+    if conn.split(',').any(|s| s.trim() == "close") { return false; }
+    let http11 = req.lines().next().map(|l| l.contains("HTTP/1.1")).unwrap_or(false);
+    http11 || conn.split(',').any(|s| s.trim() == "keep-alive")
+}
+
 /// 解析 Range: bytes=S-E / bytes=S- 。E 省略时为文件末字节。
 ///
 /// 返回 `None` 表示**满足不了**（畸形 / 越界 / 多段 / 后缀区间），调用方必须回
@@ -141,104 +230,198 @@ fn parse_range(value: &str, size: u64) -> Option<(u64, u64)> {
     Some((a, end))
 }
 
-fn handle_client(mut stream: TcpStream, path: &Path, token: &str, size: u64,
-                 sent: &AtomicU64) -> std::io::Result<()> {
+fn handle_client(mut stream: TcpStream) -> std::io::Result<()> {
     // 只给**读请求头**设超时：客户端连上后不发字节（进程挂起/半开连接）时，
-    // 否则这个线程会永久停在 read 上，直到进程退出。绝不能给写设超时 ——
-    // 写出阶段的阻塞是客户端背压，正是 192MB 不被截断所依赖的机制。
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-    let req = read_request(&mut stream)?;
-    let first = req.lines().next().unwrap_or("");
-    let mut parts = first.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let uri = parts.next().unwrap_or("");
+    // 否则这个线程会永久停在 read 上，直到进程退出。Keep-Alive 的空闲连接
+    // 同样靠它回收。绝不能给写设超时 —— 写出阶段的阻塞是客户端背压，
+    // 正是 192MB 不被截断所依赖的机制。
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(KEEPALIVE_IDLE_SECS)));
+    let mut served: u32 = 0;
+    loop {
+        let req = read_request(&mut stream)?;
+        if req.is_empty() { break; } // 客户端关闭 / 读超时前 EOF
+        let keep_alive = want_keep_alive(&req);
+        let first = req.lines().next().unwrap_or("");
+        let mut parts = first.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let uri = parts.next().unwrap_or("");
 
-    // token 必须在路径段里；只服务 /<token>/document.pdf
-    let valid = uri.split('?').next().unwrap_or("").contains(&format!("/{}/document.pdf", token));
-    if (method != "GET" && method != "HEAD") || !valid {
-        // 非法 token / 错误方法属于信任边界事件，必须留痕（warn）
-        log::warn!("[pdf-stream] 拒绝请求 method={} uri={}（token 不匹配或方法不允许）", method, uri);
-        let body = b"not found";
-        write!(
-            stream,
-            "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-            body.len()
-        )?;
-        stream.write_all(body)?;
-        return Ok(());
-    }
+        // token 必须在路径段里；只服务 /<token>/document.pdf
+        let token = uri.split('?').next().unwrap_or("")
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let registered = tokens().lock().ok().and_then(|m| m.get(&token).cloned());
 
-    // Range 必须细看「有没有这个头」和「这个头能不能满足」——两者曾经的答案都是
-    // "回整份文件 + 200"，那是错的：
-    //   * 没有 Range 头 → 回整份 200 是对的（Content-Length 必须是真实总长，
-    //     pdf.js 靠它定位 xref，getDocument({url}) 没有 length 参数）。
-    //   * 有 Range 头却回 200 整份 → pdf.js 的 range reader 把整个 body 当成
-    //     "bytes=A-B 这一段"记账（它只对 206 解析 Content-Range），于是之后每次
-    //     读取都平移 A 字节，xref/对象全部错位 → 页面内容与朝向错乱。
-    //     真机表现：**部分** PDF 打开后文档是倒的，同文档里已缓存正确的页又正常。
-    // 所以满足不了就必须给 416，让 pdf.js 的 onError 走显式失败，而不是静默错位。
-    let range_raw = header_value(&req, "Range");
-    let range = range_raw.as_deref().and_then(|v| parse_range(v, size));
-    let (start, end, status) = match (range_raw.as_deref(), range) {
-        (_, Some((a, b))) => (a, b, "206 Partial Content"),
-        // 无 Range：返回完整文件，Content-Length 必须是真实总长
-        (None, _) => (0, size.saturating_sub(1), "200 OK"),
-        // 有 Range 但满足不了（畸形 / 越界 / 多段 / 后缀区间不支持）
-        (Some(r), None) => {
-            log::warn!("[pdf-stream] Range 无法满足: {} (size={})", r, size);
-            let body = format!("Range not satisfiable: {} (size {})\r\n", r, size);
-            write!(stream,
-                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Range: bytes */{}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-                size, body.len())?;
-            stream.write_all(body.as_bytes())?;
+        let (entry, path, size) = match registered {
+            Some(e) => {
+                let path = e.path.clone();
+                let size = e.size;
+                (e, path, size)
+            }
+            None => {
+                // 非法 token / 错误方法属于信任边界事件，必须留痕（warn）
+                log::warn!("[pdf-stream] 拒绝请求 method={} uri={}（token 不匹配或方法不允许）", method, uri);
+                let body = b"not found";
+                write!(
+                    stream,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )?;
+                stream.write_all(body)?;
+                return Ok(());
+            }
+        };
+        if method != "GET" && method != "HEAD" {
+            log::warn!("[pdf-stream] 拒绝请求 method={} uri={}（token 不匹配或方法不允许）", method, uri);
+            let body = b"method not allowed";
+            write!(
+                stream,
+                "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                body.len()
+            )?;
+            stream.write_all(body)?;
             return Ok(());
         }
-    };
-    let len = end - start + 1;
-    // 每个 Range 记一条 debug：排查「pdf.js 一直空转 / 首屏卡住」时能看出它到底在取哪些字节。
-    // debug 级在正常运行不写盘；排查时把日志级别调到 Debug 即可。
-    log::debug!("[pdf-stream] {} bytes={}-{} len={} status={}", path.display(), start, end, len, status);
 
-    let mut headers = format!(
-        "HTTP/1.1 {}\r\nContent-Type: application/pdf\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Accept-Ranges, Content-Range, Content-Length\r\nConnection: close\r\n",
-        status, len
-    );
-    if range.is_some() {
-        headers.push_str(&format!("Content-Range: bytes {}-{}/{}\r\n", start, end, size));
+        // Range 必须细看「有没有这个头」和「这个头能不能满足」——两者曾经的答案都是
+        // "回整份文件 + 200"，那是错的：
+        //   * 没有 Range 头 → 回整份 200 是对的（Content-Length 必须是真实总长，
+        //     pdf.js 靠它定位 xref，getDocument({url}) 没有 length 参数）。
+        //   * 有 Range 头却回 200 整份 → pdf.js 的 range reader 把整个 body 当成
+        //     "bytes=A-B 这一段"记账（它只对 206 解析 Content-Range），于是之后每次
+        //     读取都平移 A 字节，xref/对象全部错位 → 页面内容与朝向错乱。
+        //     真机表现：**部分** PDF 打开后文档是倒的，同文档里已缓存正确的页又正常。
+        // 所以满足不了就必须给 416，让 pdf.js 的 onError 走显式失败，而不是静默错位。
+        let range_raw = header_value(&req, "Range");
+        let range = range_raw.as_deref().and_then(|v| parse_range(v, size));
+        let (start, end, status) = match (range_raw.as_deref(), range) {
+            (_, Some((a, b))) => (a, b, "206 Partial Content"),
+            // 无 Range：返回完整文件，Content-Length 必须是真实总长
+            (None, _) => (0, size.saturating_sub(1), "200 OK"),
+            // 有 Range 但满足不了（畸形 / 越界 / 多段 / 后缀区间不支持）
+            (Some(r), None) => {
+                log::warn!("[pdf-stream] Range 无法满足: {} (size={})", r, size);
+                let body = format!("Range not satisfiable: {} (size {})\r\n", r, size);
+                write!(stream,
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Range: bytes */{}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                    size, body.len())?;
+                stream.write_all(body.as_bytes())?;
+                return Ok(());
+            }
+        };
+        let len = end - start + 1;
+        // 每个 Range 记一条 debug：排查「pdf.js 一直空转 / 首屏卡住」时能看出它到底在取哪些字节。
+        // debug 级在正常运行不写盘；排查时把日志级别调到 Debug 即可。
+        log::debug!("[pdf-stream] {} bytes={}-{} len={} status={}", path.display(), start, end, len, status);
+
+        let mut headers = format!(
+            "HTTP/1.1 {}\r\nContent-Type: application/pdf\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Accept-Ranges, Content-Range, Content-Length\r\n",
+            status, len
+        );
+        if range.is_some() {
+            headers.push_str(&format!("Content-Range: bytes {}-{}/{}\r\n", start, end, size));
+        }
+        headers.push_str(if keep_alive {
+            "Connection: keep-alive\r\nKeep-Alive: timeout=30, max=200\r\n\r\n"
+        } else {
+            "Connection: close\r\n\r\n"
+        });
+        stream.write_all(headers.as_bytes())?;
+
+        if method != "HEAD" {
+            send_file_range(&mut stream, &path, start, len, &entry.sent)?;
+        }
+        let _ = stream.flush();
+
+        served += 1;
+        if !keep_alive || served >= KEEPALIVE_MAX_REQUESTS {
+            break;
+        }
     }
-    headers.push_str("\r\n");
-    stream.write_all(headers.as_bytes())?;
+    Ok(())
+}
 
-    if method == "HEAD" { return Ok(()); }
-
-    // 按范围读文件并流式写出（分块，避免一次把整份 192MB 读进内存）
+/// 把文件 [start, start+len) 写到 socket。零拷贝路径失败时静默回退普通复制。
+fn send_file_range(stream: &mut TcpStream, path: &Path, start: u64, len: u64,
+                   sent: &AtomicU64) -> std::io::Result<()> {
     let mut file = std::fs::File::open(path).map_err(|e| {
         log::error!("[pdf-stream] 打开文件失败 {}: {}", path.display(), e);
         e
     })?;
-    use std::io::Seek;
-    file.seek(std::io::SeekFrom::Start(start)).map_err(|e| {
+    file.seek(SeekFrom::Start(start)).map_err(|e| {
         log::error!("[pdf-stream] seek {} 到 {} 失败: {}", path.display(), start, e);
         e
     })?;
-    let mut buf = [0u8; 256 * 1024];
-    let mut left = len;
+
+    let mut off: u64 = 0;
+    #[cfg(windows)]
+    {
+        while off < len {
+            let n = (len - off).min(ZERO_COPY_CHUNK) as u32;
+            if file.seek(SeekFrom::Start(start + off)).is_err() { break; }
+            match transmit_file(stream, &file, n) {
+                Ok(()) => {
+                    off += n as u64;
+                    sent.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                // 零拷贝失败（句柄/驱动/连接异常）：回退到普通复制剩余部分。
+                // 非重叠 TransmitFile 只在整体失败时返回错误，未发送字节仍完整可读。
+                Err(e) => {
+                    log::debug!("[pdf-stream] TransmitFile 失败，回退缓冲复制: {}", e);
+                    break;
+                }
+            }
+        }
+    }
+    if off < len {
+        if file.seek(SeekFrom::Start(start + off)).is_err() {
+            return Ok(());
+        }
+        copy_buffered(stream, &mut file, len - off, sent)?;
+    }
+    Ok(())
+}
+
+/// 普通复制：1MB 缓冲，分块读写，带背压与进度计数。
+fn copy_buffered(stream: &mut TcpStream, file: &mut std::fs::File, mut left: u64,
+                 sent: &AtomicU64) -> std::io::Result<()> {
+    let mut buf = vec![0u8; READ_BUF_BYTES];
     while left > 0 {
         let want = buf.len().min(left as usize);
         let n = file.read(&mut buf[..want])?;
         if n == 0 { break; }
         stream.write_all(&buf[..n]).map_err(|e| {
             // 客户端取消读取（pdf.js cancel / 用户翻页）会导致 broken pipe，属预期，记 debug
-            log::debug!("[pdf-stream] 写出中断 {} ({}): {}", path.display(), start, e);
+            log::debug!("[pdf-stream] 写出中断: {}", e);
             e
         })?;
         left -= n as u64;
-        // 进度：写出去多少就记多少。用 Relaxed 足够——只是一个给 UI 看的估值，
-        // 不需要与别的原子量建立 happens-before。
+        // 进度：写出去多少就记多少。Relaxed 足够——只是给 UI 看的估值。
         sent.fetch_add(n as u64, Ordering::Relaxed);
     }
-    let _ = stream.flush();
     Ok(())
+}
+
+/// Windows 零拷贝：内核直接把文件内容送进 socket。
+///
+/// 调用方保证 socket 处于阻塞模式（accept 后显式设回）：这里依赖阻塞写出的
+/// 背压语义，非阻塞下会立刻 WouldBlock 并截断 body。
+#[cfg(windows)]
+fn transmit_file(stream: &TcpStream, file: &std::fs::File, len: u32) -> std::io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, AsRawSocket};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Networking::WinSock::{TransmitFile, SOCKET};
+    let socket = SOCKET(stream.as_raw_socket() as usize);
+    let handle = HANDLE(file.as_raw_handle());
+    let ok = unsafe { TransmitFile(socket, handle, len, 0, None, None, 0) };
+    if ok.as_bool() {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 // ==================== 压力 / 边界测试（真实起服务 + 真实 TCP 请求） ====================
@@ -250,7 +433,7 @@ mod tests {
     /// 推送进度：读出多少字节，sent 就该是多少。
     ///
     /// 这条守着 `disableAutoFetch:false` 的「全量加载」进度条——计数器只在
-    /// 真正 write_all 成功之后才加，所以它不会虚报（客户端中途取消时少算，
+    /// 真正写出成功之后才加，所以它不会虚报（客户端中途取消时少算，
     /// 但绝不会多算）。UI 拿 sent/total 做百分比，超过 100% 会被 clamp。
     #[test]
     fn sent_counter_reflects_bytes_actually_pushed() {
@@ -283,8 +466,7 @@ mod tests {
 
         // 请求全量但立刻关连接：服务端写出会失败在某一处
         {
-            use std::net::TcpStream;
-            let hostport = srv.url().trim_start_matches("http://").split('/').next().unwrap().to_string();
+            let hostport = hostport(srv.url());
             let mut s = TcpStream::connect(&hostport).unwrap();
             let req = format!("GET /{}/document.pdf HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", token, hostport);
             let _ = s.write_all(req.as_bytes());
@@ -300,9 +482,64 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// Keep-Alive：同一 TCP 连接上连续两个请求都要被服务。
+    ///
+    /// 守着「每请求新建连接」这个已修的性能问题：若响应头退回
+    /// `Connection: close` 或循环只处理一个请求，第二次请求会读失败。
+    #[test]
+    fn keep_alive_serves_two_requests_on_one_connection() {
+        let path = sample_file(64 * 1024);
+        let srv = PdfStreamServer::start(&path).unwrap();
+        let token = url_token(srv.url()).to_string();
+        let mut s = TcpStream::connect(hostport(srv.url())).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+
+        for i in 0..2 {
+            let req = format!("GET /{}/document.pdf HTTP/1.1\r\nHost: x\r\nRange: bytes={}-{}\r\n\r\n",
+                token, i * 100, i * 100 + 99);
+            s.write_all(req.as_bytes()).unwrap();
+            let (head, b) = read_response(&mut s);
+            assert!(head.contains("206"), "第 {} 次: {}", i + 1, head);
+            assert!(head.to_ascii_lowercase().contains("connection: keep-alive"),
+                "第 {} 次响应应保持连接: {}", i + 1, head);
+            assert_eq!(b.len(), 100, "第 {} 次 body 长度", i + 1);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// 单端口多文件：两个文档共享同一个 host:port，靠 token 区分。
+    ///
+    /// 守着「每文件一个监听端口」这个已修的架构问题。
+    #[test]
+    fn one_listener_routes_multiple_files_by_token() {
+        let p1 = sample_file(8 * 1024);
+        let p2 = sample_file(16 * 1024);
+        let s1 = PdfStreamServer::start(&p1).unwrap();
+        let s2 = PdfStreamServer::start(&p2).unwrap();
+        assert_eq!(hostport(s1.url()), hostport(s2.url()),
+            "两个文件必须共享同一个监听端口");
+        assert_ne!(url_token(s1.url()), url_token(s2.url()), "token 必须不同");
+
+        let t1 = url_token(s1.url()).to_string();
+        let t2 = url_token(s2.url()).to_string();
+        let (_, r1) = request(s1.url(), &t1, None, false);
+        let (_, r2) = request(s2.url(), &t2, None, false);
+        assert_eq!(body(&r1).len(), 8 * 1024);
+        assert_eq!(body(&r2).len(), 16 * 1024);
+        // 交叉 token 不能拿到别的文件：t1 只能取 p1
+        let (_, r3) = request(s2.url(), &t1, None, false);
+        assert_eq!(body(&r3).len(), 8 * 1024, "token 决定文件，与请求的 URL 端口无关");
+        std::fs::remove_file(p1).unwrap();
+        std::fs::remove_file(p2).unwrap();
+    }
+
     /// 从 `http://127.0.0.1:<port>/<token>/document.pdf` 里取 token
     fn url_token(url: &str) -> &str {
         url.split('/').nth(3).unwrap_or("")
+    }
+
+    fn hostport(url: &str) -> String {
+        url.trim_start_matches("http://").split('/').next().unwrap().to_string()
     }
 
     fn sample_file(size: usize) -> std::path::PathBuf {
@@ -314,8 +551,8 @@ mod tests {
 
     /// 发一个真实 HTTP 请求，返回 (状态码行, 全部响应字节)
     fn request(url: &str, token: &str, range: Option<&str>, bad_token: bool) -> (String, Vec<u8>) {
-        let addr = url.trim_start_matches("http://").split('/').next().unwrap();
-        let mut s = TcpStream::connect(addr).unwrap();
+        let addr = hostport(url);
+        let mut s = TcpStream::connect(&addr).unwrap();
         let t = if bad_token { "wrong-token" } else { token };
         let mut req = format!(
             "GET /{}/document.pdf HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
@@ -324,7 +561,7 @@ mod tests {
         if let Some(r) = range { req.push_str(&format!("Range: {}\r\n", r)); }
         req.push_str("\r\n");
         s.write_all(req.as_bytes()).unwrap();
-        
+
         let mut out = Vec::new();
         s.read_to_end(&mut out).unwrap();
         let status = String::from_utf8_lossy(&out[..out.iter().position(|b| *b == b'\n').unwrap_or(out.len())])
@@ -335,6 +572,21 @@ mod tests {
     fn body(resp: &[u8]) -> &[u8] {
         let at = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         &resp[at..]
+    }
+
+    /// 在 Keep-Alive 连接上读一个完整响应（按 Content-Length 读 body）。
+    fn read_response(s: &mut TcpStream) -> (String, Vec<u8>) {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            s.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head).to_string();
+        let len: usize = header_value(&head, "Content-Length").unwrap().parse().unwrap();
+        let mut b = vec![0u8; len];
+        s.read_exact(&mut b).unwrap();
+        (head, b)
     }
 
     #[test]
@@ -436,21 +688,13 @@ mod tests {
     /// 第一个 WouldBlock 处放弃、body 远小于声明的 len。
     #[test]
     fn accepted_socket_is_blocking_slow_reader_gets_full_body() {
-        use std::net::TcpStream;
-
         // 12MB：远超 loopback socket 缓冲区，足以把背压真正造出来
         let total = 12 * 1024 * 1024usize;
         let path = sample_file(total);
         let srv = PdfStreamServer::start(&path).unwrap();
         let token = url_token(srv.url()).to_string();
+        let hostport = hostport(srv.url());
 
-        let hostport = srv
-            .url()
-            .trim_start_matches("http://")
-            .split('/')
-            .next()
-            .unwrap()
-            .to_string();
         let mut s = TcpStream::connect(&hostport).unwrap();
         s.set_nonblocking(false).unwrap();
         let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(60)));

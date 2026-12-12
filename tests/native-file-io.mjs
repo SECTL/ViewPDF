@@ -51,7 +51,21 @@ ok('流服务支持 Range 206 且暴露 Accept-Ranges（pdf.js 的硬性要求�
     /strip_prefix\("bytes="\)/.test(STREAM) && /206 Partial Content/.test(STREAM)
     && /Accept-Ranges: bytes/.test(STREAM) && /Content-Range: bytes/.test(STREAM));
 ok('流服务校验 token 且只服务登记的那一份文件',
-    /document\.pdf/.test(STREAM) && /!valid/.test(STREAM) && /allowed_doc_path\(&path\)\?/.test(LIB));
+    /document\.pdf/.test(STREAM)
+    && /let registered = tokens\(\)\.lock\(\)\.ok\(\)\.and_then\(\|m\| m\.get\(&token\)\.cloned\(\)\);/.test(STREAM)
+    && /allowed_doc_path\(&path\)\?/.test(LIB));
+// 2026-12 流式加载优化：以下三条守着「持续卡顿」的固定开销来源。
+// 连接复用：pdf.js 全量加载一份 138MB 文档约 65 个 Range 请求，原先每请求
+// 一次 TCP 握手/挥手 + 一个新线程；keep-alive 后同一连接循环服务。
+ok('流服务支持 Keep-Alive（连接复用，不再每 Range 请求建连）',
+    /Connection: keep-alive/.test(STREAM) && /fn want_keep_alive/.test(STREAM)
+    && /KEEPALIVE_MAX_REQUESTS/.test(STREAM));
+// 全局单监听端口：多文档共享一个 listener，端口/线程数与文档数解耦。
+ok('流服务是全局单监听端口（不再每文件一个 listener）',
+    /static PORT: OnceLock<u16>/.test(STREAM) && /fn ensure_listener\(\)/.test(STREAM));
+// Windows 零拷贝：TransmitFile 直发，失败必须回退缓冲复制（否则大文件 body 截断）。
+ok('Windows 走 TransmitFile 零拷贝发送（失败回退缓冲复制）',
+    /TransmitFile/.test(STREAM) && /copy_buffered\(stream, &mut file, len - off, sent\)\?/.test(STREAM));
 // 范围必须是 file_hash_compute 的函数体：legacy_cleanup_run 也用了 spawn_blocking，
 // 只查整个 LIB 的话，把哈希的调用改成普通 spawn 后守卫仍会被另一处顶住（静默绿）。
 const hashFnAt = LIB.indexOf('async fn file_hash_compute');
@@ -395,8 +409,9 @@ ok('有意开启的系统字体补全只提示一次（不刷屏，也不埋掉�
         /fn file_stream_progress\(path: String\)/.test(libRs)
         && /file_stream_progress,/.test(libRs));
     ok('流服务统计已推送字节（progress 的真值来源）',
-        /pub sent: Arc<AtomicU64>/.test(STREAM)
-        && /sent\.fetch_add\(n as u64, Ordering::Relaxed\)/.test(STREAM)
+        /sent: Arc<AtomicU64>/.test(STREAM)
+        // 两条发送路径（零拷贝 + 缓冲复制）都必须计数，否则进度条在其中一条上永远不动
+        && (STREAM.match(/sent\.fetch_add\(n as u64, Ordering::Relaxed\)/g) || []).length >= 2
         && /pub fn sent\(&self\) -> u64/.test(STREAM)
         && /pub total: u64/.test(STREAM));
     ok('前端首屏到位后启动进度轮询',

@@ -111,9 +111,27 @@ const M = [
             from: '"206 Partial Content"', to: '"200 OK"',
         },
         {
-            label: '流服务不再校验 token',
+            label: '流服务不再校验 token（任何 token 都拿到文件）',
             file: 'src-tauri/src/pdf_stream.rs', expect: '流服务校验 token 且只服务登记的那一份文件',
-            from: '|| !valid', to: '|| false',
+            from: 'let registered = tokens().lock().ok().and_then(|m| m.get(&token).cloned());',
+            to: 'let registered = tokens().lock().ok().and_then(|m| m.values().next().cloned());',
+        },
+        {
+            label: 'Keep-Alive 被关回每请求断连（每次 Range 都重新握手）',
+            file: 'src-tauri/src/pdf_stream.rs', expect: '流服务支持 Keep-Alive（连接复用，不再每 Range 请求建连）',
+            from: '"Connection: keep-alive\\r\\nKeep-Alive: timeout=30, max=200\\r\\n\\r\\n"',
+            to: '"Connection: close\\r\\nKeep-Alive: timeout=30, max=200\\r\\n\\r\\n"',
+        },
+        {
+            label: '全局单监听退回每文件绑定',
+            file: 'src-tauri/src/pdf_stream.rs', expect: '流服务是全局单监听端口（不再每文件一个 listener）',
+            from: 'static PORT: OnceLock<u16> = OnceLock::new();',
+            to: 'static PORT_PER_FILE: OnceLock<u16> = OnceLock::new();',
+        },
+        {
+            label: '零拷贝失败后不再回退缓冲复制（大文件 body 直接截断）',
+            file: 'src-tauri/src/pdf_stream.rs', expect: 'Windows 走 TransmitFile 零拷贝发送（失败回退缓冲复制）',
+            from: 'copy_buffered(stream, &mut file, len - off, sent)?;', to: '',
         },
         {
             label: '后台哈希不再用 spawn_blocking（冻住 UI）',
@@ -282,10 +300,12 @@ const M = [
         from: 'fn file_stream_progress(path: String)', to: 'fn file_stream_progress_removed(path: String)',
     },
     {
-        label: '流服务不再累加已推送字节（进度永远是 0）',
+        label: '流服务不再累加已推送字节（进度永远不动）',
         file: 'src-tauri/src/pdf_stream.rs',
         expect: '流服务统计已推送字节（progress 的真值来源）',
-        from: 'sent.fetch_add(n as u64, Ordering::Relaxed);', to: '',
+        // 两处 fetch_add（零拷贝 + 缓冲复制）只删缓冲复制这一处：守卫要求两条路径都计数
+        from: '        left -= n as u64;\n        // 进度：写出去多少就记多少。Relaxed 足够——只是给 UI 看的估值。\n        sent.fetch_add(n as u64, Ordering::Relaxed);',
+        to: '        left -= n as u64;',
     },
     {
         label: '前端不再轮询 file_stream_progress（进度小字不出现）',
