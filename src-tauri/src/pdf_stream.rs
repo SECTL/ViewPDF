@@ -143,6 +143,10 @@ fn parse_range(value: &str, size: u64) -> Option<(u64, u64)> {
 
 fn handle_client(mut stream: TcpStream, path: &Path, token: &str, size: u64,
                  sent: &AtomicU64) -> std::io::Result<()> {
+    // 只给**读请求头**设超时：客户端连上后不发字节（进程挂起/半开连接）时，
+    // 否则这个线程会永久停在 read 上，直到进程退出。绝不能给写设超时 ——
+    // 写出阶段的阻塞是客户端背压，正是 192MB 不被截断所依赖的机制。
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
     let req = read_request(&mut stream)?;
     let first = req.lines().next().unwrap_or("");
     let mut parts = first.split_whitespace();

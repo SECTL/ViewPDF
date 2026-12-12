@@ -59,7 +59,6 @@ const ICON_ALIASES = {
     word: 'file-earmark-word-fill',
     scan: 'scan',
     'app-settings': 'gear',
-    'doc-scan': 'file-earmark',
     canvas: 'shapes',
     source: 'video',
     'theme-icon': 'color',

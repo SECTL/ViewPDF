@@ -75,6 +75,9 @@ const GROUPS = {
     'developer-mode-toggle.mjs',
     'update-resolve.mjs',
     'stroke-width-scale.mjs',
+    'stroke-batch-merge.mjs',             // 跨笔画合并回归：每笔必须各走缓存 Path2D、各自上色（执行型）
+    'offscreen-pool-reuse.mjs',           // 离屏画布池真正复用（尺寸相同才命中，不重分配 backing store）
+    'history-generation.mjs',             // 切源/切页时在途命令作废且不挂起调用方（执行型）
     'blackboard-stroke-shift.mjs',
     // 严格形式化验证：全 src/ 模块的执行式 harness
     'large-doc-harness.mjs',             // 伸缩性规格，已从 spec 组转正（39/0）

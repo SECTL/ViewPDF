@@ -41,7 +41,9 @@ Frontend lives in `src/` and is served directly (no bundler). No `package.json`.
 
 - `oobe.html` — first-run setup window (960×540, no decorations).
 - Settings — lazy-loaded in-app panel `#settingsPanel` (markup exported as a template string from `src/modules/settings/settings-panel.js` + styles `src/modules/settings/settings.css`; injected on first open by `settings_ensure_dom()` in `main.js`). Logic lives in `src/modules/settings/settings.js`, dynamically imported once by `main_show_settings_window()`; cross-window sync via `settings-changed` event.
-- `doc-scan/index.html` — document scanning sub-app (fullscreen, undecorated).
+- 文档扫描子应用（`src/doc-scan/index.html`）已不存在：仓库里既没有该目录也没有创建该窗口的代码。
+  `src-tauri/capabilities/default.json` 的 `windows` 列表与 `theme.js` 的 `ICON_ALIASES`
+  不再登记 `doc-scan`，别按旧文档恢复它。
 
 ## i18n
 
