@@ -175,11 +175,11 @@ await runCase('postMessage 失败时恢复原始字节并快速失败', async ()
     ok('Worker 校验完整视图',
         /src\.byteOffset === 0[\s\S]{0,80}?src\.byteLength === src\.buffer\.byteLength/.test(HOST));
     const clear = HOST.indexOf('pdfDoc._vpSourceBytes = null;');
-    const post = HOST.indexOf('postMessage({ type: \'open\', id, data: bytes }');
+    const post = HOST.indexOf("type: 'open', id, data: bytes,");
     ok('transfer 前先清空属性（防重复 transfer 已 detach 的 buffer）',
         clear > 0 && post > 0 && clear < post);
     ok('postMessage 仍带 transfer list',
-        /postMessage\(\{ type: 'open', id, data: bytes \}, \[bytes\.buffer\]\)/.test(HOST));
+        /type: 'open', id, data: bytes,[\s\S]{0,120}?\[bytes\.buffer\]\)/.test(HOST));
     ok('getData 复制回退仍在（原生快路径不承担正确性）',
         /getData\(\)[\s\S]{0,120}?new Uint8Array\(raw\.length\)[\s\S]{0,80}?bytes\.set\(raw\)/.test(HOST));
     ok('postMessage 失败时恢复原始字节（且只还回未 detach 的字节）',

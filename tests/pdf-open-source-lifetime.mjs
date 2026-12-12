@@ -41,8 +41,9 @@ function extract(src, signature) {
 const chunkBody = MAIN.match(/function pdfjs_range_chunk\(size\) \{[\s\S]*?\n\}/)[0];
 const pdfjs_range_chunk = new Function('PDFJS_RANGE_CHUNK', 'return ' + chunkBody + ';')(4 * 1024 * 1024);
 const attachBody = extract(MAIN, 'function main_attach_pdf_source(pdfDoc, source) {');
-const attach = new Function('main_attach_worker_source',
-    'return function (pdfDoc, source) {' + attachBody + '};')(() => {});
+// 新实现读 window.__systemFontFallback（系统字体补全标志），测试桩注入一个 window。
+const attach = new Function('main_attach_worker_source', 'window',
+    'return function (pdfDoc, source) {' + attachBody + '};')(() => {}, { __systemFontFallback: false });
 
 function makeEnv() {
     const calls = { dialogs: [], finished: [], gets: [] };

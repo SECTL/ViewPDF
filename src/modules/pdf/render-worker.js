@@ -76,10 +76,39 @@ class WorkerFilterFactory {
 }
 
 // 与 main.js 主线程 getDocument 参数保持一致（字体/CMap 资源按本目录解析）。
-// disableFontFace 必须为 true：字体注册依赖 document.fonts（FontFace API），
-// worker 中没有 document——不关闭时文字回落到默认字体，渲染结果全是乱码。
-// 该模式下 pdf.js 把字形按矢量路径绘制（同 Node.js 无 DOM 渲染路径），
-// 不依赖任何 DOM 字体设施，代价是字形栅格化略慢（发生在线程内，不阻塞主线程）。
+//
+// 字体策略（2026-12 改造）：worker 里也能用 DOM FontFace 了。
+// 实测（dev-tools/fontface-worker-probe.js）：worker 有 FontFace 构造器 + FontFaceSet，
+// new FontFace().load() 成功，OffscreenCanvas 用系统字体名 measureText 正常。
+// pdf.js 的 FontLoader 只依赖 document.fonts（+ 少量 style 注入兜底），缺的只是 document。
+// 因此我们造一个最小 document shim（见 _make_font_document_shim），让 pdf.js 走完整
+// FontFace 路径 —— 于是"系统字体补全"不再需要把每页渲染赶回主线程（那是卡顿真凶）。
+//
+// 默认仍 disableFontFace:true（矢量路径，快）；仅当主线程因 fontSubstitution 检测到
+// 未嵌入字体、开启系统字体补全时，open 消息带 useSystemFonts:true + disableFontFace:false，
+// worker 用 shim 注册系统字体，保证特殊字符正确显示且不回主线程。
+const _fontDocumentShim = (() => {
+    // worker 里 self.fonts 可能不存在；FontFaceSet 构造器实测存在，自建一个兜底。
+    let set = null;
+    try {
+        set = (typeof self !== 'undefined' && self.fonts)
+            ? self.fonts
+            : (typeof FontFaceSet !== 'undefined' ? new FontFaceSet() : null);
+    } catch (_) {}
+    const head = { append() {} };
+    const styleSheet = { cssRules: [], insertRule() {} };
+    return {
+        fonts: set,                              // isFontLoadingAPISupported = !!document.fonts
+        defaultView: { CSSStyleSheet: globalThis.CSSStyleSheet },
+        createElement: () => ({
+            sheet: styleSheet, remove() {},
+            getElementsByTagName: () => [head],
+        }),
+        documentElement: { getElementsByTagName: () => [head] },
+        adoptedStyleSheets: [],
+    };
+})();
+
 const BASE_OPTIONS = {
     enableXfa: false,
     // 与主线程同口径：首屏到位后全量加载整份文档（见 AGENTS.md「PDF 全量加载」）。
@@ -91,9 +120,12 @@ const BASE_OPTIONS = {
     // 带过来（见下方 case 'open' 的 rangeChunkSize）；这里只能给保守值：
     // pdf.js 要求 contentLength > 2*rangeChunkSize，固定大值会让小文件直接打不开。
     rangeChunkSize: 64 * 1024,
+    // 默认走矢量路径（无 DOM 依赖）；系统字体补全由 open 消息动态覆盖为 false。
     useSystemFonts: false,
-    isEvalSupported: false,
     disableFontFace: true,
+    isEvalSupported: false,
+    // 给 pdf.js FontLoader 用的最小 document shim（缺它则 FontFace 路径不可用）
+    ownerDocument: _fontDocumentShim,
     standardFontDataUrl: new URL('./standard_fonts/', import.meta.url).href,
     cMapUrl: new URL('./cmaps/', import.meta.url).href,
     cMapPacked: true,
@@ -168,7 +200,15 @@ self.onmessage = async (e) => {
                     // 分片大小由主线程按文件大小算好后带过来（BASE_OPTIONS 里那个
                     // 固定值只是兜底）：pdf.js 要求 contentLength > 2*rangeChunkSize，
                     // 否则判定"不支持 Range"，文档根本打不开。
-                    ...(Number(msg.chunkSize) > 0 ? { rangeChunkSize: Number(msg.chunkSize) } : {})
+                    ...(Number(msg.chunkSize) > 0 ? { rangeChunkSize: Number(msg.chunkSize) } : {}),
+                    // 系统字体补全：主线程检测到未嵌入字体时带 useSystemFonts:true，
+                    // worker 用 _fontDocumentShim 走 FontFace 路径，特殊字符正确显示且
+                    // 不必把渲染赶回主线程（这是"加载后点击/批注卡"的真凶）。
+                    ...(msg.useSystemFonts === true ? {
+                        useSystemFonts: true,
+                        disableFontFace: false,
+                        fontExtraProperties: true,
+                    } : {})
                 }).promise;
                 self.postMessage({ type: 'opened', id: msg.id, pages: pdf_doc.numPages });
                 break;

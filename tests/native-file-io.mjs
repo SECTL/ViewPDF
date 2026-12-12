@@ -162,7 +162,8 @@ ok('三处回退点都真的回报原因（主机/文档打开/渲染出错）',
     (DR.match(/_note_render_fallback\('host-unavailable'\)/g) || []).length === 1
     && (DR.match(/_note_render_fallback\('document-open-failed'\)/g) || []).length === 1
     && (DR.match(/_note_render_fallback\('render-error', err\)/g) || []).length === 1
-    && /_note_render_fallback\('system-font-fallback-opted-in'\)/.test(DR));
+    // 系统字体补全已搬回 worker：不再有 opt-in 回退主线程的路径
+    && !/this\._note_render_fallback\('system-font-fallback-opted-in'\)/.test(DR));
 // 探针在 dev-tools/（本地 gitignore 目录，干净检出里不存在）。存在时才校验它
 // 读得到这两个字段；不存在时不能让整个套件以 ENOENT 崩掉——那会让前 29 条
 // 真实守卫全部失去意义（CI 里就是这种情况）。
@@ -176,9 +177,10 @@ ok('三处回退点都真的回报原因（主机/文档打开/渲染出错）',
         console.log('SKIP  渲染路径探针（dev-tools/ 是本地 gitignore 目录，未随仓库分发）');
     }
 }
-// systemFontFallback 是有意打开的慢路径：每页都走主线程是**预期**，
-// 不能为此每页打一行 warn —— 那会把真正的 render-error 埋掉（真机实测刷屏）。
-ok('有意开启的系统字体补全只提示一次（不刷屏，也不埋掉真回退）',
+// 系统字体补全已搬回 worker 的 FontFace 路径（不再是"每页主线程慢路径"）。
+// _note_render_fallback 里保留这个 reason 的一次性日志分支作防御：万一未来某处
+// 真的把它当回退原因上报，也只提示一次，别把真正的 render-error 埋掉。
+ok('系统字体相关的提示只记一次（不刷屏，也不埋掉真回退）',
     /reason === 'system-font-fallback-opted-in'/.test(DR)
     && /if \(this\._fb_logged_intentional\) return;/.test(DR)
     && /_fb_logged_intentional = true;/.test(DR));

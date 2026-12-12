@@ -216,9 +216,9 @@ const M = [
         to: '(None, _) => (0, 0, "206 Partial Content"),',
     },
     {
-        label: '系统字体补全回退每页 warn（把真回退埋掉）',
+        label: '系统字体补全的提示分支被删（防御性日志也没了）',
         file: 'src/modules/pdf/document_reader.js',
-        expect: '有意开启的系统字体补全只提示一次（不刷屏，也不埋掉真回退）',
+        expect: '系统字体相关的提示只记一次（不刷屏，也不埋掉真回退）',
         from: "if (reason === 'system-font-fallback-opted-in') {",
         to: "if (false) {",
     },

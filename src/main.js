@@ -874,6 +874,11 @@ async function main_get_pdf_source(filePath) {
 /** 把来源挂到 pdfDoc：URL 给渲染 worker 自取；字节路径保留 transfer 快路 */
 function main_attach_pdf_source(pdfDoc, source) {
     if (!pdfDoc || !source) return pdfDoc;
+    // 系统字体补全开关随文档走：渲染 worker 据此决定用 FontFace 路径（能正确显示
+    // 未嵌入字体的特殊字符），不必把每页渲染赶回主线程。
+    Object.defineProperty(pdfDoc, '_vpUseSystemFonts', {
+        value: window.__systemFontFallback === true, writable: true, configurable: true, enumerable: false
+    });
     if (source.url) {
         Object.defineProperty(pdfDoc, '_vpPdfUrl', {
             value: source.url, writable: true, configurable: true, enumerable: false
@@ -2541,10 +2546,21 @@ async function main_ask_system_font_fallback(folder) {
                 } else {
                     window.__systemFontFallback = true;
                 }
-                // 已打开的文档仍由渲染线程按打开时的口径渲染；清缓存并重扫可见页，
-                // 让它们立即走主线程 + 系统字体路径重渲染一次。
+                // 让已打开的文档立即用新口径重渲染：更新 pdfDoc 上的标志，
+                // 关闭 worker 里的旧文档（ensure_document 下次会以新 flag 重新 open）。
+                // 不再需要"回主线程慢路径"——worker 的 FontFace 路径已能补字。
                 const reader = window.documentReaderManager;
-                if (reader?.is_open) reader.apply_perf_tier?.(reader.render_perf_tier || 'balanced');
+                if (reader?.is_open) {
+                    const folder = reader._get_active_folder?.();
+                    if (folder?.pdfDoc) {
+                        Object.defineProperty(folder.pdfDoc, '_vpUseSystemFonts', {
+                            value: true, writable: true, configurable: true, enumerable: false
+                        });
+                    }
+                    reader._render_host?.close_document?.();
+                    if (reader._render_host) reader._render_host._open_failed_doc = null;
+                    reader.apply_perf_tier?.(reader.render_perf_tier || 'balanced');
+                }
             } catch (e) {
                 console.error('[font-fallback] 启用失败:', e);
             }

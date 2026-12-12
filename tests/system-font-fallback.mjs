@@ -4,7 +4,6 @@
 // 与渲染线程门控 —— 任何一处断开都会静默回到「音符显示成方框」。
 // 门控条件额外做一次真实求值，避免只靠正则看到注释里的同名字样。
 import fs from 'node:fs';
-import vm from 'node:vm';
 
 let pass = 0, fail = 0;
 const eq = (label, got, want) => {
@@ -87,27 +86,26 @@ ok('启用后广播 settings-changed',
   /emit\('settings-changed', \{ systemFontFallback: true \}\)/.test(main));
 ok('启用后按当前档位清缓存并重渲染可见页',
   /reader\.apply_perf_tier\?\.\(reader\.render_perf_tier \|\| 'balanced'\)/.test(main));
+ok('启用后让已打开的 worker 文档重新 open（带上新字体 flag）',
+  /_vpUseSystemFonts[\s\S]{0,200}?value: true/.test(main) &&
+  /_render_host\?\.close_document\?\.\(\)/.test(main));
 ok('对话框样式在始终加载的 styles.css 里',
   /dialog\.font-fallback-dialog/.test(read('src/styles.css')));
 
-console.log('--- 渲染线程门控 ---');
-ok('渲染线程路径被兼容模式门控',
-  /if \(!window\.__systemFontFallback\) \{/.test(reader));
-const gateIdx = reader.indexOf('if (!window.__systemFontFallback) {');
-const workerIdx = reader.indexOf('const worker_host = ', gateIdx);
-ok('门控确实位于 worker_host 之前（不是死代码）',
-  gateIdx !== -1 && workerIdx > gateIdx);
-
-// 真跑一次门控条件：编译器/注释改名不会让守卫变瞎。
-const gate = /if \((!window\.__systemFontFallback)\) \{/.exec(reader);
-ok('能抽出布尔表达式', !!gate);
-if (gate) {
-  const cond = gate[1];
-  const sandbox = { window: { __systemFontFallback: true } };
-  eq('开启兼容模式 → 不走渲染线程', vm.runInNewContext(cond, sandbox), false);
-  sandbox.window.__systemFontFallback = false;
-  eq('默认 → 仍走渲染线程', vm.runInNewContext(cond, sandbox), true);
-}
+console.log('--- 渲染线程（系统字体补全已搬回 worker，不再回主线程）---');
+ok('worker 用 document shim 走 FontFace（不再强制 disableFontFace:true）',
+  /_fontDocumentShim/.test(read('src/modules/pdf/render-worker.js')) &&
+  /ownerDocument: _fontDocumentShim/.test(read('src/modules/pdf/render-worker.js')));
+ok('worker 的 open 消息按 _vpUseSystemFonts 动态开启字体补全',
+  /msg\.useSystemFonts === true/.test(read('src/modules/pdf/render-worker.js')));
+ok('worker 宿主把 _vpUseSystemFonts 传给 worker',
+  count(read('src/modules/pdf/render-worker-host.js'), /_vpUseSystemFonts === true/g) >= 2);
+ok('main 在 attach 时按全局开关挂 _vpUseSystemFonts',
+  /_vpUseSystemFonts/.test(main) && /window\.__systemFontFallback === true/.test(main));
+ok('reader 不再用 window.__systemFontFallback 把渲染赶回主线程',
+  !/if \(!window\.__systemFontFallback\)/.test(reader));
+ok('渲染路径不再因 opt-in 回退（否则又是慢路径）',
+  !/this\._note_render_fallback\('system-font-fallback-opted-in'\)/.test(reader));
 
 console.log('--- 9 个语言包 ---');
 let missing = [];

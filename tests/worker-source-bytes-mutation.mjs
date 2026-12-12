@@ -75,8 +75,8 @@ const M = [
     {
         label: 'postMessage 不再带 transfer list',
         file: 'src/modules/pdf/render-worker-host.js', expect: 'postMessage 仍带 transfer list',
-        from: "postMessage({ type: 'open', id, data: bytes }, [bytes.buffer]);",
-        to: "postMessage({ type: 'open', id, data: bytes });",
+        from: "type: 'open', id, data: bytes,\n                    ...(useSystemFonts ? { useSystemFonts: true } : {}),\n                }, [bytes.buffer]);",
+        to: "type: 'open', id, data: bytes,\n                    ...(useSystemFonts ? { useSystemFonts: true } : {}),\n                });",
     },
     {
         label: '回退路径不再复制 getData 结果',

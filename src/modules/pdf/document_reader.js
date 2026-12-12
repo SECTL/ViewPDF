@@ -4303,12 +4303,11 @@ class DocumentReaderManager {
             // 任何失败（未创建成功/打开失败/渲染出错）都落回下方主线程 pdf.js 路径，
             // 渲染线程是纯加速层，不承担正确性。
             //
-            // 复杂文字兼容模式：渲染线程里的 pdf.js 用 disableFontFace:true，
-            // 所有字形都按内嵌字体的矢量路径绘制，没有系统字体回退——PDF 里未嵌入
-            // 的音符/符号会显示成方框。此时必须走下面的主线程路径（那里未关闭
-            // FontFace，配合 getDocument 的 useSystemFonts:true 才能补字）。
-            // 这是显式 opt-in 的慢路径，默认不受影响。
-            if (!window.__systemFontFallback) {
+            // 系统字体补全（2026-12 改造）：worker 里已能用 document shim + FontFace
+            // 正确渲染未嵌入字体的特殊字符（见 render-worker.js 的 _fontDocumentShim）。
+            // 开关经 pdfDoc._vpUseSystemFonts 随 open 消息传给 worker，因此**不再**
+            // 因开启补全就把每页渲染赶回主线程（那正是"加载后点击/批注卡"的真凶）。
+            {
                 const worker_host = (this._render_host && this._render_host.available)
                     ? this._render_host
                     : await this._ensure_render_host();
@@ -4360,9 +4359,7 @@ class DocumentReaderManager {
                     page_data._vp_render_path = 'worker';
                     return;
                 }
-                // else：走下方主线程路径
-            } else {
-                this._note_render_fallback('system-font-fallback-opted-in');
+                // else：走下方主线程路径（worker 失败时才回退）
             }
 
             page_data._vp_render_path = 'main';
@@ -4954,7 +4951,7 @@ class DocumentReaderManager {
             // 预期路径：只提示一次，别把 console 刷满
             if (this._fb_logged_intentional) return;
             this._fb_logged_intentional = true;
-            console.info('[DocumentReader] 系统字体补全已开启：栅格化全部走主线程（渲染线程已绕过）');
+            console.info('[DocumentReader] 系统字体补全已开启：渲染线程用 FontFace 路径渲染特殊字符（不再回主线程）');
             return;
         }
         if (!this._fb_logged_reasons) this._fb_logged_reasons = new Set();

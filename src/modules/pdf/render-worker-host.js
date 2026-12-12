@@ -198,9 +198,13 @@ export class PdfRenderWorkerHost {
                 // 否则判定"不支持 Range"，文档根本打不开。worker 侧无法自己知道文件大小，
                 // 所以由主线程算好后随 open 消息带过来。
                 const chunk = pdfDoc?._vpRangeChunk;
+                // 系统字体补全开关随文档带过来（pdfDoc._vpUseSystemFonts，由 main.js attach 时挂上）。
+                // 开启时 worker 用 FontFace 路径渲染特殊字符，不再回主线程。
+                const useSystemFonts = pdfDoc?._vpUseSystemFonts === true;
                 this._worker.postMessage({
                     type: 'open', id, url: docUrl,
-                    ...(Number(chunk) > 0 ? { chunkSize: Number(chunk) } : {})
+                    ...(Number(chunk) > 0 ? { chunkSize: Number(chunk) } : {}),
+                    ...(useSystemFonts ? { useSystemFonts: true } : {}),
                 });
                 });
                 this._cur_doc = pdfDoc;
@@ -250,7 +254,11 @@ export class PdfRenderWorkerHost {
             await new Promise((resolve, reject) => {
                 const id = ++this._req_id;
                 this._open_waiters.set(id, { resolve, reject });
-                this._worker.postMessage({ type: 'open', id, data: bytes }, [bytes.buffer]);
+                const useSystemFonts = pdfDoc?._vpUseSystemFonts === true;
+                this._worker.postMessage({
+                    type: 'open', id, data: bytes,
+                    ...(useSystemFonts ? { useSystemFonts: true } : {}),
+                }, [bytes.buffer]);
             });
             this._cur_doc = pdfDoc;
             return true;
