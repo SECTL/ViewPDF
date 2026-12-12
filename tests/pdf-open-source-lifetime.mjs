@@ -118,11 +118,11 @@ function makeEnv() {
     }
     ok('首屏打开的 pdfDoc 带 _vpRangeChunk（worker 与主线程分片同口径）',
         env.doc._vpRangeChunk === chunkSize, 'got=' + env.doc._vpRangeChunk);
-    ok('getDocument 用 URL + disableStream + 计算出的 rangeChunkSize',
+    ok('getDocument 用 URL + disableStream + 计算出的 rangeChunkSize（主线程按需）',
         env.calls.gets.length === 1 && env.calls.gets[0].url === source.url
         && env.calls.gets[0].disableStream === true
         && env.calls.gets[0].rangeChunkSize === chunkSize
-        && env.calls.gets[0].disableAutoFetch === false);
+        && env.calls.gets[0].disableAutoFetch === true);
 }
 
 /* ══════════ 2. LRU 后台重载：复用 URL 时 chunkSize 必须一起带上 ══════════ */

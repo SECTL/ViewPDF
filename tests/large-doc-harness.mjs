@@ -251,16 +251,17 @@ console.log('\n=== 2. 页数轴（N）：窗口化守卫 ===');
     ok('Word 转换体积上限有具体数值（_WORD_MAX_BYTES）',
         (mjs.match(/const _WORD_MAX_BYTES = (\d+) \* 1024 \* 1024/) || [])[1] === '50');
 
-    // —— pdf.js 取字节：首屏到位后**全量加载**（产品硬性要求，2026-12-06 变更）——
-    // 旧口径是 disableAutoFetch:true（按需 Range，省内存）。但那意味着翻到哪页
-    // 才拉哪页——扫描件每页一张 DCTDecode JPEG，滑到就白一下。现在改成 false：
-    // pdf.js 的 ChunkedStreamManager 在首屏后持续请求 nextEmptyChunk 直到整份进内存。
+    // —— pdf.js 取字节：全量加载由渲染 worker 独家负责（2026-12 优化）——
+    // 旧口径是主线程 + worker 都 disableAutoFetch:false（两实例各拉一遍全文，sent 2×）。
+    // 全量加载只由渲染 worker 做（disableAutoFetch:false）；主线程三处 + 密码重试
+    // 改 true（按需取字节），避免两实例各拉一遍全文（sent 2×）。主线程按需 Range
+    // 命中 OS page cache（worker 已把整份读过），不会"翻页才拉"。
     // ⚠️ 不能同时改 disableStream:false：streaming 下 pdf.js 会执行
     // `disableAutoFetch ||= isStreamingSupported` 把全量加载关掉，且非线型 PDF 的
     // xref 在文件尾，首屏会被整份读取阻塞。
-    ok('主线程三处 getDocument 都是 disableAutoFetch:false（首屏后全量加载）',
-        (mjs.match(/disableAutoFetch:\s*false/g) || []).length === 3);
-    ok('渲染线程 getDocument 同样 disableAutoFetch:false',
+    ok('主线程三处 getDocument 都是 disableAutoFetch:true（按需，worker 独家全量）',
+        (mjs.match(/disableAutoFetch:\s*true/g) || []).length === 3);
+    ok('渲染线程 getDocument 独家 disableAutoFetch:false',
         /disableAutoFetch:\s*false/.test(rw));
     ok('URL 路径保留 disableStream:true（否则全量加载被 pdf.js 关掉）',
         (mjs.match(/disableStream: true/g) || []).length === 3);

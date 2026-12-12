@@ -197,8 +197,8 @@ export function build_retry_params(pdfSource, password, options = {}) {
         ...pdfjs_asset_params(),
         verbosity: options.verbosity,
         rangeChunkSize: options.rangeChunkSize,
-        // 首屏后全量加载（与 main.js 三处同口径）
-        disableAutoFetch: false,
+        // 主线程按需取字节；全量加载由渲染 worker 独家负责（与 main.js 三处同口径）
+        disableAutoFetch: true,
         useSystemFonts: !word,
         ...(word ? {} : { fontExtraProperties: true }),
     };

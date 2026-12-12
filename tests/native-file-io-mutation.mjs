@@ -9,7 +9,7 @@ const HARNESS = 'tests/native-file-io.mjs';
 const FILES = ['src/main.js', 'src-tauri/src/lib.rs', 'src-tauri/src/md5.rs',
     'src-tauri/src/pdf_stream.rs', 'src-tauri/tauri.conf.json',
     'src/modules/pdf/document_reader.js', 'src/modules/pdf/render-worker.js',
-    'src/modules/pdf/render-worker-host.js',
+    'src/modules/pdf/render-worker-host.js', 'src/modules/pdf/pdf-password.js',
     'src/modules/pdf/pdf.min.mjs',
     'src/init.js', 'src/styles.css',
     // dev-tools/ 是本地 gitignore 目录，干净检出里不存在；缺了就跳过，
@@ -275,16 +275,17 @@ const M = [
         from: 'const lvl = window.pdfjsLib?.VerbosityLevel;', to: 'const lvl = window.pdfjsLib.VerbosityLevel;',
     },
     {
-        label: 'disableAutoFetch 改回 true（回到"一次只加载一点"的旧行为）',
+        label: '主线程 disableAutoFetch 改回 false（又变双份全量加载）',
         file: 'src/main.js',
-        expect: '三处 getDocument 都是 disableAutoFetch:false（首屏后全量加载）',
-        from: '                    disableAutoFetch: false,\n                    useSystemFonts: false,',
-        to: '                    disableAutoFetch: true,\n                    useSystemFonts: false,',
+        expect: '主线程三处 getDocument 都是 disableAutoFetch:true（按需，不重复全量）',
+        // 改一处即可：守卫数 ===3，少一处就红
+        from: '                    disableAutoFetch: true,\n                    useSystemFonts: false,',
+        to: '                    disableAutoFetch: false,\n                    useSystemFonts: false,',
     },
     {
-        label: '渲染线程的 disableAutoFetch 被改回 true（翻页又要按需拉）',
+        label: '渲染线程的 disableAutoFetch 被改回 true（全量加载没人做）',
         file: 'src/modules/pdf/render-worker.js',
-        expect: '渲染线程同口径 disableAutoFetch:false',
+        expect: '渲染 worker 独家全量加载 disableAutoFetch:false',
         from: 'disableAutoFetch: false,', to: 'disableAutoFetch: true,',
     },
     {

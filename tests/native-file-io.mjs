@@ -246,20 +246,24 @@ ok('系统字体相关的提示只记一次（不刷屏，也不埋掉真回退�
         !!body && /annotationMode: 0/.test(body[0]));
 }
 
-// ===== 首屏后全量加载（产品硬性要求） =====
-// 口径：disableStream:true（走 206 Range，首屏只取所需字节）+
-//       disableAutoFetch:false（首屏就绪后 pdf.js 持续请求 nextEmptyChunk 直到整份进内存）。
-// 两个都动不得：
-//   * disableAutoFetch 改回 true = 回到"一次只加载一点、翻页时再按需拉"的旧行为；
-//   * disableStream 改回 false = pdf.js 执行 `disableAutoFetch ||= isStreamingSupported`
-//     把全量加载关掉，且非线型 PDF 的 xref 在文件尾，首屏会被整份读取阻塞。
+// ===== 首屏后全量加载：worker 独家负责，主线程按需（2026-12 优化） =====
+// 口径：disableStream:true（走 206 Range，首屏只取所需字节）。
+// 全量加载只由渲染 worker 做（BASE_OPTIONS disableAutoFetch:false）；主线程三处 +
+// 密码重试都改 disableAutoFetch:true——它只按需取 xref/元数据/首页/大纲/文字层，
+// 避免两实例各拉一遍全文（旧实现 sent 达 2×，实测 192MB 浪费一份解析与内存）。
+// 主线程这点按需 Range 命中 OS page cache（worker 已把整份读过），不会"翻页才拉"。
+// disableStream 仍必须 true：否则 pdf.js 执行 `disableAutoFetch ||= isStreamingSupported`
+// 关掉全量加载，且非线型 PDF 的 xref 在文件尾，首屏被整份读取阻塞。
 {
     const mainSrc = fs.readFileSync('src/main.js', 'utf8');
     const workerSrc = fs.readFileSync('src/modules/pdf/render-worker.js', 'utf8');
-    ok('三处 getDocument 都是 disableAutoFetch:false（首屏后全量加载）',
-        (mainSrc.match(/disableAutoFetch: false/g) || []).length === 3
-        && !/disableAutoFetch: true/.test(mainSrc));
-    ok('渲染线程同口径 disableAutoFetch:false',
+    const pwdSrc = fs.readFileSync('src/modules/pdf/pdf-password.js', 'utf8');
+    ok('主线程三处 getDocument 都是 disableAutoFetch:true（按需，不重复全量）',
+        (mainSrc.match(/disableAutoFetch: true/g) || []).length === 3
+        && !/disableAutoFetch: false/.test(mainSrc));
+    ok('密码重试也按主线程口径 disableAutoFetch:true',
+        /disableAutoFetch: true/.test(pwdSrc) && !/disableAutoFetch: false/.test(pwdSrc));
+    ok('渲染 worker 独家全量加载 disableAutoFetch:false',
         (workerSrc.match(/disableAutoFetch: false/g) || []).length === 1
         && !/disableAutoFetch: true/.test(workerSrc));
     ok('保留 disableStream:true（否则全量加载被 pdf.js 关掉、首屏被整份读取阻塞）',
