@@ -12,6 +12,8 @@ const readNorm = (p) => fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
 
 const FILES = {
   theme: 'src/themes/theme.js',
+  css: 'src/themes/theme.css',
+  spcss: 'src/modules/settings/settings.css',
   index: 'src/index.html',
   oobeHtml: 'src/oobe.html',
   oobeJs: 'src/oobe.js',
@@ -34,6 +36,53 @@ fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
 fs.copyFileSync(HARNESS, path.join(tmpDir, 'tests', 'theme-mode.mjs'));
 
 const MUTATIONS = [
+  {
+    // 深色下图标底色仍是纯白 → 白方块
+    label: 'file-type icon background stays white in dark mode',
+    expect: 'file-type icon background adapts in dark mode',
+    file: FILES.css,
+    from: `    --file-type-icon-bg: rgba(255, 255, 255, 0.1);`,
+    to: `    --file-type-icon-bg: #ffffff;`,
+  },
+  {
+    // 标题栏激活标签退回中性主色 → 强调色拓展丢失
+    label: 'active titlebar tab stops using the accent',
+    expect: '标题栏激活标签用强调色',
+    file: FILES.css,
+    from: `    --tab-accent: var(--color-brand-accent);`,
+    to: `    --tab-accent: var(--color-primary);`,
+  },
+  {
+    // 选项组选中项退回 ink → 强调色拓展丢失
+    label: 'active option button stops using the accent',
+    expect: '选项组选中项用强调色',
+    file: FILES.spcss,
+    from: `.sp-option-btn.sp-active {
+    color: var(--color-brand-accent);
+}`,
+    to: `.sp-option-btn.sp-active {
+    color: var(--color-ink);
+}`,
+  },
+  {
+    // 色块被黑白化 → 8 个预设看起来一模一样
+    label: 'accent swatches are grayscaled again',
+    expect: 'accent swatches are exempt from grayscale',
+    file: FILES.spcss,
+    from: `.sp-option-btn, .sp-accent-swatch, .sp-btn-danger, .sp-btn-reset, .sp-btn-action.delete {`,
+    to: `.sp-option-btn, .sp-btn-danger, .sp-btn-reset, .sp-btn-action.delete {`,
+  },
+  {
+    // 深色块重声明强调色 → 预设色在深色模式下永远被盖回默认蓝
+    label: 'dark block redeclares the accent (presets dead in dark mode)',
+    expect: 'dark block does not redeclare --color-brand-accent:',
+    file: FILES.css,
+    from: `    --color-primary-active: #e5e5e5;
+    --color-surface-soft: #2a2a2a;`,
+    to: `    --color-primary-active: #e5e5e5;
+    --color-brand-accent: #3b82f6;
+    --color-surface-soft: #2a2a2a;`,
+  },
   {
     label: 'module load does not seed light (dark flash on first paint)',
     expect: 'module load applies light by default',

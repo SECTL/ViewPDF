@@ -67,7 +67,9 @@
     filter: grayscale(1);
 }
 
-.sp-option-btn, .sp-btn-danger, .sp-btn-reset, .sp-btn-action.delete {
+/* 强调色色块必须保留真实颜色：黑白化后 8 个预设全是灰点，选什么都没区别
+   （这条规则会命中 #settingsPanel 里所有 button，色块也是 button）。 */
+.sp-option-btn, .sp-accent-swatch, .sp-btn-danger, .sp-btn-reset, .sp-btn-action.delete {
     filter: none;
 }
 
@@ -376,6 +378,8 @@
     background: var(--color-surface-card);
     color: var(--color-ink);
     font-weight: 500;
+    /* 左侧强调条标出当前页：不占布局（inset 阴影），换色不必改宽度 */
+    box-shadow: inset 3px 0 0 0 var(--color-brand-accent);
 }
 
 #settingsSidebar .sp-btn-icon {
@@ -660,8 +664,10 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
-    padding: 16px;
-    background: var(--color-surface-card);
+    padding: 14px;
+    /* 卡片底色比输入框低一档，输入框才有「浮起来」的边界感 */
+    background: var(--color-surface-soft);
+    border: 1px solid var(--color-hairline);
     border-radius: var(--rounded-lg, 12px);
 }
 
@@ -669,33 +675,45 @@
     display: flex;
     align-items: flex-end;
     gap: 10px;
+    flex-wrap: wrap;
 }
 
 .sp-preset-item {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
+    min-width: 56px;
 }
 
 .sp-preset-label {
-    font-size: 11px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
     color: var(--color-muted);
     line-height: 1;
+    font-variant-numeric: tabular-nums;
 }
 
 .sp-preset-input {
     width: 56px;
-    height: 36px;
+    height: 34px;
+    padding: 0 6px;
     text-align: center;
     border-radius: var(--rounded-md, 8px);
-    border: none;
-    background: var(--color-surface-card);
+    border: 1px solid var(--color-hairline);
+    background: var(--color-surface-elevated);
     color: var(--color-ink);
     font-size: 14px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
     outline: none;
     -moz-appearance: textfield;
-    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease, filter 0.15s ease;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.sp-preset-input:hover {
+    border-color: var(--color-muted);
 }
 
 .sp-preset-input::-webkit-outer-spin-button,
@@ -705,49 +723,57 @@
 }
 
 .sp-preset-input:focus {
-    border-color: var(--color-primary);
-    box-shadow: 0 0 0 2px var(--color-primary-active);
+    border-color: var(--color-brand-accent);
+    box-shadow: 0 0 0 3px rgb(var(--color-brand-accent-rgb) / 0.18);
 }
 
 .sp-preset-default-dot {
-    width: 10px;
-    height: 10px;
+    width: 12px;
+    height: 12px;
     border-radius: 50%;
-    border: 2px solid var(--color-hairline);
+    border: 1.5px solid var(--color-hairline);
     background: transparent;
     cursor: pointer;
-    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease, filter 0.15s ease;
+    transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
     flex-shrink: 0;
-    margin-top: 4px;
-}
-.sp-preset-default-dot.sp-active {
-    background: var(--color-primary);
-    border-color: var(--color-primary);
 }
 .sp-preset-default-dot:hover {
-    border-color: var(--color-primary);
+    border-color: var(--color-brand-accent);
+    transform: scale(1.1);
+}
+.sp-preset-default-dot.sp-active {
+    background: var(--color-brand-accent);
+    border-color: var(--color-brand-accent);
+    box-shadow: 0 0 0 3px rgb(var(--color-brand-accent-rgb) / 0.2);
 }
 
 .sp-preset-restore-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    height: 36px;
+    height: 34px;
     padding: 0 14px;
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 500;
+    font-family: var(--font-body);
     border-radius: var(--rounded-md, 8px);
-    background: var(--color-surface-card);
+    border: 1px solid var(--color-hairline);
+    background: transparent;
     color: var(--color-muted);
     cursor: pointer;
     white-space: nowrap;
-    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease, filter 0.15s ease;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
     margin-left: auto;
 }
 
 .sp-preset-restore-btn:hover {
-    background: var(--color-surface-strong);
-    color: var(--color-ink);
+    background: rgb(var(--color-brand-accent-rgb) / 0.1);
+    border-color: var(--color-brand-accent);
+    color: var(--color-brand-accent);
+}
+
+.sp-preset-restore-btn:active {
+    transform: scale(0.97);
 }
 
 .sp-color-edit-item {
@@ -1930,6 +1956,33 @@ dialog.sp-modal-overlay::backdrop {
     transform: translateX(100%);
 }
 
+/* 深浅色模式组：三档（light / dark / system）。此前漏了这组规则，
+   选中方块停在第一格不动。 */
+.sp-option-group#themeModeGroup[data-active="light"]::before {
+    transform: translateX(0);
+}
+
+.sp-option-group#themeModeGroup[data-active="dark"]::before {
+    transform: translateX(100%);
+}
+
+.sp-option-group#themeModeGroup[data-active="system"]::before {
+    transform: translateX(200%);
+}
+
+/* 工具栏位置组：三档（right-bottom / left-bottom / bottom-center） */
+.sp-option-group#toolbarPosGroup[data-active="right-bottom"]::before {
+    transform: translateX(0);
+}
+
+.sp-option-group#toolbarPosGroup[data-active="left-bottom"]::before {
+    transform: translateX(100%);
+}
+
+.sp-option-group#toolbarPosGroup[data-active="bottom-center"]::before {
+    transform: translateX(200%);
+}
+
 #docReaderZoomGroup {
     grid-template-columns: repeat(2, 1fr);
 }
@@ -1975,7 +2028,7 @@ dialog.sp-modal-overlay::backdrop {
 }
 
 .sp-option-btn.sp-active {
-    color: var(--color-ink);
+    color: var(--color-brand-accent);
 }
 
 .sp-toggle-switch input {

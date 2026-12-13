@@ -22,6 +22,9 @@
     --color-surface-card: #f5f5f5;
     --color-surface-strong: #e5e7eb;
     --color-surface-elevated: #ffffff;
+    /* PDF / Word 文件图标底色：图标本身是透明底的彩色图形，
+       浅色白底、深色用半透明白，避免深色模式下一块刺眼的白方块。 */
+    --file-type-icon-bg: #ffffff;
     --color-hairline: #e5e7eb;
     --color-hairline-soft: #f3f4f6;
     --color-ink: #111111;
@@ -695,8 +698,10 @@ body {
 
 .toolbar-btn.active,
 .toolbar-btn.primary-btn {
-    background: var(--color-surface-card);
-    border-color: var(--color-hairline);
+    /* 当前工具用强调色淡底 + 强调色描边：黑白主基调下也要一眼看出选中了哪个工具 */
+    background: rgb(var(--color-brand-accent-rgb) / 0.14);
+    border-color: rgb(var(--color-brand-accent-rgb) / 0.45);
+    color: var(--color-brand-accent);
 }
 
 .toolbar-btn svg {
@@ -1753,8 +1758,8 @@ body {
     border-radius: var(--rounded-md);
 }
 
-.file-type-icon.type-pdf { background: #fff; }
-.file-type-icon.type-doc { background: #fff; }
+.file-type-icon.type-pdf { background: var(--file-type-icon-bg, #fff); }
+.file-type-icon.type-doc { background: var(--file-type-icon-bg, #fff); }
 .file-type-icon.type-xls { background: var(--color-success); }
 .file-type-icon.type-ppt { background: var(--color-warning); }
 .file-type-icon.type-image { background: #8b5cf6; }
@@ -1795,7 +1800,7 @@ body {
     background: var(--color-canvas);
     color: var(--color-ink);
     /* 主题品牌色注入激活指示条（基础样式经 --tab-accent 消费） */
-    --tab-accent: var(--color-primary);
+    --tab-accent: var(--color-brand-accent);
 }
 
 /* ===== 设置面板 - 主题覆盖 ===== */
@@ -2251,11 +2256,11 @@ body {
     --color-canvas-gradient-end: #2a2a2a;
     --color-primary: #ffffff;
     --color-primary-active: #e5e5e5;
-    --color-brand-accent: #3b82f6;
     --color-surface-soft: #2a2a2a;
     --color-surface-card: #2a2a2a;
     --color-surface-strong: #3a3a3a;
     --color-surface-elevated: #3a3a3a;
+    --file-type-icon-bg: rgba(255, 255, 255, 0.1);
     --color-hairline: rgba(255, 255, 255, 0.1);
     --color-hairline-soft: rgba(255, 255, 255, 0.05);
     --color-ink: #ffffff;
@@ -2268,7 +2273,6 @@ body {
     --color-error: #ef4444;
     --color-muted-2: #a3a3a3;
     --color-muted-3: #8a8a8a;
-    --color-brand-accent-rgb: 59 130 246;
     --color-error-rgb: 239 68 68;
     --color-badge-star: #f1c40f;
     --blackboard-bg: #111;

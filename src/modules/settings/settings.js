@@ -699,6 +699,8 @@ async function initSettings() {
                         opts.style.top = '';
                         opts.style.bottom = '';
                         opts.style.minWidth = '';
+                        opts.style.maxHeight = '';
+                        opts.style.overflowY = '';
                         opts.style.transform = '';
                     }
                 }, 200);
@@ -726,20 +728,31 @@ async function initSettings() {
                 selected.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
                 if (opts) {
                     if (isOpen) {
-                        const rect = selected.getBoundingClientRect();
+                        let rect = selected.getBoundingClientRect();
                         if (opts.parentNode !== document.body) {
                             document.body.appendChild(opts);
                         }
                         opts.style.visibility = 'hidden';
                         opts.style.opacity = '1';
                         void opts.offsetHeight;
+                        const needed = opts.scrollHeight || 180;
+                        // 设置页里永不向上展开：窗口最小高 600px，先把触发项滚到
+                        // 视口中部再展开，下方一定够用。上翻会盖住上面的设置项，
+                        // 而页面下方本来就有大片空白。其他位置沿用旧的方向判断。
+                        const inPanel = !!select.closest?.('#settingsPanel');
+                        if (inPanel && window.innerHeight - rect.bottom < needed) {
+                            selected.scrollIntoView?.({ block: 'center' });
+                            rect = selected.getBoundingClientRect();
+                        }
                         const spaceBelow = window.innerHeight - rect.bottom;
                         const spaceAbove = rect.top;
-                        const needed = opts.scrollHeight || 180;
-                        const showUp = spaceBelow < needed && spaceAbove > spaceBelow;
+                        const showUp = !inPanel && spaceBelow < needed && spaceAbove > spaceBelow;
                         opts.classList.toggle('sp-up', showUp);
                         opts.style.position = 'fixed';
                         opts.style.left = rect.left + 'px';
+                        // 可用空间封顶：不设 max-height 时列表会伸出窗口被裁掉
+                        opts.style.maxHeight = Math.max(96, (showUp ? spaceAbove : spaceBelow) - 8) + 'px';
+                        opts.style.overflowY = 'auto';
                         if (showUp) {
                             opts.style.top = '';
                             opts.style.bottom = (window.innerHeight - rect.top + 4) + 'px';
@@ -761,6 +774,8 @@ async function initSettings() {
                         opts.style.top = '';
                         opts.style.bottom = '';
                         opts.style.minWidth = '';
+                        opts.style.maxHeight = '';
+                        opts.style.overflowY = '';
                         opts.style.opacity = '';
                         opts.style.visibility = '';
                         opts.style.transform = '';
@@ -907,7 +922,9 @@ async function initSettings() {
                 btn.setAttribute('role', 'radio');
                 const on = btn.classList.contains('sp-active');
                 btn.setAttribute('aria-checked', on ? 'true' : 'false');
-                btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+                // radio 用 aria-checked 表达选中态；aria-pressed 属于 toggle
+                // button 语义，两者并存会让屏幕阅读器读出互相矛盾的状态。
+                btn.removeAttribute('aria-pressed');
                 btn.tabIndex = on ? 0 : -1;
                 btn.addEventListener('keydown', (e) => {
                     let next = -1;
@@ -926,7 +943,7 @@ async function initSettings() {
                 btns.forEach(b => {
                     const on = b.classList.contains('sp-active');
                     b.setAttribute('aria-checked', on ? 'true' : 'false');
-                    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+                    b.removeAttribute('aria-pressed');
                     // 没有回显值时保持全部可达，别让整组退出 Tab 顺序。
                     b.tabIndex = (!anyActive || on) ? 0 : -1;
                 });
@@ -956,6 +973,8 @@ async function initSettings() {
             opts.style.top = '';
             opts.style.bottom = '';
             opts.style.minWidth = '';
+            opts.style.maxHeight = '';
+            opts.style.overflowY = '';
             opts.style.opacity = '';
             opts.style.visibility = '';
             opts.style.transform = '';
@@ -1666,7 +1685,9 @@ async function initSettings() {
         group.querySelectorAll('.sp-option-btn').forEach(btn => {
             const on = btn.dataset.value === value;
             btn.classList.toggle('sp-active', on);
-            btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+            // a11y 后这些按钮是 role=radio，选中态只能用 aria-checked；
+            // 写 aria-pressed 会与它冲突（见 settings_init_a11y 注释）。
+            btn.setAttribute('aria-checked', on ? 'true' : 'false');
             const check = btn.querySelector('.sp-check');
             if (check) check.textContent = on ? '✓' : '';
         });

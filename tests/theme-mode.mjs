@@ -250,8 +250,41 @@ console.log('\n=== 5. wiring ===');
   ok('oobe.html links the same stylesheet', oobeHtml.includes('href="themes/theme.css"'));
 
   const css = read('src/themes/theme.css');
+  const spCss = read('src/modules/settings/settings.css');
+  // 设置面板把所有按钮黑白化，强调色色块必须豁免，否则 8 个预设全是灰点。
+  const grayRule = /([^{}]*)\{[^}]*filter:\s*grayscale\(1\)/.exec(spCss);
+  const unsetRule = /([^{}]*)\{[^}]*filter:\s*none/.exec(spCss);
+  ok('button grayscale rule exists', !!grayRule);
+  ok('accent swatches are exempt from grayscale',
+    !!unsetRule && unsetRule[1].includes('.sp-accent-swatch'));
   ok('one stylesheet: light tokens in :root', /^:root \{[\s\S]*?--color-canvas: #ffffff/m.test(css));
   ok('dark tokens scoped by attribute', /:root\[data-mode="dark"\]/.test(css));
+  // 深色块不得重声明强调色入口变量：两者同为 :root[属性] 选择器、深色块更靠后，
+  // 一旦写了就会把强调色预设永远盖回默认蓝（深色模式下强调色失效）。
+  const darkBlock = /:root\[data-mode="dark"\]\s*\{([\s\S]*?)\n\}/.exec(css)?.[1] || '';
+  ok('dark token block found', darkBlock.length > 0);
+  for (const v of ['--color-brand-accent:', '--color-brand-accent-rgb:', '--color-brand-accent-light:']) {
+    ok(`dark block does not redeclare ${v}`, !darkBlock.includes(v));
+  }
+  // 文件类型图标底色必须随模式走：PDF/Word 图标是透明底的彩色图形，
+  // 深色模式下固定白底就是一块刺眼的白方块。
+  ok('file-type icon background adapts in dark mode',
+    /--file-type-icon-bg:\s*rgba\(255, 255, 255, 0\.1\)/.test(darkBlock));
+  const allCss = css + '\n' + spCss + '\n' + read('src/styles.css');
+  ok('pdf/doc icon rules consume the token',
+    (allCss.match(/\.file-type-icon\.type-(?:pdf|doc) \{ background: var\(--file-type-icon-bg/g) || []).length >= 2);
+  ok('no pdf/doc icon rule is hardcoded white',
+    !/\.file-type-icon\.type-(?:pdf|doc) \{\s*background:\s*#fff;/.test(allCss));
+
+  // 强调色拓展到关键交互态：当前工具 / 设置当前页 / 标题栏标签 / 页码 / 选项组选中
+  for (const [label, re] of [
+    ['阅读器当前工具用强调色', /\.toolbar-btn\.active[\s\S]{0,400}?color-brand-accent/],
+    ['设置侧边栏当前页有强调条', /#settingsSidebar \.sidebar-item\.sp-active[\s\S]{0,300}?--color-brand-accent/],
+    ['标题栏激活标签用强调色', /--tab-accent:\s*var\(--color-brand-accent\)/],
+    ['选项组选中项用强调色', /\.sp-option-btn\.sp-active\s*\{[^}]*color:\s*var\(--color-brand-accent\)/],
+  ]) {
+    ok(label, re.test(allCss));
+  }
   ok('no stylesheet is injected at runtime any more',
     !/createElement\('link'\)/.test(THEME_SRC) && !/createElement\("link"\)/.test(THEME_SRC));
   ok('theme packages are gone', !fs.existsSync('src/themes/com.viewstage.theme.simplify')

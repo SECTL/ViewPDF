@@ -1214,8 +1214,8 @@ html.is-fullscreen .titlebar {
     flex-shrink: 0;
 }
 
-.file-type-icon.type-pdf { background: #fff; }
-.file-type-icon.type-doc { background: #fff; }
+.file-type-icon.type-pdf { background: var(--file-type-icon-bg, #fff); }
+.file-type-icon.type-doc { background: var(--file-type-icon-bg, #fff); }
 .file-type-icon.type-xls { background: var(--color-success); }
 .file-type-icon.type-ppt { background: var(--color-warning); }
 .file-type-icon.type-image { background: #8b5cf6; }
@@ -1431,12 +1431,25 @@ html.is-fullscreen .titlebar {
     display: flex;
     align-items: center;
     gap: 2px;
+    /* 默认（右锚）保持自然顺序；左锚时整排镜像，见下方覆盖。 */
+    flex-direction: row;
     padding: 6px 10px;
     background: var(--color-canvas);
     border-radius: var(--rounded-lg);
     border: 1px solid var(--color-hairline);
     box-shadow: var(--shadow-lg);
     pointer-events: auto;
+}
+
+:root[data-toolbar-pos="left-bottom"] .dr-toolbar .toolbar-dr-group {
+    flex-direction: row-reverse;
+}
+
+/* 翻页组内部永远保持「上一页 页码 下一页」，不跟着外层镜像。 */
+.dr-toolbar .toolbar-nav-group {
+    display: flex;
+    align-items: center;
+    gap: 2px;
 }
 
 /* 全屏按钮的进入/退出两枚图标二选一，is-fullscreen 类由 JS 按 isFullscreen()

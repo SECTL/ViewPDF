@@ -840,15 +840,17 @@ class DocumentReaderManager {
                     <span>黑板</span>
                 </button>
                 <div class="toolbar-separator"></div>
-                <button class="toolbar-btn function-btn" id="drPagePrev" disabled>
-                    <img data-icon="chevron-left" width="16" height="16" alt="上一页">
-                    <span>上一页</span>
-                </button>
-                <span class="dr-page-indicator" id="drPageIndicator">1 / 1</span>
-                <button class="toolbar-btn function-btn" id="drPageNext">
-                    <img data-icon="chevron-right" width="16" height="16" alt="下一页">
-                    <span>下一页</span>
-                </button>
+                <div class="toolbar-nav-group">
+                    <button class="toolbar-btn function-btn" id="drPagePrev" disabled>
+                        <img data-icon="chevron-left" width="16" height="16" alt="上一页">
+                        <span>上一页</span>
+                    </button>
+                    <span class="dr-page-indicator" id="drPageIndicator">1 / 1</span>
+                    <button class="toolbar-btn function-btn" id="drPageNext">
+                        <img data-icon="chevron-right" width="16" height="16" alt="下一页">
+                        <span>下一页</span>
+                    </button>
+                </div>
                 <div class="toolbar-separator"></div>
                 <!-- 窗口全屏（窗口级动作，故与绘图工具之间用分隔线隔开）。两枚图标
                      常驻 DOM、靠 CSS 二选一，与标题栏最大化 ▢/❐ 同一套路。 -->

@@ -94,6 +94,9 @@ const GROUPS = {
     'history-compactor.mjs',
     'i18n-locale-invariants.mjs',
     'module-invariants.mjs',
+    'option-group-a11y.mjs',          // 选项组 radio 语义：aria-checked 与 aria-pressed 不共存（执行型）
+    'option-group-indicator.mjs',     // 选项组滑块：每档取值都有位移规则且互不相同
+    'settings-select-direction.mjs',  // 下拉展开方向：设置页优先向下、空间封顶（执行型）
   ],
   mutation: [
     'perf-tier-mutation.mjs',
@@ -137,6 +140,8 @@ const GROUPS = {
     'home-update-entry-mutation.mjs', // 主页更新入口守卫的变异自检（19 项）
     'pdf-view-features-mutation.mjs', // 新增 PDF 三个模块守卫的变异自检（12 项）
     'file-properties-mutation.mjs',  // 文件属性入口守卫的变异自检（12 项）
+    'option-group-indicator-mutation.mjs', // 选项组指示器守卫的变异自检（3 项）
+    'settings-select-direction-mutation.mjs', // 下拉方向守卫的变异自检（3 项）
     'doc-cache-id-mutation.mjs',     // 缓存 id / 大文档哈希守卫的变异自检（9 项）
     'theme-mode-mutation.mjs',       // 外观守卫的变异自检
     'toolbar-position-mutation.mjs', // 工具栏位置守卫的变异自检
@@ -164,6 +169,7 @@ const GROUPS = {
     // 从 .workbuddy/verify/ 迁来的其余断言型脚本，均实跑通过
     'icon-refs-resolve.mjs',
     'oobe-nav-no-back.mjs',
+    'oobe-option-group-reuse.mjs',
     'reader-rotation-overlap.mjs',
   ],
   slow: [
