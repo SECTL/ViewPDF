@@ -158,6 +158,8 @@
     "dynamicResolutionHint": "Augmente automatiquement la résolution de la toile lors du zoom pour un affichage plus net",
     "momentum": "Momentum",
     "momentumHint": "La toile continue de glisser après un glissement à un doigt (pas avec un geste à deux doigts)",
+    "pinchMomentum": "Inertie du zoom à deux doigts",
+    "pinchMomentumHint": "En mode annotation, le document continue de glisser après un zoom à deux doigts (mode déplacement inchangé)",
     "settingsManagement": "Gérer",
     "exportSettings": "Exporter",
     "importSettings": "Importer",

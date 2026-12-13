@@ -317,6 +317,14 @@ async function initSettings() {
                     if (window.DRAW_CONFIG) window.DRAW_CONFIG.momentumEnabled = momentumEnabled;
                 }
 
+                // 批注模式两指缩放惯性（可选功能，默认关；移动模式双指始终无惯性）
+                const pinchMomentumEnabled = settings.pinchMomentumEnabled === true;
+                const pinchMomentumToggle = document.getElementById('pinchMomentumToggle');
+                if (pinchMomentumToggle) {
+                    pinchMomentumToggle.checked = pinchMomentumEnabled;
+                    if (window.DRAW_CONFIG) window.DRAW_CONFIG.pinchMomentumEnabled = pinchMomentumEnabled;
+                }
+
                 const dprRangeItem = document.getElementById('dprRangeItem');
                 if (dprRangeItem) {
                     dprRangeItem.style.display = dynamicDprEnabled ? '' : 'none';
@@ -1106,6 +1114,15 @@ async function initSettings() {
             const value = momentumToggle.checked;
             if (window.DRAW_CONFIG) window.DRAW_CONFIG.momentumEnabled = value;
             await settings_save_all_local({ momentumEnabled: value });
+        });
+    }
+
+    const pinchMomentumToggle = document.getElementById('pinchMomentumToggle');
+    if (pinchMomentumToggle) {
+        pinchMomentumToggle.addEventListener('change', async () => {
+            const value = pinchMomentumToggle.checked;
+            if (window.DRAW_CONFIG) window.DRAW_CONFIG.pinchMomentumEnabled = value;
+            await settings_save_all_local({ pinchMomentumEnabled: value });
         });
     }
 

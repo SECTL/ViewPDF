@@ -1421,6 +1421,7 @@ fn config_fetch_default() -> serde_json::Value {
         "dprLimit": 2,
         "dynamicDprEnabled": true,
         "momentumEnabled": true,
+        "pinchMomentumEnabled": false,
         "dprMin": 1,
         "dprMax": 4,
         "dprStep": 0.5,

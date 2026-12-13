@@ -44,7 +44,7 @@ const M = [
     label: '微动死区跳过被去掉（触控噪声逐帧发射）',
     expect: '超容差但比值≈1 帧不发射',
     file: 'pinch-zoom-v2.js',
-    from: `if (Math.abs(incrementalRatio - 1) < EMIT_DEAD_BAND_RATIO &&\n            emitMidDx * emitMidDx + emitMidDy * emitMidDy < EMIT_DEAD_BAND_MID_SQ) {\n            return;\n        }`,
+    from: `if (Math.abs(incrementalRatio - 1) < this._emitDeadBandRatio &&\n            emitMidDx * emitMidDx + emitMidDy * emitMidDy < this._emitDeadBandMidSq) {\n            return;\n        }`,
     to: `/* 微动死区被移除 */ ;`,
   },
   {

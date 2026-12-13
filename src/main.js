@@ -167,6 +167,8 @@ const DRAW_CONFIG = {
     eraserSizePresets: [5, 15, 25, 38, 50],
     // 拖拽平移松手后的惯性滑动（阅读器/小黑板 move 模式；主画布无拖拽平移不涉及）
     momentumEnabled: true,
+    // 批注模式下两指缩放松手后的惯性滑动（默认关；移动模式双指始终无惯性）
+    pinchMomentumEnabled: false,
     minScale: 0.5,
     maxScale: 3,
     maxScaleImage: 4,
@@ -1342,6 +1344,9 @@ function main_setup_pdf_file_open() {
 
         if (settings.momentumEnabled !== undefined) {
             DRAW_CONFIG.momentumEnabled = settings.momentumEnabled;
+        }
+        if (settings.pinchMomentumEnabled !== undefined) {
+            DRAW_CONFIG.pinchMomentumEnabled = settings.pinchMomentumEnabled;
         }
 
         // 渲染性能档位：阅读器是唯一消费者（其余字段全在 DocumentReaderManager 内）。

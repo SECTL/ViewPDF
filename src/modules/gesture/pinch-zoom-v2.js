@@ -33,6 +33,9 @@ export class PinchZoomSourceV2 {
         this._minScale = options.minScale ?? 0.1;
         this._maxScale = options.maxScale ?? 10;
         this._toleranceSet = options.toleranceSet || TOLERANCE.PINCH;
+        // 发射死区可配：批注模式放大，防止手指轻微移动/扶屏误触发缩放
+        this._emitDeadBandRatio = EMIT_DEAD_BAND_RATIO;
+        this._emitDeadBandMidSq = EMIT_DEAD_BAND_MID_SQ;
 
         this._isPinching = false;
         this._pinchIds = [];
@@ -93,6 +96,27 @@ export class PinchZoomSourceV2 {
     }
     set startDelayMs(v) {
         this._startDelayMs = Math.max(0, v);
+    }
+
+    /** 切换容差集（批注模式用更大 touch 阈值；传 null 恢复默认 PINCH） */
+    setToleranceSet(set) {
+        this._toleranceSet = set || TOLERANCE.PINCH;
+    }
+
+    /**
+     * 设置发射死区（批注模式放大）：单帧距离比偏离 1 低于 ratio、
+     * 且中点位移低于 midPx 时视为触控噪声，不发射缩放 delta。
+     */
+    setDeadBand(ratio, midPx) {
+        this._emitDeadBandRatio = Math.max(0, ratio);
+        const m = Math.max(0, midPx);
+        this._emitDeadBandMidSq = m * m;
+    }
+
+    /** 恢复默认死区（移动模式：一移动手指就缩放） */
+    resetDeadBand() {
+        this._emitDeadBandRatio = EMIT_DEAD_BAND_RATIO;
+        this._emitDeadBandMidSq = EMIT_DEAD_BAND_MID_SQ;
     }
 
     destroy() {
@@ -290,8 +314,8 @@ export class PinchZoomSourceV2 {
         // 不更新 prevDistance —— 真实慢速缩放无损累积，往复噪声相互抵消
         const emitMidDx = midX - this._lastEmitMidX;
         const emitMidDy = midY - this._lastEmitMidY;
-        if (Math.abs(incrementalRatio - 1) < EMIT_DEAD_BAND_RATIO &&
-            emitMidDx * emitMidDx + emitMidDy * emitMidDy < EMIT_DEAD_BAND_MID_SQ) {
+        if (Math.abs(incrementalRatio - 1) < this._emitDeadBandRatio &&
+            emitMidDx * emitMidDx + emitMidDy * emitMidDy < this._emitDeadBandMidSq) {
             return;
         }
 

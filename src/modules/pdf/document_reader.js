@@ -6561,7 +6561,7 @@ class DocumentReaderManager {
         // ====== 两指捏合缩放（V2 增量式算法，中点锚点） ======
         const pinch = new PinchZoomSourceV2(input);
         this._pinch_source = pinch;
-        pinch.startDelayMs = (this.draw_mode !== 'move') ? 200 : 0;
+        this._apply_pinch_mode();
 
         pinch.onPinchStarted = () => {
             if (!this.is_open) return;
@@ -7672,6 +7672,21 @@ class DocumentReaderManager {
         sync();
     }
 
+    /** 按当前工具模式配置两指缩放死区：批注模式放大，移动模式恢复默认。 */
+    _apply_pinch_mode() {
+        const pinch = this._pinch_source;
+        if (!pinch) return;
+        const annotate = this.draw_mode !== 'move';
+        pinch.startDelayMs = annotate ? PINCH_START_DELAY_ANNOTATE_MS : 0;
+        if (annotate) {
+            pinch.setToleranceSet(PINCH_ANNOTATE_TOLERANCE);
+            pinch.setDeadBand(PINCH_ANNOTATE_DEAD_BAND_RATIO, PINCH_ANNOTATE_DEAD_BAND_MID_PX);
+        } else {
+            pinch.setToleranceSet(null);
+            pinch.resetDeadBand();
+        }
+    }
+
     async _set_draw_mode(mode) {
         if (this.is_drawing) {
             this.is_drawing = false;
@@ -7684,6 +7699,7 @@ class DocumentReaderManager {
         }
 
         this.draw_mode = mode;
+        this._apply_pinch_mode();
 
         const move = this._el_move_btn || document.getElementById('drBtnMove');
         const comment = this._el_comment_btn || document.getElementById('drBtnComment');
@@ -9436,8 +9452,13 @@ class DocumentReaderManager {
 
     _dr_start_momentum() {
         if (window.DRAW_CONFIG && !window.DRAW_CONFIG.momentumEnabled) return;
-        // 双指（缩放/平移）手势松手不触发惯性，仅单指拖拽允许惯性滑行
-        if (this._dr_multi_touch_active) return;
+        // 双指手势默认不触发惯性；仅「批注模式 + 用户显式开启
+        // pinchMomentumEnabled」时例外。移动模式双指不受影响（保持无惯性）。
+        if (this._dr_multi_touch_active) {
+            const pinch_ok = this.draw_mode !== 'move' &&
+                window.DRAW_CONFIG?.pinchMomentumEnabled === true;
+            if (!pinch_ok) return;
+        }
         // 手指松开前已停顿（>120ms 无位移）：旧速度不再代表手势意图，不触发惯性
         if (this._dr_last_move_time !== null && performance.now() - this._dr_last_move_time > 120) {
             this._dr_gesture_vx = 0;

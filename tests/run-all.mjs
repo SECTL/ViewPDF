@@ -86,6 +86,7 @@ const GROUPS = {
     'gesture-tolerance.mjs',
     'gesture-damper.mjs',
     'gesture-pinch.mjs',
+    'pinch-momentum.mjs',             // 批注模式两指死区 + 双指惯性开关（执行型）
     'gesture-drag-tap.mjs',
     'pen-tessellator.mjs',
     'history-compactor.mjs',
@@ -143,6 +144,7 @@ const GROUPS = {
     'gesture-tolerance-mutation.mjs',
     'gesture-damper-mutation.mjs',
     'gesture-pinch-mutation.mjs',
+    'pinch-momentum-mutation.mjs',    // 批注死区 + 双指惯性守卫的变异自检（4 项）
     'gesture-drag-tap-mutation.mjs',
     'pen-tessellator-mutation.mjs',
     'history-compactor-mutation.mjs',

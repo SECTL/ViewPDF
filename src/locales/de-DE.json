@@ -158,6 +158,8 @@
     "dynamicResolutionHint": "Leinwandauflösung beim Zoomen automatisch erhöhen für klarere Anzeige",
     "momentum": "Momentum",
     "momentumHint": "Leinwand gleitet nach Ein-Finger-Drag weiter (nicht bei Zwei-Finger-Geste)",
+    "pinchMomentum": "Pinch-Zoom-Trägheit",
+    "pinchMomentumHint": "Im Anmerkungsmodus gleitet die Seite nach dem Pinch-Zoom weiter (Bewegungsmodus unberührt)",
     "settingsManagement": "Verwalten",
     "exportSettings": "Exportieren",
     "importSettings": "Importieren",
