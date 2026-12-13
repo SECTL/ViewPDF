@@ -8227,7 +8227,8 @@ class DocumentReaderManager {
         if (!this._outline_ctrl) this._outline_ctrl = create_outline_controller();
         await this._outline_ctrl.load(this._active_folder.pdfDoc);
         this._outline_ctrl.render(panel, (page) => {
-            this._close_page_sidebar();
+            // 跳页后保留侧边栏：书签是连续导航（点完一条通常还会点下一条），
+            // 关掉等于每点一次都要重新打开。缩略图条目的点击仍保持关闭。
             this._scroll_to_page(page);
             this.page_manager.current_index = page;
             this.active_page_index = page;

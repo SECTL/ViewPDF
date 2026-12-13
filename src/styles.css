@@ -2917,40 +2917,57 @@ html.is-fullscreen .titlebar {
     padding: 0;
 }
 .dr-outline-list.dr-outline-nested {
-    padding-left: 12px;
+    padding-left: 14px;
     border-left: 1px solid var(--color-hairline);
+    margin-left: 8px;
 }
 .dr-outline-row {
     display: flex;
-    align-items: flex-start;
-    gap: 2px;
+    align-items: center;
+    gap: 3px;
+    border-radius: var(--rounded-sm);
+    transition: background-color 0.15s ease;
+}
+.dr-outline-row:hover {
+    background: var(--color-surface-card);
 }
 .dr-outline-toggle,
 .dr-outline-toggle-spacer {
-    flex: 0 0 16px;
-    width: 16px;
+    flex: 0 0 18px;
+    width: 18px;
     height: 20px;
-    line-height: 20px;
+    line-height: 18px;
     text-align: center;
 }
 .dr-outline-toggle {
     border: none;
+    border-radius: var(--rounded-sm);
     background: transparent;
     color: var(--color-muted);
     cursor: pointer;
     font-size: 0.7rem;
     padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: color 0.15s ease, background-color 0.15s ease, transform 0.15s ease;
 }
+.dr-outline-toggle:hover {
+    color: var(--color-brand-accent);
+    background: var(--color-surface-card);
+}
+.dr-outline-toggle:active { transform: scale(0.9); }
 .dr-outline-title {
     flex: 1;
     min-width: 0;
     border: none;
     background: transparent;
     color: var(--color-ink);
-    font-size: 0.75rem;
+    font-size: 0.78rem;
     font-family: var(--font-body);
     text-align: left;
-    padding: 3px 2px;
+    line-height: 1.4;
+    padding: 6px 6px 6px 2px;
     cursor: pointer;
     overflow: hidden;
     text-overflow: ellipsis;
