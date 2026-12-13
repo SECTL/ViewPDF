@@ -3049,26 +3049,27 @@ class DocumentReaderManager {
         }
     }
 
-    /** 翻页时预渲染目标页及相邻页
+    /** 翻页时预渲染前后 10 页，翻到即上屏（不等翻页才渲染）
      *
-     * 窗口只取 ±1（勿改回 ±5，2026-10-02 实测）：一次程序化翻页会连带
-     * 派发 6 次整页栅格化、163MB 位图、14 次画布 backing store 重分配——
-     * 目标页 1 次(1.5x/45MB) + 前后各 1 页(1.5x/41MB + 4 页 1x/20MB)。
-     * 每条提交都要挤过 48ms 全局节流（≈3 帧），于是翻页后有 ~26 帧的
-     * 提交尾巴在跑，用户感知就是「翻完还要等一会儿才稳」。
+     * 历史：窗口曾是 ±1，理由是避免一次翻页连带 6 次整页栅格化、163MB 位图、
+     * ~26 帧提交尾巴（2026-10-02 实测）。但代价是翻到邻页/远页时经常还是
+     * 白屏或模糊 —— 产品要求改为「前后 10 页直接就绪、翻页零等待」，
+     * 用内存换响应速度。渲染线程宿主仍以 _prerender_queue_max 限制在途数量，
+     * 不会一口气派发 20 页。
      *
-     * ±1 是需求驱动的最小充分深度：向前翻的用户下一步只会去 p_{n+1}，
-     * p_{n±2} 至少隔两次点击。滚动方向的深度前瞻另有两条专用通道
-     * （_check_page_visibility 的预渲染窗口 + 紧急预渲染泵，均按屏/按帧
-     * 推进），本方法只服务程序化翻页，收窄不影响滑动流畅度。 */
+     * 这些页在 _pdf_desired_render_params 的预渲染分支里按全量 DPR 栅格化
+     * （dist <= NAV_PRERENDER_DISTANCE），翻到时无需再升清一次。 */
     _prerender_for_navigation(target_index) {
         if (!this._prerender_enabled) return;
+        // 换目标：上一批 ±10 的排队预渲染已过期，清掉避免跨翻页不断积压；
+        // 正文请求不受影响（cancel_queued_prerenders 只剔除 is_prerender 项）。
+        this._render_host?.cancel_queued_prerenders?.();
 
         const pages = this.page_manager.pages_list;
         const prerender_indices = [];
 
-        // 预渲染目标页的前后各 1 页
-        for (let offset = -1; offset <= 1; offset++) {
+        // 预渲染新页前后各 10 页：翻页后立刻补齐窗口，下次翻页时目标页已就绪
+        for (let offset = -NAV_PRERENDER_DISTANCE; offset <= NAV_PRERENDER_DISTANCE; offset++) {
             const idx = target_index + offset;
             if (idx >= 0 && idx < pages.length && idx !== this.active_page_index) {
                 const pd = pages[idx];
@@ -4129,10 +4130,11 @@ class DocumentReaderManager {
             return d > cap ? cap : d;
         };
         if (is_prerender) {
-            // 预渲染分级：与活动页相邻的页（翻页立即看到的页）直接按全量 DPR
-            // 栅格化——翻页瞬间无需再等一次高清重渲染；更远的页才降 1x 省资源
+            // 预渲染分级：翻页窗口 ±10 内的页一律按全量 DPR 栅格化 ——
+            // 翻页时目标页已经就绪、直接上屏，不用再等一次高清重渲染；
+            // 只有窗口外的页才降 1x 省资源。
             const dist = Math.abs(page_index - (this.active_page_index || 0));
-            if (dist > 1) return { css_w, target_dpr: 1 };
+            if (dist > NAV_PRERENDER_DISTANCE) return { css_w, target_dpr: 1 };
             return {
                 css_w,
                 target_dpr: _pdf_cap_render_dpr(

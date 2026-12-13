@@ -39,7 +39,12 @@ export class PdfRenderWorkerHost {
         this._inflight = new Map();     // reqId -> {resolve, reject, pageNum}（已派发给 worker）
         this._by_page = new Map();      // 合流 key -> reqId（默认 pageNum；独立消费方带前缀），取消按页定位
         this._max_inflight = 2;         // 在途渲染上限：与主线程路径 _RENDER_MAX 口径一致
-        this._prerender_queue_max = 6;  // 预渲染队列上限：滚动长距时过期预渲染及时让位
+        this._prerender_queue_max = 24; // 容纳 ±10 窗口的 20 页预渲染（换目标时由
+                                        // cancel_queued_prerenders 清掉旧项，不靠上限丢弃）；
+                                        // 并发仍受 _prerender_max_inflight=1 闸门限制
+        this._prerender_max_inflight = 1; // 预渲染并发闸门：2 个在途槽位里最多 1 个给预渲染，
+                                          // 永远留 1 个给正文（翻页/手势/批注），
+                                          // 防止 ±10 的后台预渲染把正常操作挤到队尾。
         // 侧边栏缩略图专用车道（与主队列物理分开）。缩略图不是用户正在看的东西，
         // 绝不能把正文可见页的栅格化槽位占满：过去它和正文共用 2 个在途槽位，
         // 滚侧边栏时正文会排在整页栅格化后面，表现为一滚动页面就掉帧/翻页变慢。
@@ -410,9 +415,22 @@ export class PdfRenderWorkerHost {
 
     _drain() {
         if (!this._worker) return;
-        // 1) 主队列：正文可见页（unshift）+ 预渲染（push），优先吃满槽位。
+        // 1) 主队列：正文可见页（unshift）+ 预渲染（push）。
+        //    ⚠️ 预渲染受独立并发闸门限制：最多 _prerender_max_inflight 个在途，
+        //    永远给正文留至少一个槽位。否则 ±10 的 20 页预渲染会占满 2 个在途
+        //    槽位，翻页/手势/批注的可见页请求只能等当前栅格化完（数百 ms），
+        //    即使有抢占也是「cancel 再重来」，表现为预加载把正常操作挤卡。
+        //    队列里正文总在队首（unshift），闸门挡住预渲染时正文照样能派发。
+        let prerender_inflight = 0;
+        for (const p of this._inflight.values()) {
+            if (p.is_prerender) prerender_inflight++;
+        }
         while (this._inflight.size < this._max_inflight && this._queue.length > 0) {
-            this._dispatch(this._queue.shift());
+            const item = this._queue[0];
+            if (item.is_prerender && prerender_inflight >= this._prerender_max_inflight) break;
+            this._queue.shift();
+            if (item.is_prerender) prerender_inflight++;
+            this._dispatch(item);
         }
         // 2) 缩略图车道：主队列空了才派发，且只拿余量槽位。
         //    这保证「侧边栏图片渲染不阻塞主画布渲染」。
@@ -473,6 +491,20 @@ export class PdfRenderWorkerHost {
             if (!this._dispatch(item)) continue;
             budget--;
         }
+    }
+
+    /** 换翻页目标时清掉旧的排队预渲染（保留正文请求），避免 ±10 窗口
+     *  跨多次翻页不断积压。在途的不动：它很快完成，且可能正是新窗口内的页。 */
+    cancel_queued_prerenders() {
+        const keep = [];
+        for (const item of this._queue) {
+            if (!item.is_prerender) { keep.push(item); continue; }
+            const p = this._pending.get(item.reqId);
+            this._pending.delete(item.reqId);
+            if (this._by_page.get(item.key) === item.reqId) this._by_page.delete(item.key);
+            if (p) p.reject(_cancelled_error());
+        }
+        this._queue = keep;
     }
 
     /** 手势期限流：并发上限 2→1，降低后台栅格化与合成线程的 CPU/GPU 争用 */

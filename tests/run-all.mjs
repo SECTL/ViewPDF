@@ -29,6 +29,7 @@ const GROUPS = {
     'render-cancel-exec.mjs',         // page.render() 三路径取消的执行守卫（整页/缩略图/渲染线程）
     'flip-perf.mjs',
     'flip-prerender-layout.mjs',
+    'prerender-budget.mjs',           // 预渲染并发闸门：±10 后台渲染不挤占正文槽位（执行型）
     'display-canvas-pool.mjs',
     'gesture-page-state-reset.mjs',  // 缩放/移动偶发白屏：离屏复位 gesture-pending 状态
     'sidebar-page-follow.mjs',
@@ -110,6 +111,7 @@ const GROUPS = {
     'render-cancel-exec-mutation.mjs', // 三路径取消守卫的变异自检（8 项）
     'flip-perf-mutation.mjs',
     'flip-prerender-layout-mutation.mjs',
+    'prerender-budget-mutation.mjs',    // 预渲染闸门守卫的变异自检（3 项）
     'display-canvas-pool-mutation.mjs',
     'gesture-page-state-reset-mutation.mjs',  // 白屏守卫的变异自检
     'sidebar-page-follow-mutation.mjs',       // 侧边栏跟随守卫的变异自检

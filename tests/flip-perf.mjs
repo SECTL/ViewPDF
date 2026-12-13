@@ -96,8 +96,11 @@ console.log('=== 1. _pdf_desired_render_params：翻页目标豁免 ===');
     eq('翻页目标 target_dpr 不降密度', asTarget.target_dpr, 1.25);
     eq('非目标页仍降到 0.75 上限', asPlain.target_dpr, 0.75);
     r._dr_flip_target = 0;
-    r.active_page_index = 5;   // 距离 >1 的预渲染页仍按 1x
-    eq('豁免只作用于真实渲染，预渲染仍按距离分级（dist>1 → 1x）',
+    r.active_page_index = 5;   // dist=5 仍在 ±10 窗口内 → 全量 DPR
+    eq('窗口内（dist<=10）预渲染也按全量 DPR，翻页直接上屏',
+        r._pdf_desired_render_params(0, pd, true).target_dpr, 1.25);
+    r.active_page_index = 20;  // dist=20 超出窗口 → 1x 省资源
+    eq('窗口外（dist>10）预渲染仍按 1x',
         r._pdf_desired_render_params(0, pd, true).target_dpr, 1);
     r._dr_flip_target = -1;
     r.active_page_index = 0;

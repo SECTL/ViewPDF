@@ -4,6 +4,7 @@
  * 对应 2026-11-21 的两项改动：
  *   1. _prerender_for_navigation 的 ±1 邻页改走 rAF（原 requestIdleCallback 在
  *      连点翻页的 rAF 洪流里被饿死，1000ms 超时才跑 = 全程无效）；
+ *      窗口现为 ±10（翻页后提前把前后 10 页渲染好，下次翻页直接上屏）；
  *      并显式跳过只为滚动设计的「连续移动不挂视口外」门控。
  *   2. _set_page_box_size 幂等写入不再置脏全局页坐标 / DOM 几何缓存——
  *      否则每次 _on_page_visible 的「什么都没改」都会触发 O(N) 重布局。
@@ -83,7 +84,7 @@ console.log('=== 1. _prerender_for_navigation：rAF + skip_mount_gate ===');
     eq('rAF 回调执行前不派发（下一合成帧才做）', prerendered.length, 0);
     // 变异体可能把 rAF 换掉：守卫已 FAIL，别再让 rafs[0] 抛错掩盖诊断
     if (typeof rafs[0] === 'function') rafs[0]();
-    eq('邻页 ±1 都被预渲染', JSON.stringify(prerendered.map(x => x[0])), '[4,6]');
+    eq('前后 10 页（窗口内全部）都被预渲染', JSON.stringify(prerendered.map(x => x[0])), '[0,1,2,3,4,6,7,8,9]');
     ok('翻页邻页跳过滚动用的移动门控（skip=true）', prerendered.every(x => x[1] === true));
 
     // 其他调用点的默认语义不变：_prerender_page 的默认参数必须是 false

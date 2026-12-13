@@ -584,9 +584,9 @@ console.log('--- 翻页预渲染扇出上限（2026-10-02 翻页延迟）---');
 
   const nav = method('_prerender_for_navigation') || '';
   eq('_prerender_for_navigation 存在', nav.length > 0, true);
-  // 窗口必须是 ±1：offset 循环上下界
-  eq('翻页预渲染窗口 = ±1 页（不得放宽到 ±5）',
-     /for \(let offset = -1; offset <= 1; offset\+\+\)/.test(nav), true);
+  // 窗口必须是 ±10（产品要求前后 10 页提前就绪，翻页直接上屏）
+  eq('翻页预渲染窗口 = ±10 页',
+     /for \(let offset = -NAV_PRERENDER_DISTANCE; offset <= NAV_PRERENDER_DISTANCE; offset\+\+\)/.test(nav), true);
   // 必须以 target_index 为基准预挂载 DOM，否则远跳后邻域因「无 DOM」被
   // _schedule_prerender 全数过滤（实测远跳后邻页零预渲染）
   eq('翻页预渲染按 target_index 预挂载 DOM',
