@@ -490,6 +490,10 @@ struct WindowState {
     #[serde(default)] y: i32,
 }
 
+/// 最新窗口几何先记在内存里，关闭时才写盘（拖动/缩放窗口不产生磁盘 I/O）
+static PENDING_WINDOW_STATE: std::sync::Mutex<Option<WindowState>> =
+    std::sync::Mutex::new(None);
+
 fn window_state_load(path: &std::path::Path) -> WindowState {
     std::fs::read_to_string(path)
         .ok()
@@ -497,17 +501,42 @@ fn window_state_load(path: &std::path::Path) -> WindowState {
         .unwrap_or_default()
 }
 
-fn window_state_save(path: &std::path::Path, window: &tauri::WebviewWindow) {
-    let size = window.outer_size().ok();
-    let pos = window.outer_position().ok();
-    let state = WindowState {
-        maximized: window.is_maximized().unwrap_or(false),
-        fullscreen: window.is_fullscreen().unwrap_or(false),
-        width: size.map(|s| s.width).unwrap_or(0),
-        height: size.map(|s| s.height).unwrap_or(0),
-        x: pos.map(|p| p.x).unwrap_or(0),
-        y: pos.map(|p| p.y).unwrap_or(0),
+/// 读取「当前已知的最新状态」：内存里若有未落盘的值优先，否则读文件。
+fn window_state_latest(path: &std::path::Path) -> WindowState {
+    PENDING_WINDOW_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| window_state_load(path))
+}
+
+/// 把当前窗口几何记进内存（不写盘）。最大化/全屏时保留上一次普通状态的
+/// 几何：outer_* 返回的是「最大化后的矩形」，不是用户关窗前的普通位置。
+fn window_state_capture(path: &std::path::Path, window: &tauri::WebviewWindow) {
+    let prev = window_state_latest(path);
+    let maximized = window.is_maximized().unwrap_or(false);
+    let fullscreen = window.is_fullscreen().unwrap_or(false);
+    let (width, height, x, y) = if maximized || fullscreen {
+        (prev.width, prev.height, prev.x, prev.y)
+    } else {
+        let (Ok(size), Ok(pos)) = (window.outer_size(), window.outer_position()) else {
+            // 窗口已销毁：保留上一份好数据，别用 0 覆盖
+            return;
+        };
+        if size.width == 0 || size.height == 0 { return; }
+        (size.width, size.height, pos.x, pos.y)
     };
+    *PENDING_WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(WindowState { maximized, fullscreen, width, height, x, y });
+}
+
+/// 关闭时把内存里的最新状态落盘。
+fn window_state_flush(path: &std::path::Path) {
+    let state = PENDING_WINDOW_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let Some(state) = state else { return; };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -523,14 +552,8 @@ fn window_state_save(path: &std::path::Path, window: &tauri::WebviewWindow) {
 
 fn window_state_restore(path: &std::path::Path, window: &tauri::WebviewWindow) {
     let state = window_state_load(path);
-    // 全屏优先：若上次退出时是全屏，先回放全屏；失败再尝试最大化。
-    if state.fullscreen && window.set_fullscreen(true).is_ok() {
-        return;
-    }
-    if state.maximized && window.maximize().is_ok() {
-        return;
-    }
-    // 普通状态才恢复尺寸/位置。尺寸过小说明文件不可信，直接用配置默认值。
+    // 先恢复普通几何，再最大化/全屏：反过来的话，取消最大化时 Windows 用的是
+    // 窗口创建时的默认位置（居中/主屏），而不是上次的普通位置。
     if state.width >= 800 && state.height >= 600 {
         let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize {
             width: state.width,
@@ -543,6 +566,12 @@ fn window_state_restore(path: &std::path::Path, window: &tauri::WebviewWindow) {
                 y: state.y,
             }));
         }
+    }
+    // 普通几何就位后再回放最大化/全屏（全屏优先）。
+    if state.fullscreen {
+        let _ = window.set_fullscreen(true);
+    } else if state.maximized {
+        let _ = window.maximize();
     }
 }
 
@@ -3953,16 +3982,29 @@ pub fn app_init_run() {
         })
         // 主窗口关闭拦截：先让前端保存批注/阅读位置，保存完成由 app_confirm_close 放行
         .on_window_event(|window, event| {
-            // 退出前记住窗口几何：最大化/全屏/最后尺寸位置。
-            // 只在主窗口上记录，OOBE 等临时窗口不参与。
-            if window.label() == "main"
-                && matches!(event,
-                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed)
-            {
-                if let Ok(config_dir) = window.app_handle().path().app_config_dir() {
-                    if let Some(w) = window.app_handle().get_webview_window("main") {
-                        window_state_save(&config_dir.join("window-state.json"), &w);
+            // 窗口几何：移动/缩放只更新内存，关闭时才写盘（见 PENDING_WINDOW_STATE）。
+            // 普通状态下就记下位置，是因为一旦最大化 outer_* 就变成最大化矩形，
+            // 之后再读已经拿不到用户原来的位置了。
+            if window.label() == "main" {
+                match event {
+                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                        if let (Ok(config_dir), Some(w)) = (
+                            window.app_handle().path().app_config_dir(),
+                            window.app_handle().get_webview_window("main"),
+                        ) {
+                            window_state_capture(&config_dir.join("window-state.json"), &w);
+                        }
                     }
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                        if let Ok(config_dir) = window.app_handle().path().app_config_dir() {
+                            let path = config_dir.join("window-state.json");
+                            if let Some(w) = window.app_handle().get_webview_window("main") {
+                                window_state_capture(&path, &w);
+                            }
+                            window_state_flush(&path);
+                        }
+                    }
+                    _ => {}
                 }
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

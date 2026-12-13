@@ -23,7 +23,16 @@ ok('默认窗口居中', conf.app.windows[0].center === true);
 
 console.log('--- 状态结构 ---');
 ok('状态文件独立于 config.json',
-  /window-state\.json/.test(rust) && /window_state_load/.test(rust) && /window_state_save/.test(rust));
+  /window-state\.json/.test(rust) && /window_state_load/.test(rust) && /window_state_flush/.test(rust));
+const captureBody = /fn window_state_capture\([^)]*\) \{([\s\S]*?)\n\}/.exec(rust)?.[1] || '';
+ok('移动/缩放只写内存，关闭才落盘',
+  /PENDING_WINDOW_STATE/.test(rust) && captureBody.length > 0 && !/std::fs::write/.test(captureBody));
+ok('Moved/Resized 事件更新内存',
+  /tauri::WindowEvent::Moved\(_\)\s*\|\s*tauri::WindowEvent::Resized\(_\)/.test(rust));
+ok('最大化时保留上一次普通几何（不被最大化矩形覆盖）',
+  /if maximized \|\| fullscreen \{[\s\S]{0,120}?prev\.width, prev\.height, prev\.x, prev\.y/.test(rust));
+ok('窗口已销毁时不拿 0 覆盖好数据',
+  /let \(Ok\(size\), Ok\(pos\)\) = \(window\.outer_size\(\), window\.outer_position\(\)\) else \{[\s\S]{0,120}?return;/.test(rust));
 for (const f of ['maximized', 'fullscreen', 'width', 'height', 'x', 'y']) {
   ok('记录 ' + f, new RegExp('\\b' + f + ':\\s*(bool|u32|i32)').test(rust));
 }
