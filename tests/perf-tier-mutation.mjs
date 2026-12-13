@@ -378,8 +378,11 @@ const rep = (t, find, to) => {
   const re = new RegExp(find.split(/\r?\n/).map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\r?\\n'), 'g');
   return t.replace(re, to.split(/\r?\n/).map((s) => s.replace(/\$/g, '$$$$')).join('\r\n'));
 };
+// 基线只跑一次：每个变异前源码都已 restore() 回原样，68 次 before 是同一结果。
+// 原来在循环里跑，等于 68 × 6 = 408 次多余的进程启动，整套耗时正好顶到
+// run-all 的 600s 单测上限（机器一忙就超时）。
+const before = run();
 for (const [label, file, mutate, expect] of MUTATIONS) {
-  const before = run();
   const src = fs.readFileSync(P[file], 'utf8');
   const next = mutate(src);
   if (next === src) {

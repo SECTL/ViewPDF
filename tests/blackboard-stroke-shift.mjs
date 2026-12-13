@@ -26,6 +26,7 @@ const stripComments = (s) => s
   .replace(/\/\*[\s\S]*?\*\//g, '')
   .replace(/(^|[\s;{}])\/\/[^\n]*/g, '$1');
 const BBs = stripComments(BB);
+const DEs = stripComments(DE);
 const OVs = stripComments(OV);
 
 function extractMethod(src, name, paramNames, extra = {}) {
@@ -216,6 +217,24 @@ const run = () => {
     ok('await 提交语句存在', awaited >= 0);
     ok('清空 batch_draw 在 await 之后', awaited >= 0 && cleared > awaited);
     ok('提交有 catch（不产生未处理 rejection）', b.includes('catch'));
+  }
+
+  // ===== 8. 多指归属：一笔画/一次拖拽只认起手的那根指针 =====
+  {
+    const owns = extractMethod(DE, '_owns_pointer', ['e']);
+    const drawing = { is_drawing: true, _stroke_pointer_id: 5, _move_state: null, _move_pointer_id: null };
+    eq('笔画中：非归属指针被拒', owns.call(drawing, { pointerId: 7 }), false);
+    eq('笔画中：归属指针放行', owns.call(drawing, { pointerId: 5 }), true);
+    eq('笔画中：mouse 无 pointerId 视为属于', owns.call(drawing, {}), true);
+    const moving = { is_drawing: false, _stroke_pointer_id: null, _move_state: {}, _move_pointer_id: 9 };
+    eq('平移中：非归属指针被拒', owns.call(moving, { pointerId: 7 }), false);
+    eq('平移中：归属指针放行', owns.call(moving, { pointerId: 9 }), true);
+
+    ok('move 入口校验归属', /handle_pointer_move\(e\)\s*\{[\s\S]{0,400}?_owns_pointer\(e\)/.test(DEs));
+    ok('up 入口校验归属', /handle_pointer_up\(e\)\s*\{[\s\S]{0,400}?_owns_pointer\(e\)/.test(DEs));
+    ok('起笔记录归属指针', /this\._stroke_pointer_id = pid;/.test(DEs));
+    ok('pinch 接上 blockStart（100ms 规则）', /pinch\.blockStart = \(\) => !!this\.drawing_engine\?\.is_drawing &&[\s\S]{0,160}?PINCH_IGNORE_NEW_FINGER_AFTER_MS/.test(BBs));
+    ok('pinch 接上 pointerFilter（排除被忽略的指针）', /pinch\.setPointerFilter\(\(id\) => !this\._ignoredFingerIds\.has\(id\)\)/.test(BBs));
   }
 
 };

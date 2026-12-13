@@ -132,6 +132,46 @@ const M = [
     from: '                        await this.drawing_engine._submit_stroke();\n                    } catch (err) {\n                        console.error(\'[blackboard] 捏合起手提交笔画失败:\', err);\n                    }\n                }\n                if (this.drawing_engine.batch_draw) {\n                    this.drawing_engine.batch_draw.batch_draw_delete_all();\n                }',
     to: '                    if (this.drawing_engine.batch_draw) {\n                        this.drawing_engine.batch_draw.batch_draw_delete_all();\n                    }\n                    await this.drawing_engine._submit_stroke();',
   },
+  {
+    label: '归属判断被改成永远放行（第二指可续画）',
+    expect: '笔画中：非归属指针被拒',
+    file: 'src/modules/blackboard/drawing-engine.js',
+    from: 'return e.pointerId === this._stroke_pointer_id;',
+    to: 'return true;',
+  },
+  {
+    label: 'move 入口不再校验归属',
+    expect: 'move 入口校验归属',
+    file: 'src/modules/blackboard/drawing-engine.js',
+    from: '    handle_pointer_move(e) {\n        e.preventDefault();\n        if (!this._painting_allowed) return;\n        if (!this._owns_pointer(e)) return;',
+    to: '    handle_pointer_move(e) {\n        e.preventDefault();\n        if (!this._painting_allowed) return;',
+  },
+  {
+    label: 'up 入口不再校验归属（第二指抬起收笔）',
+    expect: 'up 入口校验归属',
+    file: 'src/modules/blackboard/drawing-engine.js',
+    from: '    async handle_pointer_up(e) {\n        if (!this._owns_pointer(e)) return;',
+    to: '    async handle_pointer_up(e) {',
+  },
+  {
+    label: '起笔不记录归属指针',
+    expect: '起笔记录归属指针',
+    file: 'src/modules/blackboard/drawing-engine.js',
+    from: 'this._stroke_pointer_id = pid;',
+    to: 'this._stroke_pointer_id = null;',
+  },
+  {
+    label: 'pinch 没接上 blockStart（100ms 规则不生效）',
+    expect: 'pinch 接上 blockStart（100ms 规则）',
+    from: 'pinch.blockStart = () => !!this.drawing_engine?.is_drawing &&\n            performance.now() - this.drawing_engine._stroke_started_at > PINCH_IGNORE_NEW_FINGER_AFTER_MS;',
+    to: 'pinch.blockStart = null;',
+  },
+  {
+    label: 'pinch 没接上 pointerFilter',
+    expect: 'pinch 接上 pointerFilter（排除被忽略的指针）',
+    from: 'pinch.setPointerFilter((id) => !this._ignoredFingerIds.has(id));',
+    to: 'pinch.setPointerFilter(null);',
+  },
 ];
 
 let pass = 0, fail = 0;

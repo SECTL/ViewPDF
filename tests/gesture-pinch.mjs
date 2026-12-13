@@ -200,6 +200,114 @@ function begin(ctxPinch) {
   eq('rAF 已清', c.p._emitRafId, null);
 }
 
+/* ══════════ 7. blockStart：误触窗口内整体拦下 pinch ══════════ */
+{
+  const c = makePinch();
+  let blocked = true;
+  c.p.blockStart = () => blocked;
+  c.input.set([{ id: 1, x: 0, y: 0 }, { id: 2, x: 100, y: 0 }]);
+  c.p._onInputDown({ id: 1 });
+  eq('blockStart 为真：第二指不启动 pinch', c.p.isPinching, false);
+  eq('  不进入 pending', c.p._isPending, false);
+  eq('  onPinchStarted 未触发', c.starts.length, 0);
+  blocked = false;
+  c.p._onInputDown({ id: 1 });
+  eq('blockStart 为假：恢复启动', c.p.isPinching, true);
+}
+{
+  const c = makePinch();
+  c.p.blockStart = () => true;
+  c.p._isPending = true;
+  c.p._pendingPinchIds = [1, 2];
+  c.p._pendingStartPos0 = { x: 0, y: 0 };
+  c.p._pendingStartPos1 = { x: 100, y: 0 };
+  c.input.set([{ id: 1, x: 20, y: 0 }, { id: 2, x: 130, y: 0 }]);
+  c.p._onInputMove({});
+  eq('pending 期间被 blockStart 拦下：不激活', c.p.isPinching, false);
+  eq('  pending 被清除', c.p._isPending, false);
+}
+
+/* ══════════ 8. pointerFilter：被忽略的误触手指不参与配对 ══════════ */
+{
+  const c = makePinch();
+  c.p.setPointerFilter((id) => id !== 2);
+  c.input.set([{ id: 1, x: 0, y: 0 }, { id: 2, x: 100, y: 0 }]);
+  c.p._onInputDown({ id: 1 });
+  eq('过滤后只剩一个有效指针：不启动', c.p.isPinching, false);
+  c.input.set([{ id: 1, x: 0, y: 0 }, { id: 2, x: 100, y: 0 }, { id: 3, x: 80, y: 0 }]);
+  c.p._onInputDown({ id: 3 });
+  eq('过滤后两个有效指针：启动', c.p.isPinching, true);
+  eq('  pinchIds 取的是有效指针', c.p._pinchIds.join(), '1,3');
+  c.p.setPointerFilter(null);
+  eq('传 null 恢复全部参与', c.p._pointerFilter, null);
+}
+{
+  // 过滤同样作用于帧发射：被过滤的指针不参与位置配对
+  const c = makePinch();
+  begin(c);
+  c.p.setPointerFilter((id) => id !== 2);
+  c.input.set([{ id: 1, x: -15, y: 0 }, { id: 2, x: 300, y: 0 }]);
+  c.p._emit_pinch_frame();
+  eq('被过滤指针不参与帧发射（距离按有效指针算，单指→不发射）', c.deltas.length, 0);
+}
+
+/* ══════════ 9. scaleArmDistance：批注模式先平移、后缩放 ══════════ */
+{
+  const c = makePinch();
+  begin(c);
+  c.p.scaleArmDistance = 40;  // 初始距离 100、中点 50
+  // 间距 120（变化 20 < 40）、中点不变 → 不发射
+  c.input.set([{ id: 1, x: -10, y: 0 }, { id: 2, x: 110, y: 0 }]);
+  c.p._emit_pinch_frame();
+  eq('未达启动距离：不缩放', c.deltas.length, 0);
+  eq('  尚未启动', c.p._scaleArmed, false);
+
+  // 间距 138（变化 38 < 40）：仍不缩放，但参考距离必须持续跟随
+  c.input.set([{ id: 1, x: -19, y: 0 }, { id: 2, x: 119, y: 0 }]);
+  c.p._emit_pinch_frame();
+  eq('未达启动距离：不缩放', c.deltas.length, 0);
+  eq('未达启动距离：参考距离持续跟随', c.p._prevDistance, 138);
+
+  // 间距 160 → 启动；比值从 138 起算，而不是 160/100
+  c.input.set([{ id: 1, x: -30, y: 0 }, { id: 2, x: 130, y: 0 }]);
+  c.p._emit_pinch_frame();
+  eq('达到启动距离：开始缩放', c.p._scaleArmed, true);
+  ok('  从当前间距平滑开始（160/138，不是 160/100）',
+    Math.abs(c.deltas[0].scale - 160 / 138) < 1e-9, 'scale=' + c.deltas[0].scale);
+
+  // 新一轮 pinch 重新等待启动
+  c.p._finishPinch(VirtualDeviceType.Device);
+  c.p._startPinch({ x: 0, y: 0 }, { x: 100, y: 0 });
+  eq('新一轮 pinch 重新等待启动', c.p._scaleArmed, false);
+}
+{
+  // 未启动期间只平移：中点移动、比值恒 1
+  const c = makePinch();
+  begin(c);
+  c.p.scaleArmDistance = 40;
+  c.input.set([{ id: 1, x: -5, y: 0 }, { id: 2, x: 125, y: 0 }]); // 间距 130，中点 60
+  c.p._emit_pinch_frame();
+  eq('未达启动距离：只平移', c.deltas.length, 1);
+  eq('  平移帧缩放比为 1', c.deltas[0].scale, 1);
+  eq('  中点跟随', c.deltas[0].centerX, 60);
+
+  c.input.set([{ id: 1, x: -4, y: 0 }, { id: 2, x: 132, y: 0 }]); // 间距 136，中点 64
+  c.p._emit_pinch_frame();
+  eq('  仍在未启动区：继续只平移', c.deltas.length, 2);
+  eq('  缩放比仍为 1', c.deltas[1].scale, 1);
+}
+{
+  // 0 = 不启用（移动模式）：立即缩放
+  const c = makePinch();
+  begin(c);
+  c.input.set([{ id: 1, x: -10, y: 0 }, { id: 2, x: 110, y: 0 }]);
+  c.p._emit_pinch_frame(); // 建参考 120
+  c.input.set([{ id: 1, x: -30, y: 0 }, { id: 2, x: 130, y: 0 }]);
+  c.p._emit_pinch_frame();
+  ok('移动模式（0）：立即缩放', c.deltas.length === 1 && Math.abs(c.deltas[0].scale - 160 / 120) < 1e-9,
+    'n=' + c.deltas.length + ' scale=' + (c.deltas[0] && c.deltas[0].scale));
+}
+
 console.log('');
 console.log('==== ' + pass + ' passed, ' + fail + ' failed ====');
 process.exit(fail ? 1 : 0);

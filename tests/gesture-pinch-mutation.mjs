@@ -54,6 +54,64 @@ const M = [
     from: `if (f0Moved && f1Moved) {`,
     to: `if (f0Moved || f1Moved) {`,
   },
+  {
+    label: '起手拦截被去掉（100ms 后的误触仍启动 pinch）',
+    expect: 'blockStart 为真：第二指不启动 pinch',
+    file: 'pinch-zoom-v2.js',
+    from: `        if (this.blockStart && this.blockStart()) return;`,
+    to: `        /* 起手拦截被移除 */ ;`,
+  },
+  {
+    label: 'pending 阶段不检查起手拦截（等待中照样升级成 pinch）',
+    expect: 'pending 期间被 blockStart 拦下：不激活',
+    file: 'pinch-zoom-v2.js',
+    from: `            if (this.blockStart && this.blockStart()) {
+                this._isPending = false;
+                this._pendingPinchIds = [];
+                return;
+            }`,
+    to: `            /* pending 拦截被移除 */ ;`,
+  },
+  {
+    label: '指针过滤被去掉（被忽略的手指仍参与配对）',
+    expect: '过滤后只剩一个有效指针：不启动',
+    file: 'pinch-zoom-v2.js',
+    from: `            if (this._pointerFilter(events[i].id)) out[n++] = events[i];`,
+    to: `            out[n++] = events[i];`,
+  },
+  {
+    label: '缩放启动距离被忽略（未到阈值就缩放）',
+    expect: '未达启动距离：不缩放',
+    file: 'pinch-zoom-v2.js',
+    from: `        if (this._scaleArmDistance > 0 && !this._scaleArmed) {`,
+    to: `        if (false) {`,
+  },
+  {
+    label: '启动距离的 setter 不生效（永远 0）',
+    expect: '未达启动距离：不缩放',
+    file: 'pinch-zoom-v2.js',
+    from: `        this._scaleArmDistance = Math.max(0, v || 0);`,
+    to: `        this._scaleArmDistance = 0;`,
+  },
+  {
+    label: '未启动期间参考距离不跟随（过阈值猛跳一下）',
+    expect: '未达启动距离：参考距离持续跟随',
+    file: 'pinch-zoom-v2.js',
+    from: `            if (Math.abs(currentDist - this._initialDistance) < this._scaleArmDistance) {
+                this._prevDistance = Math.max(currentDist, PINCH_MIN_DISTANCE);
+                incrementalRatio = 1;`,
+    to: `            if (Math.abs(currentDist - this._initialDistance) < this._scaleArmDistance) {
+                incrementalRatio = 1;`,
+  },
+  {
+    label: '新一轮 pinch 不复位启动标志（第二次不再等待）',
+    expect: '新一轮 pinch 重新等待启动',
+    file: 'pinch-zoom-v2.js',
+    from: `        this._beyondTolerance = false;
+        this._scaleArmed = false;`,
+    to: `        this._beyondTolerance = false;
+        this._scaleArmed = true;`,
+  },
 ];
 
 let pass = 0, fail = 0, skip = 0;

@@ -129,7 +129,7 @@ const MUTATIONS = [
     label: '多指守卫移除',
     expect: '多指：页面外不起拖',
     scope: 'down',
-    from: 'if (input.activeCount > 1) return;',
+    from: 'if (others.length > 0) return;',
     to: '',
   },
   {

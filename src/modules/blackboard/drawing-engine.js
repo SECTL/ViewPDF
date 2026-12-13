@@ -40,6 +40,11 @@ export class DrawingEngine {
         // 当前笔画状态
         this.is_drawing = false;
         this.current_stroke = null;
+        // 笔画归属指针：只有按下时的那根手指能续画/收笔。
+        // 第二指（掌托/误触）的 move/up 不得写进同一笔画或提前收笔。
+        this._stroke_pointer_id = null;
+        this._stroke_started_at = 0;
+        this._move_pointer_id = null;
         this.last_x = 0;
         this.last_y = 0;
         this.cached_draw_type = null;
@@ -327,16 +332,26 @@ export class DrawingEngine {
         this.draw_canvas_rect = this._get_canvas_rect();
         if (!this.draw_canvas_rect) return;
 
+        const pid = e.pointerId !== undefined ? e.pointerId : null;
+        // 已有笔画/平移在手：另一根指针（第二指）不得接管
+        if (this.is_drawing && this._stroke_pointer_id !== null && pid !== null &&
+            pid !== this._stroke_pointer_id) return;
+        if (this._move_state && this._move_pointer_id !== null && pid !== null &&
+            pid !== this._move_pointer_id) return;
+
         const inv = 1 / this._fetch_safe_scale();
 
         if (this.draw_mode === 'move') {
             const s_origin = this.coord.get_origin();
+            this._move_pointer_id = pid;
             this._move_state = {
                 start_x: e.clientX - (s_origin?.x || 0),
                 start_y: e.clientY - (s_origin?.y || 0)
             };
         } else if (this.draw_mode === 'comment' || this.draw_mode === 'eraser') {
             this.is_drawing = true;
+            this._stroke_pointer_id = pid;
+            this._stroke_started_at = performance.now();
             this.last_x = (e.clientX - this.draw_canvas_rect.left) * inv;
             this.last_y = (e.clientY - this.draw_canvas_rect.top) * inv;
             this._start_stroke(this.draw_mode === 'comment' ? 'draw' : 'erase');
@@ -347,9 +362,22 @@ export class DrawingEngine {
         }
     }
 
+    /** 事件是否属于当前笔画/平移的归属指针（mouse 事件没有 pointerId，视为属于） */
+    _owns_pointer(e) {
+        if (e.pointerId === undefined) return true;
+        if (this.is_drawing && this._stroke_pointer_id !== null) {
+            return e.pointerId === this._stroke_pointer_id;
+        }
+        if (this._move_state && this._move_pointer_id !== null) {
+            return e.pointerId === this._move_pointer_id;
+        }
+        return true;
+    }
+
     handle_pointer_move(e) {
         e.preventDefault();
         if (!this._painting_allowed) return;
+        if (!this._owns_pointer(e)) return;
 
         if (this.draw_mode === 'eraser' && this.is_drawing) {
             this._update_eraser_hint_position(e.clientX, e.clientY);
@@ -390,12 +418,15 @@ export class DrawingEngine {
     }
 
     async handle_pointer_up(e) {
+        if (!this._owns_pointer(e)) return;
         if (this._move_state) {
             this._move_state = null;
+            this._move_pointer_id = null;
             return;
         }
         if (!this.is_drawing) return;
         this.is_drawing = false;
+        this._stroke_pointer_id = null;
         this.draw_canvas_rect = null;
         if (this.draw_mode === 'eraser') this._hide_eraser_hint();
         await this._submit_stroke();

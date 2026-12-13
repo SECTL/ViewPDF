@@ -761,8 +761,8 @@ console.log('--- 运动期降密度 / 停止后升清（2026-10-02 用户指定�
   eq('_release_pdf_page_render 存在', rel.length > 0, true);
   const arch = method('_archive_page_bitmap') || '';
   eq('_archive_page_bitmap 存在', arch.length > 0, true);
-  eq('运动期跳过 createImageBitmap 留档（每页一次同步 GPU 回读）',
-     /_bitmap_cache_peek\([\s\S]{0,400}_pdf_motion_dpr_active\(\)/.test(arch), true);
+  eq('连续滑动期跳过 createImageBitmap 留档（每页一次同步 GPU 回读）',
+     /_bitmap_cache_peek\([\s\S]{0,400}_dr_renders_paused\(\) && this\._dr_flip_anim_timer === null/.test(arch), true);
   eq('close 必须清理升清补扫定时器',
      /_dr_motion_upgrade_timer != null\)[\s\S]{0,120}clearTimeout\(this\._dr_motion_upgrade_timer\)/.test(dr), true);
 

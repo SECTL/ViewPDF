@@ -33,8 +33,11 @@ const settle = (p, ms = 2000) => Promise.race([
 // `new Function` 的形参是**创建时按值捕获**的。若直接传 mock 对象，第二轮换掉的
 // mock 就打不进去了 —— 而症状是「所有断言一起失败」而非任何报错。
 // 传一个转发到当前 mock 的 getter 代理。
-let CURRENT_INPUT = { activeCount: 1 };
-const inputProxy = { get activeCount() { return CURRENT_INPUT.activeCount; } };
+let CURRENT_INPUT = { activeCount: 1, activeEvents: [] };
+const inputProxy = {
+  get activeCount() { return CURRENT_INPUT.activeCount; },
+  get activeEvents() { return CURRENT_INPUT.activeEvents || []; },
+};
 const windowMock = { main_hide_pen_control_panel: () => {} };
 const perfMock = { now: () => 1000 };
 
@@ -112,6 +115,9 @@ function build({ draw_mode = 'comment', active_page_index = 0 } = {}) {
     _dr_last_move_time: null,
     _dr_last_canvas_x: null, _dr_last_canvas_y: null,
     _dragFingerId: null,
+    _strokeFingerId: null,
+    _strokeStartedAt: 0,
+    _ignoredFingerIds: new Set(),
     _dr_multi_touch_active: true,
     last_x: 0, last_y: 0,
     draw_canvas_rect: null,
@@ -163,7 +169,11 @@ const run1 = async (label, p) => {
 };
 
 const down = (self, target, pos = { x: 300, y: 400 }, id = 1, activeCount = 1) => {
-  CURRENT_INPUT = { activeCount };
+  const activeEvents = [];
+  for (let i = 0; i < activeCount; i++) {
+    activeEvents.push({ id: i === 0 ? id : 1000 + i, position: pos });
+  }
+  CURRENT_INPUT = { activeCount, activeEvents };
   return inputDown.call(self, { id, position: pos, originEvent: { target, pressure: 0.5 } });
 };
 const moveEv = (self, pos, id = 1) =>

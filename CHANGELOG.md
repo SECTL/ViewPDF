@@ -81,6 +81,16 @@
 
 新增 3 个执行型守卫 + 1 个变异自检：`tests/pdf-password.mjs`（不弹框 / 问一次 / 连错 10 次仍可解开 / 取消 / 会话缓存）、`tests/doc-info.mjs`、`tests/outline.mjs`、`tests/pdf-view-features-mutation.mjs`（12 项变异）。文件属性从主页侧边栏改为每个文件行的入口，改为 `tests/file-properties.mjs`（入口位置 + 真实执行：已打开复用 / 未打开临时开销毁 / Word 提示 / 取消不误报）与 `tests/file-properties-mutation.mjs`（12 项变异）。MD5 / 缓存 id 修复另加 `tests/doc-cache-id.mjs`（执行选 id + 哈希重试）与 `tests/doc-cache-id-mutation.mjs`（9 项变异）。侧边栏改动另加 `tests/sidebar-thumb-lane-res.mjs`（33 项：车道隔离 / 正文优先 / 抢占 / 降分辨率 / 宽度步长一致）与 `tests/sidebar-thumb-lane-res-mutation.mjs`（12 项变异）；`render-cancel-exec`、`large-doc-harness`、`native-file-io`（`main_get_pdf_source` 计数 3 → 4，第四条来自文件属性入口）、`perf-tier-mutation`、`large-doc-mutation` 的锚点同步适配。`fullscreen-button.mjs` 的 click 绑定守卫从宽泛的 `addEventListener('click')` 收紧到 `fs_btn.addEventListener`（旁边新增按钮会让宽泛正则漏掉「删掉绑定」的变异）；`native-file-io` / `open-stress` / `worker-source-bytes` / `pdfjs-assets` / `sidebar-page-follow` 等 8 个既有守卫的锚点与计数同步适配新结构。
 
+### 修复（多指手势污染笔画）
+
+- **两指缩放时画出细线**：`inputMove` / `inputUp` 不区分是哪根手指，第二指的每次移动都被写进同一笔画（`last_x/last_y` 共享，于是在两指之间来回连线），第二指抬起还会直接收笔；pinch 起手时这段混合笔画又被 `_submit_stroke()` 真正提交进历史。现在笔画与拖拽各自归属于起手的那根指针（`_strokeFingerId` / `_dragFingerId`，小黑板为 `_stroke_pointer_id`），其它指针的 move/up 一律忽略。
+- **绘制时误触不再打断笔画**：起笔超过 100ms（`PINCH_IGNORE_NEW_FINGER_AFTER_MS`，定义在 `gesture/tolerance.js`）后落下的手指被标记为忽略，直到抬起：不缩放、不打断笔画、不挡住后续起笔；100ms 内的第二指仍按双指手势处理（此时笔画最多一个点）。`PinchZoomSourceV2` 新增 `blockStart` 与 `pointerFilter` 两个接入口。
+- **批注模式两指缩放增加启动距离**：两指间距相对初始值变化不足 40px（`PINCH_ANNOTATE_SCALE_ARM_PX`）前只平移、不缩放，超过后才从当前间距平滑开始；移动模式不受影响（启动距离为 0）。
+- **双指惯性速度改为两指分别取样再平均**：此前用画布位置估速度，缩放时画布会因锚点变化而移动，纯缩放松手也会被甩出去。现在每根手指各自归一化并平滑，再取平均（两指反向张开互相抵消、同向平移即平移速度），且**最后一根手指抬起时才补上惯性的启动点**（两指通常先后抬起，pinch 在第一指抬起时就已结束，旧实现几乎永远触发不了双指惯性）。
+- **翻页动画期间不再提前释放旧页画布**：动画是 360ms 的 CSS 插值，而可见性扫描用的是落点逻辑位置 —— 第一帧就把「起点可见、落点不可见」的旧页判 hidden 并立即摘掉画布，旧页在滑出途中变白。现在动画期间只累积可见集、不回收，动画结束的补扫统一处理。
+- **翻页时不再跳过位图留档**：原先运动期一律跳过 `createImageBitmap` 回读；但翻页动画期间主线程是空闲的，而翻回上一页很常见。现在只在连续滑动（`_dr_renders_paused`）时跳过，翻页照常留档，翻回零栅格化。
+- 新增执行型守卫 `tests/reader-multitouch-stroke.mjs` 与变异自检（13 项）；`gesture-pinch` / `blackboard-stroke-shift` 同步扩展。
+
 ## v0.4.0（2026-10-04）
 
 ### 新增

@@ -4,7 +4,7 @@
  * 工具栏全部在右侧，支持 IntersectionObserver 懒加载
  */
 
-import { InputSource, PinchZoomSourceV2, ZoomWallDamper } from '../gesture/index.js';
+import { InputSource, PinchZoomSourceV2, ZoomWallDamper, PINCH_IGNORE_NEW_FINGER_AFTER_MS, PINCH_ANNOTATE_SCALE_ARM_PX } from '../gesture/index.js';
 import { DocumentReaderPageManager } from './document_reader_page.js';
 // 实验性分层混合渲染：独立管线，与下方旧栅格路径完全隔离。
 // 旧路径只有一个总入口（_render_pdf_page_direct 顶部的 _hybrid.render）。
@@ -485,6 +485,13 @@ class DocumentReaderManager {
         this.dr_start_canvas_y = 0;
         this.dr_start_distance_sq = 0;
         this._dragFingerId = null;
+        // 笔画归属：只有起笔的那根手指能续画/收笔。第二指（掌托/误触）的
+        // move/up 既不进笔画，也不结束笔画。
+        this._strokeFingerId = null;
+        this._strokeStartedAt = 0;
+        // 本次手势内被忽略的误触手指（起笔 >100ms 后落下）。它们不参与
+        // pinch 配对、不挡住后续起笔，抬起时移除。
+        this._ignoredFingerIds = new Set();
         this._pinchProcessedFirstDelta = false;
         this.dr_min_scale = 0.25;
         this.dr_max_scale = 4;
@@ -1687,6 +1694,9 @@ class DocumentReaderManager {
         this.dr_canvas_y = 0;
         this.dr_is_scaling = false;
         this.dr_is_dragging = false;
+        this._dragFingerId = null;
+        this._strokeFingerId = null;
+        this._ignoredFingerIds.clear();
         this.dr_move_bound = { min_x: 0, max_x: 0, min_y: 0, max_y: 0 };
         this.dr_cached_inv_scale = 1;
         this._dr_mb_cache_cw = -1;
@@ -2776,13 +2786,25 @@ class DocumentReaderManager {
         // 快速滚动时合成层内存暴涨（真机滑动卡顿的主源）；而窗口内的非可见页又被
         // 每帧无条件 hidden，_gpu_cleanup_delay_ms 防抖定时器被反复重置、形同虚设。
         // 改为：上帧可见、本帧不在可见集 → 才算真正离开视口，hidden 恰好一次。
+        //
+        // 翻页动画期间例外（2026-12 真机）：动画是 360ms 的 CSS 插值，而本扫描按
+        // **落点逻辑位置**判定。动画第一帧就把「起点可见、落点不可见」的旧页判 hidden，
+        // _on_page_hidden 会立即摘掉它的画布，可屏幕上旧页还在滑出 → 白一下。
+        // 所以动画中只合并进 _dr_prev_visible、不回收；动画结束的补扫（_dr_flip_animate_start
+        // 的定时器）再统一 hidden。
         const prev_visible = this._dr_prev_visible;
-        if (prev_visible) {
-            for (const i of prev_visible) {
-                if (!cur_visible.has(i)) this._on_page_hidden(i);
+        if (this._dr_flip_anim_timer !== null) {
+            this._dr_prev_visible = prev_visible
+                ? new Set([...prev_visible, ...cur_visible])
+                : cur_visible;
+        } else {
+            if (prev_visible) {
+                for (const i of prev_visible) {
+                    if (!cur_visible.has(i)) this._on_page_hidden(i);
+                }
             }
+            this._dr_prev_visible = cur_visible;
         }
-        this._dr_prev_visible = cur_visible;
 
         // 近邻预挂载：活动页前后各 PREMOUNT_NEAR_PAGES 页的真实 DOM 直接建好，
         // 翻页/小幅滑动时它们已在文档树里，不必等进入视口才现场建 canvas（卡顿源）。
@@ -5572,8 +5594,12 @@ class DocumentReaderManager {
         if (!canvas || !(canvas.width > 0) || !(canvas.height > 0)) return;
         if (!(page_data.pdf_render_css_width > 0) || !(page_data.pdf_render_dpr > 0)) return;
         if (this._bitmap_cache_peek(page_index, page_data.pdf_render_css_width)) return;
-        // 运动期 createImageBitmap 是 GPU→CPU 同步回读，滑行中翻回概率极低，不值。
-        if (this._pdf_motion_dpr_active()) return;
+        // 连续滑动期 createImageBitmap 是 GPU→CPU 同步回读，滑行中翻回概率极低，不值。
+        // 但离散翻页不在此列：翻页动画（_dr_flip_anim_timer 非空）期间主线程是空闲的，
+        // 而翻回上一页是常见操作 —— 跳过留档会让它必然重新栅格化（白一下再重渲）。
+        // 用 _dr_renders_paused 而不是 _pdf_motion_dpr_active：后者还包含翻页后的
+        // 降密度保持窗口，那不是「正在连续滑动」。
+        if (this._dr_renders_paused() && this._dr_flip_anim_timer === null) return;
         const css_w = page_data.pdf_render_css_width;
         const dpr = page_data.pdf_render_dpr;
         const w = canvas.width, h = canvas.height;
@@ -6388,8 +6414,22 @@ class DocumentReaderManager {
             // 缩放中不处理任何状态切换，直到手势结束重置
             if (this.dr_is_scaling) return;
 
-            // 非第一指不处理（后续手指留给 PinchZoomSourceV2）
-            if (input.activeCount > 1) return;
+            // 多指：除本次手势内已被忽略的误触手指外，其余在屏手指都要让路
+            // （后续手指留给 PinchZoomSourceV2）。
+            if (input.activeCount > 1) {
+                const others = [];
+                for (const e of input.activeEvents) {
+                    if (e.id !== ev.id && !this._ignoredFingerIds.has(e.id)) others.push(e);
+                }
+                // 起笔已超过 100ms：新落下的手指是掌托/误触，本轮手势内忽略它。
+                // 必须在 PinchZoomSourceV2 的 inputDown 之前标记（本 handler 先注册），
+                // 它的 pointerFilter 才来得及把这根手指排除出 pinch 配对。
+                if (this.is_drawing &&
+                    performance.now() - this._strokeStartedAt > PINCH_IGNORE_NEW_FINGER_AFTER_MS) {
+                    this._ignoredFingerIds.add(ev.id);
+                }
+                if (others.length > 0) return;
+            }
 
             // 页面选择。**命中页面才切页，未命中不 return** —— 页面以外要落到
             // 下面的平移分支去。旧实现在这里 `if (!target) return;`，于是纸张
@@ -6444,6 +6484,9 @@ class DocumentReaderManager {
             // 批注 / 擦除模式
             if (this.draw_mode === 'comment' || this.draw_mode === 'eraser') {
                 this.is_drawing = true;
+                // 笔画归属：后续只认这根手指的 move/up（见 inputMove/inputUp）
+                this._strokeFingerId = ev.id;
+                this._strokeStartedAt = performance.now();
                 if (this._scroll_container) {
                     this._scroll_container.style.touchAction = 'none';
                 }
@@ -6476,6 +6519,9 @@ class DocumentReaderManager {
                 // 缩放进行中：拖拽与缩放锚点冲突，完全交由 pinch 处理位置
                 if (this.dr_is_scaling) return;
 
+                // 只认起手的那根手指：第二指（掌托/误触）的 move 不能把画布拽走
+                if (this._dragFingerId !== null && ev.id !== this._dragFingerId) return;
+
                 this.dr_canvas_x = ev.position.x - this.dr_start_drag_x;
                 this.dr_canvas_y = ev.position.y - this.dr_start_drag_y;
                 this._dr_update_canvas_position();
@@ -6490,6 +6536,10 @@ class DocumentReaderManager {
             }
 
             if (!this.is_drawing || this.active_page_index < 0) return;
+
+            // 笔画归属：被忽略的第二指/掌托的 move 不得写进同一笔画
+            // （last_x/last_y 是共享的，不过滤就会在两指之间来回连线）
+            if (this._strokeFingerId !== null && ev.id !== this._strokeFingerId) return;
 
             this.current_pressure = ev.originEvent?.pressure || 0.5;
 
@@ -6506,6 +6556,7 @@ class DocumentReaderManager {
             const px = ev.position.x, py = ev.position.y;
             if (px < rect.left || px > rect.right || py < rect.top || py > rect.bottom) {
                 this.is_drawing = false;
+                this._strokeFingerId = null;
                 this.draw_canvas_rect = null;
                 await this._submit_stroke();
                 return;
@@ -6532,14 +6583,21 @@ class DocumentReaderManager {
         });
 
         input.on('inputUp', async (ev) => {
+            // 该误触手指离场：后续手势不再需要忽略它
+            this._ignoredFingerIds.delete(ev.id);
+
             if (this.dr_is_dragging) {
+                // 只认起手的那根手指：第二指抬起不能结束拖拽
+                if (this._dragFingerId !== null && ev.id !== this._dragFingerId) return;
                 // 缩放进行中：拖拽位置已不准确，跳过 momentum 避免抖动
                 if (this.dr_is_scaling) {
                     this.dr_is_dragging = false;
+                    this._dragFingerId = null;
                     this._dr_schedule_disable_smooth_transform();
                     return;
                 }
                 this.dr_is_dragging = false;
+                this._dragFingerId = null;
                 if (this.draw_mode === 'move' && (Math.abs(this._dr_gesture_vx) > 2 || Math.abs(this._dr_gesture_vy) > 2)) {
                     this._dr_update_move_bound();
                     this._dr_update_canvas_position();
@@ -6551,8 +6609,17 @@ class DocumentReaderManager {
                 return;
             }
 
-            if (!this.is_drawing) return;
+            if (!this.is_drawing) {
+                // 双指惯性：两指通常先后抬起，pinch 在第一指抬起时就已结束
+                // （activeCount=1），真正松手是最后一指。这里补上启动点，
+                // 否则只有两指同一帧抬起才可能有惯性。
+                if (input.activeCount === 0) this._dr_start_momentum();
+                return;
+            }
+            // 笔画归属：第二指（掌托/误触）抬起不得收笔
+            if (this._strokeFingerId !== null && ev.id !== this._strokeFingerId) return;
             this.is_drawing = false;
+            this._strokeFingerId = null;
             this.draw_canvas_rect = null;
             if (this.draw_mode === 'eraser') this._hide_eraser_hint();
             await this._submit_stroke();
@@ -6563,7 +6630,14 @@ class DocumentReaderManager {
         this._pinch_source = pinch;
         this._apply_pinch_mode();
 
-        pinch.onPinchStarted = () => {
+        // 误触防护（两条互补的闸门）：
+        // - blockStart：起笔超过 100ms 后落下的手指不启动 pinch，笔画继续；
+        // - pointerFilter：被忽略的手指不参与 pinch 配对，也不挡住后续起笔。
+        pinch.blockStart = () => this.is_drawing &&
+            performance.now() - this._strokeStartedAt > PINCH_IGNORE_NEW_FINGER_AFTER_MS;
+        pinch.setPointerFilter((id) => !this._ignoredFingerIds.has(id));
+
+        pinch.onPinchStarted = (ev) => {
             if (!this.is_open) return;
 
             this._dr_multi_touch_active = true;  // 双指手势：松手不触发惯性
@@ -6573,10 +6647,18 @@ class DocumentReaderManager {
             this._dr_gesture_vx = 0;
             this._dr_gesture_vy = 0;
             this._dr_last_move_time = performance.now();
+            // 双指惯性按每根手指分别取样：记下两指当前位置与各自的速度估计
+            this._dr_pinch_last0 = { x: ev?.finger0?.x ?? 0, y: ev?.finger0?.y ?? 0 };
+            this._dr_pinch_last1 = { x: ev?.finger1?.x ?? 0, y: ev?.finger1?.y ?? 0 };
+            this._dr_pinch_v0x = 0;
+            this._dr_pinch_v0y = 0;
+            this._dr_pinch_v1x = 0;
+            this._dr_pinch_v1y = 0;
 
             // 取消当前笔画
             if (this.is_drawing) {
                 this.is_drawing = false;
+                this._strokeFingerId = null;
                 this.draw_canvas_rect = null;
                 this._submit_stroke();
                 if (this.batch_draw) {
@@ -6669,7 +6751,9 @@ class DocumentReaderManager {
             }
 
             this._dr_set_zooming();
-            this._dr_update_gesture_velocity();
+            // 双指惯性：分别取样两根手指的速度再取平均（纯缩放时两指反向、
+            // 平均为 0 → 松手不甩；同向平移时平均就是平移速度）。
+            this._dr_update_pinch_velocity(ev.finger0, ev.finger1);
 
             // rAF 节流更新 transform（缩放中跳过 tile/overlay，仅写 DOM）
             this._dr_sync_transform_schedule(display_x, display_y, this.dr_scale);
@@ -6684,15 +6768,22 @@ class DocumentReaderManager {
             // 拖拽状态未丢失，无需额外处理
             if (!this._pinchProcessedFirstDelta) {
                 this._pinchProcessedFirstDelta = false;
-                this._dragFingerId = null;
                 // 缩放结束后：如果剩一指且在 move 模式，继续拖拽
                 if (input.activeCount === 1 && this.draw_mode === 'move') {
                     const ev = input.activeEvents[0];
                     if (ev) {
                         this.dr_is_dragging = true;
+                        this._dragFingerId = ev.id;
                         this.dr_start_drag_x = ev.position.x - this.dr_canvas_x;
                         this.dr_start_drag_y = ev.position.y - this.dr_canvas_y;
+                        // 双指速度取样不写画布基准，重新锚定拖拽时同步一次，
+                        // 否则第一个 move 会用缩放前的基准算出巨大速度
+                        this._dr_last_canvas_x = this.dr_canvas_x;
+                        this._dr_last_canvas_y = this.dr_canvas_y;
+                        this._dr_last_move_time = performance.now();
                     }
+                } else {
+                    this._dragFingerId = null;
                 }
                 return;
             }
@@ -6703,8 +6794,12 @@ class DocumentReaderManager {
                 const ev = input.activeEvents[0];
                 if (ev) {
                     this.dr_is_dragging = true;
+                    this._dragFingerId = ev.id;
                     this.dr_start_drag_x = ev.position.x - this.dr_canvas_x;
                     this.dr_start_drag_y = ev.position.y - this.dr_canvas_y;
+                    this._dr_last_canvas_x = this.dr_canvas_x;
+                    this._dr_last_canvas_y = this.dr_canvas_y;
+                    this._dr_last_move_time = performance.now();
                 }
             } else if (input.activeCount === 0) {
                 if (this._dr_is_overscrolling) {
@@ -7678,6 +7773,8 @@ class DocumentReaderManager {
         if (!pinch) return;
         const annotate = this.draw_mode !== 'move';
         pinch.startDelayMs = annotate ? PINCH_START_DELAY_ANNOTATE_MS : 0;
+        // 批注模式：两指间距变化不足 40px 前只平移不缩放；移动模式保持即时缩放
+        pinch.scaleArmDistance = annotate ? PINCH_ANNOTATE_SCALE_ARM_PX : 0;
         if (annotate) {
             pinch.setToleranceSet(PINCH_ANNOTATE_TOLERANCE);
             pinch.setDeadBand(PINCH_ANNOTATE_DEAD_BAND_RATIO, PINCH_ANNOTATE_DEAD_BAND_MID_PX);
@@ -7690,6 +7787,7 @@ class DocumentReaderManager {
     async _set_draw_mode(mode) {
         if (this.is_drawing) {
             this.is_drawing = false;
+            this._strokeFingerId = null;
             if (this.current_stroke) {
                 await this._submit_stroke();
             }
@@ -9556,6 +9654,47 @@ class DocumentReaderManager {
                 doFinal();
             }
         }
+    }
+
+    /**
+     * 双指惯性速度：两根手指**分别**取样、各自平滑，再取平均。
+     *
+     * 不用画布位置：缩放时画布会因锚点变化而移动，纯缩放松手后也会被甩出去。
+     * 分别取样保留了每根手指自己的速度：两指同向平移时平均就是平移速度；
+     * 两指反向张开时互相抵消；一指静止时平均值恰好是中点速度。
+     */
+    _dr_update_pinch_velocity(f0, f1) {
+        const now = performance.now();
+        const dt = now - this._dr_last_move_time;
+        this._dr_last_move_time = now;
+
+        const last0 = this._dr_pinch_last0 || (this._dr_pinch_last0 = { x: f0.x, y: f0.y });
+        const last1 = this._dr_pinch_last1 || (this._dr_pinch_last1 = { x: f1.x, y: f1.y });
+        const dx0 = f0.x - last0.x, dy0 = f0.y - last0.y;
+        const dx1 = f1.x - last1.x, dy1 = f1.y - last1.y;
+        last0.x = f0.x; last0.y = f0.y;
+        last1.x = f1.x; last1.y = f1.y;
+
+        // 停顿 >200ms（拖住不动再继续）：旧速度作废，从零重新估计
+        if (!(dt > 0) || dt > 200) {
+            this._dr_pinch_v0x = 0; this._dr_pinch_v0y = 0;
+            this._dr_pinch_v1x = 0; this._dr_pinch_v1y = 0;
+            this._dr_gesture_vx = 0;
+            this._dr_gesture_vy = 0;
+            return;
+        }
+
+        // 与单指同一套归一化：折算成「每 16.7ms 的位移」再做指数平滑
+        const k = 16.7 / dt;
+        const alpha = 0.5;
+        this._dr_pinch_v0x = this._dr_pinch_v0x * (1 - alpha) + dx0 * k * alpha;
+        this._dr_pinch_v0y = this._dr_pinch_v0y * (1 - alpha) + dy0 * k * alpha;
+        this._dr_pinch_v1x = this._dr_pinch_v1x * (1 - alpha) + dx1 * k * alpha;
+        this._dr_pinch_v1y = this._dr_pinch_v1y * (1 - alpha) + dy1 * k * alpha;
+
+        // 两指速度取平均作为惯性速度
+        this._dr_gesture_vx = (this._dr_pinch_v0x + this._dr_pinch_v1x) / 2;
+        this._dr_gesture_vy = (this._dr_pinch_v0y + this._dr_pinch_v1y) / 2;
     }
 
     _dr_update_gesture_velocity() {

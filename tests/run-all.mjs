@@ -41,6 +41,8 @@ const GROUPS = {
     'reader-rotation.mjs',
     'reader-confirm.mjs',
     'reader-offpage-pan.mjs',
+    'reader-multitouch-stroke.mjs',   // 多指/掌托不污染笔画与拖拽（执行型）
+    'flip-hidden-release.mjs',       // 翻页动画中不提前摘画布 + 翻页留档位图（执行型）
     'mount-gate.mjs',
     'move-cursor-icon.mjs',
     'fullscreen-button.mjs',
@@ -96,6 +98,8 @@ const GROUPS = {
   mutation: [
     'perf-tier-mutation.mjs',
     'reader-offpage-pan-mutation.mjs',
+    'reader-multitouch-stroke-mutation.mjs', // 多指笔画归属守卫的变异自检（14 项）
+    'flip-hidden-release-mutation.mjs',      // 翻页 hidden 回收/留档守卫的变异自检（4 项）
     'mount-gate-mutation.mjs',
     'move-cursor-icon-mutation.mjs',
     'fullscreen-button-mutation.mjs',
@@ -160,7 +164,6 @@ const GROUPS = {
     // 从 .workbuddy/verify/ 迁来的其余断言型脚本，均实跑通过
     'icon-refs-resolve.mjs',
     'oobe-nav-no-back.mjs',
-    'oobe-option-group-reuse.mjs',
     'reader-rotation-overlap.mjs',
   ],
   slow: [

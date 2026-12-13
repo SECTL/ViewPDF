@@ -4,7 +4,7 @@
  * 使用 DrawingEngine 管理绘制管线
  */
 
-import { InputSource, PinchZoomSourceV2, VirtualDeviceType, ZoomWallDamper } from '../gesture/index.js';
+import { InputSource, PinchZoomSourceV2, VirtualDeviceType, ZoomWallDamper, PINCH_IGNORE_NEW_FINGER_AFTER_MS, PINCH_ANNOTATE_SCALE_ARM_PX } from '../gesture/index.js';
 import { BlackboardPageManager } from './blackboard-page.js';
 import { DrawingEngine } from './drawing-engine.js';
 import { history_state, history_validate_undo, history_reset_executing } from '../history.js';
@@ -103,6 +103,8 @@ class BlackboardManager {
         this._last_move_time = null;         // 最后一次拖拽位移的事件时间戳（停顿检测用）
         this._momentum_last_ts = null;       // 上一惯性帧时间戳（帧率无关衰减用）
         this._multi_touch_active = false;     // 本轮手势是否用过双指（双指不触发惯性）
+        this._dragFingerId = null;            // 当前拖拽的归属指针
+        this._ignoredFingerIds = new Set();   // 本次手势内被忽略的误触手指（见 inputDown）
 
         this.draw_mode = 'comment';
 
@@ -845,6 +847,8 @@ class BlackboardManager {
         const mode = this.drawing_engine.draw_mode;
         // 0 表示第二指一落就进入捏合；200ms 让"手掌先搭上、手指再落笔"不被当成捏合
         this._pinch_source.startDelayMs = mode !== 'move' ? 200 : 0;
+        // 批注模式：两指间距变化不足 40px 前只平移不缩放；移动模式保持即时缩放
+        this._pinch_source.scaleArmDistance = mode !== 'move' ? PINCH_ANNOTATE_SCALE_ARM_PX : 0;
     }
 
     _update_button_status() {
@@ -1212,6 +1216,10 @@ class BlackboardManager {
             if (this.drawing_engine.is_drawing || this.drawing_engine.current_stroke) {
                 await this.drawing_engine._submit_stroke();
             }
+            // 归属状态必须随笔画一起收尾：残留的 _stroke_pointer_id 会让下一次
+            // 打开时新的指针被 handle_pointer_down 当成「第二指」拒掉。
+            this.drawing_engine.is_drawing = false;
+            this.drawing_engine._stroke_pointer_id = null;
             this.drawing_engine._hide_eraser_hint();
 
             // 关闭前保存当前页的 undo/redo 历史（笔画源数据随 stroke_history 保留，无需 tile 像素快照）
@@ -1328,12 +1336,26 @@ class BlackboardManager {
             // 缩放中不处理任何状态切换，直到手势结束重置
             if (this.bb_state.is_zooming) return;
 
-            // 多指触摸时跳过首指以外的输入（留给 PinchZoomSourceV2 处理）
-            if (input.activeCount > 1) return;
+            // 多指：除本次手势内已被忽略的误触手指外，其余在屏手指都要让路
+            // （后续手指留给 PinchZoomSourceV2）。
+            if (input.activeCount > 1) {
+                const others = [];
+                for (const e of input.activeEvents) {
+                    if (e.id !== ev.id && !this._ignoredFingerIds.has(e.id)) others.push(e);
+                }
+                // 起笔已超过 100ms：新手指是掌托/误触，本轮手势内忽略它。
+                // 本 handler 先于 pinch 注册，标记必须赶在它的 inputDown 之前。
+                if (this.drawing_engine?.is_drawing &&
+                    performance.now() - this.drawing_engine._stroke_started_at > PINCH_IGNORE_NEW_FINGER_AFTER_MS) {
+                    this._ignoredFingerIds.add(ev.id);
+                }
+                if (others.length > 0) return;
+            }
 
             // 拖拽平移（move 模式）
             if (this.draw_mode === 'move') {
                 this.bb_state.is_dragging = true;
+                this._dragFingerId = ev.id;
                 this._multi_touch_active = false;  // 全新单指拖拽：允许惯性
                 this.bb_state.start_drag_x = ev.position.x - this.bb_state.canvas_x;
                 this.bb_state.start_drag_y = ev.position.y - this.bb_state.canvas_y;
@@ -1357,6 +1379,8 @@ class BlackboardManager {
                 this.drawing_engine.draw_canvas_rect = this._get_canvas_rect();
                 if (!this.drawing_engine.draw_canvas_rect) return;
                 this.drawing_engine.is_drawing = true;
+                this.drawing_engine._stroke_pointer_id = ev.id;
+                this.drawing_engine._stroke_started_at = performance.now();
                 const inv = this.bb_state.cached_inv_scale;
                 const touch = ev.originEvent.touches[0];
                 this.drawing_engine.last_x = (touch.clientX - this.drawing_engine.draw_canvas_rect.left) * inv;
@@ -1372,6 +1396,8 @@ class BlackboardManager {
 
             // 拖拽平移
             if (s.is_dragging) {
+                // 只认起手的那根手指：第二指（掌托/误触）的 move 不能把画布拽走
+                if (this._dragFingerId !== null && ev.id !== this._dragFingerId) return;
                 s.canvas_x = ev.position.x - s.start_drag_x;
                 s.canvas_y = ev.position.y - s.start_drag_y;
                 this._update_canvas_position();
@@ -1405,11 +1431,17 @@ class BlackboardManager {
         input.on('inputUp', async (ev) => {
             if (!this.is_open) return;
 
+            // 该误触手指离场：后续手势不再需要忽略它
+            this._ignoredFingerIds.delete(ev.id);
+
             const s = this.bb_state;
 
             // 拖拽结束
             if (s.is_dragging) {
+                // 只认起手的那根手指：第二指抬起不能结束拖拽
+                if (this._dragFingerId !== null && ev.id !== this._dragFingerId) return;
                 s.is_dragging = false;
+                this._dragFingerId = null;
                 // 立即 flush 最终位置（取消 rAF 节流）
                 this._flush_bb_transform(s.canvas_x, s.canvas_y, s.scale);
                 this._touch_schedule_disable_gpu();
@@ -1429,8 +1461,12 @@ class BlackboardManager {
 
             // TouchEvent 路径
             if (!window.PointerEvent) {
+                // 只认起笔的那根手指：第二指（掌托/误触）抬起不得收笔
+                if (this.drawing_engine._stroke_pointer_id !== null &&
+                    ev.id !== this.drawing_engine._stroke_pointer_id) return;
                 if (this.drawing_engine.is_drawing || this.drawing_engine.current_stroke) {
                     this.drawing_engine.is_drawing = false;
+                    this.drawing_engine._stroke_pointer_id = null;
                     this.drawing_engine.draw_canvas_rect = null;
                     await this.drawing_engine._submit_stroke();
                 }
@@ -1441,6 +1477,13 @@ class BlackboardManager {
         const pinch = new PinchZoomSourceV2(input);
         this._pinch_source = pinch;
         this._sync_pinch_start_delay();
+
+        // 误触防护（与阅读器同一套口径）：
+        // - blockStart：起笔超过 100ms 后落下的手指不启动 pinch；
+        // - pointerFilter：被忽略的手指不参与 pinch 配对。
+        pinch.blockStart = () => !!this.drawing_engine?.is_drawing &&
+            performance.now() - this.drawing_engine._stroke_started_at > PINCH_IGNORE_NEW_FINGER_AFTER_MS;
+        pinch.setPointerFilter((id) => !this._ignoredFingerIds.has(id));
 
         pinch.onPinchStarted = async (ev) => {
             if (!this.is_open) return;
@@ -1462,6 +1505,7 @@ class BlackboardManager {
             // 取消当前笔画
             if (this.drawing_engine.is_drawing || this.drawing_engine.current_stroke) {
                 this.drawing_engine.is_drawing = false;
+                this.drawing_engine._stroke_pointer_id = null;
                 if (this.drawing_engine.current_stroke) {
                     try {
                         // 必须等提交读取完 _storedWidths 再清空 batch_draw，否则收笔宽度
@@ -1575,6 +1619,7 @@ class BlackboardManager {
                 const ev = input.activeEvents[0];
                 if (ev) {
                     s.is_dragging = true;
+                    this._dragFingerId = ev.id;
                     s.start_drag_x = ev.position.x - s.canvas_x;
                     s.start_drag_y = ev.position.y - s.canvas_y;
                 }
@@ -1610,6 +1655,8 @@ class BlackboardManager {
             this._input_source.detach();
             this._input_source = null;
         }
+        this._dragFingerId = null;
+        this._ignoredFingerIds.clear();
     }
 
     /** 窗口 resize 时失效 container rect 缓存 */

@@ -1,0 +1,92 @@
+// 逐个改坏 flip-hidden-release.mjs 依赖的不变式，断言套件会变红。
+//
+// 判定标准是「报告里出现预期标签的 FAIL 行」，不是「退出码非 0」：
+// 变异一旦让源码编译不过，harness 会零 FAIL 行直接退出，那不叫守卫生效。
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+const SRC_PATH = 'src/modules/pdf/document_reader.js';
+const HARNESS = 'tests/flip-hidden-release.mjs';
+const ORIGINAL = fs.readFileSync(SRC_PATH, 'utf8');
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flip-hidden-mut-'));
+const tmpSrc = path.join(tmpDir, 'document_reader.js');
+
+const MUTATIONS = [
+  {
+    label: '动画期间照常回收（旧页滑出途中被摘画布）',
+    expect: '动画中不隐藏起点可见页',
+    from: `        const prev_visible = this._dr_prev_visible;
+        if (this._dr_flip_anim_timer !== null) {`,
+    to: `        const prev_visible = this._dr_prev_visible;
+        if (false) {`,
+  },
+  {
+    label: '动画期间不保留并集（只留当前可见集）',
+    expect: '动画结束的补扫统一回收',
+    from: `            this._dr_prev_visible = prev_visible
+                ? new Set([...prev_visible, ...cur_visible])
+                : cur_visible;`,
+    to: `            this._dr_prev_visible = cur_visible;`,
+  },
+  {
+    label: '翻页动画中仍按运动期跳过留档（翻回必重渲）',
+    expect: '翻页动画中仍留档位图',
+    from: 'if (this._dr_renders_paused() && this._dr_flip_anim_timer === null) return;',
+    to: 'if (this._dr_renders_paused()) return;',
+  },
+  {
+    label: '运动期也做同步回读留档（滑行卡顿）',
+    expect: '连续滑动中不留档（同步回读代价）',
+    from: 'if (this._dr_renders_paused() && this._dr_flip_anim_timer === null) return;',
+    to: 'if (false) return;',
+  },
+];
+
+let pass = 0, fail = 0;
+fs.writeFileSync(tmpSrc, ORIGINAL, 'utf8');
+
+for (const m of MUTATIONS) {
+  const hits = ORIGINAL.split(m.from).length - 1;
+  if (hits !== 1) {
+    fail++;
+    console.log('FAIL  [' + m.label + '] 变异锚点出现 ' + hits + ' 次（必须恰好 1 次，否则测的是别的东西）');
+    continue;
+  }
+  const mutated = ORIGINAL.replace(m.from, m.to);
+  if (mutated === ORIGINAL) {
+    fail++;
+    console.log('FAIL  [' + m.label + '] 变异是空操作');
+    continue;
+  }
+  fs.writeFileSync(tmpSrc, mutated, 'utf8');
+
+  let out = '', crashed = false;
+  try {
+    out = execFileSync(process.execPath, [HARNESS], {
+      encoding: 'utf8', env: { ...process.env, READER_SRC: tmpSrc }, timeout: 60000,
+    });
+  } catch (e) {
+    out = (e.stdout || '') + (e.stderr || '');
+    crashed = /SyntaxError|ReferenceError: .* is not defined|Cannot read|not iterable/.test(out) && !/^FAIL/m.test(out);
+  }
+
+  const caught = out.split('\n').some((l) => l.startsWith('FAIL') && l.includes(m.expect));
+  if (caught) {
+    pass++;
+    console.log('PASS  ' + m.label + '   → ' + m.expect);
+  } else if (crashed) {
+    fail++;
+    console.log('FAIL  [' + m.label + '] harness 崩了（不是断言失败），不算守卫生效:\n' +
+      out.split('\n').filter((l) => /Error/.test(l)).slice(0, 3).join('\n'));
+  } else {
+    fail++;
+    console.log('FAIL  [' + m.label + '] 没抓到（预期标签：' + m.expect + '）\n' +
+      out.split('\n').filter((l) => l.startsWith('FAIL')).slice(0, 6).join('\n'));
+  }
+}
+
+fs.rmSync(tmpDir, { recursive: true, force: true });
+console.log('\n==== ' + pass + ' passed, ' + fail + ' failed ====');
+if (fail) process.exitCode = 1;

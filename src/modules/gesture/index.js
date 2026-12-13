@@ -1,6 +1,6 @@
 export { DeviceType, VirtualDeviceType, DeviceInputEvent, DeviceInputStartingEvent, DeviceInputStartedEvent, DeviceInputCompletedEvent } from './types.js';
 
-export { TOLERANCE, getTolerance, detectDeviceType, isRealMouse } from './tolerance.js';
+export { TOLERANCE, getTolerance, detectDeviceType, isRealMouse, PINCH_IGNORE_NEW_FINGER_AFTER_MS, PINCH_ANNOTATE_SCALE_ARM_PX } from './tolerance.js';
 
 export { InputSource } from './input-source.js';
 
