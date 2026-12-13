@@ -129,6 +129,10 @@
   "settings": {
     "title": "Настройки",
     "appSettings": "Приложение",
+    "general": "Общие",
+    "reading": "Чтение",
+    "rendering": "Рендеринг",
+    "annotation": "Аннотации",
     "storage": "Хранилище",
     "canvasAdjust": "Холст",
     "sourceAdjust": "Источник",

@@ -2369,6 +2369,7 @@ async function initSettings() {
                 'btnCanvas': 'pageCanvas',
                 'btnSource': 'pageSource',
                 'btnDocReader': 'pageDocReader',
+                'btnAnnotation': 'pageAnnotation',
                 'btnTheme': 'pageTheme',
                 'btnAbout': 'pageAbout'
             };

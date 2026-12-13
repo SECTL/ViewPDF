@@ -129,6 +129,10 @@
   "settings": {
     "title": "設定",
     "appSettings": "應用設定",
+    "general": "通用",
+    "reading": "閱讀",
+    "rendering": "渲染",
+    "annotation": "批註",
     "storage": "儲存",
     "canvasAdjust": "Canvas",
     "docReader": "文件閱讀器",

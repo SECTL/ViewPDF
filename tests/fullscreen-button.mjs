@@ -610,8 +610,8 @@ const run = async () => {
     const before = panel.slice(Math.max(0, at - 240), at);
     ok('同一 setting-item 带 data-i18n="settings.showFullscreenButton"',
       before.includes('data-i18n="settings.showFullscreenButton"'));
-    ok('开关落在 #pageApp（应用设置）页里',
-      panel.indexOf('id="pageApp"') < at && at < panel.indexOf('id="pageCanvas"'));
+    ok('开关落在 #pageDocReader（阅读）页里',
+      panel.indexOf('id="pageDocReader"') < at && at < panel.indexOf('id="pageTheme"'));
 
     const s = fs.readFileSync('src/modules/settings/settings.js', 'utf8');
     ok('回填开关状态且缺省方向为显示',

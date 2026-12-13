@@ -129,6 +129,10 @@
   "settings": {
     "title": "Paramètres",
     "appSettings": "Application",
+    "general": "Général",
+    "reading": "Lecture",
+    "rendering": "Rendu",
+    "annotation": "Annotation",
     "storage": "Stockage",
     "canvasAdjust": "Toile",
     "sourceAdjust": "Source",

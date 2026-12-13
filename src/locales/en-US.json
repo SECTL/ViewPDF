@@ -129,6 +129,10 @@
   "settings": {
     "title": "Settings",
     "appSettings": "App",
+    "general": "General",
+    "reading": "Reading",
+    "rendering": "Rendering",
+    "annotation": "Annotation",
     "storage": "Storage",
     "canvasAdjust": "Canvas",
     "docReader": "Document Reader",

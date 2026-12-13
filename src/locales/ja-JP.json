@@ -129,6 +129,10 @@
   "settings": {
     "title": "設定",
     "appSettings": "アプリ",
+    "general": "一般",
+    "reading": "閲覧",
+    "rendering": "レンダリング",
+    "annotation": "注釈",
     "storage": "ストレージ",
     "canvasAdjust": "キャンバス",
     "sourceAdjust": "ソース",

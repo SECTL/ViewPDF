@@ -129,6 +129,10 @@
   "settings": {
     "title": "설정",
     "appSettings": "앱",
+    "general": "일반",
+    "reading": "읽기",
+    "rendering": "렌더링",
+    "annotation": "주석",
     "storage": "저장소",
     "canvasAdjust": "캔버스",
     "sourceAdjust": "소스",

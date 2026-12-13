@@ -129,6 +129,10 @@
   "settings": {
     "title": "Einstellungen",
     "appSettings": "App",
+    "general": "Allgemein",
+    "reading": "Lesen",
+    "rendering": "Rendering",
+    "annotation": "Anmerkung",
     "storage": "Speicher",
     "canvasAdjust": "Leinwand",
     "sourceAdjust": "Quelle",

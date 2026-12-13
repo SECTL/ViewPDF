@@ -475,8 +475,7 @@ const MUTATIONS = [
     label: '面板里删掉开关（设置页找不到这一项）',
     expect: 'settings-panel 里 fullscreenButtonToggle 恰好一处',
     file: PANEL, orig: ORIG[PANEL],
-    from: `                            <div class="sp-setting-item"><label class="sp-setting-label" for="fullscreenButtonToggle" data-i18n="settings.showFullscreenButton">显示全屏按钮</label><label class="sp-toggle-switch"><input type="checkbox" switch id="fullscreenButtonToggle" checked><span class="sp-toggle-slider"></span></label></div>
-`,
+    from: `<div class="sp-setting-item"><label class="sp-setting-label" for="fullscreenButtonToggle" data-i18n="settings.showFullscreenButton">显示全屏按钮</label><label class="sp-toggle-switch"><input type="checkbox" switch id="fullscreenButtonToggle" checked><span class="sp-toggle-slider"></span></label></div>`,
     to: ``,
   },
   {

@@ -129,6 +129,10 @@
   "settings": {
     "title": "Ajustes",
     "appSettings": "App",
+    "general": "General",
+    "reading": "Lectura",
+    "rendering": "Representación",
+    "annotation": "Anotación",
     "storage": "Almacenamiento",
     "canvasAdjust": "Lienzo",
     "sourceAdjust": "Fuente",
