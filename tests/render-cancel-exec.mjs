@@ -160,6 +160,8 @@ function extractMethod(src, name) {
       _pdf_page_cache: new Map(),
       _pdf_page_cache_evict() {},
       _sidebar_thumbnail_cache_evict() {},
+      // 缩略图倍率统一入口（本用例只验证取消语义，恒 1x）
+      _sidebar_thumb_dpr: () => 1,
       // 有效旋转 = /Rotate + 用户旋转（缩略图必须与正文同口径）
       _page_rotation: 0,
       _page_view_rot(pdf_page) {

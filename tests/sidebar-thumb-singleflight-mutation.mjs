@@ -37,7 +37,7 @@ const M = [
   {
     label: '已分离条目不再跳过（旧位图写回移除的 DOM）',
     expect: '入队时拒绝已分离/已渲染条目',
-    from: "        if (!img.isConnected || img.dataset.rendered === 'true') return;",
+    from: "        if (!prefetch && (!img.isConnected || img.dataset.rendered === 'true')) return;",
     to: '        if (false) return;',
   },
   {
@@ -49,20 +49,20 @@ const M = [
   {
     label: 'prune 不再检查代号（旧项继续渲染）',
     expect: 'prune 按代号丢弃旧项',
-    from: '            const stale = it.gen !== this._sidebar_thumb_gen ||',
-    to: '            const stale = false ||',
+    from: '        if (it.gen !== this._sidebar_thumb_gen) return true;',
+    to: '        if (false) return true;',
   },
   {
     label: '代号变更时整条清空（旋转后的新项被旧 drain 带走）',
     expect: 'reset 后旧队列不再派活，新代号项照常加载',
-    from: '    _sidebar_thumb_prune() {\n        const root = this._sidebar_thumb_root;',
-    to: '    _sidebar_thumb_prune() {\n        this._sidebar_thumb_queue.length = 0; return;\n        const root = this._sidebar_thumb_root;',
+    from: '    _sidebar_thumb_prune() {',
+    to: '    _sidebar_thumb_prune() {\n        this._sidebar_thumb_queue.length = 0; return;',
   },
   {
     label: '入队项不再带代号（新旧项无法区分）',
     expect: 'reset 后旧队列不再派活，新代号项照常加载',
-    from: '        this._sidebar_thumb_queue.push({ page_index, img, page, gen: this._sidebar_thumb_gen });',
-    to: '        this._sidebar_thumb_queue.push({ page_index, img, page });',
+    from: '        this._sidebar_thumb_queue.push({ page_index, img, page, gen: this._sidebar_thumb_gen, prefetch });',
+    to: '        this._sidebar_thumb_queue.push({ page_index, img, page, prefetch });',
   },
   {
     label: '位图不再在 finally 里 close',
@@ -127,7 +127,7 @@ const M = [
   {
     label: 'prune 不取消已失效的在途渲染',
     expect: 'prune 会取消已失效的在途渲染',
-    from: '            if (stale) this._sidebar_thumb_cancel_render(active.page_index, active.page);',
+    from: '            this._sidebar_thumb_cancel_render(active.page_index, active.page);',
     to: '            /* MUT: 不取消在途渲染 */',
   },
   {

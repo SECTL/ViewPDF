@@ -76,7 +76,7 @@ function mockReader(n = 10, win = {}, doc = {}) {
         },
     };
     const PARAMS = {
-        _sidebar_thumb_enqueue: 'page_index, img',
+        _sidebar_thumb_enqueue: 'page_index, img, prefetch',
         _sidebar_thumb_drain: '',
         _sidebar_thumb_reset: '',
         _sidebar_thumb_prune: '',
@@ -93,6 +93,11 @@ function mockReader(n = 10, win = {}, doc = {}) {
         const fn = outer(win, doc, win.IntersectionObserver, mockSetTimeout, mockClearTimeout);
         m[name] = fn.bind(m);
     }
+    // 失效判定是同步谓词：不能像上面那样包成 async（Promise 恒为真值，
+    // 所有条目都会被误判为失效）
+    m._sidebar_thumb_item_stale = new Function(
+        'return function(it){' + extractMethod(DR, '_sidebar_thumb_item_stale') + '}')();
+    m._sidebar_thumb_item_stale = m._sidebar_thumb_item_stale.bind(m);
     m.releaseAll = () => { const rs = releases.splice(0); rs.forEach(r => r()); };
     m.pendingReleases = () => releases.length;
     m.fireExitTimers = () => {
@@ -197,7 +202,7 @@ console.log('\n=== 4. 位图生命周期（源码契约） ===');
         /!img\.isConnected \|\| img\.dataset\.rendered === 'true'/.test(
             extractMethod(src, '_sidebar_thumb_enqueue')));
     ok('prune 按代号丢弃旧项',
-        /it\.gen !== this\._sidebar_thumb_gen/.test(extractMethod(src, '_sidebar_thumb_prune')));
+        /it\.gen !== this\._sidebar_thumb_gen/.test(extractMethod(src, '_sidebar_thumb_item_stale')));
     const loadOne = extractMethod(src, '_load_page_sidebar_thumbnail');
     ok('失败重试也入队（不直接并发调）',
         /setTimeout[\s\S]{0,500}_sidebar_thumb_enqueue\(page_index, img\)/.test(loadOne));

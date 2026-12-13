@@ -325,6 +325,11 @@ async function initSettings() {
                     if (window.DRAW_CONFIG) window.DRAW_CONFIG.pinchMomentumEnabled = pinchMomentumEnabled;
                 }
 
+                const sidebarThumbHighResToggle = document.getElementById('sidebarThumbHighResToggle');
+                if (sidebarThumbHighResToggle) {
+                    sidebarThumbHighResToggle.checked = settings.sidebarThumbHighRes === true;
+                }
+
                 const dprRangeItem = document.getElementById('dprRangeItem');
                 if (dprRangeItem) {
                     dprRangeItem.style.display = dynamicDprEnabled ? '' : 'none';
@@ -1123,6 +1128,13 @@ async function initSettings() {
             const value = pinchMomentumToggle.checked;
             if (window.DRAW_CONFIG) window.DRAW_CONFIG.pinchMomentumEnabled = value;
             await settings_save_all_local({ pinchMomentumEnabled: value });
+        });
+    }
+
+    const sidebarThumbHighResToggle = document.getElementById('sidebarThumbHighResToggle');
+    if (sidebarThumbHighResToggle) {
+        sidebarThumbHighResToggle.addEventListener('change', async () => {
+            await settings_save_all_local({ sidebarThumbHighRes: sidebarThumbHighResToggle.checked });
         });
     }
 

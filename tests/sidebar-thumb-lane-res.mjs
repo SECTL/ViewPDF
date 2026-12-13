@@ -136,12 +136,17 @@ console.log('\n=== 5. 降分辨率 ===');
     const worker_path = split_at > 0 ? thumb.slice(0, split_at) : thumb;
     const fallback_path = split_at > 0 ? thumb.slice(split_at) : '';
     ok('渲染线程路径走独立车道', /lane: 'thumb'/.test(worker_path));
-    ok('缩略图 DPR 恒 1（不再按屏幕 DPR 翻倍）', /calc_ui_dpr\(1, 1\)/.test(worker_path));
+    ok('渲染线程路径的倍率统一走 _sidebar_thumb_dpr',
+        /const dpr = this\._sidebar_thumb_dpr\(\)/.test(worker_path) &&
+        /worker_host\.render\(\s*page\.page_num, css_w, dpr,/.test(worker_path));
     ok('缩略图不再用 16:9 框', !/css_w \* 9 \/ 16/.test(worker_path));
     ok('渲染线程路径的框比例跟页面宽高比',
         /const aspect = page\.aspect_ratio > 0 \? page\.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;/.test(worker_path) &&
         /css_h = Math\.round\(css_w \/ aspect\)/.test(worker_path));
-    ok('回退主线程路径同样 1x', /calc_ui_dpr\(1, 1\)/.test(fallback_path));
+    ok('回退主线程路径同样走统一倍率', /const dpr = this\._sidebar_thumb_dpr\(\)/.test(fallback_path));
+    const helper = extract(DR, '_sidebar_thumb_dpr');
+    ok('默认仍 1x（不按屏幕 DPR 翻倍）', /calc_ui_dpr\(1, 1\)/.test(helper));
+    ok('「缩略图高清」开启时 2x', /sidebarThumbHighRes === true\) return 2/.test(helper));
     ok('回退路径也封顶宽度', /Math\.min\(SIDEBAR_THUMB_MAX_W/.test(fallback_path));
     ok('回退路径的框比例同样跟页面宽高比',
         /const aspect = page\.aspect_ratio > 0 \? page\.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;/.test(fallback_path) &&

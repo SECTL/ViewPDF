@@ -196,9 +196,9 @@ console.log('\n=== 5. 源码契约 ===');
     // 200px margin 内十来个条目同时起链 → 位图/画布/GPU 纹理并发申请 → 偶发黑窗。
     // 现在四类来源全部进同一个单飞队列，且源码里不再有「直接调渲染」的旁路。
     ok('缩略图走单飞串行队列（唯一入队口）', /async _sidebar_thumb_drain\(/.test(src));
-    ok('四类来源（优先/兜底/observer/重试）都入队',
-        (src.match(/_sidebar_thumb_enqueue\(/g) || []).length === 5,
-        `calls=${(src.match(/_sidebar_thumb_enqueue\(/g) || []).length} (1 def + 4 sites)`);
+    ok('五类来源（优先/兜底/observer/重试/后台预取）都入队',
+        (src.match(/_sidebar_thumb_enqueue\(/g) || []).length === 6,
+        `calls=${(src.match(/_sidebar_thumb_enqueue\(/g) || []).length} (1 def + 5 sites)`);
     const setup = extractMethod(strip(DR), '_setup_page_sidebar_thumbnail_loading');
     ok('observer 不再直接调渲染（无并发旁路）',
         !/_load_page_sidebar_thumbnail\(/.test(setup));

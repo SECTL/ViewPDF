@@ -160,6 +160,8 @@
     "momentumHint": "El lienzo sigue deslizándose tras soltar un arrastre de un dedo (no con gesto de dos dedos)",
     "pinchMomentum": "Inercia del zoom con dos dedos",
     "pinchMomentumHint": "En modo anotación, el documento sigue deslizándose tras el zoom con dos dedos (modo mover sin cambios)",
+    "sidebarThumbHighRes": "Miniaturas en alta resolución",
+    "sidebarThumbHighResHint": "Las miniaturas de la barra lateral se generan a 2x; más nítidas pero consumen más memoria (se aplica tras reiniciar)",
     "settingsManagement": "Gestionar",
     "exportSettings": "Exportar",
     "importSettings": "Importar",

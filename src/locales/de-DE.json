@@ -160,6 +160,8 @@
     "momentumHint": "Leinwand gleitet nach Ein-Finger-Drag weiter (nicht bei Zwei-Finger-Geste)",
     "pinchMomentum": "Pinch-Zoom-Trägheit",
     "pinchMomentumHint": "Im Anmerkungsmodus gleitet die Seite nach dem Pinch-Zoom weiter (Bewegungsmodus unberührt)",
+    "sidebarThumbHighRes": "Hochauflösende Miniaturen",
+    "sidebarThumbHighResHint": "Seitenleisten-Miniaturen werden mit 2x gerendert; schärfer, aber speicherintensiver (wirksam nach Neustart)",
     "settingsManagement": "Verwalten",
     "exportSettings": "Exportieren",
     "importSettings": "Importieren",

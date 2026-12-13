@@ -160,6 +160,8 @@
     "momentumHint": "La toile continue de glisser après un glissement à un doigt (pas avec un geste à deux doigts)",
     "pinchMomentum": "Inertie du zoom à deux doigts",
     "pinchMomentumHint": "En mode annotation, le document continue de glisser après un zoom à deux doigts (mode déplacement inchangé)",
+    "sidebarThumbHighRes": "Miniatures haute résolution",
+    "sidebarThumbHighResHint": "Les miniatures de la barre latérale sont rendues en 2x ; plus nettes mais plus gourmandes en mémoire (effectif après redémarrage)",
     "settingsManagement": "Gérer",
     "exportSettings": "Exporter",
     "importSettings": "Importer",

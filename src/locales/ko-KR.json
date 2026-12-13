@@ -160,6 +160,8 @@
     "momentumHint": "한 손가락 드래그 해제 후 캔버스가 계속 슬라이딩 (두 손가락 제스처는 제외)",
     "pinchMomentum": "핀치 줌 관성",
     "pinchMomentumHint": "주석 모드에서 두 손가락 확대 후 손을 떼면 계속 미끄러집니다(이동 모드는 영향 없음)",
+    "sidebarThumbHighRes": "고해상도 썸네일",
+    "sidebarThumbHighResHint": "사이드바 썸네일을 2x로 렌더링합니다. 더 선명하지만 메모리를 더 사용합니다(재시작 후 적용)",
     "settingsManagement": "관리",
     "exportSettings": "내보내기",
     "importSettings": "가져오기",

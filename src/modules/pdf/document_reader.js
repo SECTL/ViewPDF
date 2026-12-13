@@ -437,6 +437,10 @@ class DocumentReaderManager {
         this._sidebar_thumb_cancelled = new Set();  // 已作废的页：结果到达后丢弃位图、不写 DOM
         this._sidebar_thumb_root = null;            // 侧边栏内容容器（prune 判断节点是否还在树上）
         this._sidebar_thumb_exit_timers = new Map(); // img -> 离场延迟撤销的定时器（前后留缓冲）
+        // 后台预取：侧边栏没打开时也按当前页 ±NAV_PRERENDER_DISTANCE 预渲染缩略图，
+        // 打开侧边栏即可直接命中缓存（不再从零开始栅格化）。
+        this._sidebar_prefetch_idle = null;         // 预取调度的 idle/rAF 句柄
+        this._sidebar_prefetch_window = null;        // 当前预取窗口（Set，prune 判过期用）
 
         // 分块渲染相关
         this.batch_draw = null;
@@ -7455,6 +7459,8 @@ class DocumentReaderManager {
         // 侧边栏没有自己的翻页通道：所有当前页变化（滚动/滚轮/键盘/翻页/
         // 跳转/撤销/标签恢复）都汇到这里，跟随逻辑挂此处即可全覆盖。
         this._sync_page_sidebar();
+        // 当前页变了：后台预取窗口跟着移动（侧边栏没打开时预热缩略图）
+        this._schedule_sidebar_thumb_prefetch();
         // 翻页/滚动改变当前页 → 防抖保存阅读位置
         this._schedule_annotation_save();
     }
@@ -8174,6 +8180,16 @@ class DocumentReaderManager {
             return;
         }
 
+        // 真正打开：停掉后台预取，并让出排队的预取项（在途的跑完后结果仍进缓存，
+        // 打开后的正常加载流程会命中它）。之后由 IntersectionObserver 接管。
+        this._cancel_sidebar_thumb_prefetch();
+        for (let i = this._sidebar_thumb_queue.length - 1; i >= 0; i--) {
+            const it = this._sidebar_thumb_queue[i];
+            if (!it.prefetch) continue;
+            this._sidebar_thumb_queue.splice(i, 1);
+            this._sidebar_thumb_queued.delete(it.page_index);
+        }
+
         // 侧边栏建出来前先定好工具栏让位高度：它一插入就会按 bottom 布局，
         // 晚一步会让它在首帧压住工具栏，出现一帧跳动。
         this._sync_sidebar_toolbar_band();
@@ -8398,10 +8414,23 @@ class DocumentReaderManager {
         this._thumbnail_observer_root = null;
         this._sidebar_thumb_root = null;
         this._sidebar_last_synced_page = undefined;
+        // 关掉后继续在后台预热缩略图（下次打开即命中缓存）
+        this._schedule_sidebar_thumb_prefetch();
         if (this._rotate_menu_close) {
             document.removeEventListener('click', this._rotate_menu_close, true);
             this._rotate_menu_close = null;
         }
+    }
+
+    /**
+     * 缩略图栅格化倍率：默认 1x（calc_ui_dpr(1,1)，不随屏幕 DPR 翻倍）；
+     * 「缩略图高清」开启时 2x 超采样（像素 ×4，更清晰也更占显存）。
+     * 设置改动重启后生效（缓存里是本次会话的旧位图）。
+     */
+    _sidebar_thumb_dpr() {
+        if (window.DRAW_CONFIG?.sidebarThumbHighRes === true) return 2;
+        const rc = window.ResolutionController;
+        return rc && rc.calc_ui_dpr ? rc.calc_ui_dpr(1, 1) : 1;
     }
 
     /**
@@ -8605,6 +8634,8 @@ class DocumentReaderManager {
 
     /** 作废旧朝向/旧文档的缩略图与条目缓存（旋转、关闭文档、重建侧边栏） */
     _release_sidebar_items() {
+        // 后台预取一并取消：换文档/旋转后旧窗口的预取已无意义
+        this._cancel_sidebar_thumb_prefetch();
         // 旧朝向/旧文档的在途缩略图必须作废：它们稍后 resolve 时会往已移除的
         // 条目节点上画，且位图已经申请好了——黑窗的那一类竞态就发生在这里。
         this._sidebar_thumb_reset();
@@ -8620,11 +8651,12 @@ class DocumentReaderManager {
      * 无 IO 兜底、失败重试）都必须走这里，由 _sidebar_thumb_drain 串行消费。
      * 同页去重：条目复用/重复 observe 不会让同一页栅格化两遍。
      */
-    _sidebar_thumb_enqueue(page_index, img) {
+    _sidebar_thumb_enqueue(page_index, img, prefetch = false) {
         if (!img || !Number.isInteger(page_index)) return;
         // 懒加载队列必须只装「用户还会看到的页」：已滚出虚拟窗口的节点从 DOM 移除，
         // 已缓存/已渲染的页没必要再排。先清理再入队，避免队列被永远不会消费的页撑满。
-        if (!img.isConnected || img.dataset.rendered === 'true') return;
+        // 后台预取用的是游离 canvas（不在 DOM 上），不能按 isConnected 拒绝。
+        if (!prefetch && (!img.isConnected || img.dataset.rendered === 'true')) return;
         // 这里不能再按 cancelled 标记拒绝入队：标记要等旧渲染在 drain 的 finally
         // 里才清，而期间 IntersectionObserver 不会再次触发（节点仍 intersecting）。
         // 用户快速滚回同一页时那一项就被静默丢掉，缩略图永久空白，直到再次滚出/滚入。
@@ -8635,8 +8667,22 @@ class DocumentReaderManager {
         if (this._sidebar_thumbnail_cache.has(page_index)) return;
         this._sidebar_thumb_prune();
         this._sidebar_thumb_queued.add(page_index);
-        this._sidebar_thumb_queue.push({ page_index, img, page, gen: this._sidebar_thumb_gen });
+        this._sidebar_thumb_queue.push({ page_index, img, page, gen: this._sidebar_thumb_gen, prefetch });
         this._sidebar_thumb_drain();
+    }
+
+    /** 队列项是否失效：预取项没有 DOM 节点，改按「是否还在预取窗口」判断。 */
+    _sidebar_thumb_item_stale(it) {
+        if (it.gen !== this._sidebar_thumb_gen) return true;
+        if (this.page_manager.pages_list[it.page_index] !== it.page) return true;
+        if (this._sidebar_thumbnail_cache.has(it.page_index)) return true;
+        if (it.prefetch) {
+            return !!(this._sidebar_prefetch_window &&
+                !this._sidebar_prefetch_window.has(it.page_index));
+        }
+        const root = this._sidebar_thumb_root;
+        const in_root = (img) => !root || !root.isConnected || root.contains(img);
+        return !it.img.isConnected || !in_root(it.img);
     }
 
     /**
@@ -8645,28 +8691,18 @@ class DocumentReaderManager {
      * 项摘掉；正在渲染的那一项如果也失效，直接取消 worker 侧请求并标记作废。
      */
     _sidebar_thumb_prune() {
-        const root = this._sidebar_thumb_root;
-        // 根已脱离树（侧边栏关了）→ 整条队列都失效，靠 isConnected 一并摘掉
-        const in_root = (img) => !root || !root.isConnected || root.contains(img);
         // 1) 队列里的旧项：节点已脱离侧边栏、页对象已换、已有结果 → 出队
         for (let i = this._sidebar_thumb_queue.length - 1; i >= 0; i--) {
             const it = this._sidebar_thumb_queue[i];
-            const stale = it.gen !== this._sidebar_thumb_gen ||
-                !it.img.isConnected || !in_root(it.img) ||
-                this.page_manager.pages_list[it.page_index] !== it.page ||
-                this._sidebar_thumbnail_cache.has(it.page_index);
-            if (stale) {
+            if (this._sidebar_thumb_item_stale(it)) {
                 this._sidebar_thumb_queue.splice(i, 1);
                 this._sidebar_thumb_queued.delete(it.page_index);
             }
         }
         // 2) 正在渲染的项：用户已经滚走/侧边栏关了/旋转了 → 取消在途渲染
         const active = this._sidebar_thumb_active;
-        if (active) {
-            const stale = active.gen !== this._sidebar_thumb_gen ||
-                !active.img.isConnected || !in_root(active.img) ||
-                this.page_manager.pages_list[active.page_index] !== active.page;
-            if (stale) this._sidebar_thumb_cancel_render(active.page_index, active.page);
+        if (active && this._sidebar_thumb_item_stale(active)) {
+            this._sidebar_thumb_cancel_render(active.page_index, active.page);
         }
     }
 
@@ -8745,6 +8781,14 @@ class DocumentReaderManager {
                     this._sidebar_thumb_cancelled.delete(item.page_index);
                     if (this._sidebar_thumb_active === item) this._sidebar_thumb_active = null;
                 }
+                // 后台预取让出主线程：每页之间等一个空闲期，连续 20 页也不会
+                // 把主线程占满（用户输入/翻页始终优先）。在用户可见的加载路径上
+                // 不加这段，避免给正常缩略图显示增加延迟。
+                if (item.prefetch && this._sidebar_thumb_queue.length > 0) {
+                    await new Promise(r => window.requestIdleCallback
+                        ? window.requestIdleCallback(r, { timeout: 50 })
+                        : setTimeout(r, 0));
+                }
             }
         } finally {
             this._sidebar_thumb_draining = false;
@@ -8766,8 +8810,76 @@ class DocumentReaderManager {
         if (active) this._sidebar_thumb_cancel_render(active.page_index, active.page);
     }
 
-    _setup_page_sidebar_thumbnail_loading(content) {
-        this._sidebar_thumb_root = content;
+    /**
+     * 后台预取缩略图：侧边栏没打开时也按当前页 ±NAV_PRERENDER_DISTANCE
+     * 逐步把缩略图渲染进缓存，打开侧边栏即可直接命中，不再从零栅格化。
+     *
+     * 全部走 _sidebar_thumb_enqueue 的单飞队列（同一时刻只有一条渲染链），
+     * 空闲时每轮最多入队 4 页；缩略图走独立车道只吃余量槽位，不抢正文渲染。
+     */
+    _schedule_sidebar_thumb_prefetch() {
+        if (!this.is_open || this._sidebar_prefetch_idle !== null) return;
+        if (document.getElementById('drPageSidebar')) return; // 已打开：交给正常加载流程
+        const run = () => {
+            this._sidebar_prefetch_idle = null;
+            this._pump_sidebar_thumb_prefetch();
+        };
+        this._sidebar_prefetch_idle = window.requestIdleCallback
+            ? window.requestIdleCallback(run, { timeout: 1000 })
+            : setTimeout(run, 200);
+    }
+
+    _cancel_sidebar_thumb_prefetch() {
+        if (this._sidebar_prefetch_idle === null) return;
+        if (window.cancelIdleCallback) window.cancelIdleCallback(this._sidebar_prefetch_idle);
+        else clearTimeout(this._sidebar_prefetch_idle);
+        this._sidebar_prefetch_idle = null;
+    }
+
+    _pump_sidebar_thumb_prefetch() {
+        if (!this.is_open || document.getElementById('drPageSidebar')) return;
+        // 后台预取只在渲染线程可用时做：没有 worker 时宁可不预取，
+        // 也不把 20 页缩略图栅格化压到主线程上（那会挤占正常操作）。
+        if (!this._render_host?.available) return;
+        const pages = this.page_manager?.pages_list || [];
+        const center = this.active_page_index;
+        if (center < 0 || pages.length === 0) return;
+
+        // 窗口与翻页预加载同源：±NAV_PRERENDER_DISTANCE
+        const win = new Set();
+        for (let d = -NAV_PRERENDER_DISTANCE; d <= NAV_PRERENDER_DISTANCE; d++) {
+            const i = center + d;
+            if (i >= 0 && i < pages.length) win.add(i);
+        }
+        this._sidebar_prefetch_window = win;
+
+        // 由近到远收集候选：只预取 PDF 页（图片页缩略图本来就有现成 src）
+        const candidates = [];
+        for (let d = 0; d <= NAV_PRERENDER_DISTANCE; d++) {
+            for (const i of d === 0 ? [center] : [center - d, center + d]) {
+                if (!win.has(i)) continue;
+                const page = pages[i];
+                if (!page || page.render_mode !== 'pdfjs') continue;
+                if (this._sidebar_thumbnail_cache.has(i) || this._sidebar_thumb_queued.has(i)) continue;
+                candidates.push(i);
+            }
+        }
+
+        let budget = 4;
+        for (const i of candidates) {
+            if (budget <= 0) break;
+            budget--;
+            const canvas = document.createElement('canvas');
+            canvas.className = 'dr-page-sidebar-thumb dr-page-sidebar-pdf-thumb is-loading';
+            canvas.dataset.page = String(i);
+            // 游离 canvas 没有布局宽度：显式给出与真实条目一致的栅格化宽度
+            canvas.dataset.cssW = String(SIDEBAR_THUMB_MAX_W);
+            this._sidebar_thumb_enqueue(i, canvas, true);
+        }
+        if (candidates.length > 4) this._schedule_sidebar_thumb_prefetch();
+    }
+
+    _setup_page_sidebar_thumbnail_loading(content) {        this._sidebar_thumb_root = content;
         const unloaded_imgs = Array.from(content.querySelectorAll('.dr-page-sidebar-thumb.is-loading'));
         if (unloaded_imgs.length === 0) return;
 
@@ -8950,13 +9062,14 @@ class DocumentReaderManager {
                 let bitmap = null; // 任何路径拿到位图后都必须在 finally 里 close
                 try {
                     const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
-                        Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || 180)));
+                        Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || Number(canvas.dataset.cssW) || 180)));
+                    const dpr = this._sidebar_thumb_dpr();
                     // coalesce_key：缩略图是独立消费方，不能与正文共用按页合流记录
                     // （共用时它会取消正文可见页的在途渲染，而那个取消无人重试 → 空白）。
                     // lane:'thumb' 让它进宿主的缩略图专用车道（只吃余量槽位），
                     // 侧边栏图片渲染不再与正文抢渲染槽位。
                     const res = await worker_host.render(
-                        page.page_num, css_w, 1, true, this._page_rotation,
+                        page.page_num, css_w, dpr, true, this._page_rotation,
                         { coalesce_key: 'thumb', lane: 'thumb' });
                     bitmap = res?.bitmap || null;
                     // 渲染期间关了侧边栏 / 换了文档 / 旋转了：位图直接丢弃，
@@ -8967,10 +9080,9 @@ class DocumentReaderManager {
                         this._set_sidebar_thumbnail_src(canvas, page_index, this._sidebar_thumbnail_cache.get(page_index));
                         return;
                     }
-                    // 降分辨率：缩略图恒按 1x 栅格化（calc_ui_dpr(1,1)），不随屏幕
-                    // DPR 翻倍（那是 4 倍像素）；框的比例跟页面自身宽高比一致，显示由 CSS 放大。
-                    const res_ctrl = window.ResolutionController;
-                    const dpr = res_ctrl && res_ctrl.calc_ui_dpr ? res_ctrl.calc_ui_dpr(1, 1) : 1;
+                    // 降分辨率：默认 1x（calc_ui_dpr(1,1)），不随屏幕 DPR 翻倍（那是
+                    // 4 倍像素）；「缩略图高清」开启时 2x 超采样。框的比例跟页面自身
+                    // 宽高比一致，显示由 CSS 放大。
                     const aspect = page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
                     const css_h = Math.round(css_w / aspect);
                     const canvas_w = Math.ceil(css_w * dpr);
@@ -9035,13 +9147,12 @@ class DocumentReaderManager {
             // 少了 /Rotate，缩略图会和正文朝向不一致——正文倒的页缩略图却是正的。
             const rot = this._page_view_rot(pdf_page);
             const base_viewport = pdf_page.getViewport({ scale: 1, rotation: rot });
-            // 与渲染线程路径同口径：宽封顶 + 页面自身比例 + DPR 恒 1（见模块顶部常量）
+            // 与渲染线程路径同口径：宽封顶 + 页面自身比例 + 默认 1x / 高清 2x（见模块顶部常量）
             const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
-                Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || 180)));
+                Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || Number(canvas.dataset.cssW) || 180)));
             const aspect = page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
             const css_h = Math.round(css_w / aspect);
-            const res = window.ResolutionController;
-            const dpr = res && res.calc_ui_dpr ? res.calc_ui_dpr(1, 1) : 1;
+            const dpr = this._sidebar_thumb_dpr();
             const canvas_w = Math.ceil(css_w * dpr);
             const canvas_h = Math.ceil(css_h * dpr);
             const page_scale = Math.min(canvas_w / base_viewport.width, canvas_h / base_viewport.height);

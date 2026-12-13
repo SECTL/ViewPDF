@@ -18,7 +18,7 @@ const M = [
     {
         label: '_update_page_indicator 不再同步侧边栏（翻页后永久停在第一页）',
         expect: '_update_page_indicator 汇入侧边栏同步',
-        from: '        this._sync_page_sidebar();\n        // 翻页/滚动改变当前页 → 防抖保存阅读位置',
+        from: '        this._sync_page_sidebar();\n        // 当前页变了：后台预取窗口跟着移动（侧边栏没打开时预热缩略图）\n        this._schedule_sidebar_thumb_prefetch();\n        // 翻页/滚动改变当前页 → 防抖保存阅读位置',
         to: '        // 翻页/滚动改变当前页 → 防抖保存阅读位置',
     },
     {

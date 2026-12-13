@@ -246,7 +246,7 @@ const MUTATIONS = [
     /无「漏传 rotation」|三个 viewport 都带 rotation/],
   ['缩略图渲染不跟随旋转（列表与正文朝向不一致）',
     F.reader,
-    (t) => rep(t, "const res = await worker_host.render(\n                        page.page_num, css_w, 1, true, this._page_rotation,\n                        { coalesce_key: 'thumb', lane: 'thumb' });", 'const res = await worker_host.render(page.page_num, css_w, 1, true);'),
+    (t) => rep(t, "const res = await worker_host.render(\n                        page.page_num, css_w, dpr, true, this._page_rotation,\n                        { coalesce_key: 'thumb', lane: 'thumb' });", 'const res = await worker_host.render(page.page_num, css_w, 1, true);'),
     /共 2 处|缩略图回退路径/],
   ['旋转后不作废渲染守卫（fit-width 下 css_w/dpr 不变 → 页面停在旧朝向）',
     F.reader,

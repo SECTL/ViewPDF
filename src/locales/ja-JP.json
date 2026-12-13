@@ -160,6 +160,8 @@
     "momentumHint": "単指ドラッグ解放後にキャンバスが滑走（双指ジェスチャーでは無効）",
     "pinchMomentum": "ピンチズームの慣性",
     "pinchMomentumHint": "注釈モードで2本指ズーム後に指を離しても滑り続ける（移動モードは影響なし）",
+    "sidebarThumbHighRes": "サムネイル高画質",
+    "sidebarThumbHighResHint": "サイドバーのサムネイルを 2x で描画します。より鮮明ですがメモリ消費が増えます（再起動後に有効）",
     "settingsManagement": "管理",
     "exportSettings": "エクスポート",
     "importSettings": "インポート",

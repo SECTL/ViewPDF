@@ -159,6 +159,8 @@
     "momentumHint": "單指拖拽釋放後畫布繼續滑行（雙指手勢不觸發）",
     "pinchMomentum": "雙指縮放慣性",
     "pinchMomentumHint": "批註模式下兩指縮放後鬆手繼續滑動（移動模式雙指不受影響）",
+    "sidebarThumbHighRes": "縮圖高清",
+    "sidebarThumbHighResHint": "側邊欄縮圖以 2x 光柵化，更清晰但更佔顯存（重新啟動後生效）",
     "settingsManagement": "設定管理",
     "exportSettings": "匯出設定",
     "importSettings": "匯入設定",

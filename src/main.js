@@ -169,6 +169,8 @@ const DRAW_CONFIG = {
     momentumEnabled: true,
     // 批注模式下两指缩放松手后的惯性滑动（默认关；移动模式双指始终无惯性）
     pinchMomentumEnabled: false,
+    // 侧边栏缩略图 2x 超采样（默认关：1x 已够用，开多了占显存）
+    sidebarThumbHighRes: false,
     minScale: 0.5,
     maxScale: 3,
     maxScaleImage: 4,
@@ -1347,6 +1349,11 @@ function main_setup_pdf_file_open() {
         }
         if (settings.pinchMomentumEnabled !== undefined) {
             DRAW_CONFIG.pinchMomentumEnabled = settings.pinchMomentumEnabled;
+        }
+        if (settings.sidebarThumbHighRes !== undefined) {
+            // 缩略图缓存是本次会话的旧位图；按需求「重启后生效」，这里只同步配置，
+            // 不热刷侧边栏（下次启动按新分辨率栅格化）。
+            DRAW_CONFIG.sidebarThumbHighRes = settings.sidebarThumbHighRes === true;
         }
 
         // 渲染性能档位：阅读器是唯一消费者（其余字段全在 DocumentReaderManager 内）。

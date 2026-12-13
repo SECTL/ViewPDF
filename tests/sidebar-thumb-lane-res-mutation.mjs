@@ -57,10 +57,10 @@ const M = [
   },
   {
     label: '缩略图又按屏幕 DPR 2x 栅格化',
-    expect: '缩略图 DPR 恒 1',
+    expect: '默认仍 1x（不按屏幕 DPR 翻倍）',
     file: DR,
-    from: 'const dpr = res_ctrl && res_ctrl.calc_ui_dpr ? res_ctrl.calc_ui_dpr(1, 1) : 1;',
-    to: 'const dpr = res_ctrl && res_ctrl.calc_ui_dpr ? res_ctrl.calc_ui_dpr(1, 2) : 1;',
+    from: 'return rc && rc.calc_ui_dpr ? rc.calc_ui_dpr(1, 1) : 1;',
+    to: 'return rc && rc.calc_ui_dpr ? rc.calc_ui_dpr(1, 2) : 1;',
   },
   {
     label: '缩略图车道标识被摘掉',
