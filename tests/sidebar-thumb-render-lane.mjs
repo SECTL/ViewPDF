@@ -135,9 +135,16 @@ console.log('\n=== 4. 虚拟侧边栏窗口 ===');
         addEventListener(type, cb) { if (type === 'scroll') this._scroll = cb; },
         replaceChildren() { replaceCalls++; },
     };
+    const UNIFORM_H = 128;
     const self = {
-        _sidebar_item_height: 128,
         _sidebar_overscan: 8,
+        // 均匀度量：这个用例只关心「窗口范围变没变」，不关心真实页比例
+        _sidebar_offsets: Array.from({ length: 500 }, (_, i) => i * UNIFORM_H),
+        _sidebar_heights: Array(500).fill(UNIFORM_H),
+        _sidebar_total_height: 500 * UNIFORM_H,
+        _sidebar_index_at_offset(off) {
+            return Math.max(0, Math.min(499, Math.floor(off / UNIFORM_H)));
+        },
         _sidebar_gen: 0,
         _sidebar_acquire_item: () => ({ style: {} }),
         _sidebar_apply_cached_thumb: () => {},

@@ -127,7 +127,7 @@ console.log('\n=== 5. 降分辨率 ===');
     ok('有侧边栏缩略图宽度上限常量', !!CONST, '');
     const max_w = Number(CONST?.[1]);
     ok('宽度上限不超过侧边栏宽（缩略图不随加宽而涨）', max_w > 0 && max_w <= 300, `max=${max_w}`);
-    ok('竖版高宽比常量存在', /const SIDEBAR_THUMB_ASPECT = 3 \/ 4;/.test(DR_SRC));
+    ok('默认比例兜底常量存在', /const SIDEBAR_ITEM_DEFAULT_ASPECT = /.test(DR_SRC));
 
     // 渲染线程路径 / 主线程回退路径在**同一个方法**里，按注释切段才测得准
     const thumb = extract(DR, '_render_page_sidebar_pdf_thumbnail');
@@ -138,31 +138,75 @@ console.log('\n=== 5. 降分辨率 ===');
     ok('渲染线程路径走独立车道', /lane: 'thumb'/.test(worker_path));
     ok('缩略图 DPR 恒 1（不再按屏幕 DPR 翻倍）', /calc_ui_dpr\(1, 1\)/.test(worker_path));
     ok('缩略图不再用 16:9 框', !/css_w \* 9 \/ 16/.test(worker_path));
+    ok('渲染线程路径的框比例跟页面宽高比',
+        /const aspect = page\.aspect_ratio > 0 \? page\.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;/.test(worker_path) &&
+        /css_h = Math\.round\(css_w \/ aspect\)/.test(worker_path));
     ok('回退主线程路径同样 1x', /calc_ui_dpr\(1, 1\)/.test(fallback_path));
     ok('回退路径也封顶宽度', /Math\.min\(SIDEBAR_THUMB_MAX_W/.test(fallback_path));
+    ok('回退路径的框比例同样跟页面宽高比',
+        /const aspect = page\.aspect_ratio > 0 \? page\.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;/.test(fallback_path) &&
+        /css_h = Math\.round\(css_w \/ aspect\)/.test(fallback_path));
     ok('整个文件里没有给缩略图用 2 档 DPR', !/calc_ui_dpr\(1, 2\)/.test(thumb));
     ok('渲染线程路径封顶宽度', /Math\.min\(SIDEBAR_THUMB_MAX_W/.test(worker_path));
 }
 
-/* ══════════ 6. 宽侧边栏与步长一致 ══════════ */
-console.log('\n=== 6. 加宽 + 步长 ===');
+/* ══════════ 6. 条目比例跟随页面 + 前缀和定位 ══════════ */
+console.log('\n=== 6. 条目比例与虚拟定位 ===');
 {
     const w = Number(/\.dr-page-sidebar \{[^}]*width:\s*(\d+)px/s.exec(CSS)?.[1]);
     eq('侧边栏宽度 300px', w, 300);
     ok('缩略图不再写死 16:9', !/aspect-ratio:\s*16 \/ 9/.test(CSS));
-    const step = Number(/_sidebar_item_height = (\d+)/.exec(DR)?.[1]);
-    eq('条目步长 386', step, 386);
-    // 条目宽 = 300 - 侧边栏边框 2 - 内容内边距 16 = 282
-    const item_w = w - 2 - 16;
-    const thumb_h = Math.round(item_w * 4 / 3);   // 竖版 3:4
-    ok('CSS 条目高度与竖版比例吻合（380 ≈ 缩略图高 + 边框）',
-        Math.abs(Number(/\.dr-page-sidebar-item \{[^}]*height:\s*(\d+)px/s.exec(CSS)?.[1]) - (thumb_h + 4)) <= 4);
+    ok('CSS 条目不再写死高度（高度由每页比例决定）',
+        !/\.dr-page-sidebar-item \{[^}]*height:\s*\d+px/s.test(CSS_CLEAN));
     const gap = Number(/\.dr-page-sidebar-content \{[^}]*gap:\s*(\d+)px/s.exec(CSS)?.[1]);
-    eq('内容区间距 6px（步长 = 条目高 + gap）', gap, 6);
-    ok('步长 = 条目高 + 间距',
-        step === (Number(/\.dr-page-sidebar-item \{[^}]*height:\s*(\d+)px/s.exec(CSS)?.[1]) + gap),
-        `step=${step} item+gap=${Number(/\.dr-page-sidebar-item \{[^}]*height:\s*(\d+)px/s.exec(CSS)?.[1]) + gap}`);
-    eq('虚拟条目内联高 = 步长 - 间距', /item\.style\.height = `\$\{item_h - 6\}px`/.test(DR_SRC) ? 6 : gap, 6);
+    eq('内容区间距 6px（与 JS 步长增量一致）', gap, 6);
+
+    // 常量从源码解析后注入：改常量本身也会让下面的执行断言变红
+    const C = {
+        W: Number(/const SIDEBAR_ITEM_CONTENT_W = (\d+)/.exec(DR_SRC)?.[1]),
+        GAP: Number(/const SIDEBAR_ITEM_GAP = (\d+)/.exec(DR_SRC)?.[1]),
+        MIN: Number(/const SIDEBAR_ITEM_MIN_H = (\d+)/.exec(DR_SRC)?.[1]),
+        MAX: Number(/const SIDEBAR_ITEM_MAX_H = (\d+)/.exec(DR_SRC)?.[1]),
+        DEF: Number(/const SIDEBAR_ITEM_DEFAULT_ASPECT = ([\d.]+)/.exec(DR_SRC)?.[1]),
+    };
+    ok('比例/夹取常量齐全',
+        C.W > 0 && C.GAP > 0 && C.MIN > 0 && C.MAX > C.MIN && C.DEF > 0, JSON.stringify(C));
+    eq('间距常量与 CSS gap 一致', C.GAP, gap);
+
+    const heightFn = new Function('SIDEBAR_ITEM_CONTENT_W', 'SIDEBAR_ITEM_MIN_H', 'SIDEBAR_ITEM_MAX_H', 'SIDEBAR_ITEM_DEFAULT_ASPECT',
+        'return function(page) {\n' + extract(DR, '_sidebar_item_height_for') + '\n};')(C.W, C.MIN, C.MAX, C.DEF);
+    const portrait = heightFn({ aspect_ratio: 0.7071 });
+    const landscape = heightFn({ aspect_ratio: 1.4142 });
+    ok('竖版页条目高、横版页条目矮', portrait > landscape, `portrait=${portrait} landscape=${landscape}`);
+    eq('高度 = 内容宽 / 比例 + 上下边框', portrait, Math.round(C.W / 0.7071) + 4);
+    eq('尺寸未知按默认 A4 兜底', heightFn({}), heightFn({ aspect_ratio: C.DEF }));
+    eq('极宽页被下限夹住（不缩成一条线）', heightFn({ aspect_ratio: 50 }), C.MIN);
+    eq('极高页被上限夹住（不吃掉整个侧边栏）', heightFn({ aspect_ratio: 0.01 }), C.MAX);
+
+    // 前缀和 + 二分：虚拟窗口的唯一定位依据
+    const self = { _sidebar_item_height_for: heightFn };
+    const build = new Function('SIDEBAR_ITEM_GAP',
+        'return function(pages) {\n' + extract(DR, '_sidebar_build_metrics') + '\n};')(C.GAP);
+    const pages = [{ aspect_ratio: 0.7071 }, { aspect_ratio: 1.4142 }, { aspect_ratio: 1 }, { aspect_ratio: 0.5 }];
+    build.call(self, pages);
+    ok('每页都有偏移与步长', self._sidebar_offsets.length === 4 && self._sidebar_heights.length === 4);
+    ok('前缀和 = 前一项偏移 + 步长',
+        self._sidebar_offsets.every((o, i) => i === 0 ? o === 0 : o === self._sidebar_offsets[i - 1] + self._sidebar_heights[i - 1]));
+    ok('总高 = 全部步长之和',
+        self._sidebar_total_height === self._sidebar_heights.reduce((a, b) => a + b, 0));
+    ok('步长含 6px 间距', self._sidebar_heights.every((h, i) => h === heightFn(pages[i]) + gap));
+
+    const at = new Function('return function(offset) {\n' + extract(DR, '_sidebar_index_at_offset') + '\n};')();
+    eq('偏移 0 → 第 0 项', at.call(self, 0), 0);
+    eq('某项起点 → 该项', at.call(self, self._sidebar_offsets[2]), 2);
+    eq('某项末尾前一像素 → 仍是该项', at.call(self, self._sidebar_offsets[2] + self._sidebar_heights[2] - 1), 2);
+    eq('超出末尾 → 夹到最后一项', at.call(self, 1e9), 3);
+
+    const acq = extract(DR, '_sidebar_acquire_item');
+    const hit_at = acq.indexOf('if (item) {');
+    ok('复用条目时刷新高度（页尺寸可能后来回填）',
+        hit_at >= 0 && acq.slice(hit_at, acq.indexOf('return item;', hit_at))
+            .includes('item.style.height = `${item_h}px`;'));
 }
 
 /* ══════════ 7. 标签文案 / 右侧切换 / 加载态开销 ══════════ */

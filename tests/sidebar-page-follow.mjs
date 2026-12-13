@@ -21,6 +21,12 @@ function eq(label, got, want) {
     ok(label + '  got=' + JSON.stringify(got) + ' want=' + JSON.stringify(want), Object.is(got, want));
 }
 
+// 与文档侧一致的前缀和度量（每项固定 100 只是测试用的均匀分布）
+const mkMetrics = (n, h = 100) => ({
+    _sidebar_offsets: Array.from({ length: n }, (_, i) => i * h),
+    _sidebar_heights: Array(n).fill(h),
+});
+
 // 按大括号配平抽出方法体（含嵌套 for / if）
 function extractMethod(src, name) {
     const lines = src.split(/\r?\n/);
@@ -86,7 +92,7 @@ function mkDom(indices, itemH = 100) {
 console.log('=== 1. 当前页变化时侧边栏跟随 ===');
 {
     const dom = mkDom([0, 1, 2, 3, 4]);
-    const r = { page_manager: { current_index: 3, get_page_count: () => 10 }, _sidebar_item_height: 100 };
+    const r = { page_manager: { current_index: 3, get_page_count: () => 10 }, ...mkMetrics(10) };
     const s = makeSync(dom.doc);
     s.call(r);
 
@@ -117,7 +123,7 @@ console.log('\n=== 2. active 类随页码移动 ===');
             return sel === '.dr-page-sidebar-content' ? content : null;
         },
     };
-    const r = { page_manager: { current_index: 2, get_page_count: () => 5 }, _sidebar_item_height: 100 };
+    const r = { page_manager: { current_index: 2, get_page_count: () => 5 }, ...mkMetrics(5) };
     makeSync({ getElementById: () => sidebar }).call(r);
     eq('第 3 页高亮', items.filter(it => it.isActive()).map(it => it.dataset.page).join(','), '2');
     ok('其余页不高亮', items.filter(it => !it.isActive()).length === 4);
@@ -127,7 +133,7 @@ console.log('\n=== 2. active 类随页码移动 ===');
 console.log('\n=== 3. 页码未变时不写 scrollTop ===');
 {
     const dom = mkDom([0, 1, 2, 3, 4]);
-    const r = { page_manager: { current_index: 3, get_page_count: () => 10 }, _sidebar_item_height: 100 };
+    const r = { page_manager: { current_index: 3, get_page_count: () => 10 }, ...mkMetrics(10) };
     const s = makeSync(dom.doc);
     s.call(r);
     const writes = dom.scrollWrites();
@@ -139,7 +145,7 @@ console.log('\n=== 3. 页码未变时不写 scrollTop ===');
 console.log('\n=== 4. 虚拟化侧边栏按索引滚动到活动项 ===');
 {
     const dom = mkDom([30, 31, 32]); // 当前页 50 不在已渲染窗口内
-    const r = { page_manager: { current_index: 50, get_page_count: () => 200 }, _sidebar_item_height: 100 };
+    const r = { page_manager: { current_index: 50, get_page_count: () => 200 }, ...mkMetrics(200) };
     makeSync(dom.doc).call(r);
     eq('按索引定位（50*100-100）', dom.content.scrollTop, 4900);
 }
@@ -147,7 +153,7 @@ console.log('\n=== 4. 虚拟化侧边栏按索引滚动到活动项 ===');
 /* ══════════ 5. 侧边栏不存在时安全返回 ══════════ */
 console.log('\n=== 5. 无侧边栏时安全返回 ===');
 {
-    const r = { page_manager: { current_index: 1, get_page_count: () => 10 }, _sidebar_item_height: 100 };
+    const r = { page_manager: { current_index: 1, get_page_count: () => 10 }, ...mkMetrics(10) };
     const s = makeSync({ getElementById: () => null });
     s.call(r);
     ok('没抛错', true);

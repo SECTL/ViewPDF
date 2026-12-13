@@ -149,7 +149,7 @@ function extractMethod(src, name) {
       render() { const t = mkTask(67); tasks.push(t); return t; },
     };
     const canvas = mkCanvas();
-    const page = { page_num: 67, render_mode: 'pdfjs', page_width: 800, page_height: 1000 };
+    const page = { page_num: 67, render_mode: 'pdfjs', page_width: 800, page_height: 1000, aspect_ratio: 0.8 };
     const r = {
       page_manager: { pages_list: [page] },
       _get_active_folder: () => ({ pdfDoc: { getPage: async () => pdf_page } }),
@@ -168,9 +168,9 @@ function extractMethod(src, name) {
       },
     };
     const sandboxWindow = { ResolutionController: { calc_ui_dpr: () => 1 } };
-    const thumb = new Function('window', 'URL', 'SIDEBAR_THUMB_MAX_W', 'SIDEBAR_THUMB_ASPECT',
+    const thumb = new Function('window', 'URL', 'SIDEBAR_THUMB_MAX_W', 'SIDEBAR_ITEM_DEFAULT_ASPECT',
       'return async function (page_index, canvas){\n' + body + '\n}')(
-      sandboxWindow, { createObjectURL: () => 'blob:x' }, 240, 3 / 4);
+      sandboxWindow, { createObjectURL: () => 'blob:x' }, 240, 0.70710678);
     const p = thumb.call(r, 0, canvas);
     await tick();
     eq('缩略图任务已创建', tasks.length, 1);

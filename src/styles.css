@@ -2590,10 +2590,10 @@ html.is-fullscreen .titlebar {
     top: calc(var(--app-titlebar-h) + 10px);
     bottom: calc(var(--dr-toolbar-band, 64px) + 10px);
     z-index: 100;
-    /* 宽一些的侧边栏：缩略图按竖版 3:4 排，一页 PDF 占满格子，
-       宽 220px 时一页只有 110px 高，翻页找页等于在看缩略照片。
-       宽度跟着条目高度一起走（_sidebar_item_height 的步长假设），
-       改这里必须同步改那个常量，否则虚拟窗口的位置会漂。 */
+    /* 宽一些的侧边栏：条目按每页自己的宽高比排（横版矮、竖版高），
+       宽 220px 时一页 PDF 只有 110px 高，翻页找页等于在看缩略照片。
+       300px 是 JS 里 SIDEBAR_ITEM_CONTENT_W 的推导基准：
+       改这里必须同步改那个常量（及 _sidebar_item_height_for），否则比例对不上。 */
     width: 300px;
     background: var(--color-surface-elevated);
     border: 1px solid var(--color-hairline);
@@ -2724,8 +2724,8 @@ html.is-fullscreen .titlebar {
     overflow-x: hidden;
     display: flex;
     flex-direction: column;
-    /* 6px 间距是 _sidebar_item_height 步长假设的一部分（条目高 + 6 = 步长），
-       改这里要同步改 JS 里的常量，否则虚拟窗口滚动位置会累积漂移。 */
+    /* 6px 间距是 JS 里 SIDEBAR_ITEM_GAP 的同步值（步长 = 条目高 + 6），
+       改这里要同步改那个常量，否则虚拟窗口滚动位置会累积漂移。 */
     gap: 6px;
     width: 100%;
     padding: var(--spacing-xs);
@@ -2760,11 +2760,9 @@ html.is-fullscreen .titlebar {
     width: 100%;
     background: var(--color-surface-card);
     box-shadow: var(--shadow-sm);
-    /* 竖版格子：高度固定 380px（边框盒），宽由侧边栏 300px - 内边距推出
-       ≈282，比例约 3:4。固定高度而不是 aspect-ratio：虚拟窗口按
-       _sidebar_item_height = 386 步长定位，两种模式的高度必须一致，
-       否则非虚拟文档滚到后面位置会累积漂移。 */
-    height: 380px;
+    /* 高度由 JS 按每页宽高比逐项设置（_sidebar_item_height_for）：横版页矮、
+       竖版页高，条目就是一个缩小的页面。这里不写死高度，虚拟窗口的前缀和
+       （_sidebar_offsets/_sidebar_heights）才是唯一定位依据。 */
     transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease, background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, filter 0.15s ease;
 }
 

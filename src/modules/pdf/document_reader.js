@@ -117,13 +117,37 @@ const PDF_RASTER_ZOOM_HEADROOM = 2;
  *  1) 宽封顶：缩略图不是阅读对象，侧边栏再宽也不涨，矢量成本随宽度线性涨；
  *  2) DPR 恒为 1：缩略图走渲染线程 UI 档 calc_ui_dpr(1,1)，不再按屏幕 DPR=2
  *     双倍栅格化（那是 4 倍像素），显示时再由 CSS 放大到条目宽度。
- * 竖版 3:4 而不是早先的 16:9：PDF 页面本就竖版，16:9 把一页压成窄条，
- * 等于把最窄的那一维作为宽度上限，白费一次栅格化。
+ * 条目高不固定：按每页自己的宽高比算（横版页矮、竖版页高），缩略图与条目同比例，
+ * 不再把任何一页塞进固定 3:4 的框里、四周留一圈空白。
  */
 // 与 .dr-page-sidebar 300px 减去内边距后的实际条目宽（≈282 CSS px）对齐：
 // 240 时缩略图总被 CSS 放大一截，1x 栅格化再放大就是肉眼可见的糊。
 const SIDEBAR_THUMB_MAX_W = 280;
-const SIDEBAR_THUMB_ASPECT = 3 / 4;
+// 条目内容区宽 = 侧边栏 300 - 内容内边距 16 - 左右边框 4 = 280（与栅格化上限同值）
+const SIDEBAR_ITEM_CONTENT_W = 280;
+const SIDEBAR_ITEM_GAP = 6;                       // 与 .dr-page-sidebar-content 的 gap 同步
+const SIDEBAR_ITEM_MIN_H = 96;                    // 极宽页面（长横幅）不至于缩成一条线
+const SIDEBAR_ITEM_MAX_H = 720;                   // 极高页面（长卷轴）不至于一格吃掉整个侧边栏
+const SIDEBAR_ITEM_DEFAULT_ASPECT = 0.70710678;   // 尺寸未知时按 A4 竖版兜底
+
+/**
+ * 翻页预加载窗口：当前页前后各 N 页预先按全量 DPR 栅格化，翻页时直接上屏，
+ * 不等翻页发生后才渲染。历史上这里曾是 ±1（为避免一次翻页连带 6 次栅格化、
+ * 163MB 位图、~26 帧提交尾巴），但代价是翻到邻页时经常还是白屏/模糊 ——
+ * 产品要求改为「前后 10 页直接就绪」，用内存换零等待。
+ * 渲染线程宿主仍以 _prerender_queue_max 限制在途数量，不会一口气派发 20 页。
+ */
+const NAV_PRERENDER_DISTANCE = 10;
+
+/**
+ * 批注模式的两指缩放死区：比移动模式大得多 —— 书写/扶屏时另一只手的轻微
+ * 移动不该触发缩放。移动模式（draw_mode='move'）完全不放大死区，
+ * 保持「一移动手指就缩放」的即时手感。
+ */
+const PINCH_ANNOTATE_TOLERANCE = { mouse: 1, touch: 16, stylus: 4 }; // 默认 PINCH.touch = 8
+const PINCH_ANNOTATE_DEAD_BAND_RATIO = 0.004;  // 默认 0.001（距离比偏离 0.1%）
+const PINCH_ANNOTATE_DEAD_BAND_MID_PX = 2.5;   // 默认 0.75px
+const PINCH_START_DELAY_ANNOTATE_MS = 200;     // 批注模式双指启动延迟，移动模式 0
 
 /**
  * ===== 渲染性能档位（settings.renderPerfTier）=====
@@ -376,7 +400,11 @@ class DocumentReaderManager {
         this._dr_prerender_pumping = false;     // 紧急预渲染泵是否运转
         this._dr_prerender_pump_raf = null;     // 紧急预渲染泵 rAF ID
         this._sidebar_virtual_threshold = 160;
-        this._sidebar_item_height = 386;   // 条目步长：缩略图 282(宽)×4/3 + 边框 + 间距，见 styles.css
+        // 条目高度按每页宽高比算（`_sidebar_item_height_for`）：虚拟窗口用前缀和
+        // 定位，不再假设固定步长。三个字段由 `_sidebar_build_metrics` 一次填好。
+        this._sidebar_heights = [];
+        this._sidebar_offsets = [];
+        this._sidebar_total_height = 0;
         this._sidebar_overscan = 8;
         this._sidebar_gen = 0;                  // 条目缓存代号：释放后自增，迫使虚拟窗口重建
         this._max_history_steps = 15;
@@ -7376,7 +7404,9 @@ class DocumentReaderManager {
         } else {
             // 虚拟化侧边栏：活动项尚未渲染，按索引定位；scroll 事件触发的
             // 重绘会用实时 current_index 建项（见 _setup_virtual_page_sidebar）
-            content.scrollTop = Math.max(0, idx * this._sidebar_item_height - this._sidebar_item_height);
+            const off = this._sidebar_offsets?.[idx];
+            const h = this._sidebar_heights?.[idx];
+            content.scrollTop = Math.max(0, (off || 0) - (h || 0));
         }
     }
 
@@ -8144,6 +8174,8 @@ class DocumentReaderManager {
         content.dataset.tab = 'thumbs';
 
         const use_virtual_sidebar = pages.length > this._sidebar_virtual_threshold;
+        // 条目高按页宽高比算：虚拟窗口的前缀和与非虚拟模式的流式布局共用这一份度量
+        this._sidebar_build_metrics(pages);
         if (use_virtual_sidebar) {
             content.classList.add('virtualized');
         } else {
@@ -8256,6 +8288,45 @@ class DocumentReaderManager {
         }
     }
 
+    /**
+     * 第 i 页的条目高度（border-box）。缩略图区按该页真实宽高比算：
+     * 横版页矮、竖版页高，条目本身就是一个缩小的页面。
+     */
+    _sidebar_item_height_for(page) {
+        const aspect = page && page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
+        const h = Math.round(SIDEBAR_ITEM_CONTENT_W / aspect) + 4; // + 上下边框
+        return Math.max(SIDEBAR_ITEM_MIN_H, Math.min(SIDEBAR_ITEM_MAX_H, h));
+    }
+
+    /**
+     * 建/刷新条目度量。heights 是含间距的步长，offsets 是每项起始位置（前缀和），
+     * 虚拟窗口靠它们定位；改侧边栏宽度/间距必须同步这里与 CSS。
+     */
+    _sidebar_build_metrics(pages) {
+        const n = pages.length;
+        this._sidebar_heights = new Array(n);
+        this._sidebar_offsets = new Array(n);
+        let acc = 0;
+        for (let i = 0; i < n; i++) {
+            this._sidebar_offsets[i] = acc;
+            this._sidebar_heights[i] = this._sidebar_item_height_for(pages[i]) + SIDEBAR_ITEM_GAP;
+            acc += this._sidebar_heights[i];
+        }
+        this._sidebar_total_height = acc;
+    }
+
+    /** 二分：滚动偏移落在第几项（超出末尾时夹到最后一项）。 */
+    _sidebar_index_at_offset(offset) {
+        const offs = this._sidebar_offsets;
+        if (!offs || offs.length === 0) return 0;
+        let lo = 0, hi = offs.length - 1, ans = 0;
+        while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if (offs[mid] <= offset) { ans = mid; lo = mid + 1; } else { hi = mid - 1; }
+        }
+        return ans;
+    }
+
     _create_page_sidebar_item(page, index, current_index) {
         const is_active = index === current_index;
         const page_label = `第 ${page.page_num || index + 1} 页`;
@@ -8323,12 +8394,11 @@ class DocumentReaderManager {
 
         const render_window = (from_scroll = false) => {
             render_raf = null;
-            const item_h = this._sidebar_item_height;
             const viewport_h = content.clientHeight || 480;
-            const start = Math.max(0, Math.floor(content.scrollTop / item_h) - this._sidebar_overscan);
+            const start = Math.max(0, this._sidebar_index_at_offset(content.scrollTop) - this._sidebar_overscan);
             const end = Math.min(
                 pages.length,
-                Math.ceil((content.scrollTop + viewport_h) / item_h) + this._sidebar_overscan
+                this._sidebar_index_at_offset(content.scrollTop + viewport_h) + 1 + this._sidebar_overscan
             );
 
             // 窗口没变就不重建：条目复用后位置/尺寸/缩略图都已就位。
@@ -8339,12 +8409,11 @@ class DocumentReaderManager {
 
             const spacer = document.createElement('div');
             spacer.className = 'dr-page-sidebar-virtual-spacer';
-            spacer.style.height = `${pages.length * item_h}px`;
+            spacer.style.height = `${this._sidebar_total_height}px`;
 
             for (let i = start; i < end; i++) {
                 let item = this._sidebar_acquire_item(pages, i);
-                item.style.top = `${i * item_h}px`;
-                item.style.height = `${item_h - 6}px`;
+                item.style.top = `${this._sidebar_offsets[i]}px`;
                 // 必须先入文档树：_sidebar_apply_cached_thumb 内部用 replaceWith
                 // 把 canvas 换成 img，游离节点上 replaceWith 是空操作
                 spacer.appendChild(item);
@@ -8363,7 +8432,9 @@ class DocumentReaderManager {
         };
 
         content.addEventListener('scroll', schedule_render, { passive: true });
-        content.scrollTop = Math.max(0, current_index * this._sidebar_item_height - this._sidebar_item_height);
+        const ci = Math.max(0, Math.min(current_index, pages.length - 1));
+        content.scrollTop = Math.max(0,
+            (this._sidebar_offsets[ci] || 0) - (this._sidebar_heights[ci] || 0));
         render_window();
     }
 
@@ -8391,13 +8462,17 @@ class DocumentReaderManager {
      */
     _sidebar_acquire_item(pages, i) {
         const active = i === this.page_manager.current_index;
+        const item_h = this._sidebar_item_height_for(pages[i]);
         let item = this._sidebar_item_cache.get(i);
         if (item) {
             // 页码可能在建项后变化（翻页/滚动）—— 高亮按实时页码刷新
             item.classList.toggle('active', active);
+            // 页尺寸可能是后来回填的：每次复用都按最新宽高比刷新高度
+            item.style.height = `${item_h}px`;
             return item;
         }
         item = this._create_page_sidebar_item(pages[i], i, this.page_manager.current_index);
+        item.style.height = `${item_h}px`;
         this._sidebar_item_cache.set(i, item);
         this._prune_sidebar_item_cache();
         return item;
@@ -8777,10 +8852,11 @@ class DocumentReaderManager {
                         return;
                     }
                     // 降分辨率：缩略图恒按 1x 栅格化（calc_ui_dpr(1,1)），不随屏幕
-                    // DPR 翻倍（那是 4 倍像素）；竖版 3:4 目标框，显示由 CSS 放大。
+                    // DPR 翻倍（那是 4 倍像素）；框的比例跟页面自身宽高比一致，显示由 CSS 放大。
                     const res_ctrl = window.ResolutionController;
                     const dpr = res_ctrl && res_ctrl.calc_ui_dpr ? res_ctrl.calc_ui_dpr(1, 1) : 1;
-                    const css_h = Math.round(css_w / SIDEBAR_THUMB_ASPECT);
+                    const aspect = page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
+                    const css_h = Math.round(css_w / aspect);
                     const canvas_w = Math.ceil(css_w * dpr);
                     const canvas_h = Math.ceil(css_h * dpr);
                     canvas.width = canvas_w;
@@ -8791,7 +8867,7 @@ class DocumentReaderManager {
                     ctx.setTransform(1, 0, 0, 1, 0, 0);
                     ctx.fillStyle = '#fff';
                     ctx.fillRect(0, 0, canvas_w, canvas_h);
-                    // 位图（页面原始比例）等比装入 16:9 框，居中 letterbox
+                    // 位图（页面原始比例）等比装入同比例框，正常情况正好铺满
                     if (res.width > 0 && res.height > 0) {
                         const fit = Math.min(canvas_w / res.width, canvas_h / res.height);
                         const dw = Math.max(1, Math.round(res.width * fit));
@@ -8843,10 +8919,11 @@ class DocumentReaderManager {
             // 少了 /Rotate，缩略图会和正文朝向不一致——正文倒的页缩略图却是正的。
             const rot = this._page_view_rot(pdf_page);
             const base_viewport = pdf_page.getViewport({ scale: 1, rotation: rot });
-            // 与渲染线程路径同口径：宽封顶 + 竖版框 + DPR 恒 1（见模块顶部常量）
+            // 与渲染线程路径同口径：宽封顶 + 页面自身比例 + DPR 恒 1（见模块顶部常量）
             const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
                 Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || 180)));
-            const css_h = Math.round(css_w / SIDEBAR_THUMB_ASPECT);
+            const aspect = page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
+            const css_h = Math.round(css_w / aspect);
             const res = window.ResolutionController;
             const dpr = res && res.calc_ui_dpr ? res.calc_ui_dpr(1, 1) : 1;
             const canvas_w = Math.ceil(css_w * dpr);
