@@ -198,6 +198,7 @@
     "setDefault": "Définir par défaut",
     "setSetting": "Configuration...",
     "setDefaultManual": "Associations enregistrées. Définissez le programme par défaut dans les paramètres système",
+    "setDefaultUacCancelled": "Demande d’administrateur annulée ; l’application par défaut n’a pas été modifiée",
     "defaultSet": "Par défaut",
     "defaultNotSet": "Non associé",
     "functionalDetect": "Détection",

@@ -223,6 +223,7 @@
     "setDefault": "Set as default",
     "setSetting": "Setting...",
     "setDefaultManual": "Associations registered. Please set the default program manually in system settings",
+    "setDefaultUacCancelled": "Administrator prompt cancelled; the default app was not changed",
     "defaultSet": "Default",
     "defaultNotSet": "Not associated",
     "functionalDetect": "Detection",

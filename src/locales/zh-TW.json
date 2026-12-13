@@ -223,6 +223,7 @@
     "setDefault": "設為預設",
     "setSetting": "設定中...",
     "setDefaultManual": "部分關聯已註冊，請在系統設定中手動設定預設程式",
+    "setDefaultUacCancelled": "已取消管理員權限請求，未變更預設開啟方式",
     "defaultSet": "已設為預設",
     "defaultNotSet": "未關聯",
     "functionalDetect": "功能檢測",

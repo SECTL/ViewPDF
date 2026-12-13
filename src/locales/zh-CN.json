@@ -223,6 +223,7 @@
     "setDefault": "设置为默认",
     "setSetting": "设置中...",
     "setDefaultManual": "部分关联已注册，请在系统设置中手动设置默认程序",
+    "setDefaultUacCancelled": "已取消管理员权限请求，未更改默认打开方式",
     "defaultSet": "已设为默认",
     "defaultNotSet": "未关联",
     "functionalDetect": "功能检测",

@@ -198,6 +198,7 @@
     "setDefault": "기본값으로 설정",
     "setSetting": "설정 중...",
     "setDefaultManual": "연결이 등록되었습니다. 시스템 설정에서 기본 프로그램을 수동으로 설정하세요",
+    "setDefaultUacCancelled": "관리자 권한 요청이 취소되었습니다. 기본 앱이 변경되지 않았습니다",
     "defaultSet": "기본값",
     "defaultNotSet": "미연결",
     "functionalDetect": "감지",

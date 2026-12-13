@@ -108,7 +108,7 @@ ok('HKLM 卸载表路径', rust.includes('SOFTWARE\\\\Microsoft\\\\Windows\\\\Cu
 ok('WOW6432Node 32 位视图也查', rust.includes('SOFTWARE\\\\WOW6432Node\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Uninstall'));
 ok('DisplayName 读值', rust.includes('get_value("DisplayName")'));
 ok('匹配 ViewPDF', /lower\.contains\("viewpdf"\)/.test(rust));
-ok('匹配 ViewStage', /lower\.contains\("viewstage"\)/.test(rust));
+ok('不匹配 ViewStage（它不是本应用残留）', !/lower\.contains\("viewstage"\)/.test(rust));
 ok('非 Windows 有 fallback 返回 false', /fn has_legacy_viewpdf_uninstall_entry\(\)\s*->\s*bool\s*\{\s*false\s*\}/.test(rust));
 ok('只提示不自动卸载（无 schtasks/卸载执行）', !/schtasks|\/S\"\s/.test(rust.slice(rust.indexOf('has_legacy_viewpdf_uninstall_entry'), rust.indexOf('has_legacy_viewpdf_uninstall_entry') + 1200)));
 
@@ -217,7 +217,7 @@ console.log('\n=== 6. 清理按钮 ===');
   {
     const { ctl, calls } = setup({ entries: [
       { display_name: 'ViewPDF', display_version: '0.2.0', install_location: 'C:\\Program Files\\ViewPDF', has_files: true },
-      { display_name: 'ViewStage', display_version: '', install_location: '', has_files: false },
+      { display_name: 'ViewPDF Legacy', display_version: '', install_location: '', has_files: false },
     ] });
     await ctl.check('windows');
     await ctl.cleanup();

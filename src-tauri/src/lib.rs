@@ -13,6 +13,7 @@ use once_cell::sync::Lazy;
 mod md5;
 mod pdf_stream;
 mod legacy_cleanup;
+mod filetype_elevated;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -2379,7 +2380,8 @@ fn has_legacy_viewpdf_uninstall_entry() -> bool {
             };
             let name: String = sub.get_value("DisplayName").unwrap_or_default();
             let lower = name.to_ascii_lowercase();
-            if lower.contains("viewpdf") || lower.contains("viewstage") {
+            // 只认 ViewPDF：ViewStage 是另一个产品，把它当残留会去运行别人的卸载程序
+            if lower.contains("viewpdf") {
                 return true;
             }
         }
@@ -3569,7 +3571,11 @@ fn office_convert_wps(docx_path: &str, pdf_path: &str) -> Result<(), String> {
 async fn filetype_set_icons(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        filetype_set_icons_windows(app).await
+        // 提权子进程设置：不重启主应用，只弹一次 UAC。
+        let resource_dir = app.path().resource_dir()
+            .map_err(|e| format!("获取资源目录失败: {}", e))?;
+        let report = filetype_elevated::run_elevated(&resource_dir)?;
+        if report.ok { Ok(()) } else { Err(report.message) }
     }
     #[cfg(target_os = "linux")]
     {
@@ -3672,170 +3678,6 @@ fn filetype_set_icons_linux(app: &tauri::AppHandle) -> Result<(), String> {
 /// Windows 平台：通过注册表创建 ProgID 和 UserChoice 设置文件关联
 ///
 /// 为 .pdf / .docx / .doc 分别创建 ProgID，注册关联并设置默认程序，最后刷新图标缓存
-#[cfg(target_os = "windows")]
-async fn filetype_set_icons_windows(app: tauri::AppHandle) -> Result<(), String> {
-    use std::process::Command;
-    use winreg::RegKey;
-    use winreg::enums::*;
-    
-    let resource_dir = app.path().resource_dir()
-        .map_err(|e| format!("获取资源目录失败: {}", e))?;
-    
-    let pdf_icon = resource_dir.join("icons").join("pdf.ico").display().to_string();
-    let word_icon = resource_dir.join("icons").join("word.ico").display().to_string();
-    
-    let exe_path = std::env::current_exe()
-        .map_err(|e| format!("获取可执行文件路径失败: {}", e))?;
-    let exe_path_str = exe_path.display().to_string();
-    
-    let app_id = "SECTL.ViewPDF";
-    
-    log::info!("开始设置文件关联");
-    log::info!("可执行文件: {}", exe_path_str);
-    log::info!("PDF 图标: {}", pdf_icon);
-    log::info!("Word 图标: {}", word_icon);
-    
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let classes_key = hkcu.create_subkey("Software\\Classes")
-        .map_err(|e| format!("创建 Classes 键失败: {}", e))?.0;
-    
-    /// 在 HKCU\Software\Classes 下创建 ProgID，包含 DefaultIcon 和 shell/open/command
-    fn filetype_create_progid(
-        classes_key: &RegKey,
-        prog_id: &str,
-        icon_path: &str,
-        exe_path: &str,
-        friendly_name: &str,
-    ) -> Result<(), String> {
-        let (prog_key, _) = classes_key
-            .create_subkey(prog_id)
-            .map_err(|e| format!("创建 {} 键失败: {}", prog_id, e))?;
-        
-        prog_key
-            .set_value("", &friendly_name)
-            .map_err(|e| format!("设置 {} 友好名称失败: {}", prog_id, e))?;
-        
-        let (icon_key, _) = prog_key
-            .create_subkey("DefaultIcon")
-            .map_err(|e| format!("创建 {}\\DefaultIcon 键失败: {}", prog_id, e))?;
-        icon_key
-            .set_value("", &icon_path)
-            .map_err(|e| format!("设置 {} 图标失败: {}", prog_id, e))?;
-        
-        let (command_key, _) = prog_key
-            .create_subkey("shell\\open\\command")
-            .map_err(|e| format!("创建 {}\\shell\\open\\command 键失败: {}", prog_id, e))?;
-        let command = format!("\"{}\" \"%1\"", exe_path);
-        command_key
-            .set_value("", &command)
-            .map_err(|e| format!("设置 {} 命令失败: {}", prog_id, e))?;
-        
-        log::info!("ProgID {} 设置完成", prog_id);
-        Ok(())
-    }
-    
-    filetype_create_progid(&classes_key, &format!("{}.pdf", app_id), &pdf_icon, &exe_path_str, "ViewPDF PDF Document")?;
-    filetype_create_progid(&classes_key, &format!("{}.docx", app_id), &word_icon, &exe_path_str, "ViewPDF Word Document")?;
-    filetype_create_progid(&classes_key, &format!("{}.doc", app_id), &word_icon, &exe_path_str, "ViewPDF Word 97-2003 Document")?;
-    
-    /// 在扩展名下注册关联，设置默认值使图标生效
-    fn filetype_create_association(classes_key: &RegKey, ext: &str, prog_id: &str) -> Result<(), String> {
-        let (ext_key, _) = classes_key
-            .create_subkey(ext)
-            .map_err(|e| format!("创建 {} 键失败: {}", ext, e))?;
-        
-        ext_key
-            .set_value("", &prog_id)
-            .map_err(|e| format!("设置 {} 默认值失败: {}", ext, e))?;
-        
-        let (openwith_key, _) = ext_key
-            .create_subkey("OpenWithProgids")
-            .map_err(|e| format!("创建 {}\\OpenWithProgids 键失败: {}", ext, e))?;
-        
-        openwith_key
-            .set_value(prog_id, &"")
-            .map_err(|e| format!("关联 {} 到 {} 失败: {}", ext, prog_id, e))?;
-        
-        log::info!("文件扩展名 {} 已关联到 {}", ext, prog_id);
-        Ok(())
-    }
-    
-    filetype_create_association(&classes_key, ".pdf", &format!("{}.pdf", app_id))?;
-    filetype_create_association(&classes_key, ".docx", &format!("{}.docx", app_id))?;
-    filetype_create_association(&classes_key, ".doc", &format!("{}.doc", app_id))?;
-    
-    /// 通过 UserChoice 设置扩展名的默认打开程序（可能需要管理员权限）
-    fn filetype_update_default(hkcu: &RegKey, ext: &str, prog_id: &str) -> Result<(), String> {
-        let user_choice_path = format!(
-            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\{}\\UserChoice",
-            ext
-        );
-        
-        let result = hkcu.create_subkey(&user_choice_path);
-        
-        match result {
-            Ok((user_choice_key, _)) => {
-                match user_choice_key.set_value("ProgId", &prog_id) {
-                    Ok(_) => {
-                        log::info!("成功设置 {} 为 {} 的默认程序", prog_id, ext);
-                        Ok(())
-                    }
-                    Err(e) => {
-                        log::warn!("设置 UserChoice 失败（可能需要管理员权限）: {}", e);
-                        Err(format!("设置默认程序失败，请手动在系统设置中设置: {}", e))
-                    }
-                }
-            }
-            Err(e) => {
-                log::warn!("创建 UserChoice 键失败: {}", e);
-                Err(format!("无法设置默认程序，请手动在系统设置中设置: {}", e))
-            }
-        }
-    }
-    
-    let mut errors = Vec::new();
-    
-    if let Err(e) = filetype_update_default(&hkcu, ".pdf", &format!("{}.pdf", app_id)) {
-        errors.push(e);
-    }
-    
-    if let Err(e) = filetype_update_default(&hkcu, ".docx", &format!("{}.docx", app_id)) {
-        errors.push(e);
-    }
-    
-    if let Err(e) = filetype_update_default(&hkcu, ".doc", &format!("{}.doc", app_id)) {
-        errors.push(e);
-    }
-    
-    let ps_script = r#"
-        $code = @'
-        [DllImport("shell32.dll")]
-        public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
-'@
-        Add-Type -MemberDefinition $code -Name Shell -Namespace WinAPI
-        [WinAPI.Shell]::SHChangeNotify(0x8000000, 0x1000, [IntPtr]::Zero, [IntPtr]::Zero)
-        Write-Host "图标缓存已刷新"
-    "#;
-    
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("刷新图标缓存失败: {}", e))?;
-    
-    if !output.status.success() {
-        log::warn!("刷新图标缓存失败");
-    }
-    
-    if errors.is_empty() {
-        log::info!("文件关联设置完成，已设置为默认程序");
-        Ok(())
-    } else {
-        let error_msg = errors.join("\n");
-        log::warn!("部分设置失败:\n{}", error_msg);
-        Err(error_msg)
-    }
-}
 
 
 
@@ -3897,6 +3739,9 @@ pub fn app_init_run() {
     // 旧版 perMachine 残留清理：提权进程在 Tauri/WebView 初始化之前跑完就退出。
     // 必须在任何窗口、单例插件、日志争用之前判断，否则会开出第二个应用窗口。
     legacy_cleanup::maybe_run_arg();
+    // 提权设置默认打开方式：与上面同一模式，子进程在 Tauri init 之前
+    // 跑完注册表写入就退出，主应用既不退出也不重启。
+    filetype_elevated::maybe_run_arg();
 
     use simplelog::{CombinedLogger, LevelFilter};
     #[cfg(debug_assertions)]

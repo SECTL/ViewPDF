@@ -1,7 +1,8 @@
 // legacy_cleanup.rs —— 旧 perMachine 安装残留的检测与清理
 //
 // 检测：HKLM 卸载表（64 位 + WOW6432Node 32 位）里 DisplayName 含
-//       viewpdf / viewstage 的子项。新版是 currentUser，卸载项在 HKCU，
+//       viewpdf 的子项。ViewStage 是另一个产品，不算本应用残留。
+//       新版是 currentUser，卸载项在 HKCU，
 //       所以只查 HKLM 不会把自己算成残留（与 lib.rs 里的检测口径一致）。
 //
 // 清理规则（按用户要求）：
@@ -49,7 +50,8 @@ mod imp {
 
     fn is_legacy(name: &str) -> bool {
         let lower = name.to_ascii_lowercase();
-        lower.contains("viewpdf") || lower.contains("viewstage")
+        // 只认 ViewPDF：ViewStage 是另一个产品，把它当残留会去运行别人的卸载程序
+        lower.contains("viewpdf")
     }
 
     /// 卸载表里常见写法会把路径用引号包起来；读 InstallLocation 时统一去掉。

@@ -198,6 +198,7 @@
     "setDefault": "Fijar como predet.",
     "setSetting": "Configurando...",
     "setDefaultManual": "Asociaciones registradas. Fije el programa predet. en configuración del sistema",
+    "setDefaultUacCancelled": "Se canceló la solicitud de administrador; la aplicación predeterminada no se cambió",
     "defaultSet": "Predeterminado",
     "defaultNotSet": "No asociado",
     "functionalDetect": "Detección",

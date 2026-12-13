@@ -198,6 +198,7 @@
     "setDefault": "デフォルトに設定",
     "setSetting": "設定中...",
     "setDefaultManual": "関連付けが登録されました。システム設定でデフォルトのプログラムを手動で設定してください",
+    "setDefaultUacCancelled": "管理者権限の要求がキャンセルされました。既定のアプリは変更されていません",
     "defaultSet": "デフォルト",
     "defaultNotSet": "未関連付け",
     "functionalDetect": "検出",

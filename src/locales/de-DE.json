@@ -198,6 +198,7 @@
     "setDefault": "Als Standard festlegen",
     "setSetting": "Einrichtung...",
     "setDefaultManual": "Zuordnungen registriert. Standardprogramm in Systemeinstellungen festlegen",
+    "setDefaultUacCancelled": "Administratoranfrage abgebrochen; die Standard-App wurde nicht geändert",
     "defaultSet": "Standard",
     "defaultNotSet": "Nicht zugeordnet",
     "functionalDetect": "Erkennung",

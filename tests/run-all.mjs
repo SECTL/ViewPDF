@@ -66,6 +66,7 @@ const GROUPS = {
     'doc-info.mjs',                  // 文档信息：元数据/日期/权限位/字节格式
     'outline.mjs',                   // 书签大纲：dest 解析/递归计数/渲染控制
     'file-properties.mjs',           // 文件属性：每个文件行都有入口（执行型）
+    'filetype-elevated.mjs',         // 设为默认：提权子进程不重启主应用（接线守卫）
     'doc-cache-id.mjs',              // 批注缓存 id 稳定性 + 大文档 MD5 可靠性（执行型）
     'oobe-appearance.mjs',           // OOBE 外观步：模式/强调色两组卡 + 落盘键
     'updater-install.mjs',           // 应用内更新：分流/哨兵/配置/CI 接线的执行守卫
@@ -140,6 +141,7 @@ const GROUPS = {
     'home-update-entry-mutation.mjs', // 主页更新入口守卫的变异自检（19 项）
     'pdf-view-features-mutation.mjs', // 新增 PDF 三个模块守卫的变异自检（12 项）
     'file-properties-mutation.mjs',  // 文件属性入口守卫的变异自检（12 项）
+    'filetype-elevated-mutation.mjs', // 提权设为默认守卫的变异自检（5 项）
     'option-group-indicator-mutation.mjs', // 选项组指示器守卫的变异自检（3 项）
     'settings-select-direction-mutation.mjs', // 下拉方向守卫的变异自检（3 项）
     'doc-cache-id-mutation.mjs',     // 缓存 id / 大文档哈希守卫的变异自检（9 项）

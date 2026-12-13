@@ -1873,11 +1873,20 @@ async function initSettings() {
                 );
             } catch (e) {
                 console.error('设置 PDF 默认打开方式:', e);
-                settings_show_dialog(
-                    window.i18n?.format_translate('common.success') || '成功',
-                    window.i18n?.format_translate('settings.setDefaultManual') || '部分关联已注册，请在系统设置中手动设置默认程序',
-                    'info'
-                );
+                const errMsg = String(e?.message || e || '');
+                if (errMsg.includes('UAC_CANCELLED')) {
+                    settings_show_dialog(
+                        window.i18n?.format_translate('common.warning') || '提示',
+                        window.i18n?.format_translate('settings.setDefaultUacCancelled') || '已取消管理员权限请求，未更改默认打开方式',
+                        'info'
+                    );
+                } else {
+                    settings_show_dialog(
+                        window.i18n?.format_translate('common.success') || '成功',
+                        window.i18n?.format_translate('settings.setDefaultManual') || '部分关联已注册，请在系统设置中手动设置默认程序',
+                        'info'
+                    );
+                }
             } finally {
                 btnSetPdf.disabled = false;
                 btnSetPdf.textContent = origText;
@@ -1902,11 +1911,20 @@ async function initSettings() {
                 );
             } catch (e) {
                 console.error('设置 Word 默认打开方式:', e);
-                settings_show_dialog(
-                    window.i18n?.format_translate('common.success') || '成功',
-                    window.i18n?.format_translate('settings.setDefaultManual') || '部分关联已注册，请在系统设置中手动设置默认程序',
-                    'info'
-                );
+                const errMsg = String(e?.message || e || '');
+                if (errMsg.includes('UAC_CANCELLED')) {
+                    settings_show_dialog(
+                        window.i18n?.format_translate('common.warning') || '提示',
+                        window.i18n?.format_translate('settings.setDefaultUacCancelled') || '已取消管理员权限请求，未更改默认打开方式',
+                        'info'
+                    );
+                } else {
+                    settings_show_dialog(
+                        window.i18n?.format_translate('common.success') || '成功',
+                        window.i18n?.format_translate('settings.setDefaultManual') || '部分关联已注册，请在系统设置中手动设置默认程序',
+                        'info'
+                    );
+                }
             } finally {
                 btnSetWord.disabled = false;
                 btnSetWord.textContent = origText;
