@@ -9,9 +9,9 @@
 </div>
 
 <p align="center">
-    <img src="https://img.shields.io/badge/version-0.20.0-blue.svg" alt="版本">
+    <img src="https://img.shields.io/badge/version-0.6.1-blue.svg" alt="版本">
     <img src="https://img.shields.io/badge/Tauri-2-ffc131.svg" alt="Tauri v2">
-    <img src="https://img.shields.io/badge/license-MIT-green.svg" alt="许可证">
+    <img src="https://img.shields.io/badge/license-Apache--2.0-green.svg" alt="许可证">
 </p>
 
 ## 功能概览
@@ -19,9 +19,10 @@
 | 类别 | 功能 |
 |------|------|
 | 🖼 **图片** | 导入本地图片，支持旋转与删除 |
-| 📄 **文档** | 基于 PDF.js 渲染 PDF；通过 PowerShell COM 自动将 Word 文档（支持 Office/WPS/LibreOffice）转换为 PDF；支持系统文件关联直接打开 |
+| 📄 **文档** | 基于 PDF.js（随包内置 6.5.438）渲染 PDF；通过 PowerShell COM 自动将 Word 文档（支持 Office/WPS/LibreOffice）转换为 PDF；支持系统文件关联直接打开 |
 | ✏️ **批注** | 移动、批注、橡皮擦三种模式；支持压感笔锋与贝塞尔曲线平滑；可自定义颜色与粗细 |
 | ↩️ **撤销** | 采用 Command 模式实现撤销与重做，上限 50 步，超限自动合并快照以控制内存 |
+| 🔄 **更新** | 检查更新、后台静默下载、应用内安装；支持正式版/预发布通道切换 |
 | 🌐 **国际化** | 支持简体中文、繁体中文、英文、德语、西班牙语、法语、日语、韩语、俄语共九种界面语言 |
 | ⚙️ **设置** | 统一管理画布、画笔、信号源、文件关联、缓存与日志；支持设置导入导出为 JSON 文件 |
 
@@ -90,9 +91,7 @@ CI 自动构建：推送 `v*` 标签触发，手动也可在 Actions 页面触�
 
 ### 前端库
 
-- [PDF.js](https://mozilla.github.io/pdf.js/) — Mozilla 的 PDF 渲染库
-- [mammoth.js](https://github.com/mwilliamson/mammoth.js) — Word 文档转为 HTML
-- [html2canvas](https://html2canvas.hertzen.com/) — HTML 元素渲染为 Canvas
+- [PDF.js](https://mozilla.github.io/pdf.js/) — Mozilla 的 PDF 渲染库（随包内置 6.5.438）
 
 ### 图标
 
@@ -100,13 +99,12 @@ CI 自动构建：推送 `v*` 标签触发，手动也可在 Actions 页面触�
 
 ### Rust 库
 
-- [image](https://github.com/image-rs/image) — 图像编解码与处理
-- [imageproc](https://github.com/image-rs/imageproc) — 图像处理算法
-- [serde](https://serde.rs/) — 序列化框架
-- [rayon](https://github.com/rayon-rs/rayon) — 数据并行计算
+- [serde](https://serde.rs/) / [serde_json](https://serde.rs/) — 序列化框架
+- [tokio](https://tokio.rs/) / [futures](https://docs.rs/futures) — 异步运行时与工具
+- [reqwest](https://github.com/seanmonstar/reqwest) / [url](https://docs.rs/url) — HTTP 客户端与 URL 解析
 - [chrono](https://github.com/chronotope/chrono) — 日期时间库
-- [reqwest](https://github.com/seanmonstar/reqwest) — HTTP 客户端
-- [winreg](https://github.com/gentoo90/winreg-rs) — Windows 注册表操作（文件关联）
+- [winreg](https://github.com/gentoo90/winreg-rs) / [windows](https://github.com/microsoft/windows-rs) — Windows 注册表与 Win32 API（文件关联、零拷贝发送）
+- [sysinfo](https://github.com/GuillaumeGomez/sysinfo) / [uuid](https://github.com/uuid-rs/uuid) / [once_cell](https://github.com/matklad/once_cell) / [dirs](https://github.com/dirs-dev/dirs-rs) — 系统信息、标识与全局状态
 - [simplelog](https://github.com/dermesser/simplelog) — 日志记录
 ### Tauri 插件
 
@@ -114,5 +112,6 @@ CI 自动构建：推送 `v*` 标签触发，手动也可在 Actions 页面触�
 - [tauri-plugin-fs](https://github.com/tauri-apps/plugins-workspace) — 文件系统
 - [tauri-plugin-dialog](https://github.com/tauri-apps/plugins-workspace) — 对话框
 - [tauri-plugin-single-instance](https://github.com/tauri-apps/plugins-workspace) — 单实例
+- [tauri-plugin-updater](https://github.com/tauri-apps/plugins-workspace) — 应用内更新
 
 感谢所有开源社区的贡献！
