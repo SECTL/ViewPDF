@@ -1,4 +1,5 @@
 import { resetContextState, updateContextState } from './context-state.js';
+import { bump_stroke_geometry_version, stroke_geometry_version } from './stroke-cache.js';
 
 export function getPenEffectMode() {
     return window.DRAW_CONFIG?.penEffectMode || 'off';
@@ -29,6 +30,8 @@ let _strokePathCache = new WeakMap();
  */
 export function invalidate_stroke_path_cache() {
     _strokePathCache = new WeakMap();
+    _runPathCache = new WeakMap();
+    bump_stroke_geometry_version();
 }
 
 function _get_stroke_path(stroke) {
@@ -48,6 +51,73 @@ function _get_stroke_path(stroke) {
     }
     _strokePathCache.set(stroke, { n: pts.length, first: pts[0], last, path });
     return path;
+}
+
+/**
+ * 变宽笔画的「线宽 run」Path2D 缓存。
+ *
+ * 变宽分支把每个点都与当前 run 的起始线宽比较（差 ≥ 0.5 就另起一段），
+ * 所以 run 的边界只由点集与宽度数组决定。每段 run 的几何是纯内容坐标，
+ * 与瓦片 / DPR / 缩放无关 —— 同一笔在「命中瓦片数 × 重建次数」上复用同一批
+ * Path2D，而不是每块瓦片都把整笔逐点重发一遍 quadraticCurveTo。
+ *
+ * 版本判据与 _strokePathCache 相同（点数组长度 + 首尾点标识），另外带
+ * 共享几何代次：原地改写 points/widths 后由
+ * invalidate_stroke_path_cache() 统一作废。每个笔画最多缓存
+ * _RUN_CACHE_MAX_PER_STROKE 段，超出整体清空（短 run 重建很便宜）。
+ */
+let _runPathCache = new WeakMap();
+const _RUN_CACHE_MAX_PER_STROKE = 8;
+
+const _mid_x = (p) => (p.fromX + p.toX) / 2;
+const _mid_y = (p) => (p.fromY + p.toY) / 2;
+
+function _build_run_path(pts, start, end) {
+    const path = new Path2D();
+    if (start === 0) {
+        path.moveTo(pts[0].fromX, pts[0].fromY);
+        path.lineTo(_mid_x(pts[0]), _mid_y(pts[0]));
+    } else {
+        path.moveTo(_mid_x(pts[start - 1]), _mid_y(pts[start - 1]));
+        path.quadraticCurveTo(pts[start].fromX, pts[start].fromY,
+            _mid_x(pts[start]), _mid_y(pts[start]));
+    }
+    for (let i = start + 1; i <= end; i++) {
+        path.quadraticCurveTo(pts[i].fromX, pts[i].fromY, _mid_x(pts[i]), _mid_y(pts[i]));
+    }
+    return path;
+}
+
+function _get_run_path(stroke, start, end, width) {
+    const pts = stroke.points;
+    const sig = `${start}_${end}_${width}`;
+    let bySig = _runPathCache.get(stroke);
+    if (!bySig) {
+        bySig = new Map();
+        _runPathCache.set(stroke, bySig);
+    }
+    const cached = bySig.get(sig);
+    const version = stroke_geometry_version();
+    if (cached && cached.version === version && cached.n === pts.length &&
+        cached.first === pts[0] && cached.last === pts[pts.length - 1]) {
+        return cached.path;
+    }
+    const path = _build_run_path(pts, start, end);
+    if (bySig.size >= _RUN_CACHE_MAX_PER_STROKE) bySig.clear();
+    bySig.set(sig, {
+        version, n: pts.length, first: pts[0], last: pts[pts.length - 1], path
+    });
+    return path;
+}
+
+function _point_width(stroke, i, hasStoredWidths, hasVariableWidths, baseLineWidth) {
+    if (hasStoredWidths && stroke.storedWidths[i] !== undefined) {
+        return stroke.storedWidths[i];
+    }
+    if (hasVariableWidths && stroke.variableWidths[i] !== undefined) {
+        return stroke.variableWidths[i];
+    }
+    return baseLineWidth;
 }
 
 function _render_segment_ellipse(ctx, fromX, fromY, toX, toY, lineWidth, color) {
@@ -167,56 +237,32 @@ export async function renderStrokesToContext(ctx, strokes, options = {}) {
             if (window.batchDrawManager?.ellipseMode) {
                 for (let i = 0; i < stroke.points.length; i++) {
                     const point = stroke.points[i];
-                    let lineWidth;
-                    if (hasStoredWidths && stroke.storedWidths[i] !== undefined) {
-                        lineWidth = stroke.storedWidths[i];
-                    } else if (hasVariableWidths && stroke.variableWidths[i] !== undefined) {
-                        lineWidth = stroke.variableWidths[i];
-                    } else {
-                        lineWidth = baseLineWidth;
-                    }
+                    const lineWidth = _point_width(stroke, i, hasStoredWidths, hasVariableWidths, baseLineWidth);
                     _render_segment_ellipse(ctx, point.fromX, point.fromY, point.toX, point.toY, lineWidth, strokeColor);
                 }
                 continue;
             }
 
-            let varBatchActive = false;
-            let varBatchWidth = 0;
-            let varPrevMidX = 0, varPrevMidY = 0;
-
-            for (let i = 0; i < stroke.points.length; i++) {
-                const point = stroke.points[i];
-                let lineWidth;
-                if (hasStoredWidths && stroke.storedWidths[i] !== undefined) {
-                    lineWidth = stroke.storedWidths[i];
-                } else if (hasVariableWidths && stroke.variableWidths[i] !== undefined) {
-                    lineWidth = stroke.variableWidths[i];
-                } else {
-                    lineWidth = baseLineWidth;
+            // 按「线宽 run」渲染：run 的切分判据与逐点版本完全一致
+            //（每个点都与 run 起始宽度比较，差 ≥ 0.5 另起一段），每段 run
+            // 的几何走 Path2D 缓存，像素结果与逐点 beginPath/quadraticCurveTo
+            // 相同（路径完全一样，只是构建方式不同）。
+            const pts = stroke.points;
+            let runStart = 0;
+            let runWidth = _point_width(stroke, 0, hasStoredWidths, hasVariableWidths, baseLineWidth);
+            const flush_run = (runEnd) => {
+                updateContextState(ctx, { lineWidth: runWidth });
+                ctx.stroke(_get_run_path(stroke, runStart, runEnd, runWidth));
+            };
+            for (let i = 1; i < pts.length; i++) {
+                const w = _point_width(stroke, i, hasStoredWidths, hasVariableWidths, baseLineWidth);
+                if (Math.abs(w - runWidth) >= 0.5) {
+                    flush_run(i - 1);
+                    runStart = i;
+                    runWidth = w;
                 }
-                const midX = (point.fromX + point.toX) / 2;
-                const midY = (point.fromY + point.toY) / 2;
-
-                if (!varBatchActive || Math.abs(lineWidth - varBatchWidth) >= 0.5) {
-                    if (varBatchActive) ctx.stroke();
-                    updateContextState(ctx, { lineWidth });
-                    varBatchWidth = lineWidth;
-                    ctx.beginPath();
-                    if (!varBatchActive) {
-                        ctx.moveTo(point.fromX, point.fromY);
-                        ctx.lineTo(midX, midY);
-                    } else {
-                        ctx.moveTo(varPrevMidX, varPrevMidY);
-                        ctx.quadraticCurveTo(point.fromX, point.fromY, midX, midY);
-                    }
-                    varBatchActive = true;
-                } else {
-                    ctx.quadraticCurveTo(point.fromX, point.fromY, midX, midY);
-                }
-                varPrevMidX = midX;
-                varPrevMidY = midY;
             }
-            if (varBatchActive) ctx.stroke();
+            flush_run(pts.length - 1);
             continue;
         }
 

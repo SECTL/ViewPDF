@@ -4,6 +4,62 @@
  */
 export const MAX_HISTORY_STEPS = 50;
 
+/**
+ * 历史栈的字节预算。
+ *
+ * 条数上限看不见「单条有多重」：SnapshotCommand 持有两张整画布 PNG
+ * data URL（各可达数 MB）与两份笔画数组，ClearCommand 持有整份笔画 +
+ * 底图 URL。只按 100 条裁剪时，栈可以长期占住数百 MB 内存。
+ * 预算按命令的**估算负载**裁剪最旧的命令（与条数上限同一方向：
+ * 丢掉的都是最老、最不可能是用户下一步要撤销的）。
+ */
+export const MAX_HISTORY_BYTES = 32 * 1024 * 1024;
+
+const _command_bytes_cache = new WeakMap();
+
+function _estimate_stroke_bytes(stroke) {
+    if (!stroke || typeof stroke !== 'object') return 0;
+    // 粗粒度估算即可：目的是给栈一个量级正确的上限，不是精确统计。
+    let bytes = 64;
+    if (Array.isArray(stroke.points)) bytes += stroke.points.length * 64;
+    if (Array.isArray(stroke.storedWidths)) bytes += stroke.storedWidths.length * 8;
+    if (Array.isArray(stroke.variableWidths)) bytes += stroke.variableWidths.length * 8;
+    return bytes;
+}
+
+function _estimate_command_bytes(cmd) {
+    if (!cmd || typeof cmd !== 'object') return 0;
+    const cached = _command_bytes_cache.get(cmd);
+    if (cached !== undefined) return cached;
+    let bytes = 0;
+    for (const key of ['beforeImageURL', 'afterImageURL', 'savedBaseImageURL']) {
+        const v = cmd[key];
+        // data URL 是 UTF-16 字符串，按每字符 2 字节计
+        if (typeof v === 'string') bytes += v.length * 2;
+    }
+    for (const key of ['beforeStrokes', 'afterStrokes', 'savedStrokeHistory']) {
+        const arr = cmd[key];
+        if (Array.isArray(arr)) {
+            for (const s of arr) bytes += _estimate_stroke_bytes(s);
+        }
+    }
+    if (cmd.stroke) bytes += _estimate_stroke_bytes(cmd.stroke);
+    _command_bytes_cache.set(cmd, bytes);
+    return bytes;
+}
+
+/**
+ * 按字节预算裁剪列表首部（最旧的命令），至少保留最新一条：
+ * 刚执行的那条是用户下一步要撤销的，不能因为单条超预算就丢掉。
+ */
+function _history_trim_list_by_bytes(list) {
+    let total = 0;
+    for (const cmd of list) total += _estimate_command_bytes(cmd);
+    while (list.length > 1 && total > MAX_HISTORY_BYTES) {
+        total -= _estimate_command_bytes(list.shift());
+    }
+}
+
 let history_state = {
     undo_list: [],
     redo_list: [],
@@ -222,6 +278,7 @@ async function _history_run_command(command, needRedraw, gen = _history_generati
                     const excessCount = history_state.undo_list.length - MAX_HISTORY_STEPS;
                     history_state.undo_list.splice(0, excessCount);
                 }
+                _history_trim_list_by_bytes(history_state.undo_list);
             }
         }
     } catch (err) {
@@ -286,6 +343,7 @@ export async function history_handle_undo() {
         if (history_state.redo_list.length > REDO_HARD_LIMIT) {
             history_state.redo_list.shift();
         }
+        _history_trim_list_by_bytes(history_state.redo_list);
         await command.undo();
     } catch (err) {
         if (command !== undefined) {
@@ -316,6 +374,7 @@ export async function history_handle_redo() {
     try {
         command = history_state.redo_list.pop();
         history_state.undo_list.push(command);
+        _history_trim_list_by_bytes(history_state.undo_list);
         await command.redo();
     } catch (err) {
         if (command !== undefined) {
@@ -395,6 +454,8 @@ export function history_format_compact(snapshotCommand, explicitCount) {
         snapshotCommand,
         ...history_state.undo_list.slice(compactCount)
     ];
+    // 压缩本身可能让栈越过字节预算（一条快照可持整画布图片），立即按预算收敛
+    _history_trim_list_by_bytes(history_state.undo_list);
 
     history_handle_state_change();
     return true;

@@ -306,6 +306,60 @@ class RealtimeBatchDrawManager {
         ctx.fill();
     }
 
+    /**
+     * 线段到轴对齐矩形的最近距离是否 ≤ pad。
+     *
+     * 擦除几何 = 两端方块（边长 lineWidth）+ 连接四边形，其上任何一点距
+     * 中心线段都不超过 halfWidth*√2，所以更远的瓦片即使落在 bbox 里也
+     * 不可能被擦到。两个凸集的最近点对必在某一方的顶点上取得，故取
+     * 「线段端点到矩形」与「矩形四角到线段」的最小值即为精确距离。
+     */
+    _segment_reaches_rect(x1, y1, x2, y2, rect, pad) {
+        const rl = rect.x, rt = rect.y;
+        const rr = rect.x + rect.width, rb = rect.y + rect.height;
+        // 快速拒绝：线段包围盒与扩展矩形不相交
+        if (Math.max(x1, x2) < rl - pad || Math.min(x1, x2) > rr + pad ||
+            Math.max(y1, y2) < rt - pad || Math.min(y1, y2) > rb + pad) {
+            return false;
+        }
+        // 线段穿过矩形 → 距离 0。必须单独判：交点落在矩形边的内部，
+        // 既不是线段端点也不是矩形角点，只比顶点会漏掉整块矩形。
+        const dx = x2 - x1, dy = y2 - y1;
+        let t0 = 0, t1 = 1;
+        const clip = (p, q) => {   // 约束 p*t <= q
+            if (p === 0) return q >= 0;
+            const r = q / p;
+            if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+            else { if (r < t0) return false; if (r < t1) t1 = r; }
+            return true;
+        };
+        if (clip(-dx, x1 - rl) && clip(dx, rr - x1) &&
+            clip(-dy, y1 - rt) && clip(dy, rb - y1)) {
+            return true;
+        }
+        // 不相交时：两个凸集的最近点对必在某一方的顶点上
+        const clamp = (v, lo, hi) => (v < lo ? lo : (v > hi ? hi : v));
+        let best = Infinity;
+        for (const p of [[x1, y1], [x2, y2]]) {
+            const ddx = p[0] - clamp(p[0], rl, rr);
+            const ddy = p[1] - clamp(p[1], rt, rb);
+            const d = ddx * ddx + ddy * ddy;
+            if (d < best) best = d;
+        }
+        const segLen2 = dx * dx + dy * dy;
+        if (segLen2 > 0) {
+            for (const c of [[rl, rt], [rr, rt], [rl, rb], [rr, rb]]) {
+                let t = ((c[0] - x1) * dx + (c[1] - y1) * dy) / segLen2;
+                t = clamp(t, 0, 1);
+                const px = x1 + t * dx;
+                const py = y1 + t * dy;
+                const d = (c[0] - px) * (c[0] - px) + (c[1] - py) * (c[1] - py);
+                if (d < best) best = d;
+            }
+        }
+        return best <= pad * pad;
+    }
+
     batch_draw_handle_flush() {
         const count = this.pendingCount;
         if (count === 0) return;
@@ -337,7 +391,11 @@ class RealtimeBatchDrawManager {
             this.overlay.ctx.lineJoin = 'round';
         }
 
+        // 擦除段只存一份扁平坐标 [x1,y1,x2,y2,w] × N，瓦片表只记段下标：
+        // 原先每个（段 × 命中瓦片）都分配一个 {fromX,...} 对象并复制进两条数组，
+        // 快速划动时每秒几十段 × 十几块瓦片全是重复拷贝。
         let eraseByTile = null;
+        let eraseSegments = null;
         let batchFirst = true;
         let batchWidth = 0;
         let batchColor = null;
@@ -399,17 +457,20 @@ class RealtimeBatchDrawManager {
                 }
                 const tr = this._get_active_tile_renderer();
                 if (tr) {
-                    if (!eraseByTile) eraseByTile = new Map();
+                    if (!eraseByTile) { eraseByTile = new Map(); eraseSegments = []; }
                     const halfWidth = (lineWidth || 20) / 2;
+                    const segIndex = eraseSegments.length / 5;
+                    eraseSegments.push(fromX, fromY, toX, toY, lineWidth);
                     const infos = tr.infos_for_segment(fromX, fromY, toX, toY, halfWidth);
                     for (const info of infos) {
+                        // bbox 网格遍历会把对角线段的整个外接矩形都算进来；
+                        // 擦除几何上任何一点距线段都不超过 halfWidth*√2，
+                        // 更远的瓦片不可能被擦到，跳过它们（不改变像素结果）。
+                        if (!this._segment_reaches_rect(fromX, fromY, toX, toY,
+                            info.rect, halfWidth * Math.SQRT2)) continue;
                         let entry = eraseByTile.get(info.key);
-                        if (!entry) {
-                            entry = { paths: [], lineWidths: [] };
-                            eraseByTile.set(info.key, entry);
-                        }
-                        entry.paths.push({ fromX, fromY, toX, toY });
-                        entry.lineWidths.push(lineWidth);
+                        if (!entry) { entry = []; eraseByTile.set(info.key, entry); }
+                        entry.push(segIndex);
                     }
                 }
             } else if (this.overlay.ctx) {
@@ -492,12 +553,12 @@ class RealtimeBatchDrawManager {
                     const eraser = window.__eraser;
                     if (eraser) {
                         ctx.beginPath();
-                        for (let j = 0; j < entry.paths.length; j++) {
-                            const w = entry.lineWidths && entry.lineWidths.length > 0
-                                ? entry.lineWidths[j] || 20
-                                : entry.lineWidth || 20;
-                            const p = entry.paths[j];
-                            eraser.renderEraseSegment(ctx, p.fromX, p.fromY, p.toX, p.toY, w);
+                        for (let j = 0; j < entry.length; j++) {
+                            const o = entry[j] * 5;
+                            eraser.renderEraseSegment(ctx,
+                                eraseSegments[o], eraseSegments[o + 1],
+                                eraseSegments[o + 2], eraseSegments[o + 3],
+                                eraseSegments[o + 4]);
                         }
                         ctx.fill();
                     }
@@ -535,9 +596,12 @@ class RealtimeBatchDrawManager {
             this.batch_draw_calc_adjust_fps(drawTime, count);
         }
 
-        // 缩容：防止长笔画导致 pendingCommands 数组持续膨胀
+        // 缩容：防止长笔画导致 pendingCommands 数组持续膨胀。
+        // 保留前 256 个对象而不是整体清空：数组长度只会到「单帧最大段数」，
+        // 高采样率下一帧轻易超过 256，整体清空等于在高负载时恰好把对象池
+        // 丢掉，下一帧全部重新分配。
         if (this.pendingCommands.length > 256) {
-            this.pendingCommands.length = 0;
+            this.pendingCommands.length = 256;
         }
     }
 
@@ -631,64 +695,10 @@ class RealtimeBatchDrawManager {
         this.batch_draw_handle_flush();
         this.overlay.sync_transform();
 
-        if (this._lastMidX !== null && this._lastToX !== null) {
-            if (this.overlay.ctx) {
-                const ctx = this.overlay.ctx;
-                const cfg = window.DRAW_CONFIG || {};
-                ctx.globalCompositeOperation = 'source-over';
-                this._limitedTailWidth = this.lastLineWidth || 5;
-                if (this._penEffectMode === 'limited') {
-                    const baseW = cfg.penWidth || 5;
-                    const minRatio = cfg.penMinWidthRatio ?? 0.4;
-                    const fromX = 2 * this._lastMidX - this._lastToX;
-                    const fromY = 2 * this._lastMidY - this._lastToY;
-                    const dx = this._lastToX - fromX;
-                    const dy = this._lastToY - fromY;
-                    const dist = Math.sqrt(dx * dx + dy * dy);
-                    if (dist > 0 && this._segmentTimes.length >= 2) {
-                        const prevTime = this._segmentTimes.length > 1
-                            ? this._segmentTimes[this._segmentTimes.length - 2] : 0;
-                        const segTime = Math.max(1, this._segmentTimes[this._segmentTimes.length - 1] - prevTime);
-                        const speed = dist / segTime;
-                        this._limitedTailWidth = this._calc_pen_line_width(speed, baseW, this.lastLineWidth || baseW, dist);
-                    } else {
-                        this._limitedTailWidth = Math.max(this._limitedTailWidth, baseW * minRatio);
-                    }
-                }
-                if (this.ellipseMode) {
-                    this._draw_segment_ellipse(ctx, this._lastMidX, this._lastMidY, this._lastToX, this._lastToY,
-                        this._limitedTailWidth, cfg.penColor || '#3498db');
-                } else {
-                    ctx.strokeStyle = cfg.penColor || '#3498db';
-                    ctx.lineWidth = Math.max(0.5, this._limitedTailWidth);
-                    ctx.lineCap = 'round';
-                    ctx.lineJoin = 'round';
-                    ctx.beginPath();
-                    ctx.moveTo(this._lastMidX, this._lastMidY);
-                    const endCpx = 2 * this._lastMidX - this._lastToX;
-                    const endCpy = 2 * this._lastMidY - this._lastToY;
-                    ctx.quadraticCurveTo(endCpx, endCpy, this._lastToX, this._lastToY);
-                    ctx.stroke();
-                }
-            }
-        }
-
-        const tailW = this._limitedTailWidth || this.lastLineWidth || 5;
-        const tailHalf = tailW / 2;
-        if (this._lastMidX !== null && this._lastToX !== null) {
-            const tMinX = Math.min(this._lastMidX, this._lastToX) - tailHalf;
-            const tMaxX = Math.max(this._lastMidX, this._lastToX) + tailHalf;
-            const tMinY = Math.min(this._lastMidY, this._lastToY) - tailHalf;
-            const tMaxY = Math.max(this._lastMidY, this._lastToY) + tailHalf;
-            if (!this._dirtyBoundsCanvas) {
-                this._dirtyBoundsCanvas = { x: tMinX, y: tMinY, x2: tMaxX, y2: tMaxY };
-            } else {
-                if (tMinX < this._dirtyBoundsCanvas.x) this._dirtyBoundsCanvas.x = tMinX;
-                if (tMinY < this._dirtyBoundsCanvas.y) this._dirtyBoundsCanvas.y = tMinY;
-                if (tMaxX > this._dirtyBoundsCanvas.x2) this._dirtyBoundsCanvas.x2 = tMaxX;
-                if (tMaxY > this._dirtyBoundsCanvas.y2) this._dirtyBoundsCanvas.y2 = tMaxY;
-            }
-        }
+        // 这里曾经先画「收笔尾巴」（最后一小段 quadratic），再在同一同步块里
+        // clear_overlay() 把整片脏区清掉 —— 尾巴从未被呈现过一帧，纯属每笔
+        // 一次的白光栅化；而且曲线控制点在 to 之外，反向收笔时还会越出脏区
+        // 留下残影。脏区已由 flush 覆盖到最后一段，直接清即可。
 
         this.clear_overlay();
 

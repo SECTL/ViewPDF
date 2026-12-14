@@ -35,6 +35,12 @@ class OverlayManager {
         this._transformProvider = null;
         this._warnedNoProvider = false;
 
+        // set_rect_anchor 的锚点矩形缓存：getBoundingClientRect 会强制同步布局，
+        // 而 flush 每帧都会问一次变换。几何变化一律经 invalidate_transform()，
+        // 缩放变化则单独比对 scale，命中缓存时零布局读。
+        this._anchorOrigin = null;
+        this._anchorScale = 0;
+
         this._contextAttributes = options.contextAttributes || { willReadFrequently: false };
     }
 
@@ -77,14 +83,26 @@ class OverlayManager {
      * @param {() => ({x:number, y:number})} [opts.fallback_origin] - 矩形取不到时的原点兜底
      */
     set_rect_anchor({ get_rect, get_scale, fallback_origin } = {}) {
+        // 换锚点即换几何来源，旧缓存不再可信
+        this._anchorOrigin = null;
+        this._anchorScale = 0;
         this.set_transform_provider(() => {
-            const r = get_rect ? get_rect() : null;
-            const fb = (!r && fallback_origin) ? fallback_origin() : null;
-            return {
-                scale: (get_scale ? get_scale() : 1) || 1,
-                originX: r ? r.left : (fb ? fb.x : 0),
-                originY: r ? r.top : (fb ? fb.y : 0)
-            };
+            const scale = (get_scale ? get_scale() : 1) || 1;
+            // 锚点矩形只在几何变化后才可能变：所有几何变化路径都会调
+            // invalidate_transform()（翻页 / 平移 / 缩放 / 面板 / resize），
+            // 未失效且缩放未变时复用上次读数，避免每帧 flush 都做一次
+            // getBoundingClientRect（在样式写入后读矩形 = 强制同步布局）。
+            // 取不到矩形（页面元素尚未创建）时不缓存：元素一出现必须立即取到。
+            if (!this._anchorOrigin || this._anchorScale !== scale) {
+                const r = get_rect ? get_rect() : null;
+                if (!r) {
+                    const fb = fallback_origin ? fallback_origin() : null;
+                    return { scale, originX: fb ? fb.x : 0, originY: fb ? fb.y : 0 };
+                }
+                this._anchorOrigin = { x: r.left, y: r.top };
+                this._anchorScale = scale;
+            }
+            return { scale, originX: this._anchorOrigin.x, originY: this._anchorOrigin.y };
         });
     }
 
@@ -97,6 +115,9 @@ class OverlayManager {
         this._transformScale = 0;
         this._transformX = 0;
         this._transformY = 0;
+        // 锚点矩形与变换同源失效：下一帧 sync_transform 重新读一次。
+        this._anchorOrigin = null;
+        this._anchorScale = 0;
         // 覆盖层自身矩形同样会变（面板滑入、窗口最大化/贴靠、容器几何调整）。
         // 不一起失效的话，sync_transform 的 ox = originX - self.left 会用过期基准，
         // 预览相对已提交笔迹整体偏移。attach/resize/clear 都经此入口，改一处即可。
@@ -159,12 +180,18 @@ class OverlayManager {
 
         const sizeChanged = (w !== prevW || h !== prevH);
 
+        // 快照画布复用一张 scratch：几何变化是高频路径（DPR 调整、面板几何、
+        // 黑板 resize），每次新建一张与覆盖层等大的画布（DPR 可到 6）等于
+        // 每次把整张纹理再分配一遍，瞬时显存翻倍后立刻丢弃等 GC。
         let snapshot = null;
         if (this.ctx && this.canvas.width > 0 && this.canvas.height > 0) {
-            snapshot = document.createElement('canvas');
-            snapshot.width = this.canvas.width;
-            snapshot.height = this.canvas.height;
-            snapshot.getContext('2d').drawImage(this.canvas, 0, 0);
+            if (!this._snapshotCanvas) this._snapshotCanvas = document.createElement('canvas');
+            snapshot = this._snapshotCanvas;
+            if (snapshot.width !== this.canvas.width) snapshot.width = this.canvas.width;
+            if (snapshot.height !== this.canvas.height) snapshot.height = this.canvas.height;
+            const snapCtx = snapshot.getContext('2d');
+            snapCtx.clearRect(0, 0, snapshot.width, snapshot.height);
+            snapCtx.drawImage(this.canvas, 0, 0);
         }
 
         this.dpr = newDpr;
@@ -346,11 +373,20 @@ class OverlayManager {
                 this.canvas.parentNode.removeChild(this.canvas);
             }
         }
+        // 快照 scratch 与覆盖层同寿命：显式清零像素，别让最大的一张画布
+        // 挂在实例字段上等 GC。
+        if (this._snapshotCanvas) {
+            this._snapshotCanvas.width = 0;
+            this._snapshotCanvas.height = 0;
+            this._snapshotCanvas = null;
+        }
         this.canvas = null;
         this.ctx = null;
         this._displayW = 0;
         this._displayH = 0;
         this._transformProvider = null;
+        this._anchorOrigin = null;
+        this._anchorScale = 0;
     }
 }
 
