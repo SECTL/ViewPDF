@@ -77,13 +77,94 @@ struct FileHashEntry {
     size: u64,
     mtime_ms: i64,
     hash: String,
+    /// 最近一次命中/写入的时间戳（毫秒）。缓存满时淘汰最小值。
+    last_used_ms: u64,
 }
 
-/// 会话内哈希备忘。与前端 _FILE_HASH_MEMO_MAX 同阶；超过后按插入顺序淘汰。
+/// 会话内哈希备忘。与前端 _FILE_HASH_MEMO_MAX 同阶；超过后淘汰**最久未用**的条目。
 /// 用 Mutex 是因为 Tauri command 可在多线程上并发执行。
 static FILE_HASH_CACHE: Lazy<Mutex<HashMap<std::path::PathBuf, FileHashEntry>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 const FILE_HASH_CACHE_MAX: usize = 128;
+
+fn file_hash_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 命中缓存并刷新其「最近使用」时间戳。
+/// 只 get 不 touch 的话，容量淘汰退化回任意键（见 file_hash_cache_insert）。
+fn file_hash_cache_get<'a>(
+    cache: &'a mut HashMap<std::path::PathBuf, FileHashEntry>,
+    key: &std::path::Path,
+) -> Option<&'a FileHashEntry> {
+    let stamp = file_hash_now_ms();
+    let entry = cache.get_mut(key)?;
+    entry.last_used_ms = stamp;
+    Some(entry)
+}
+
+/// 写入缓存；超过上限时淘汰最久未用的条目。
+///
+/// 早先用的是 `cache.keys().next()`：HashMap 没有顺序，那拿到的是**任意**键，
+/// 注释却写着「按插入顺序淘汰」。缓存满 128 条后，刚打开的热文档哈希可能被
+/// 立刻淘汰，下次重开又要整份读盘重算 MD5（192MB ≈ 0.6s）。
+fn file_hash_cache_insert(
+    cache: &mut HashMap<std::path::PathBuf, FileHashEntry>,
+    key: std::path::PathBuf,
+    mut entry: FileHashEntry,
+) {
+    entry.last_used_ms = file_hash_now_ms();
+    if cache.len() >= FILE_HASH_CACHE_MAX && !cache.contains_key(&key) {
+        if let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, e)| e.last_used_ms)
+            .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest);
+        }
+    }
+    cache.insert(key, entry);
+}
+
+#[cfg(test)]
+mod file_hash_cache_tests {
+    use super::*;
+
+    fn entry(n: u64) -> FileHashEntry {
+        FileHashEntry {
+            size: n,
+            mtime_ms: n as i64,
+            hash: format!("{:032x}", n),
+            last_used_ms: 0,
+        }
+    }
+
+    /// 容量满后淘汰的必须是**最久未用**的那条，而不是 HashMap 的任意键。
+    /// 早先的实现 `cache.keys().next()` 会让刚打开的热文档被立刻淘汰。
+    #[test]
+    fn evicts_least_recently_used() {
+        let mut cache = HashMap::new();
+        for i in 0..FILE_HASH_CACHE_MAX as u64 {
+            let key = std::path::PathBuf::from(format!("p{}", i));
+            file_hash_cache_insert(&mut cache, key.clone(), entry(i));
+            // 不用 sleep 拉开时间戳（Windows 计时器精度会让测试变慢），直接写定值
+            cache.get_mut(&key).unwrap().last_used_ms = i;
+        }
+        assert_eq!(cache.len(), FILE_HASH_CACHE_MAX);
+
+        // 命中 p0：它变成最近使用
+        assert!(file_hash_cache_get(&mut cache, std::path::Path::new("p0")).is_some());
+
+        file_hash_cache_insert(&mut cache, std::path::PathBuf::from("p-new"), entry(999));
+        assert_eq!(cache.len(), FILE_HASH_CACHE_MAX, "容量不得超过上限");
+        assert!(cache.contains_key(std::path::Path::new("p0")), "刚命中过的条目不能被淘汰");
+        assert!(!cache.contains_key(std::path::Path::new("p1")), "最久未用的 p1 应被淘汰");
+        assert!(cache.contains_key(std::path::Path::new("p-new")));
+    }
+}
 
 fn file_mtime_ms(meta: &std::fs::Metadata) -> i64 {
     meta.modified()
@@ -191,34 +272,44 @@ fn file_stream_start(path: String) -> Result<PdfStreamInfo, String> {
 /// 量，`total` 是登记时的文件大小，两者相除就是推送进度。
 /// 未登记（或已被替换）时返回 Ok(None)，调用方按"没有进度可显示"处理。
 #[tauri::command]
-fn file_stream_progress(path: String) -> Result<Option<(u64, u64)>, String> {
-    let canonical = allowed_doc_path(&path)?;
-    let guard = PDF_STREAM.lock()
-        .map_err(|e| format!("流服务缓存锁失败: {}", e))?;
-    match guard.get(&canonical) {
-        Some(srv) => {
-            let sent = srv.sent().min(srv.total);
-            Ok(Some((sent, srv.total)))
+async fn file_stream_progress(path: String) -> Result<Option<(u64, u64)>, String> {
+    // 全量加载期间前端每 500ms 轮询一次：canonicalize + 组件扫描是同步 IO，
+    // 放进阻塞线程池，别占主线程。
+    tauri::async_runtime::spawn_blocking(move || {
+        let canonical = allowed_doc_path(&path)?;
+        let guard = PDF_STREAM.lock()
+            .map_err(|e| format!("流服务缓存锁失败: {}", e))?;
+        match guard.get(&canonical) {
+            Some(srv) => {
+                let sent = srv.sent().min(srv.total);
+                Ok(Some((sent, srv.total)))
+            }
+            None => Ok(None),
         }
-        None => Ok(None),
-    }
+    })
+    .await
+    .map_err(|e| format!("进度查询任务失败: {}", e))?
 }
 
 /// 探针专用：返回**未钳制**的真实 sent/total（file_stream_progress 会把 sent 钳到
 /// total 供 UI 用，导致无法从进度条判断字节到底被拉了几遍）。仅 VP_PERF_BENCH=1 时
 /// 返回真值，生产构建恒返回 None，不暴露额外信息。
 #[tauri::command]
-fn file_stream_progress_raw(path: String) -> Result<Option<(u64, u64)>, String> {
+async fn file_stream_progress_raw(path: String) -> Result<Option<(u64, u64)>, String> {
     if !perf_bench_enabled() {
         return Ok(None);
     }
-    let canonical = allowed_doc_path(&path)?;
-    let guard = PDF_STREAM.lock()
-        .map_err(|e| format!("流服务缓存锁失败: {}", e))?;
-    match guard.get(&canonical) {
-        Some(srv) => Ok(Some((srv.sent(), srv.total))),
-        None => Ok(None),
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let canonical = allowed_doc_path(&path)?;
+        let guard = PDF_STREAM.lock()
+            .map_err(|e| format!("流服务缓存锁失败: {}", e))?;
+        match guard.get(&canonical) {
+            Some(srv) => Ok(Some((srv.sent(), srv.total))),
+            None => Ok(None),
+        }
+    })
+    .await
+    .map_err(|e| format!("进度查询任务失败: {}", e))?
 }
 
 /// 停止某份文件的本地流登记（从全局路由表移除 token）。
@@ -249,8 +340,8 @@ async fn file_hash_compute(path: String) -> Result<String, String> {
     if let Ok(meta) = std::fs::metadata(&canonical) {
         let size = meta.len();
         let mtime_ms = file_mtime_ms(&meta);
-        if let Ok(cache) = FILE_HASH_CACHE.lock() {
-            if let Some(entry) = cache.get(&canonical) {
+        if let Ok(mut cache) = FILE_HASH_CACHE.lock() {
+            if let Some(entry) = file_hash_cache_get(&mut cache, &canonical) {
                 if entry.size == size && entry.mtime_ms == mtime_ms {
                     log::info!("[pdf-hash] 命中会话缓存: {} → {}", canonical.display(), entry.hash);
                     return Ok(entry.hash.clone());
@@ -286,14 +377,10 @@ async fn file_hash_compute(path: String) -> Result<String, String> {
             size: meta.len(),
             mtime_ms: file_mtime_ms(&meta),
             hash: hash.clone(),
+            last_used_ms: 0,
         };
         if let Ok(mut cache) = FILE_HASH_CACHE.lock() {
-            if cache.len() >= FILE_HASH_CACHE_MAX && !cache.contains_key(&canonical) {
-                if let Some(oldest) = cache.keys().next().cloned() {
-                    cache.remove(&oldest);
-                }
-            }
-            cache.insert(canonical, entry);
+            file_hash_cache_insert(&mut cache, canonical, entry);
         }
         Ok(hash)
     })
@@ -301,54 +388,6 @@ async fn file_hash_compute(path: String) -> Result<String, String> {
     .map_err(|e| format!("哈希任务失败: {}", e))?
 }
 
-/// 读文件 + 算 MD5，字节以 binary IPC 回传（前端收到 ArrayBuffer）。
-#[tauri::command]
-fn file_read_with_hash(path: String) -> Result<Response, String> {
-    let canonical = allowed_doc_path(&path)?;
-    // dev 构建下分段计时：读盘与 MD5 哪一段占大头，只有量过才知道。
-    // 生产构建不含这些语句（cfg(debug_assertions)），零开销。
-    // 探针开启时分段计时：读盘与 MD5 哪一段占大头，只有量过才知道。
-    // 关闭时 Instant 也不取，零开销（perf_bench_enabled 是 OnceLock 缓存的环境变量判断）。
-    let t_read = std::time::Instant::now();
-    let bytes = std::fs::read(&canonical)
-        .map_err(|e| format!("读取文件失败: {}", e))?;
-    let read_ms = t_read.elapsed().as_millis();
-    let t_hash = std::time::Instant::now();
-    let hash = md5::md5_hex(&bytes);
-    let hash_ms = t_hash.elapsed().as_millis();
-    if perf_bench_enabled() {
-        // epoch 毫秒：与前端 performance.timeOrigin + mark 对齐用，
-        // 用来把「open:call → 载荷到达 JS」这段切成 JS 前置 / Rust 计算 / IPC 搬运三段
-        let epoch_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        println!(
-            "[perf] file_read_with_hash: read {}MB in {}ms, md5 in {}ms, epoch_ms={}",
-            bytes.len() / 1048576,
-            read_ms,
-            hash_ms,
-            epoch_ms
-        );
-    }
-
-    let meta = std::fs::metadata(&canonical)
-        .map_err(|e| format!("读取文件属性失败: {}", e))?;
-    let entry = FileHashEntry {
-        size: meta.len(),
-        mtime_ms: file_mtime_ms(&meta),
-        hash,
-    };
-    if let Ok(mut cache) = FILE_HASH_CACHE.lock() {
-        if cache.len() >= FILE_HASH_CACHE_MAX && !cache.contains_key(&canonical) {
-            if let Some(oldest) = cache.keys().next().cloned() {
-                cache.remove(&oldest);
-            }
-        }
-        cache.insert(canonical, entry);
-    }
-    Ok(Response::new(bytes))
-}
 
 /// dev 探针的回报通道：App 内跑分结果写回仓库 runs/ 目录。
 ///
@@ -384,18 +423,72 @@ fn perf_bench_report(payload: String) -> Result<(), String> {
 /// 取回上一次 file_read_with_hash 算出的 MD5。
 /// 重新 stat 并比对 size+mtime：文件在两次调用间被覆盖时不返回旧哈希。
 #[tauri::command]
-fn file_hash_take(path: String) -> Result<String, String> {
-    let canonical = allowed_doc_path(&path)?;
-    let meta = std::fs::metadata(&canonical)
-        .map_err(|e| format!("读取文件属性失败: {}", e))?;
-    let cache = FILE_HASH_CACHE.lock()
-        .map_err(|e| format!("哈希缓存不可用: {}", e))?;
-    match cache.get(&canonical) {
-        Some(entry) if entry.size == meta.len() && entry.mtime_ms == file_mtime_ms(&meta) => {
-            Ok(entry.hash.clone())
+async fn file_hash_take(path: String) -> Result<String, String> {
+    // canonicalize + stat 是同步 IO，放到阻塞线程池而不是主线程
+    tauri::async_runtime::spawn_blocking(move || {
+        let canonical = allowed_doc_path(&path)?;
+        let meta = std::fs::metadata(&canonical)
+            .map_err(|e| format!("读取文件属性失败: {}", e))?;
+        let cache = FILE_HASH_CACHE.lock()
+            .map_err(|e| format!("哈希缓存不可用: {}", e))?;
+        match cache.get(&canonical) {
+            Some(entry) if entry.size == meta.len() && entry.mtime_ms == file_mtime_ms(&meta) => {
+                Ok(entry.hash.clone())
+            }
+            _ => Err("哈希缓存未命中或文件已变化".to_string()),
         }
-        _ => Err("哈希缓存未命中或文件已变化".to_string()),
-    }
+    })
+    .await
+    .map_err(|e| format!("取哈希任务失败: {}", e))?
+}
+
+/// 读文件 + 算 MD5，字节以 binary IPC 回传（前端收到 ArrayBuffer）。
+#[tauri::command]
+async fn file_read_with_hash(path: String) -> Result<Response, String> {
+    // 整份读取 + 全量 MD5 是同步重活（192MB 实测读盘 ~0.3s + 哈希 ~0.34s），
+    // 同步命令会在主线程上把 UI 冻住，async 命令也不能占 tokio worker。
+    tauri::async_runtime::spawn_blocking(move || {
+        let canonical = allowed_doc_path(&path)?;
+        // 探针开启时分段计时：读盘与 MD5 哪一段占大头，只有量过才知道。
+        // 关闭时 Instant 也不取，零开销（perf_bench_enabled 是 OnceLock 缓存的环境变量判断）。
+        let t_read = std::time::Instant::now();
+        let bytes = std::fs::read(&canonical)
+            .map_err(|e| format!("读取文件失败: {}", e))?;
+        let read_ms = t_read.elapsed().as_millis();
+        let t_hash = std::time::Instant::now();
+        let hash = md5::md5_hex(&bytes);
+        let hash_ms = t_hash.elapsed().as_millis();
+        if perf_bench_enabled() {
+            // epoch 毫秒：与前端 performance.timeOrigin + mark 对齐用，
+            // 用来把「open:call → 载荷到达 JS」这段切成 JS 前置 / Rust 计算 / IPC 搬运三段
+            let epoch_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            println!(
+                "[perf] file_read_with_hash: read {}MB in {}ms, md5 in {}ms, epoch_ms={}",
+                bytes.len() / 1048576,
+                read_ms,
+                hash_ms,
+                epoch_ms
+            );
+        }
+
+        let meta = std::fs::metadata(&canonical)
+            .map_err(|e| format!("读取文件属性失败: {}", e))?;
+        let entry = FileHashEntry {
+            size: meta.len(),
+            mtime_ms: file_mtime_ms(&meta),
+            hash,
+            last_used_ms: 0,
+        };
+        if let Ok(mut cache) = FILE_HASH_CACHE.lock() {
+            file_hash_cache_insert(&mut cache, canonical, entry);
+        }
+        Ok(Response::new(bytes))
+    })
+    .await
+    .map_err(|e| format!("读取文件任务失败: {}", e))?
 }
 
 /// 打开链路性能探针注入（环境变量 VP_PERF_BENCH=1 时生效，与构建类型无关）。
@@ -528,6 +621,35 @@ fn window_state_capture(path: &std::path::Path, window: &tauri::WebviewWindow) {
     };
     *PENDING_WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(WindowState { maximized, fullscreen, width, height, x, y });
+}
+
+/// 拖动/缩放时 Moved/Resized 以系统消息频率触发（每秒可达上百次），而每次采集
+/// 都要做 4 次同步 Win32 查询（is_maximized / is_fullscreen / outer_size /
+/// outer_position）并克隆上一份状态。200ms 节流把开销压到最多 5 次/秒；
+/// 关闭时还有一次不节流的最终采集（见 CloseRequested 分支）。
+const WINDOW_STATE_CAPTURE_MIN_INTERVAL_MS: u64 = 200;
+static LAST_WINDOW_STATE_CAPTURE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// 节流版的 window_state_capture：拖动期间最多每 200ms 采集一次。
+fn window_state_capture_throttled(path: &std::path::Path, window: &tauri::WebviewWindow) {
+    use std::sync::atomic::Ordering;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST_WINDOW_STATE_CAPTURE_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) < WINDOW_STATE_CAPTURE_MIN_INTERVAL_MS {
+        return;
+    }
+    // 两个窗口事件可能并发进来：CAS 失败说明别人刚采集过，直接放弃这次
+    if LAST_WINDOW_STATE_CAPTURE_MS
+        .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    window_state_capture(path, window);
 }
 
 /// 关闭时把内存里的最新状态落盘。
@@ -788,74 +910,108 @@ fn app_close_dialog_mode(app: tauri::AppHandle) {
 }
 
 /// Tauri IPC 命令：检查是否达到自动清理缓存的间隔，若达到则执行清理
+///
+/// 配置锁只保护 config.json 的「读 → 改 → 写」。早先整个函数持锁做递归目录删除
+/// 和逐文件 JSON 解析（GB 级缓存、上千文件），期间 `settings_save_all` 被完全堵住。
+/// 现在分三段：锁内判定 → 锁外删除（阻塞线程池）→ 锁内合并写回日期。
 #[tauri::command]
-fn cache_validate_auto_clear(app: tauri::AppHandle) -> Result<bool, String> {
-    // 与 settings_save_all 共用配置锁：本函数会「读配置 → 写 lastCacheClearDate」，
-    // 不加锁会与设置保存互相覆盖
-    let _config_guard = config_lock();
+async fn cache_validate_auto_clear(app: tauri::AppHandle) -> Result<bool, String> {
     let paths = AppPaths::new(&app)?;
-    let config_file = &paths.config_path;
-    
+    let config_file = paths.config_path.clone();
+
     if !config_file.exists() {
         return Ok(false);
     }
-    
-    let config_content = match std::fs::read_to_string(config_file) {
-        Ok(c) => c,
-        Err(e) => {
-            log::warn!("cache_validate_auto_clear 读取配置文件失败: {}，跳过自动清除", e);
+
+    // ---------- 第一段：锁内只做读 + 判定，不碰目录 ----------
+    let (today, prune_last_doc) = {
+        let _config_guard = config_lock();
+
+        let config_content = match std::fs::read_to_string(&config_file) {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!("cache_validate_auto_clear 读取配置文件失败: {}，跳过自动清除", e);
+                return Ok(false);
+            }
+        };
+
+        let config: serde_json::Value = match serde_json::from_str(&config_content) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("cache_validate_auto_clear 解析配置文件失败: {}，跳过自动清除", e);
+                return Ok(false);
+            }
+        };
+
+        let auto_clear_days = config.get("autoClearCacheDays")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+
+        if auto_clear_days == 0 {
+            log::info!("自动清除缓存已关闭");
             return Ok(false);
         }
-    };
-    
-    let config: serde_json::Value = match serde_json::from_str(&config_content) {
-        Ok(v) => v,
-        Err(e) => {
-            log::warn!("cache_validate_auto_clear 解析配置文件失败: {}，跳过自动清除", e);
+
+        let last_clear_date = config.get("lastCacheClearDate")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+
+        if last_clear_date == today {
+            log::info!("今日已执行过自动清除缓存");
             return Ok(false);
         }
-    };
-    
-    let auto_clear_days = config.get("autoClearCacheDays")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    
-    if auto_clear_days == 0 {
-        log::info!("自动清除缓存已关闭");
-        return Ok(false);
-    }
-    
-    let last_clear_date = config.get("lastCacheClearDate")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    
-    if last_clear_date == today {
-        log::info!("今日已执行过自动清除缓存");
-        return Ok(false);
-    }
-    
-    if last_clear_date.is_empty() {
-        let mut updated_config = config.clone();
-        updated_config["lastCacheClearDate"] = serde_json::json!(today);
-        let temp_path = config_file.with_extension("json.tmp");
-        write_atomic(&temp_path, config_file, &updated_config)?;
-        log::info!("首次设置自动清除缓存日期");
-        return Ok(false);
-    }
-    
-    let last_date = chrono::NaiveDate::parse_from_str(last_clear_date, "%Y-%m-%d")
-        .map_err(|e| format!("Failed to parse last clear date: {}", e))?;
-    let today_date = chrono::Local::now().date_naive();
-    
-    let days_since_last_clear = (today_date - last_date).num_days();
-    
-    if days_since_last_clear >= auto_clear_days as i64 {
+
+        if last_clear_date.is_empty() {
+            let mut updated_config = config.clone();
+            updated_config["lastCacheClearDate"] = serde_json::json!(today);
+            let temp_path = config_file.with_extension("json.tmp");
+            write_atomic(&temp_path, &config_file, &updated_config)?;
+            log::info!("首次设置自动清除缓存日期");
+            return Ok(false);
+        }
+
+        let last_date = chrono::NaiveDate::parse_from_str(last_clear_date, "%Y-%m-%d")
+            .map_err(|e| format!("Failed to parse last clear date: {}", e))?;
+        let today_date = chrono::Local::now().date_naive();
+
+        let days_since_last_clear = (today_date - last_date).num_days();
+
+        if days_since_last_clear < auto_clear_days as i64 {
+            return Ok(false);
+        }
+
         log::info!("执行自动清除缓存，距上次清除 {} 天", days_since_last_clear);
-        
-        let cache_dir = &paths.cache_dir;
-        
+
+        // lastOpenDoc 的 15 天清理只依赖配置内容，与缓存删除无关，锁内一起判定
+        let prune_last_doc = config.get("lastOpenDoc")
+            .and_then(|doc| {
+                if !doc.is_object() {
+                    return None;
+                }
+                let last_open_date = doc.get("last_open_date")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if last_open_date.is_empty() {
+                    return None;
+                }
+                let doc_date = chrono::NaiveDate::parse_from_str(last_open_date, "%Y-%m-%d").ok()?;
+                let days_since_open = (today_date - doc_date).num_days();
+                (days_since_open >= 15).then_some(days_since_open)
+            })
+            .unwrap_or(0);
+        if prune_last_doc > 0 {
+            log::info!("清理超过 {} 天未打开的文档状态记录", prune_last_doc);
+        }
+
+        (today, prune_last_doc > 0)
+    };
+
+    // ---------- 第二段：锁外删除，放阻塞线程池（同步命令会占主线程） ----------
+    let cache_dir = paths.cache_dir.clone();
+    let doc_state_dir = paths.config_dir.join("doc_state");
+    tauri::async_runtime::spawn_blocking(move || {
         if cache_dir.exists() {
             // 清理缓存目录
             fn directory_delete_contents(path: &std::path::Path) {
@@ -871,11 +1027,10 @@ fn cache_validate_auto_clear(app: tauri::AppHandle) -> Result<bool, String> {
                     }
                 }
             }
-            directory_delete_contents(cache_dir);
+            directory_delete_contents(&cache_dir);
         }
-        
+
         // 清理 config_dir/doc_state 中超过 15 天未打开的文档状态
-        let doc_state_dir = paths.config_dir.join("doc_state");
         if doc_state_dir.exists() {
             let today_date = chrono::Local::now().date_naive();
             if let Ok(entries) = std::fs::read_dir(&doc_state_dir) {
@@ -910,120 +1065,135 @@ fn cache_validate_auto_clear(app: tauri::AppHandle) -> Result<bool, String> {
                 }
             }
         }
-        
-        let mut updated_config = config.clone();
-        updated_config["lastCacheClearDate"] = serde_json::json!(today);
-        
-        // 清理超过 15 天未打开的文档状态记录
-        if let Some(last_doc) = config.get("lastOpenDoc") {
-            if last_doc.is_object() && !last_doc.is_null() {
-                let last_open_date = last_doc.get("last_open_date")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                
-                if !last_open_date.is_empty() {
-                    if let Ok(doc_date) = chrono::NaiveDate::parse_from_str(last_open_date, "%Y-%m-%d") {
-                        let days_since_open = (today_date - doc_date).num_days();
-                        if days_since_open >= 15 {
-                            log::info!("清理超过 {} 天未打开的文档状态记录", days_since_open);
-                            updated_config["lastOpenDoc"] = serde_json::Value::Null;
-                        }
-                    }
+    })
+    .await
+    .map_err(|e| format!("缓存清理任务失败: {}", e))?;
+
+    // ---------- 第三段：锁内重新读取再合并写回，不覆盖清理期间改过的设置 ----------
+    {
+        let _config_guard = config_lock();
+        let current = std::fs::read_to_string(&config_file)
+            .ok()
+            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok());
+        match current {
+            Some(mut current) => {
+                current["lastCacheClearDate"] = serde_json::json!(today);
+                if prune_last_doc {
+                    current["lastOpenDoc"] = serde_json::Value::Null;
                 }
+                let temp_path = config_file.with_extension("json.tmp");
+                write_atomic(&temp_path, &config_file, &current)?;
             }
+            None => log::warn!("自动清除缓存后重读配置失败，跳过清理日期写回"),
         }
-        
-        let temp_path = config_file.with_extension("json.tmp");
-        write_atomic(&temp_path, config_file, &updated_config)?;
-        
-        log::info!("自动清除缓存完成");
-        return Ok(true);
     }
-    
-    Ok(false)
+
+    log::info!("自动清除缓存完成");
+    Ok(true)
 }
 
 /// Tauri IPC 命令：检查是否达到自动清除 Word 转换缓存的间隔，若达到则执行清理
+///
+/// 同 cache_validate_auto_clear：配置锁只保护「读 → 改 → 写」，目录删除在锁外。
 #[tauri::command]
-fn word_cache_validate_auto_clear(app: tauri::AppHandle) -> Result<bool, String> {
-    // 同 cache_validate_auto_clear：与设置保存共用配置锁
-    let _config_guard = config_lock();
+async fn word_cache_validate_auto_clear(app: tauri::AppHandle) -> Result<bool, String> {
     let paths = AppPaths::new(&app)?;
-    let config_file = &paths.config_path;
-    
+    let config_file = paths.config_path.clone();
+
     if !config_file.exists() {
         return Ok(false);
     }
-    
-    let config_content = match std::fs::read_to_string(config_file) {
-        Ok(c) => c,
-        Err(e) => {
-            log::warn!("word_cache_validate_auto_clear 读取配置文件失败: {}，跳过自动清除", e);
+
+    // ---------- 第一段：锁内只做读 + 判定 ----------
+    let today = {
+        let _config_guard = config_lock();
+
+        let config_content = match std::fs::read_to_string(&config_file) {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!("word_cache_validate_auto_clear 读取配置文件失败: {}，跳过自动清除", e);
+                return Ok(false);
+            }
+        };
+
+        let config: serde_json::Value = match serde_json::from_str(&config_content) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("word_cache_validate_auto_clear 解析配置文件失败: {}，跳过自动清除", e);
+                return Ok(false);
+            }
+        };
+
+        let auto_clear_days = config.get("wordCacheClearDays")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+
+        if auto_clear_days == 0 {
+            log::info!("自动清除 Word 转换缓存已关闭");
             return Ok(false);
         }
-    };
-    
-    let config: serde_json::Value = match serde_json::from_str(&config_content) {
-        Ok(v) => v,
-        Err(e) => {
-            log::warn!("word_cache_validate_auto_clear 解析配置文件失败: {}，跳过自动清除", e);
+
+        let last_clear_date = config.get("lastWordCacheClearDate")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+
+        if last_clear_date == today {
+            log::info!("今日已执行过自动清除 Word 转换缓存");
             return Ok(false);
         }
-    };
-    
-    let auto_clear_days = config.get("wordCacheClearDays")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    
-    if auto_clear_days == 0 {
-        log::info!("自动清除 Word 转换缓存已关闭");
-        return Ok(false);
-    }
-    
-    let last_clear_date = config.get("lastWordCacheClearDate")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    
-    if last_clear_date == today {
-        log::info!("今日已执行过自动清除 Word 转换缓存");
-        return Ok(false);
-    }
-    
-    if last_clear_date.is_empty() {
-        let mut updated_config = config.clone();
-        updated_config["lastWordCacheClearDate"] = serde_json::json!(today);
-        let temp_path = config_file.with_extension("json.tmp");
-        write_atomic(&temp_path, config_file, &updated_config)?;
-        log::info!("首次设置自动清除 Word 转换缓存日期");
-        return Ok(false);
-    }
-    
-    let last_date = chrono::NaiveDate::parse_from_str(last_clear_date, "%Y-%m-%d")
-        .map_err(|e| format!("Failed to parse last word cache clear date: {}", e))?;
-    let today_date = chrono::Local::now().date_naive();
-    
-    let days_since_last_clear = (today_date - last_date).num_days();
-    
-    if days_since_last_clear >= auto_clear_days as i64 {
+
+        if last_clear_date.is_empty() {
+            let mut updated_config = config.clone();
+            updated_config["lastWordCacheClearDate"] = serde_json::json!(today);
+            let temp_path = config_file.with_extension("json.tmp");
+            write_atomic(&temp_path, &config_file, &updated_config)?;
+            log::info!("首次设置自动清除 Word 转换缓存日期");
+            return Ok(false);
+        }
+
+        let last_date = chrono::NaiveDate::parse_from_str(last_clear_date, "%Y-%m-%d")
+            .map_err(|e| format!("Failed to parse last word cache clear date: {}", e))?;
+        let today_date = chrono::Local::now().date_naive();
+
+        let days_since_last_clear = (today_date - last_date).num_days();
+
+        if days_since_last_clear < auto_clear_days as i64 {
+            return Ok(false);
+        }
         log::info!("执行自动清除 Word 转换缓存，距上次清除 {} 天", days_since_last_clear);
-        
-        let word_cache = paths.cache_dir.join("word-cache");
+        today
+    };
+
+    // ---------- 第二段：锁外删除，放阻塞线程池 ----------
+    let word_cache = paths.cache_dir.join("word-cache");
+    tauri::async_runtime::spawn_blocking(move || {
         if word_cache.exists() {
             directory_delete_contents(&word_cache);
             log::info!("自动清除 Word 转换缓存完成");
         }
-        
-        let mut updated_config = config.clone();
-        updated_config["lastWordCacheClearDate"] = serde_json::json!(today);
-        let temp_path = config_file.with_extension("json.tmp");
-        write_atomic(&temp_path, config_file, &updated_config)?;
-        
-        return Ok(true);
+    })
+    .await
+    .map_err(|e| format!("Word 缓存清理任务失败: {}", e))?;
+
+    // ---------- 第三段：锁内重新读取再合并写回 ----------
+    {
+        let _config_guard = config_lock();
+        let current = std::fs::read_to_string(&config_file)
+            .ok()
+            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok());
+        match current {
+            Some(mut current) => {
+                current["lastWordCacheClearDate"] = serde_json::json!(today);
+                let temp_path = config_file.with_extension("json.tmp");
+                write_atomic(&temp_path, &config_file, &current)?;
+            }
+            None => log::warn!("自动清除 Word 缓存后重读配置失败，跳过清理日期写回"),
+        }
     }
-    
-    Ok(false)
+
+    Ok(true)
 }
 
 /// Tauri IPC 命令：获取应用配置目录，不存在则创建
@@ -1256,6 +1426,41 @@ fn url_validate_telemetry(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 进程级复用的 HTTP 客户端（短超时，API / 心跳用）。
+///
+/// `reqwest::Client` 持有连接池、DNS 缓存与 TLS 会话；每次调用新建等于每次
+/// 重做 TCP 握手 + TLS 全握手。心跳是每 4 分钟的常驻行为，这个成本是持续的。
+/// 创建失败时退回默认客户端，不让所有网络命令一起 panic。
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
+        reqwest::Client::builder()
+            .user_agent("ViewPDF")
+            .timeout(std::time::Duration::from_secs(10))
+            .https_only(true)
+            .build()
+            .unwrap_or_else(|e| {
+                log::error!("创建 HTTP 客户端失败: {}，使用默认客户端", e);
+                reqwest::Client::new()
+            })
+    });
+    &CLIENT
+}
+
+/// 进程级复用的 HTTP 客户端（长超时，下载安装包用）。
+fn http_download_client() -> &'static reqwest::Client {
+    static CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
+        reqwest::Client::builder()
+            .user_agent("ViewPDF")
+            .timeout(std::time::Duration::from_secs(300))
+            .build()
+            .unwrap_or_else(|e| {
+                log::error!("创建下载 HTTP 客户端失败: {}，使用默认客户端", e);
+                reqwest::Client::new()
+            })
+    });
+    &CLIENT
+}
+
 /// 校验 MD5 十六进制串（前端 `main_calculate_md5` 产出 32 位小写十六进制）。
 ///
 /// 该值会被直接拼进缓存文件名，不校验即可用 `../../x` 穿越目录。
@@ -1288,14 +1493,7 @@ async fn update_http_get(url: String) -> Result<String, String> {
         ));
     }
 
-    let client = reqwest::Client::builder()
-        .user_agent("ViewPDF")
-        .timeout(std::time::Duration::from_secs(10))
-        .https_only(true)
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let response = client
+    let response = http_client()
         .get(&url)
         .send()
         .await
@@ -1322,13 +1520,7 @@ async fn update_http_get(url: String) -> Result<String, String> {
 async fn telemetry_http_post(url: String, body: String) -> Result<String, String> {
     url_validate_telemetry(&url)?;
 
-    let client = reqwest::Client::builder()
-        .user_agent("ViewPDF")
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let response = client
+    let response = http_client()
         .post(&url)
         .header("Content-Type", "application/json")
         .body(body)
@@ -1355,15 +1547,9 @@ async fn telemetry_http_post(url: String, body: String) -> Result<String, String
 async fn telemetry_http_get(url: String) -> Result<String, String> {
     url_validate_telemetry(&url)?;
 
-    let client = reqwest::Client::builder()
-        .user_agent("ViewPDF")
-        .timeout(std::time::Duration::from_secs(5))
-        .https_only(true)
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let response = client
+    let response = http_client()
         .get(&url)
+        .timeout(std::time::Duration::from_secs(5))
         .send()
         .await
         .map_err(|e| format!("Network error: {}", e))?;
@@ -1383,10 +1569,21 @@ async fn telemetry_http_get(url: String) -> Result<String, String> {
 /// 获取 CPU 和 GPU 信息
 #[tauri::command]
 async fn telemetry_fetch_cpu_gpu() -> Result<String, String> {
+    // sysinfo 刷新与 wmic 子进程都是同步重活，不能占 tokio worker
+    tauri::async_runtime::spawn_blocking(telemetry_collect_cpu_gpu)
+        .await
+        .map_err(|e| format!("CPU/GPU 信息采集失败: {}", e))?
+}
+
+fn telemetry_collect_cpu_gpu() -> Result<String, String> {
     let mut result = String::new();
 
     // 获取 CPU 信息
-    let sys = sysinfo::System::new_all();
+    // 只刷新 CPU 列表：new_all() 会把内存、磁盘、网络、组件、用户和**全部进程**
+    // 一并刷新，这里只用了 cpus()[0].brand() 一个字段。
+    let sys = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_cpu(sysinfo::CpuRefreshKind::nothing()),
+    );
     let cpus = sys.cpus();
     if !cpus.is_empty() {
         let cpu_brand = cpus[0].brand().trim();
@@ -1886,8 +2083,14 @@ async fn filetype_validate_word_default() -> Result<bool, String> {
     Ok(false)
 }
 
+/// 退出/重启前把日志缓冲落盘（BufWriter 不 flush 会丢最后几条）。
+fn log_flush_before_exit() {
+    log::Log::flush(log::logger());
+}
+
 /// 重启当前应用
 fn app_restart(app: &tauri::AppHandle) {
+    log_flush_before_exit();
     app.restart();
 }
 
@@ -2017,14 +2220,7 @@ async fn update_download_file(
 
     let fallback_urls: Vec<String> = urls;
 
-    let client = reqwest::Client::builder()
-        .user_agent("ViewPDF")
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .map_err(|e| {
-            log::error!("创建 HTTP 客户端失败: {}", e);
-            e.to_string()
-        })?;
+    let client = http_download_client();
 
     // 逐个尝试 URL，直到成功或全部失败
     let mut last_error = String::new();
@@ -2202,6 +2398,7 @@ async fn update_install_release(app: tauri::AppHandle, file_path: String) -> Res
     let app_clone = app.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        log_flush_before_exit();
         app_clone.exit(0);
     });
 
@@ -2495,15 +2692,21 @@ fn app_take_startup_file() -> Option<String> {
 /// Tauri IPC 命令：退出应用进程
 #[tauri::command]
 fn app_submit_exit() {
+    log_flush_before_exit();
     std::process::exit(0);
 }
 
 /// Tauri IPC 命令：获取文件大小（字节）
 #[tauri::command]
-fn file_fetch_stat(path: String) -> Result<u64, String> {
-    std::fs::metadata(&path)
-        .map(|m| m.len())
-        .map_err(|e| format!("{}", e))
+async fn file_fetch_stat(path: String) -> Result<u64, String> {
+    // 同步命令在主线程执行；metadata 对大目录 / 网络路径可能很慢
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::metadata(&path)
+            .map(|m| m.len())
+            .map_err(|e| format!("{}", e))
+    })
+    .await
+    .map_err(|e| format!("读取文件属性任务失败: {}", e))?
 }
 
 // ==================== 设备信息检测 ====================
@@ -2531,7 +2734,11 @@ pub struct DeviceInfo {
 /// Tauri IPC 命令：检测设备信息并写入 device.json
 #[tauri::command]
 async fn device_detect_all(app: tauri::AppHandle) -> Result<DeviceInfo, String> {
-    let device_info = device_collect_info();
+    // device_collect_info 串行起 5 个 PowerShell（WMI 冷启动每个 300ms–1s+），
+    // 是同步阻塞工作，必须离开 tokio worker。
+    let device_info = tauri::async_runtime::spawn_blocking(device_collect_info)
+        .await
+        .map_err(|e| format!("设备检测任务失败: {}", e))?;
     let paths = AppPaths::new(&app)?;
 
     if !paths.config_dir.exists() {
@@ -2549,32 +2756,37 @@ async fn device_detect_all(app: tauri::AppHandle) -> Result<DeviceInfo, String> 
 /// Tauri IPC 命令：读取或生成本机设备 UUID，持久化到 identity.json
 /// 确保设备重置（清空 localStorage / 重装）后 UUID 不变
 #[tauri::command]
-fn get_device_uuid(app: tauri::AppHandle) -> Result<String, String> {
-    let paths = AppPaths::new(&app)?;
+async fn get_device_uuid(app: tauri::AppHandle) -> Result<String, String> {
+    // 读/生成身份文件是同步 IO，放阻塞线程池，别占主线程
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = AppPaths::new(&app)?;
 
-    if paths.identity_path.exists() {
-        if let Ok(content) = std::fs::read_to_string(&paths.identity_path) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(uuid) = val.get("device_uuid").and_then(|v| v.as_str()) {
-                    if !uuid.is_empty() {
-                        return Ok(uuid.to_string());
+        if paths.identity_path.exists() {
+            if let Ok(content) = std::fs::read_to_string(&paths.identity_path) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                    if let Some(uuid) = val.get("device_uuid").and_then(|v| v.as_str()) {
+                        if !uuid.is_empty() {
+                            return Ok(uuid.to_string());
+                        }
                     }
                 }
             }
         }
-    }
 
-    let uuid = uuid::Uuid::new_v4().to_string();
-    let data = serde_json::json!({ "device_uuid": uuid });
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let data = serde_json::json!({ "device_uuid": uuid });
 
-    if let Some(parent) = paths.identity_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&paths.identity_path, serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("保存设备身份失败: {}", e))?;
+        if let Some(parent) = paths.identity_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&paths.identity_path, serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("保存设备身份失败: {}", e))?;
 
-    log::info!("设备 UUID 已生成/读取: {}", uuid);
-    Ok(uuid)
+        log::info!("设备 UUID 已生成/读取: {}", uuid);
+        Ok(uuid)
+    })
+    .await
+    .map_err(|e| format!("设备身份任务失败: {}", e))?
 }
 
 /// 聚合所有子检测函数的设备信息
@@ -3192,8 +3404,21 @@ pub struct OfficeRuntimeResult {
 }
 
 /// 检测文档加载时各 Office 软件是否可用（COM/CLI 运行时检测）
+///
+/// 同步命令跑在主线程上；COM 检查会真的启动 Word/WPS、`soffice --version`
+/// 也要起进程，必须放到阻塞线程池。
 #[tauri::command]
-fn office_check_runtime() -> OfficeRuntimeResult {
+async fn office_check_runtime() -> OfficeRuntimeResult {
+    tauri::async_runtime::spawn_blocking(office_check_runtime_blocking)
+        .await
+        .unwrap_or(OfficeRuntimeResult {
+            word: false,
+            wps: false,
+            libreoffice: false,
+        })
+}
+
+fn office_check_runtime_blocking() -> OfficeRuntimeResult {
     #[cfg(target_os = "windows")]
     {
         OfficeRuntimeResult {
@@ -3312,8 +3537,10 @@ fn office_convert_docx_impl(file_data: &[u8], file_name: &str, file_md5: &str, a
             .map_err(|e| format!("创建临时文件失败: {}", e))?;
         file.write_all(file_data)
             .map_err(|e| format!("写入临时文件失败: {}", e))?;
-        file.sync_all()
-            .map_err(|e| format!("同步文件失败: {}", e))?;
+        // 只需要把数据交给内核（drop 时关闭会保证可见）：这个文件马上被 Word 读取，
+        // sync_all 强制落盘纯属多一次磁盘等待。
+        file.flush()
+            .map_err(|e| format!("刷新临时文件失败: {}", e))?;
     }
 
     let docx_path_str = temp_docx_path.to_string_lossy().to_string();
@@ -3374,13 +3601,8 @@ fn office_convert_docx_impl(file_data: &[u8], file_name: &str, file_md5: &str, a
 
     result?;
 
-    for _ in 0..10 {
-        if cached_pdf_path.exists() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-
+    // PowerShell 的 .output() 已经等到进程退出，ExportAsFixedFormat 是同步调用：
+    // 这里再轮询 0–1s 只会白等。文件不在就是转换失败，直接报错。
     if cached_pdf_path.exists() {
         println!("Word 转换成功，已缓存: {}", cached_pdf_path.display());
         Ok(pdf_path_str)
@@ -3389,12 +3611,29 @@ fn office_convert_docx_impl(file_data: &[u8], file_name: &str, file_md5: &str, a
     }
 }
 
+/// 路径入口的公共实现：读整份文件后交给统一的转换实现。
+fn office_convert_docx_from_path(
+    path: &std::path::Path,
+    file_name: &str,
+    file_md5: &str,
+    app: &tauri::AppHandle,
+) -> Result<String, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("读取文件失败: {}", e))?;
+    office_convert_docx_impl(&bytes, &file_name, &file_md5, &app)
+}
+
 /// 旧入口：前端把整份 docx 按 JSON 数组送来（保留作回退路径）。
 #[tauri::command]
 async fn office_convert_docx_to_pdf_bytes(
     file_data: Vec<u8>, file_name: String, file_md5: String, app: tauri::AppHandle
 ) -> Result<String, String> {
-    office_convert_docx_impl(&file_data, &file_name, &file_md5, &app)
+    // Word/WPS COM 转换是分钟级的同步阻塞调用，不能占 tokio worker
+    tauri::async_runtime::spawn_blocking(move || {
+        office_convert_docx_impl(&file_data, &file_name, &file_md5, &app)
+    })
+    .await
+    .map_err(|e| format!("Word 转换任务失败: {}", e))?
 }
 
 /// 新入口：Rust 直接按路径读文件，省掉前端 Array.from + JSON IPC 的大数组搬运。
@@ -3402,90 +3641,33 @@ async fn office_convert_docx_to_pdf_bytes(
 async fn office_convert_docx_to_pdf_path(
     path: String, file_name: String, file_md5: String, app: tauri::AppHandle
 ) -> Result<String, String> {
-    let canonical = allowed_doc_path(&path)?;
-    let bytes = std::fs::read(&canonical)
-        .map_err(|e| format!("读取文件失败: {}", e))?;
-    office_convert_docx_impl(&bytes, &file_name, &file_md5, &app)
+    tauri::async_runtime::spawn_blocking(move || {
+        let canonical = allowed_doc_path(&path)?;
+        office_convert_docx_from_path(&canonical, &file_name, &file_md5, &app)
+    })
+    .await
+    .map_err(|e| format!("Word 转换任务失败: {}", e))?
 }
 
 /// Tauri IPC 命令：将本地 docx 文件路径转换为 PDF
 ///
-/// 自动检测可用 Office 软件，返回缓存目录中的 PDF 路径
+/// 与 `office_convert_docx_to_pdf_path` 共用同一条 MD5 缓存实现：
+/// 早先这里用时间戳命名缓存目录，同一份文档每次都重跑一遍 Word COM（秒级到分钟级），
+/// 永远命中不了缓存，还每次留下一个 document_* 目录（只有 15 天自动清理才会删）。
 #[tauri::command]
 async fn office_convert_docx_to_pdf(docx_path: String, app: tauri::AppHandle) -> Result<String, String> {
-    use std::fs;
-
-    let detection = office_detect_all();
-
-    let docx = std::path::Path::new(&docx_path);
-    let docx_absolute = std::fs::canonicalize(docx)
-        .map_err(|e| format!("无法获取文件绝对路径: {}", e))?;
-
-    if !docx_absolute.exists() {
-        return Err(format!("文件不存在: {}", docx_absolute.display()));
-    }
-
-    println!("转换文件: {}", docx_absolute.display());
-
-    let paths = AppPaths::new(&app)?;
-    fs::create_dir_all(&paths.cache_dir).map_err(|e| e.to_string())?;
-
-    let folder_name = format!("document_{}", chrono::Local::now().format("%Y%m%d%H%M%S"));
-    let doc_cache_dir = paths.cache_dir.join(&folder_name);
-    fs::create_dir_all(&doc_cache_dir).map_err(|e| e.to_string())?;
-
-    let pdf_name = format!("{}.pdf", folder_name);
-    let pdf_path = doc_cache_dir.join(&pdf_name);
-
-    if pdf_path.exists() {
-        fs::remove_file(&pdf_path).map_err(|e| e.to_string())?;
-    }
-
-    let docx_path_str = docx_absolute.to_string_lossy().to_string();
-    let pdf_path_str = pdf_path.to_string_lossy().to_string();
-
-    match detection.recommended {
-        OfficeSoftware::MicrosoftWord => {
-            #[cfg(target_os = "windows")]
-            {
-                office_convert_word(&docx_path_str, &pdf_path_str)?;
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                return Err("Microsoft Word 不支持当前操作系统".to_string());
-            }
-        }
-        OfficeSoftware::WpsOffice => {
-            #[cfg(target_os = "windows")]
-            {
-                office_convert_wps(&docx_path_str, &pdf_path_str)?;
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                return Err("WPS Office 不支持当前操作系统".to_string());
-            }
-        }
-        OfficeSoftware::LibreOffice => {
-            let output_dir = doc_cache_dir.to_str()
-                .ok_or("Invalid cache directory path")?
-                .to_string();
-            std::process::Command::new("soffice")
-                .args(["--headless", "--convert-to", "pdf", "--outdir", &output_dir, &docx_path_str])
-                .output()
-                .map_err(|e| format!("LibreOffice 转换失败: {}", e))?;
-        }
-        OfficeSoftware::None => {
-            return Err("未检测到可用的 Office 软件，请安装 Microsoft Word、WPS Office 或 LibreOffice".to_string());
-        }
-    }
-
-    std::thread::sleep(std::time::Duration::from_millis(500));
-
-    if pdf_path.exists() {
-        Ok(pdf_path_str)
-    } else {
-        Err("PDF 文件生成失败".to_string())
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let canonical = allowed_doc_path(&docx_path)?;
+        let file_md5 = hash_file_streaming(&canonical)?;
+        let file_name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("document.docx")
+            .to_string();
+        office_convert_docx_from_path(&canonical, &file_name, &file_md5, &app)
+    })
+    .await
+    .map_err(|e| format!("Word 转换任务失败: {}", e))?
 }
 
 /// Windows 平台：通过 PowerShell COM 调用 Microsoft Word 将 docx 转为 PDF
@@ -3603,7 +3785,13 @@ async fn filetype_set_icons(app: tauri::AppHandle) -> Result<(), String> {
         // 提权子进程设置：不重启主应用，只弹一次 UAC。
         let resource_dir = app.path().resource_dir()
             .map_err(|e| format!("获取资源目录失败: {}", e))?;
-        let report = filetype_elevated::run_elevated(&resource_dir)?;
+        // UAC 等待最长 60 秒，不能占着 tokio worker
+        let report = tauri::async_runtime::spawn_blocking(move || {
+            let report = filetype_elevated::run_elevated(&resource_dir)?;
+            Ok::<filetype_elevated::FiletypeReport, String>(report)
+        })
+        .await
+        .map_err(|e| format!("设置文件关联任务失败: {}", e))??;
         if report.ok { Ok(()) } else { Err(report.message) }
     }
     #[cfg(target_os = "linux")]
@@ -3716,7 +3904,8 @@ use simplelog::LevelFilter;
 /// 本地时间戳文件日志器：simplelog 0.12 内部固定使用 UTC 且无本地时区配置，
 /// 用 chrono::Local 自绘时间戳，保证日志行时间与系统时间一致
 struct LocalTimeFileLogger {
-    file: std::sync::Mutex<std::fs::File>,
+    /// 带缓冲的写句柄：每条日志一次系统调用会与所有线程抢同一把锁。
+    file: std::sync::Mutex<std::io::BufWriter<std::fs::File>>,
     max_level: LevelFilter,
 }
 
@@ -3739,6 +3928,11 @@ impl log::Log for LocalTimeFileLogger {
         );
         let mut file = self.file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = std::io::Write::write_all(&mut *file, line.as_bytes());
+        // Warn/Error 立刻落盘：进程被强退/崩溃时，缓冲里的 Info 可以丢，排障用的
+        // 警告和错误不行。Info 及以下靠缓冲合并写。
+        if record.level() <= log::Level::Warn {
+            let _ = std::io::Write::flush(&mut *file);
+        }
     }
 
     fn flush(&self) {
@@ -3795,14 +3989,14 @@ pub fn app_init_run() {
         let loggers: Vec<Box<dyn simplelog::SharedLogger>> = vec![
             simplelog::TermLogger::new(LevelFilter::Info, Config::default(), simplelog::TerminalMode::Mixed, simplelog::ColorChoice::Auto),
             Box::new(LocalTimeFileLogger {
-                file: std::sync::Mutex::new(file),
+                file: std::sync::Mutex::new(std::io::BufWriter::new(file)),
                 max_level: LevelFilter::Info,
             }),
         ];
         #[cfg(not(debug_assertions))]
         let loggers: Vec<Box<dyn simplelog::SharedLogger>> = vec![
             Box::new(LocalTimeFileLogger {
-                file: std::sync::Mutex::new(file),
+                file: std::sync::Mutex::new(std::io::BufWriter::new(file)),
                 max_level: LevelFilter::Info,
             }),
         ];
@@ -3965,12 +4159,12 @@ pub fn app_init_run() {
                 let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     updates_cleanup_on_startup(&app_handle);
-                    match cache_validate_auto_clear(app_handle.clone()) {
+                    match cache_validate_auto_clear(app_handle.clone()).await {
                         Ok(true) => log::info!("启动清理：已按间隔执行缓存自动清理"),
                         Ok(false) => {}
                         Err(e) => log::warn!("启动清理：缓存自动清理失败: {}", e),
                     }
-                    match word_cache_validate_auto_clear(app_handle.clone()) {
+                    match word_cache_validate_auto_clear(app_handle.clone()).await {
                         Ok(true) => log::info!("启动清理：已按间隔执行 Word 缓存自动清理"),
                         Ok(false) => {}
                         Err(e) => log::warn!("启动清理：Word 缓存自动清理失败: {}", e),
@@ -3992,7 +4186,9 @@ pub fn app_init_run() {
                             window.app_handle().path().app_config_dir(),
                             window.app_handle().get_webview_window("main"),
                         ) {
-                            window_state_capture(&config_dir.join("window-state.json"), &w);
+                            // 拖动/缩放期间每秒上百个事件：只按 200ms 节流采集，
+                            // 最终几何由关闭时的无节流采集兜底。
+                            window_state_capture_throttled(&config_dir.join("window-state.json"), &w);
                         }
                     }
                     tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
@@ -4003,6 +4199,7 @@ pub fn app_init_run() {
                             }
                             window_state_flush(&path);
                         }
+                        log_flush_before_exit();
                     }
                     _ => {}
                 }
@@ -4038,6 +4235,7 @@ pub fn app_init_run() {
                             std::thread::sleep(std::time::Duration::from_secs(6));
                             if !CLOSE_CONFIRMED.load(Ordering::SeqCst) {
                                 log::warn!("app-close 12 秒仍未确认，强制退出进程");
+                                log_flush_before_exit();
                                 std::process::exit(0);
                             }
                         });

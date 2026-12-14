@@ -237,6 +237,9 @@ fn handle_client(mut stream: TcpStream) -> std::io::Result<()> {
     // 正是 192MB 不被截断所依赖的机制。
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(KEEPALIVE_IDLE_SECS)));
     let mut served: u32 = 0;
+    // 同一连接复用的文件句柄（见 send_file_range）。按连接持有而不是全局共享：
+    // 全局一把锁会让同一文档的并发 Range 请求互相串行。
+    let mut cached_file: Option<(PathBuf, std::fs::File)> = None;
     loop {
         let req = read_request(&mut stream)?;
         if req.is_empty() { break; } // 客户端关闭 / 读超时前 EOF
@@ -332,7 +335,7 @@ fn handle_client(mut stream: TcpStream) -> std::io::Result<()> {
         stream.write_all(headers.as_bytes())?;
 
         if method != "HEAD" {
-            send_file_range(&mut stream, &path, start, len, &entry.sent)?;
+            send_file_range(&mut stream, &path, start, len, &entry.sent, &mut cached_file)?;
         }
         let _ = stream.flush();
 
@@ -345,50 +348,81 @@ fn handle_client(mut stream: TcpStream) -> std::io::Result<()> {
 }
 
 /// 把文件 [start, start+len) 写到 socket。零拷贝路径失败时静默回退普通复制。
+///
+/// `cached_file` 由调用方**按连接**持有：一次全量加载约 65 个 Range 请求，
+/// 早先每个请求都 File::open 一次（一次 CreateFile + 一次句柄关闭），现在同一
+/// 连接上只在路径变化时重开。不跨连接共享，避免一把锁把并发 Range 串行化。
 fn send_file_range(stream: &mut TcpStream, path: &Path, start: u64, len: u64,
-                   sent: &AtomicU64) -> std::io::Result<()> {
-    let mut file = std::fs::File::open(path).map_err(|e| {
-        log::error!("[pdf-stream] 打开文件失败 {}: {}", path.display(), e);
-        e
-    })?;
-    file.seek(SeekFrom::Start(start)).map_err(|e| {
-        log::error!("[pdf-stream] seek {} 到 {} 失败: {}", path.display(), start, e);
-        e
-    })?;
+                   sent: &AtomicU64, cached_file: &mut Option<(PathBuf, std::fs::File)>)
+                   -> std::io::Result<()> {
+    let mut file = match cached_file.take() {
+        Some((cached_path, file)) if cached_path == path => file,
+        _ => {
+            let file = std::fs::File::open(path).map_err(|e| {
+                log::error!("[pdf-stream] 打开文件失败 {}: {}", path.display(), e);
+                e
+            })?;
+            #[cfg(test)]
+            note_file_open(path);
+            file
+        }
+    };
 
-    let mut off: u64 = 0;
-    #[cfg(windows)]
-    {
-        while off < len {
-            let n = (len - off).min(ZERO_COPY_CHUNK) as u32;
-            if file.seek(SeekFrom::Start(start + off)).is_err() { break; }
-            match transmit_file(stream, &file, n) {
-                Ok(()) => {
-                    off += n as u64;
-                    sent.fetch_add(n as u64, Ordering::Relaxed);
-                }
-                // 零拷贝失败（句柄/驱动/连接异常）：回退到普通复制剩余部分。
-                // 非重叠 TransmitFile 只在整体失败时返回错误，未发送字节仍完整可读。
-                Err(e) => {
-                    log::debug!("[pdf-stream] TransmitFile 失败，回退缓冲复制: {}", e);
-                    break;
+    let result = (|| -> std::io::Result<()> {
+        file.seek(SeekFrom::Start(start)).map_err(|e| {
+            log::error!("[pdf-stream] seek {} 到 {} 失败: {}", path.display(), start, e);
+            e
+        })?;
+
+        let mut off: u64 = 0;
+        #[cfg(windows)]
+        {
+            while off < len {
+                let n = (len - off).min(ZERO_COPY_CHUNK) as u32;
+                if file.seek(SeekFrom::Start(start + off)).is_err() { break; }
+                match transmit_file(stream, &file, n) {
+                    Ok(()) => {
+                        off += n as u64;
+                        sent.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    // 零拷贝失败（句柄/驱动/连接异常）：回退到普通复制剩余部分。
+                    // 非重叠 TransmitFile 只在整体失败时返回错误，未发送字节仍完整可读。
+                    Err(e) => {
+                        log::debug!("[pdf-stream] TransmitFile 失败，回退缓冲复制: {}", e);
+                        break;
+                    }
                 }
             }
         }
-    }
-    if off < len {
-        if file.seek(SeekFrom::Start(start + off)).is_err() {
-            return Ok(());
+        if off < len {
+            if file.seek(SeekFrom::Start(start + off)).is_err() {
+                return Ok(());
+            }
+            copy_buffered(stream, &mut file, len - off, sent)?;
         }
-        copy_buffered(stream, &mut file, len - off, sent)?;
-    }
-    Ok(())
+        Ok(())
+    })();
+
+    // 成功失败都放回：下一次请求会先 seek 到自己的起点，句柄位置不影响正确性。
+    *cached_file = Some((path.to_path_buf(), file));
+    result
 }
 
-/// 普通复制：1MB 缓冲，分块读写，带背压与进度计数。
+thread_local! {
+    /// 普通复制路径的读缓冲按**线程**复用：早先每个 Range 请求都分配并清零
+    /// 1MB。连接线程是长命的（Keep-Alive），缓冲跟着线程走正好。
+    static COPY_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 普通复制：1MB 缓冲（按线程复用），分块读写，带背压与进度计数。
 fn copy_buffered(stream: &mut TcpStream, file: &mut std::fs::File, mut left: u64,
                  sent: &AtomicU64) -> std::io::Result<()> {
-    let mut buf = vec![0u8; READ_BUF_BYTES];
+    // 取出线程本地缓冲：Keep-Alive 的连接线程是长命的，缓冲跟着线程走正好。
+    // 出错提前返回时缓冲丢失、下次重新分配（错误路径本就少见）。
+    let mut buf = COPY_BUF.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    if buf.is_empty() {
+        buf.resize(READ_BUF_BYTES, 0);
+    }
     while left > 0 {
         let want = buf.len().min(left as usize);
         let n = file.read(&mut buf[..want])?;
@@ -402,7 +436,28 @@ fn copy_buffered(stream: &mut TcpStream, file: &mut std::fs::File, mut left: u64
         // 进度：写出去多少就记多少。Relaxed 足够——只是给 UI 看的估值。
         sent.fetch_add(n as u64, Ordering::Relaxed);
     }
+    COPY_BUF.with(|cell| *cell.borrow_mut() = buf);
     Ok(())
+}
+
+#[cfg(test)]
+static TEST_FILE_OPENS: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+
+/// 测试用：记录每个路径被 File::open 的次数（按路径隔离，并行测试互不干扰）。
+#[cfg(test)]
+fn note_file_open(path: &Path) {
+    let map = TEST_FILE_OPENS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut m) = map.lock() {
+        *m.entry(path.to_path_buf()).or_insert(0) += 1;
+    }
+}
+
+#[cfg(test)]
+fn file_open_count(path: &Path) -> u64 {
+    TEST_FILE_OPENS
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|m| m.get(path).copied()))
+        .unwrap_or(0)
 }
 
 /// Windows 零拷贝：内核直接把文件内容送进 socket。
@@ -504,6 +559,38 @@ mod tests {
                 "第 {} 次响应应保持连接: {}", i + 1, head);
             assert_eq!(b.len(), 100, "第 {} 次 body 长度", i + 1);
         }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// 同一连接上的多个 Range 请求只 open 一次文件（句柄按连接复用）。
+    ///
+    /// 一次全量加载约 65 个 Range 请求：早先每个请求 File::open 一次，
+    /// 现在 Keep-Alive 连接复用同一个句柄，只在路径变化时重开。
+    #[test]
+    fn file_handle_is_reused_across_requests_on_one_connection() {
+        let path = sample_file(128 * 1024);
+        let srv = PdfStreamServer::start(&path).unwrap();
+        let token = url_token(srv.url()).to_string();
+        let before = file_open_count(&path);
+
+        let mut s = TcpStream::connect(hostport(srv.url())).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        for i in 0..3u64 {
+            let req = format!(
+                "GET /{}/document.pdf HTTP/1.1\r\nHost: x\r\nRange: bytes={}-{}\r\n\r\n",
+                token, i * 1000, i * 1000 + 999
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let (head, b) = read_response(&mut s);
+            assert!(head.contains("206"), "{}", head);
+            assert_eq!(b.len(), 1000);
+        }
+
+        assert_eq!(
+            file_open_count(&path) - before,
+            1,
+            "3 个 Range 请求应只 open 1 次文件（句柄按连接复用）"
+        );
         std::fs::remove_file(path).unwrap();
     }
 
