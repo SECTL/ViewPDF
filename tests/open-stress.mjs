@@ -59,7 +59,8 @@ function extract(src, signature) {
 /* ══════════ 2. 来源获取的并发压力 ══════════ */
 {
     const body = extract(MAIN, 'async function main_get_pdf_source(filePath) {');
-    const calls = { stream: 0, hash: 0, bytes: 0 };
+    const STABLE_FP = 'e'.repeat(32);
+    const calls = { stream: 0, hash: 0, bytes: 0, fp: 0 };
     const core = {
         invoke: async (cmd, args) => {
             if (cmd === 'file_stream_start') {
@@ -70,6 +71,14 @@ function extract(src, signature) {
                 return { url: 'http://127.0.0.1:34567/' + 'x'.repeat(36) + '/document.pdf', size: 4096 };
             }
             if (cmd === 'file_hash_compute') { calls.hash++; return 'c'.repeat(32); }
+            if (cmd === 'file_fingerprint') {
+                calls.fp++;
+                // 可注入的失败路径：fperr → 命令抛错；fpbogus → 返回非法摘要。
+                // 正常路径返回稳定假指纹（与 md5 命令一样 32 位十六进制）。
+                if (String(args.path).includes('fperr')) throw new Error('fp boom');
+                if (String(args.path).includes('fpbogus')) return { algo: 'md5-sampled-v1', size: 4096, hex: 'not-a-fingerprint' };
+                return { algo: 'md5-sampled-v1', size: 4096, hex: STABLE_FP };
+            }
             throw new Error('unexpected cmd ' + cmd);
         },
     };
@@ -80,9 +89,10 @@ function extract(src, signature) {
     const chunkHelper = new Function('PDFJS_RANGE_CHUNK',
         'return ' + MAIN.match(/function pdfjs_range_chunk\(size\) \{[\s\S]*?\n\}/)[0] + ';')
         (4 * 1024 * 1024);
-    const fn = new Function('window', 'main_load_pdf_bytes', 'pdfjs_range_chunk',
+    const fn = new Function('window', 'main_load_pdf_bytes', 'main_valid_fingerprint', 'pdfjs_range_chunk',
         'return async function (filePath) {' + body + '};')
-        ({ __TAURI__: { core } }, async () => { calls.bytes++; return mockBytes; }, chunkHelper);
+        ({ __TAURI__: { core } }, async () => { calls.bytes++; return mockBytes; },
+            (v) => (v && /^[0-9a-f]{32}$/.test(v.hex || '') ? v.hex : null), chunkHelper);
 
     const tasks = [];
     for (let i = 0; i < 200; i++) {
@@ -98,9 +108,23 @@ function extract(src, signature) {
     const hashes = await Promise.all(results.filter(x => x.r.hashPromise).map(x => x.r.hashPromise));
     ok('所有后台哈希 promise 都 settle 且值合法',
         hashes.length > 0 && hashes.every(h => typeof h === 'string' && /^[0-9a-f]{32}$/.test(h)));
-    ok('压力量级符合预期（stream 200 / hash ~67 / bytes ~133）',
-        calls.stream === 200 && calls.hash === hashes.length && calls.bytes === 200 - hashes.length,
+    const fps = await Promise.all(results.filter(x => x.p === 'ok.pdf').map(x => x.r.fingerprintPromise));
+    ok('合法路径拿到归一化后的采样指纹（hex 字符串，不是原始对象）',
+        fps.length === hashes.length && fps.length > 0 && fps.every(h => h === STABLE_FP),
+        JSON.stringify(fps.slice(0, 2)));
+    ok('压力量级符合预期（stream 200 / hash ~67 / bytes ~133 / fp 200）',
+        calls.stream === 200 && calls.hash === hashes.length && calls.bytes === 200 - hashes.length
+        && calls.fp === 200,
         JSON.stringify(calls));
+
+    // 失败注入：指纹命令抛错 / 返回非法值时，source 仍可用，fingerprintPromise
+    // 解析为 null（调用方退回路径 id），绝不阻断打开。
+    const srcErr = await fn('fperr.pdf');
+    ok('指纹命令抛错 → fingerprintPromise 解析为 null 且 URL 仍可用',
+        !!(await srcErr.fingerprintPromise) === false && !!srcErr.url);
+    const srcBogus = await fn('fpbogus.pdf');
+    ok('指纹命令返回非法摘要 → 同样被过滤为 null',
+        !!(await srcBogus.fingerprintPromise) === false);
 }
 
 /* ══════════ 3. panelSettle：连续两帧宽度定宽 + 极端场面兜底 ══════════

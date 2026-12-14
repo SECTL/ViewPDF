@@ -386,11 +386,20 @@ const annotations_methods = {
         // 缓存 id 必须在打开那一刻锁定，否则保存用 md5_xxx、下次加载用另一种 id，
         // 会丢一次批注。锁定后整个会话读写同一 id，稳定可复现。
         if (folder._annotations_cache_id) return folder._annotations_cache_id;
-        // 大文档的 md5 在后台算，也可能失败。绝不能退化成 index_N：标签顺序一变
-        // 就会读到**别的文档**的批注缓存（翻页时笔迹张冠李戴）。路径 id 对同一
-        // 文档恒定，与 md5 是否算完、标签排第几个都无关。
+        // 候选顺序 = 主 id 优先级 = 加载时的探测顺序：
+        //   1. md5_<md5>         升级前写下的缓存名；md5 已知时原样命中（与旧行为一致）
+        //   2. fp_<fingerprint>  O(1) 采样指纹（大小 + 头/中/尾块）：URL 流式打开时
+        //                        唯一同步可得的内容 id，与路径无关（改名/移动不失效）
+        //   3. md5_<identity>    上次完整 MD5 的持久映射：让第 1 条旧缓存仍能命中
+        //   4. path_<fnv>        同一路径恒定（无指纹时的兜底）
+        //   5. index_N           仅当以上全无（无路径无 md5 的测试桩）。它绝不做别名：
+        //                        标签重排后 index 指向**别的文档**，读到别人的笔迹。
         const ids = [];
         if (folder.fileMd5) ids.push(`md5_${folder.fileMd5}`);
+        if (folder.fileFingerprint) ids.push(`fp_${folder.fileFingerprint}`);
+        if (folder._identityMd5 && folder._identityMd5 !== folder.fileMd5) {
+            ids.push(`md5_${folder._identityMd5}`);
+        }
         const p = folder.filePath || folder.reloadPath;
         if (p) {
             const norm = String(p).replace(/\\/g, '/').toLowerCase();
@@ -400,7 +409,9 @@ const annotations_methods = {
             }
             ids.push('path_' + h.toString(16).padStart(8, '0'));
         }
-        if (this.folder_index >= 0) ids.push(`index_${this.folder_index}`);
+        if (ids.length === 0) {
+            if (this.folder_index >= 0) ids.push(`index_${this.folder_index}`);
+        }
         const id = ids[0] || null;
         if (id) {
             folder._annotations_cache_id = id;
@@ -435,7 +446,9 @@ const annotations_methods = {
         const lastDoc = {
             folder_index: this.folder_index,
             file_name: folder.name || null,
-            file_md5: folder.fileMd5 || null,
+            // 后台 MD5 未到时用采样指纹映射出的已验证 md5：重启恢复按 md5 定位
+            // 不再落空（此前这里恒为 null，只能退回会随标签顺序变化的 index）。
+            file_md5: folder.fileMd5 || folder._identityMd5 || null,
             last_open_date: today
         };
         if (include_viewport) {
@@ -482,7 +495,8 @@ const annotations_methods = {
         if (!fileList || fileList.length === 0) return false;
 
         if (file_md5) {
-            target_index = fileList.findIndex(f => f?.fileMd5 === file_md5);
+            // _identityMd5：本次打开时采样指纹映射出的旧 md5（完整哈希还没算完）
+            target_index = fileList.findIndex(f => f?.fileMd5 === file_md5 || f?._identityMd5 === file_md5);
         }
         if (target_index < 0 && folder_index >= 0 && folder_index < fileList.length) {
             // 仅当文件名也一致时才回退旧索引，避免重启后按索引打开错误的文档

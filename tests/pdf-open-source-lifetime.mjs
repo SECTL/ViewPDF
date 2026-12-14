@@ -84,6 +84,11 @@ function makeEnv() {
         sourceIdCounters: { doc: 0 },
         main_finish_import_view: (idx, folder, autoOpen) => calls.finished.push({ idx, folder, autoOpen }),
         main_load_pdf_bytes: async () => { throw new Error('unused'); },
+        // 身份接线：本测试关心 source 生命周期与分片口径，身份用最小桩
+        //（真实现由 doc-cache-id.mjs 执行覆盖）。
+        main_identity_lookup: () => null,
+        main_apply_document_md5: () => true,
+        main_note_folder_fingerprint() {},
         _WORD_MAX_BYTES: 50 * 1024 * 1024,
     };
     return env;

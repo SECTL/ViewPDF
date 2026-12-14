@@ -141,6 +141,88 @@ pub fn md5_hex(data: &[u8]) -> String {
     h.final_hex()
 }
 
+// ==================== 文档采样指纹 ====================
+//
+// 目的：URL 流式打开时整份 MD5 只能在后台算，打开那一刻 fileMd5 还是 null。
+// 采样指纹是 O(1) 的内容标识（文件大小 + 头/中/尾若干固定块），同步可得，
+// 用来在 MD5 到达前稳定标识文档；整份 MD5 到达后仍作为更强的别名并存。
+//
+// 碰撞口径（详见 dev-tools/perf-audit/fixes/fingerprint.md）：
+//  - 大小不同 → 输入不同，必然不同；
+//  - 大小相同、差异落在采样块内 → 意外碰撞概率 ~2^-128（MD5 的摘要空间）；
+//  - 差异只落在未采样区间 → 按设计不可见。采样覆盖率 = 采样块数×块大小/文件大小
+//    （105MB 约 1%，小文件 ≤ 采样总量时是全覆盖）。所以它只是**身份快键**，
+//    不是安全校验；完整 MD5 仍在后台算并写入别名。
+
+/// 采样指纹算法标识：写进摘要输入，换算法时旧指纹自动全部失效（而不是静默错配）。
+pub const FP_ALGO: &str = "md5-sampled-v1";
+/// 每个采样块的字节数。固定值，不随文件大小变化。
+pub const FP_BLOCK: u64 = 64 * 1024;
+/// 采样块数量上限：总成本 ≈ FP_BLOCK × FP_SAMPLES = 1MB，与文件大小无关。
+pub const FP_SAMPLES: u64 = 16;
+
+/// 计算采样块偏移：均匀覆盖 [0, size-FP_BLOCK]，首块与尾块必含。
+///
+/// 只做纯计算，方便单测；真正的读盘在 lib.rs。文件不超过总采样预算时按块连续
+/// 覆盖全文（小文件天然精确）；超过时块数与文件大小无关，O(FP_SAMPLES)。
+pub fn sample_offsets(size: u64, block: u64, samples: u64) -> Vec<u64> {
+    if size == 0 || block == 0 || samples == 0 {
+        return Vec::new();
+    }
+    // 小文件：总采样预算就够覆盖全文，按块连续读完（100% 覆盖，短文件天然精确）。
+    if size <= block.saturating_mul(samples) {
+        let mut out = Vec::new();
+        let mut off = 0u64;
+        while off < size {
+            out.push(off);
+            off += block;
+        }
+        return out;
+    }
+    let span = size - block;
+    let steps = samples.saturating_sub(1).max(1);
+    // 向上取整，再至少一个块：块之间不重叠。
+    let step = span.div_ceil(steps).max(block);
+    let mut out = Vec::with_capacity(samples as usize + 1);
+    let mut off = 0u64;
+    while off < span {
+        out.push(off);
+        off = off.saturating_add(step);
+    }
+    // 尾块必须单独兜住：上面按 step 走可能跳过 span（例如 span 不是 step 的整数倍）。
+    out.push(span);
+    out.dedup();
+    out
+}
+
+/// 采样指纹的增量哈希器：把「算法 + 总大小 + 每个采样块的偏移/长度/内容」喂进 MD5。
+///
+/// 偏移与长度也进摘要：否则把同一段字节搬到另一个位置会得到相同指纹，
+/// 而两个文件的差异恰好是「块移动」时不该被当成同一份文档。
+pub struct FingerprintHasher {
+    inner: Md5,
+}
+
+impl FingerprintHasher {
+    pub fn new(size: u64) -> Self {
+        let mut inner = Md5::new();
+        inner.update(FP_ALGO.as_bytes());
+        inner.update(&size.to_le_bytes());
+        Self { inner }
+    }
+
+    /// 喂入一个采样块。调用方保证 offset 与 data 是真实读到的位置/长度。
+    pub fn update_block(&mut self, offset: u64, data: &[u8]) {
+        self.inner.update(&offset.to_le_bytes());
+        self.inner.update(&(data.len() as u64).to_le_bytes());
+        self.inner.update(data);
+    }
+
+    pub fn final_hex(self) -> String {
+        self.inner.final_hex()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +278,70 @@ mod tests {
             }
             assert_eq!(h.final_hex(), want, "streamed n={}", n);
         }
+    }
+
+    /// 采样偏移必须确定、递增、去重、不越界，且尾块一定在。
+    #[test]
+    fn sample_offsets_are_deterministic_and_bounded() {
+        for size in [
+            FP_BLOCK, FP_BLOCK + 1, 2 * 1024 * 1024, 105 * 1024 * 1024, 192 * 1024 * 1024,
+        ] {
+            let a = sample_offsets(size, FP_BLOCK, FP_SAMPLES);
+            let b = sample_offsets(size, FP_BLOCK, FP_SAMPLES);
+            assert_eq!(a, b, "同一大小必须确定性输出 size={}", size);
+            assert!(!a.is_empty());
+            assert!(a.len() <= FP_SAMPLES as usize + 1, "块数不得随文件大小增长");
+            for w in a.windows(2) {
+                assert!(w[0] < w[1], "偏移必须严格递增 size={}", size);
+            }
+            assert!(a.iter().all(|&o| o < size), "偏移必须落在文件内 size={}", size);
+            if size > FP_BLOCK * FP_SAMPLES {
+                assert_eq!(*a.last().unwrap(), size - FP_BLOCK, "尾块必含 size={}", size);
+            } else {
+                // 小文件按块连续覆盖全文：最后一块起点之后仍有内容。
+                assert!(*a.last().unwrap() < size, "小文件最后一块必须覆盖到文件尾 size={}", size);
+            }
+        }
+        // 空文件不读任何块（只哈希算法 + 大小）。
+        assert!(sample_offsets(0, FP_BLOCK, FP_SAMPLES).is_empty());
+        // 小文件只读一块（从 0 读到尾）。
+        assert_eq!(sample_offsets(1, FP_BLOCK, FP_SAMPLES), vec![0]);
+        assert_eq!(sample_offsets(FP_BLOCK, FP_BLOCK, FP_SAMPLES), vec![0]);
+    }
+
+    fn fp_of(size: u64, chunks: &[(u64, &[u8])]) -> String {
+        let mut h = FingerprintHasher::new(size);
+        for &(off, data) in chunks {
+            h.update_block(off, data);
+        }
+        h.final_hex()
+    }
+
+    /// 内容相同 → 指纹相同；头、中、尾任一采样块变化 → 不同；大小参与 → 不同。
+    #[test]
+    fn fingerprint_is_content_identity() {
+        let base: Vec<u8> = (0..FP_BLOCK * 2).map(|i| (i * 2654435761) as u8).collect();
+        let size = base.len() as u64;
+        let whole = [(0u64, base.as_slice())];
+        let fp = fp_of(size, &whole);
+        assert_eq!(fp, fp_of(size, &whole), "同内容必须确定性相同");
+        assert_eq!(fp.len(), 32);
+        assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
+
+        for pos in [0usize, 1, FP_BLOCK as usize, base.len() - 1] {
+            let mut changed = base.clone();
+            changed[pos] ^= 0x80;
+            assert_ne!(fp, fp_of(size, &[(0, changed.as_slice())]), "字节 {} 变化必须可区分", pos);
+        }
+
+        // 大小参与：同样的字节，声明的大小不同 → 指纹不同。
+        assert_ne!(fp, fp_of(size + 1, &whole));
+
+        // 空文件与单字节文件可区分。
+        assert_ne!(fp_of(0, &[]), fp_of(1, &[(0, &[0u8])]));
+
+        // 块的位置参与：同一段字节换偏移 → 不同。
+        let data = &base[..64];
+        assert_ne!(fp_of(4096, &[(0, data)]), fp_of(4096, &[(64, data)]));
     }
 }

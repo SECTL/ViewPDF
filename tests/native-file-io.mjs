@@ -32,7 +32,8 @@ ok('file_read_with_hash 以 binary IPC 回传字节',
 ok('file_hash_take 重新 stat 并校验 size + mtime',
     /fn file_hash_take[\s\S]*?entry\.size == meta\.len\(\)[\s\S]*?entry\.mtime_ms == file_mtime_ms\(&meta\)/.test(LIB));
 ok('缓存 key 含路径，且有容量上限',
-    /static FILE_HASH_CACHE[\s\S]*?HashMap<std::path::PathBuf, FileHashEntry>/.test(LIB)
+    /static FILE_HASH_CACHE[\s\S]*?LruCache<std::path::PathBuf, FileHashEntry>/.test(LIB)
+    && /struct LruCache<K, V>[\s\S]*?HashMap<K, V>/.test(LIB)
     && /FILE_HASH_CACHE_MAX: usize = 128/.test(LIB));
 ok('自定义 command 自带路径校验（canonicalize + deny 列表）',
     /fn allowed_doc_path/.test(LIB) && /canonicalize/.test(LIB)

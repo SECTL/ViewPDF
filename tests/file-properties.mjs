@@ -82,6 +82,7 @@ function mkFn(o = {}) {
     const fn = new Function(
         'window', 'state', 'main_wait_pdfjs', 'main_get_pdf_source', 'main_open_pdf_doc',
         'main_ensure_folder_doc', 'main_show_error_dialog', 'main_clear_doc_password', 'create_doc_info_dialog',
+        'main_resolve_fingerprint', 'main_identity_lookup', 'main_apply_document_md5',
         `return async function (filePath) {${FN}};`
     )(
         {},
@@ -98,7 +99,12 @@ function mkFn(o = {}) {
                 log.dialogs.push({ pdfDoc, folder });
                 if (options?.onClose) options.onClose();
             }
-        }))
+        })),
+        // 身份相关依赖：本测试关心的是「属性弹窗」接线，用最小桩即可
+        // （真实现由 doc-cache-id.mjs 执行覆盖）。
+        o.resolveFingerprint || (async (s) => (s?.fingerprint || null)),
+        o.identityLookup || (() => null),
+        o.applyMd5 || (() => true)
     );
     return { fn, log };
 }
@@ -135,6 +141,7 @@ const run = async (o, p) => { const { fn, log } = mkFn(o); await fn(p); return l
     const fn2 = new Function(
         'window', 'state', 'main_wait_pdfjs', 'main_get_pdf_source', 'main_open_pdf_doc',
         'main_ensure_folder_doc', 'main_show_error_dialog', 'main_clear_doc_password', 'create_doc_info_dialog',
+        'main_resolve_fingerprint', 'main_identity_lookup', 'main_apply_document_md5',
         `return async function (filePath) {${FN}};`
     )(
         {}, { fileList: [] },
@@ -152,7 +159,10 @@ const run = async (o, p) => { const { fn, log } = mkFn(o); await fn(p); return l
                 log.dialogOptions = options;
             },
             set_field: (label, value) => log.fields.push({ label, value })
-        })
+        }),
+        async () => null,
+        () => null,
+        () => true
     );
     log.fields = [];
     await fn2('C:\\b.pdf');

@@ -800,6 +800,102 @@ function _hash_fingerprint(bytes) {
     }
     return h;
 }
+
+// === 文档内容身份：采样指纹 + 旧 MD5 映射 ===
+// 打开 PDF 走 URL 流式时整份 MD5 只能在后台算，打开那一刻 fileMd5 是 null。
+// 采样指纹由 Rust 同步算出（大小 + 头/中/尾固定块，成本与文件大小无关），
+// 用来在 MD5 到达前稳定标识文档；映射表把「采样指纹 → 已验证的完整 MD5」
+// 持久化，升级前写下的 md5_<md5> 批注缓存因此仍能命中，而不是永久失联。
+const FILE_IDENTITY_KEY = 'viewstage_file_identity_v1';
+const FILE_IDENTITY_MAX = 256;
+
+function main_valid_identity_md5(v) {
+    return (typeof v === 'string' && /^[0-9a-f]{32}$/.test(v)) ? v : null;
+}
+
+/** file_fingerprint 命令返回 { algo, size, hex }；只接受 32 位十六进制摘要。 */
+function main_valid_fingerprint(v) {
+    if (typeof v === 'string') return main_valid_identity_md5(v);
+    if (v && typeof v === 'object') return main_valid_identity_md5(v.hex);
+    return null;
+}
+
+function main_identity_read() {
+    try {
+        const raw = JSON.parse(window.localStorage?.getItem(FILE_IDENTITY_KEY) || '{}');
+        if (raw && typeof raw === 'object' && raw.by_fp && typeof raw.by_fp === 'object') return raw;
+    } catch (_) {}
+    return { by_fp: {} };
+}
+
+/** fp → 已验证 MD5。同一 fp 出现两份不同 MD5 时视为采样碰撞，永久拒绝该 fp。 */
+function main_identity_lookup(fp) {
+    if (!fp) return null;
+    const entry = main_identity_read().by_fp[fp];
+    if (!entry || entry.ambiguous) return null;
+    return main_valid_identity_md5(entry.md5);
+}
+
+function main_identity_record(fp, md5, filePath) {
+    if (!fp || !main_valid_identity_md5(md5)) return;
+    const index = main_identity_read();
+    const prev = index.by_fp[fp];
+    if (prev?.ambiguous) return; // 一旦判定碰撞就不再复活
+    if (prev && prev.md5 && prev.md5 !== md5) {
+        // 采样区间外的差异不可见：同一个 fp 对应两个不同 MD5 就是碰撞的实证。
+        // 标记后 lookup 永远返回 null（退回路径 id），绝不把批注指向另一份文档。
+        index.by_fp[fp] = { ambiguous: true, md5: null, path: filePath || prev.path || null, t: Date.now() };
+        console.warn('[pdf-identity] 采样指纹碰撞，已弃用该指纹:', fp);
+    } else {
+        index.by_fp[fp] = { md5, path: filePath || prev?.path || null, t: Date.now() };
+    }
+    const keys = Object.keys(index.by_fp);
+    if (keys.length > FILE_IDENTITY_MAX) {
+        keys.sort((a, b) => (index.by_fp[a]?.t || 0) - (index.by_fp[b]?.t || 0));
+        for (const k of keys.slice(0, keys.length - FILE_IDENTITY_MAX)) delete index.by_fp[k];
+    }
+    try { window.localStorage?.setItem(FILE_IDENTITY_KEY, JSON.stringify(index)); } catch (_) {}
+}
+
+/**
+ * 完整 MD5 到达：只追加别名（以及持久映射），绝不改已锁定的主 id。
+ * @returns {boolean} 是否被接受，供调用方决定要不要重写 last-doc。
+ */
+function main_apply_document_md5(folder, md5) {
+    const valid = main_valid_identity_md5(md5);
+    if (!folder || !valid) return false;
+    folder.fileMd5 = valid;
+    const alias = `md5_${valid}`;
+    const aliases = folder._annotations_cache_aliases;
+    if (Array.isArray(aliases) && !aliases.includes(alias)) aliases.unshift(alias);
+    if (folder.fileFingerprint) {
+        main_identity_record(folder.fileFingerprint, valid, folder.filePath || folder.reloadPath);
+    }
+    return true;
+}
+
+/** 采样指纹到达（可能在打开之后）：补字段/别名，并把迟到的 MD5 映射补齐。 */
+function main_note_folder_fingerprint(folder, fp) {
+    if (!folder || !fp) return;
+    if (!folder.fileFingerprint) folder.fileFingerprint = fp;
+    if (!folder._identityMd5) folder._identityMd5 = main_identity_lookup(fp);
+    if (folder.fileMd5) main_identity_record(fp, folder.fileMd5, folder.filePath || folder.reloadPath);
+    const alias = `fp_${fp}`;
+    const aliases = folder._annotations_cache_aliases;
+    if (Array.isArray(aliases) && !aliases.includes(alias)) aliases.push(alias);
+}
+
+/** 结算来源里的指纹承诺（O(1)，失败返回 null 由调用方退回路径 id）。 */
+async function main_resolve_fingerprint(source) {
+    if (!source) return null;
+    const direct = main_valid_fingerprint(source.fingerprint);
+    if (direct) return direct;
+    if (source.fingerprintPromise) {
+        try { return main_valid_fingerprint(await source.fingerprintPromise); } catch (_) { return null; }
+    }
+    return null;
+}
+
 async function main_file_md5(uint8Array, filePath = null) {
     const fp = filePath ? _hash_fingerprint(uint8Array) : 0;
     if (filePath) {
@@ -856,6 +952,14 @@ async function main_get_pdf_source(filePath) {
     const core = window.__TAURI__?.core;
     if (core?.invoke) {
         try {
+            // 采样指纹与流服务并行启动：O(1) 读 ~1MB，打开流程稍后（建 folder 时）结算。
+            // 失败只退回路径 id，不阻断打开。
+            const fingerprintPromise = core.invoke('file_fingerprint', { path: filePath })
+                .then((r) => main_valid_fingerprint(r))
+                .catch((e) => {
+                    console.warn('[pdf-fingerprint] 采样指纹失败，退回路径 id:', e);
+                    return null;
+                });
             const info = await core.invoke('file_stream_start', { path: filePath });
             const url = info?.url;
             const size = Number(info?.size) || 0;
@@ -879,7 +983,7 @@ async function main_get_pdf_source(filePath) {
                     }
                 };
                 const hashPromise = computeHash();
-                return { url, size, chunkSize: pdfjs_range_chunk(size), hashPromise };
+                return { url, size, chunkSize: pdfjs_range_chunk(size), hashPromise, fingerprintPromise };
             }
         } catch (e) {
             console.warn('[pdf-stream] 本地流服务不可用，回退字节路径:', e);
@@ -1499,6 +1603,9 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
 
     // 检查是否已打开
     function main_check_file_open(md5) {
+        // md5 为 null 时不能 findIndex：所有「哈希还没算完」的标签 fileMd5 都是 null，
+        // 会把新文件误判成已打开并切到别人的标签。路径去重由 main_check_file_open_path 负责。
+        if (!md5) return false;
         const found = state.fileList.findIndex(f => f && f.fileMd5 === md5);
         if (found !== -1) {
             console.log('文件已打开，切换到已有标签:', found);
@@ -1813,6 +1920,7 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
         const pdfBytes = pdfSource.data || null;
         const sourceMd5 = pdfSource.md5 || null;
         const hashPromise = pdfSource.hashPromise || null;
+        const fingerprintPromise = pdfSource.fingerprintPromise || null;
         // ⚠️ source 在 attach 之后会被置 null 释放大字节引用；folder 还要用文件总长，
         // 必须先抄下来。早先这里直接读 pdfSource.size，等于每次打开 PDF 都抛
         // TypeError，落入下方 catch 变成「导入失败」弹窗。
@@ -1880,6 +1988,8 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             };
         }
 
+        const fileFingerprint = fingerprintPromise
+            ? await fingerprintPromise.catch(() => null) : null;
         const folder = {
             name: fileName,
             pages: pages,
@@ -1892,6 +2002,11 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             totalPages: totalPages,
             docNumber: docNumber,
             fileMd5: sourceMd5,
+            // O(1) 内容指纹（URL 路径打开时 md5 还是 null）：批注缓存 id 的稳定来源，
+            // 与路径无关，改名/移动后仍命中。_identityMd5 是上次完整 MD5 的持久映射，
+            // 只用于让旧的 md5_<md5> 缓存仍可命中。
+            fileFingerprint: fileFingerprint || null,
+            _identityMd5: main_identity_lookup(fileFingerprint),
             // 后台 LRU 卸载后可按此路径重新加载
             filePath: filePath,
             reloadPath: filePath,
@@ -1912,6 +2027,8 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             hashPromise.then(async (md5) => {
                 if (typeof md5 !== 'string' || !/^[0-9a-f]{32}$/.test(md5)) return;
                 folder.fileMd5 = md5;
+                // 主 id 已锁定：这里只补 md5 别名 + fp→md5 持久映射（旧缓存下次仍可命中）。
+                main_apply_document_md5(folder, md5);
                 const reader = window.documentReaderManager;
                 if (reader?.is_open && reader._active_folder === folder) {
                     try { await reader._save_last_doc_state(); } catch (_) {}
@@ -4131,6 +4248,18 @@ async function main_ensure_folder_doc(folder) {
         folder.pdfUrl = pdfSource.url || null;
         folder.pdfDoc = doc;
         folder.totalPages = doc.numPages;
+        // 后台重载不会重开阅读器：主 id 已锁定，这里只补迟到的身份信息
+        // （fileMd5 / fp 别名 / fp→md5 映射），下次打开或去重时用得上。
+        if (pdfSource.fingerprintPromise) {
+            pdfSource.fingerprintPromise
+                .then((fp) => main_note_folder_fingerprint(folder, fp))
+                .catch(() => {});
+        }
+        if (pdfSource.hashPromise) {
+            pdfSource.hashPromise
+                .then((md5) => main_apply_document_md5(folder, md5))
+                .catch(() => {});
+        }
         console.log('[tabs] 已重新加载后台文档:', folder.name);
         return true;
     } catch (e) {
@@ -4183,6 +4312,7 @@ async function main_show_file_info(filePath) {
             const doc = await main_open_pdf_doc(source, filePath, 'main');
             // 后台哈希不该挡住弹窗：大文件在慢盘上算 MD5 要几秒，先显示面板，
             // 结果到了再就地填 MD5 那一行。
+            const transientFingerprint = await main_resolve_fingerprint(source);
             transient = { doc, folder: null };
             transient.folder = {
                 name: filePath.split(/[\\/]/).pop().replace(/\.(pdf|docx|doc)$/i, ''),
@@ -4193,6 +4323,9 @@ async function main_show_file_info(filePath) {
                 pdfDoc: doc,
                 _pdfSize: source.size || source.data?.length || 0,
                 fileMd5: source.md5 || null,
+                // 与阅读器同口径：采样指纹先锁定内容身份，整份 MD5 到达后补别名/映射。
+                fileFingerprint: transientFingerprint,
+                _identityMd5: main_identity_lookup(transientFingerprint),
                 // URL 路径的 MD5 在后台算：先画占位行，hashPromise 到达后 set_field 回填。
                 _md5Pending: !!(source.hashPromise),
                 totalPages: doc.numPages,
@@ -4209,6 +4342,8 @@ async function main_show_file_info(filePath) {
             const md5Label = window.i18n?.format_translate?.('reader.metadata.md5') || 'MD5';
             pendingSource.hashPromise.then(hash => {
                 if (hash) dialog.set_field?.(md5Label, hash);
+                // 弹窗关了也要留映射：下次打开同一文件可命中旧的 md5 缓存。
+                main_apply_document_md5(folder, hash);
             }).catch(() => {});
         }
     } catch (err) {

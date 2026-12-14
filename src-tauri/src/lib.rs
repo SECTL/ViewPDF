@@ -81,52 +81,86 @@ struct FileHashEntry {
     last_used_ms: u64,
 }
 
+/// LRU 缓存条目的统一接口：容量淘汰必须按「最近使用」而不是 HashMap 的任意键。
+trait LruTracked {
+    fn last_used_ms(&self) -> u64;
+    fn set_last_used_ms(&mut self, stamp: u64);
+}
+
+impl LruTracked for FileHashEntry {
+    fn last_used_ms(&self) -> u64 { self.last_used_ms }
+    fn set_last_used_ms(&mut self, stamp: u64) { self.last_used_ms = stamp; }
+}
+
+/// 带容量上限的 LRU 表。哈希缓存与采样指纹缓存共用这一份淘汰逻辑：
+/// 两处各写一遍「淘汰最久未用」迟早会漂移（早先一处是任意键淘汰）。
+struct LruCache<K, V> {
+    map: HashMap<K, V>,
+    max: usize,
+    /// 单调递增的使用序号。不用墙钟：毫秒分辨率下同一毫秒内的 get/insert
+    /// 会得到相同时间戳，淘汰就退化成任意键（这条曾经真的踩过）。
+    tick: u64,
+}
+
+impl<K: std::hash::Hash + Eq + Clone, V: LruTracked> LruCache<K, V> {
+    fn new(max: usize) -> Self {
+        Self { map: HashMap::new(), max, tick: 0 }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// 命中并刷新「最近使用」序号。
+    fn get(&mut self, key: &K) -> Option<&V> {
+        self.tick += 1;
+        let stamp = self.tick;
+        let entry = self.map.get_mut(key)?;
+        entry.set_last_used_ms(stamp);
+        Some(entry)
+    }
+
+    /// 写入；超过上限时淘汰最久未用的条目。
+    fn insert(&mut self, key: K, mut value: V) {
+        self.tick += 1;
+        value.set_last_used_ms(self.tick);
+        if self.map.len() >= self.max && !self.map.contains_key(&key) {
+            if let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, e)| e.last_used_ms())
+                .map(|(k, _)| k.clone())
+            {
+                self.map.remove(&oldest);
+            }
+        }
+        self.map.insert(key, value);
+    }
+}
+
 /// 会话内哈希备忘。与前端 _FILE_HASH_MEMO_MAX 同阶；超过后淘汰**最久未用**的条目。
 /// 用 Mutex 是因为 Tauri command 可在多线程上并发执行。
-static FILE_HASH_CACHE: Lazy<Mutex<HashMap<std::path::PathBuf, FileHashEntry>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+static FILE_HASH_CACHE: Lazy<Mutex<LruCache<std::path::PathBuf, FileHashEntry>>> =
+    Lazy::new(|| Mutex::new(LruCache::new(FILE_HASH_CACHE_MAX)));
 const FILE_HASH_CACHE_MAX: usize = 128;
 
-fn file_hash_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+/// 采样指纹缓存：同一份文件在一次会话里反复打开（切标签 / LRU 重载 / 看属性）
+/// 不必重复读那 1MB 采样块。与哈希缓存同容量、同一套 LRU。
+static FILE_FP_CACHE: Lazy<Mutex<LruCache<std::path::PathBuf, FingerprintEntry>>> =
+    Lazy::new(|| Mutex::new(LruCache::new(FILE_HASH_CACHE_MAX)));
+
+#[derive(Debug, Clone)]
+struct FingerprintEntry {
+    size: u64,
+    mtime_ms: i64,
+    hex: String,
+    last_used_ms: u64,
 }
 
-/// 命中缓存并刷新其「最近使用」时间戳。
-/// 只 get 不 touch 的话，容量淘汰退化回任意键（见 file_hash_cache_insert）。
-fn file_hash_cache_get<'a>(
-    cache: &'a mut HashMap<std::path::PathBuf, FileHashEntry>,
-    key: &std::path::Path,
-) -> Option<&'a FileHashEntry> {
-    let stamp = file_hash_now_ms();
-    let entry = cache.get_mut(key)?;
-    entry.last_used_ms = stamp;
-    Some(entry)
-}
-
-/// 写入缓存；超过上限时淘汰最久未用的条目。
-///
-/// 早先用的是 `cache.keys().next()`：HashMap 没有顺序，那拿到的是**任意**键，
-/// 注释却写着「按插入顺序淘汰」。缓存满 128 条后，刚打开的热文档哈希可能被
-/// 立刻淘汰，下次重开又要整份读盘重算 MD5（192MB ≈ 0.6s）。
-fn file_hash_cache_insert(
-    cache: &mut HashMap<std::path::PathBuf, FileHashEntry>,
-    key: std::path::PathBuf,
-    mut entry: FileHashEntry,
-) {
-    entry.last_used_ms = file_hash_now_ms();
-    if cache.len() >= FILE_HASH_CACHE_MAX && !cache.contains_key(&key) {
-        if let Some(oldest) = cache
-            .iter()
-            .min_by_key(|(_, e)| e.last_used_ms)
-            .map(|(k, _)| k.clone())
-        {
-            cache.remove(&oldest);
-        }
-    }
-    cache.insert(key, entry);
+impl LruTracked for FingerprintEntry {
+    fn last_used_ms(&self) -> u64 { self.last_used_ms }
+    fn set_last_used_ms(&mut self, stamp: u64) { self.last_used_ms = stamp; }
 }
 
 #[cfg(test)]
@@ -146,23 +180,34 @@ mod file_hash_cache_tests {
     /// 早先的实现 `cache.keys().next()` 会让刚打开的热文档被立刻淘汰。
     #[test]
     fn evicts_least_recently_used() {
-        let mut cache = HashMap::new();
+        let mut cache = LruCache::new(FILE_HASH_CACHE_MAX);
         for i in 0..FILE_HASH_CACHE_MAX as u64 {
-            let key = std::path::PathBuf::from(format!("p{}", i));
-            file_hash_cache_insert(&mut cache, key.clone(), entry(i));
-            // 不用 sleep 拉开时间戳（Windows 计时器精度会让测试变慢），直接写定值
-            cache.get_mut(&key).unwrap().last_used_ms = i;
+            cache.insert(std::path::PathBuf::from(format!("p{}", i)), entry(i));
         }
         assert_eq!(cache.len(), FILE_HASH_CACHE_MAX);
 
         // 命中 p0：它变成最近使用
-        assert!(file_hash_cache_get(&mut cache, std::path::Path::new("p0")).is_some());
+        assert!(cache.get(&std::path::PathBuf::from("p0")).is_some());
 
-        file_hash_cache_insert(&mut cache, std::path::PathBuf::from("p-new"), entry(999));
+        cache.insert(std::path::PathBuf::from("p-new"), entry(999));
         assert_eq!(cache.len(), FILE_HASH_CACHE_MAX, "容量不得超过上限");
-        assert!(cache.contains_key(std::path::Path::new("p0")), "刚命中过的条目不能被淘汰");
-        assert!(!cache.contains_key(std::path::Path::new("p1")), "最久未用的 p1 应被淘汰");
-        assert!(cache.contains_key(std::path::Path::new("p-new")));
+        assert!(cache.map.contains_key(std::path::Path::new("p0")), "刚命中过的条目不能被淘汰");
+        assert!(!cache.map.contains_key(std::path::Path::new("p1")), "最久未用的 p1 应被淘汰");
+        assert!(cache.map.contains_key(std::path::Path::new("p-new")));
+    }
+
+    /// 指纹缓存走的是同一套 LRU：证明它不是另一份实现。
+    #[test]
+    fn fingerprint_cache_uses_same_lru() {
+        let mut cache: LruCache<std::path::PathBuf, FingerprintEntry> = LruCache::new(2);
+        let mk = |n: u64| FingerprintEntry { size: n, mtime_ms: n as i64, hex: format!("{:032x}", n), last_used_ms: 0 };
+        cache.insert("a".into(), mk(1));
+        cache.insert("b".into(), mk(2));
+        assert!(cache.get(&std::path::PathBuf::from("a")).is_some());
+        cache.insert("c".into(), mk(3));
+        assert!(cache.map.contains_key(std::path::Path::new("a")));
+        assert!(!cache.map.contains_key(std::path::Path::new("b")), "最久未用的 b 被淘汰");
+        assert!(cache.map.contains_key(std::path::Path::new("c")));
     }
 }
 
@@ -189,6 +234,45 @@ fn hash_file_streaming(path: &std::path::Path) -> Result<String, String> {
         hasher.update(&buf[..n]);
     }
     Ok(hasher.final_hex())
+}
+
+/// 采样指纹的文件读取：只读 md5::sample_offsets 给出的固定数量块。
+///
+/// 与 hash_file_streaming 的关键差别是成本与文件大小无关（≈1MB），所以它能放在
+/// 打开链路的前台等；整份 MD5 仍在后台算。读失败/文件在读取中变化都返回 Err，
+/// 由前端显式退回路径 id，而不是静默给一个 null。
+fn fingerprint_file(path: &std::path::Path) -> Result<(u64, String), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("打开文件失败: {}", e))?;
+    let size = file.metadata().map_err(|e| format!("读取文件属性失败: {}", e))?.len();
+    let offsets = md5::sample_offsets(size, md5::FP_BLOCK, md5::FP_SAMPLES);
+    let mut hasher = md5::FingerprintHasher::new(size);
+    let mut buf = vec![0u8; md5::FP_BLOCK as usize];
+    for off in offsets {
+        let want = size.saturating_sub(off).min(md5::FP_BLOCK) as usize;
+        if want == 0 { continue; }
+        file.seek(SeekFrom::Start(off))
+            .map_err(|e| format!("定位文件失败: {}", e))?;
+        let mut filled = 0usize;
+        while filled < want {
+            let n = file.read(&mut buf[filled..want])
+                .map_err(|e| format!("读取文件失败: {}", e))?;
+            if n == 0 {
+                return Err("文件在读取过程中被截断".to_string());
+            }
+            filled += n;
+        }
+        hasher.update_block(off, &buf[..want]);
+    }
+    // 读完再 stat 一次：采样期间文件被改写时宁可返回 Err（前端退路径 id），
+    // 也不要把两份内容拼出来的指纹当成身份。
+    let after = std::fs::metadata(path)
+        .map_err(|e| format!("读取文件属性失败: {}", e))?.len();
+    if after != size {
+        return Err(format!("文件在读取过程中发生变化: {} → {}", size, after));
+    }
+    Ok((size, hasher.final_hex()))
 }
 
 /// 路径校验：自定义 command 默认绕过 Tauri fs 的 ACL，必须自己守住 scope。
@@ -341,7 +425,7 @@ async fn file_hash_compute(path: String) -> Result<String, String> {
         let size = meta.len();
         let mtime_ms = file_mtime_ms(&meta);
         if let Ok(mut cache) = FILE_HASH_CACHE.lock() {
-            if let Some(entry) = file_hash_cache_get(&mut cache, &canonical) {
+            if let Some(entry) = cache.get(&canonical) {
                 if entry.size == size && entry.mtime_ms == mtime_ms {
                     log::info!("[pdf-hash] 命中会话缓存: {} → {}", canonical.display(), entry.hash);
                     return Ok(entry.hash.clone());
@@ -380,7 +464,7 @@ async fn file_hash_compute(path: String) -> Result<String, String> {
             last_used_ms: 0,
         };
         if let Ok(mut cache) = FILE_HASH_CACHE.lock() {
-            file_hash_cache_insert(&mut cache, canonical, entry);
+            cache.insert(canonical, entry);
         }
         Ok(hash)
     })
@@ -388,6 +472,123 @@ async fn file_hash_compute(path: String) -> Result<String, String> {
     .map_err(|e| format!("哈希任务失败: {}", e))?
 }
 
+/// 采样指纹：O(1) 内容快键（大小 + 头/中/尾固定块），供打开流程同步使用。
+///
+/// 与整份 MD5 的关系：指纹只回答「是不是同一份内容」的快速近似，整份 MD5 仍在
+/// 后台算并作为更强别名持久化。返回值显式带 `algo` 与 `size`，前端据此拼缓存 id
+/// （size 参与 id，不同大小的文件天然不同）。失败返回 Err，前端退回路径 id。
+#[derive(serde::Serialize)]
+struct FileFingerprint {
+    algo: String,
+    size: u64,
+    hex: String,
+}
+
+#[tauri::command]
+async fn file_fingerprint(path: String) -> Result<FileFingerprint, String> {
+    let canonical = allowed_doc_path(&path)?;
+    // 会话缓存命中：切标签 / LRU 重载 / 看属性时不再重复读采样块。
+    // 与 FILE_HASH_CACHE 一样按 size+mtime 校验，文件被改写后不会返回旧指纹。
+    if let Ok(meta) = std::fs::metadata(&canonical) {
+        let size = meta.len();
+        let mtime_ms = file_mtime_ms(&meta);
+        if let Ok(mut cache) = FILE_FP_CACHE.lock() {
+            if let Some(entry) = cache.get(&canonical) {
+                if entry.size == size && entry.mtime_ms == mtime_ms {
+                    return Ok(FileFingerprint {
+                        algo: md5::FP_ALGO.to_string(),
+                        size,
+                        hex: entry.hex.clone(),
+                    });
+                }
+            }
+        }
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        // 与 file_hash_compute 同口径：Windows 上文件被短暂锁住重试一次。
+        let mut result = None;
+        let mut last_err = String::new();
+        for attempt in 0..2u8 {
+            match fingerprint_file(&canonical) {
+                Ok(r) => { result = Some(r); break; }
+                Err(e) => {
+                    last_err = e;
+                    log::warn!("[pdf-fingerprint] 读取失败（第 {} 次）{}: {}", attempt + 1, canonical.display(), last_err);
+                    if attempt == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        let (size, hex) = result.ok_or(last_err)?;
+        let meta = std::fs::metadata(&canonical)
+            .map_err(|e| format!("读取文件属性失败: {}", e))?;
+        let entry = FingerprintEntry {
+            size: meta.len(),
+            mtime_ms: file_mtime_ms(&meta),
+            hex: hex.clone(),
+            last_used_ms: 0,
+        };
+        if let Ok(mut cache) = FILE_FP_CACHE.lock() {
+            cache.insert(canonical, entry);
+        }
+        Ok(FileFingerprint { algo: md5::FP_ALGO.to_string(), size, hex })
+    })
+    .await
+    .map_err(|e| format!("指纹任务失败: {}", e))?
+}
+
+#[cfg(test)]
+mod fingerprint_file_tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("vp-fp-{}-{}-{:?}.bin", tag, std::process::id(), std::thread::current().id()))
+    }
+
+    /// 真实文件读取：同内容不同文件 → 相同；改任一头/尾字节 → 不同；大小不同 → 不同。
+    #[test]
+    fn fingerprint_file_reads_content_not_path() {
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+        let a = temp_path("a");
+        let b = temp_path("b");
+        std::fs::write(&a, &data).unwrap();
+        std::fs::write(&b, &data).unwrap();
+        let (sa, fa) = fingerprint_file(&a).unwrap();
+        let (sb, fb) = fingerprint_file(&b).unwrap();
+        assert_eq!(sa, data.len() as u64);
+        assert_eq!(sb, sa);
+        assert_eq!(fa, fb, "路径不影响指纹");
+
+        let mut tail_changed = data.clone();
+        let last = tail_changed.len() - 1;
+        tail_changed[last] ^= 0xff;
+        std::fs::write(&b, &tail_changed).unwrap();
+        let (_, fb2) = fingerprint_file(&b).unwrap();
+        assert_ne!(fa, fb2, "尾块变化必须可区分");
+
+        let mut head_changed = data.clone();
+        head_changed[0] ^= 0xff;
+        std::fs::write(&b, &head_changed).unwrap();
+        let (_, fb3) = fingerprint_file(&b).unwrap();
+        assert_ne!(fa, fb3, "头块变化必须可区分");
+
+        std::fs::write(&b, &data[..data.len() - 1]).unwrap();
+        let (sb4, fb4) = fingerprint_file(&b).unwrap();
+        assert_eq!(sb4, data.len() as u64 - 1);
+        assert_ne!(fa, fb4, "大小参与指纹");
+
+        let _ = std::fs::remove_file(&a);
+        let _ = std::fs::remove_file(&b);
+    }
+
+    /// 失败必须是显式 Err，而不是空指纹。
+    #[test]
+    fn fingerprint_file_missing_is_error() {
+        let p = temp_path("missing");
+        assert!(fingerprint_file(&p).is_err());
+    }
+}
 
 /// dev 探针的回报通道：App 内跑分结果写回仓库 runs/ 目录。
 ///
@@ -429,7 +630,7 @@ async fn file_hash_take(path: String) -> Result<String, String> {
         let canonical = allowed_doc_path(&path)?;
         let meta = std::fs::metadata(&canonical)
             .map_err(|e| format!("读取文件属性失败: {}", e))?;
-        let cache = FILE_HASH_CACHE.lock()
+        let mut cache = FILE_HASH_CACHE.lock()
             .map_err(|e| format!("哈希缓存不可用: {}", e))?;
         match cache.get(&canonical) {
             Some(entry) if entry.size == meta.len() && entry.mtime_ms == file_mtime_ms(&meta) => {
@@ -483,7 +684,7 @@ async fn file_read_with_hash(path: String) -> Result<Response, String> {
             last_used_ms: 0,
         };
         if let Ok(mut cache) = FILE_HASH_CACHE.lock() {
-            file_hash_cache_insert(&mut cache, canonical, entry);
+            cache.insert(canonical, entry);
         }
         Ok(Response::new(bytes))
     })
@@ -4293,6 +4494,7 @@ pub fn app_init_run() {
             file_stream_progress_raw,
             file_stream_stop,
             file_hash_compute,
+            file_fingerprint,
             perf_bench_report,
             office_detect_all,
             office_check_runtime,

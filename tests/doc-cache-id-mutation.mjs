@@ -32,12 +32,6 @@ const MUT = [
     from: "            ids.push('path_' + h.toString(16).padStart(8, '0'));", to: '',
   },
   {
-    label: 'index 抢在 path 前面',
-    expect: '不再把 index 当首选', file: DR,
-    from: "        if (this.folder_index >= 0) ids.push(`index_${this.folder_index}`);",
-    to: "        if (this.folder_index >= 0) ids.unshift(`index_${this.folder_index}`);",
-  },
-  {
     label: '不再保存别名（加载无法兜底）',
     expect: '缓存 id 保留别名', file: DR,
     from: '            folder._annotations_cache_aliases = ids;', to: '',
@@ -53,7 +47,9 @@ const MUT = [
   {
     label: '后台哈希取消重试',
     expect: '后台哈希失败有一次重试', file: LIB,
-    from: 'for attempt in 0..2u8', to: 'for attempt in 0..1u8',
+    // 指纹命令也有同样的重试循环：锚点必须带上哈希那一行的上下文才唯一。
+    from: 'for attempt in 0..2u8 {\n            match hash_file_streaming(&canonical) {',
+    to: 'for attempt in 0..1u8 {\n            match hash_file_streaming(&canonical) {',
   },
   {
     label: '前端取消二次哈希尝试',
@@ -64,6 +60,48 @@ const MUT = [
     to: `                        console.warn('[pdf-hash] 后台哈希失败，重试一次:', e);
                         try {
                             return null;`,
+  },
+  {
+    label: 'index 又变回无条件别名',
+    expect: '别名只有路径',
+    file: DR,
+    from: "        if (ids.length === 0) {\n            if (this.folder_index >= 0) ids.push(`index_${this.folder_index}`);\n        }",
+    to: "        if (this.folder_index >= 0) ids.push(`index_${this.folder_index}`);",
+  },
+  {
+    label: '去掉采样指纹候选',
+    expect: '有采样指纹时用 fp id',
+    file: DR,
+    from: "        if (folder.fileFingerprint) ids.push(`fp_${folder.fileFingerprint}`);\n",
+    to: '',
+  },
+  {
+    label: '去掉旧 md5 映射别名',
+    expect: '旧 md5 映射只做别名兜底',
+    file: DR,
+    from: "        if (folder._identityMd5 && folder._identityMd5 !== folder.fileMd5) {\n            ids.push(`md5_${folder._identityMd5}`);\n        }\n",
+    to: '',
+  },
+  {
+    label: 'md5 到达不再追加别名',
+    expect: '主 id 不被改写（只加别名）',
+    file: MAIN,
+    from: "    if (Array.isArray(aliases) && !aliases.includes(alias)) aliases.unshift(alias);",
+    to: '',
+  },
+  {
+    label: '同 fp 不同 md5 不再标记碰撞',
+    expect: '同 fp 出现不同 md5',
+    file: MAIN,
+    from: "        index.by_fp[fp] = { ambiguous: true, md5: null, path: filePath || prev.path || null, t: Date.now() };",
+    to: "        index.by_fp[fp] = { md5, path: filePath || prev.path || null, t: Date.now() };",
+  },
+  {
+    label: 'last-doc 丢掉映射 md5',
+    expect: '映射已知：file_md5 不再为 null',
+    file: DR,
+    from: "            file_md5: folder.fileMd5 || folder._identityMd5 || null,",
+    to: "            file_md5: folder.fileMd5 || null,",
   },
   {
     label: '密码又加回 3 次上限',
