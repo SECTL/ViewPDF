@@ -54,15 +54,10 @@ window.addEventListener('unhandledrejection', (e) => {
     if (r && r.name === 'RenderingCancelledException') e.preventDefault();
 });
 
-if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => {
-        console.log('[init] DOMContentLoaded -> initPdfJs');
-        window.main_init_pdfjs();
-    });
-} else {
-    console.log('[init] already loaded, calling initPdfJs immediately');
-    window.main_init_pdfjs();
-}
+// pdf.js 改为首次打开文档时动态加载（main_wait_pdfjs）：启动期它通常还没加载，
+// 此时调用 init_pdfjs 只会 console.warn「PDF.js 库未加载」。等真正用到时
+// wait_pdfjs 会在库就绪后自己完成 workerSrc / verbosity 配置。
+if (window.pdfjsLib) window.main_init_pdfjs();
 
 // 初始化缓存路径（并行获取）
 async function dir_init_cache_path() {
@@ -486,8 +481,12 @@ function main_setup_events() {
         const sortVal = getDropdownValue(filterSortDrop);
         const now = Date.now();
         const DAY = 86400000;
-        
+
         // 1. 时间 + 大小过滤
+        // 分组可见性在同一次遍历里算出来。旧写法先写完全部行，再用
+        // `g.querySelector('.file-row:not([style*="display: none"])')` 回读内联样式：
+        // 写完立刻读，浏览器必须同步重算样式，且每条都做一次内联样式字符串匹配。
+        const groupVisible = new Map();
         rows.forEach(r => {
             let show = true;
             // 时间过滤
@@ -510,37 +509,42 @@ function main_setup_events() {
                 else if (sizeVal === 'huge' && sz <= 104857600) show = false;
             }
             r.style.display = show ? '' : 'none';
+            const g = r.closest('.file-time-group');
+            if (g && (show || groupVisible.get(g))) groupVisible.set(g, true);
+            else if (g && !groupVisible.has(g)) groupVisible.set(g, false);
         });
-        
-        // 隐藏空分组
+
+        // 隐藏空分组（纯写，不读回样式）
         groups.forEach(g => {
-            const hasVisible = g.querySelector('.file-row:not([style*="display: none"])');
-            g.style.display = hasVisible ? '' : 'none';
+            g.style.display = groupVisible.get(g) ? '' : 'none';
         });
-        
-        // 2. 排序
+
+        // 2. 排序：顺序没变就什么都不动。appendChild 对已有节点是「先摘除再插入」，
+        // 重复应用同一排序也会让整组 DOM 失效、重新布局。
+        const apply_order = (g, rowsArr) => {
+            if (rowsArr.length < 2) return;
+            const current = Array.from(g.children).filter(n => n.classList.contains('file-row'));
+            if (current.length === rowsArr.length && current.every((n, i) => n === rowsArr[i])) return;
+            const header = g.querySelector('.file-time-header');
+            rowsArr.forEach(r => g.appendChild(r));
+            if (header) g.insertBefore(header, g.firstChild);
+        };
         if (sortVal !== 'time') {
             groups.forEach(g => {
                 const rowsArr = Array.from(g.querySelectorAll('.file-row'));
-                if (rowsArr.length < 2) return;
                 rowsArr.sort((a, b) => {
                     if (sortVal === 'name') return (a.dataset.name || '').localeCompare(b.dataset.name || '');
                     if (sortVal === 'size') return (parseInt(b.dataset.size) || 0) - (parseInt(a.dataset.size) || 0);
                     return 0;
                 });
-                const header = g.querySelector('.file-time-header');
-                rowsArr.forEach(r => g.appendChild(r));
-                if (header) g.insertBefore(header, g.firstChild);
+                apply_order(g, rowsArr);
             });
         } else {
             // 按时间排序（恢复原始顺序：每组内按时间降序）
             groups.forEach(g => {
                 const rowsArr = Array.from(g.querySelectorAll('.file-row'));
-                if (rowsArr.length < 2) return;
                 rowsArr.sort((a, b) => (parseInt(b.dataset.time) || 0) - (parseInt(a.dataset.time) || 0));
-                const header = g.querySelector('.file-time-header');
-                rowsArr.forEach(r => g.appendChild(r));
-                if (header) g.insertBefore(header, g.firstChild);
+                apply_order(g, rowsArr);
             });
         }
     }
@@ -563,33 +567,38 @@ function main_setup_events() {
 function main_setup_dragdrop() {
     const dropZone = document.getElementById('startupScreen') || document.querySelector('.app-main');
     if (!dropZone) return;
-    
-    dropZone.addEventListener('dragover', (e) => {
-        e.preventDefault();
-        dropZone.classList.add('drag-over');
-    });
-    
-    dropZone.addEventListener('dragleave', (e) => {
-        e.preventDefault();
-        dropZone.classList.remove('drag-over');
-    });
-    
-    dropZone.addEventListener('drop', (e) => {
-        e.preventDefault();
-        dropZone.classList.remove('drag-over');
-        const files = e.dataTransfer?.files;
-        if (files && files.length > 0) {
-            const file = files[0];
-            if (file.name.toLowerCase().endsWith('.pdf')) {
-                const path = file.path || file.name;
-                window.main_load_pdf_from_path?.(path, true);
+
+    // HTML5 回退链：只在没有原生拖拽通道时注册。
+    const bindHtml5 = () => {
+        dropZone.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            dropZone.classList.add('drag-over');
+        });
+
+        dropZone.addEventListener('dragleave', (e) => {
+            e.preventDefault();
+            dropZone.classList.remove('drag-over');
+        });
+
+        dropZone.addEventListener('drop', (e) => {
+            e.preventDefault();
+            dropZone.classList.remove('drag-over');
+            const files = e.dataTransfer?.files;
+            if (files && files.length > 0) {
+                const file = files[0];
+                if (file.name.toLowerCase().endsWith('.pdf')) {
+                    const path = file.path || file.name;
+                    window.main_load_pdf_from_path?.(path, true);
+                }
             }
-        }
-    });
+        });
+    };
 
     // Tauri v2 在 Windows 上默认 dragDropEnabled=true：原生层接管拖拽，
     // HTML5 的 drop 根本不会触发，而且 File.path 也不再提供（会把裸文件名
     // 当路径传给打开函数，必然失败）。必须走 webview 事件拿绝对路径。
+    // 两条链写同一个 drag-over class、读同一个 dropZone：原生通道可用时
+    // 只保留它，不再常驻一份永远不会触发的 HTML5 状态机。
     if (window.__TAURI__?.webview?.getCurrentWebview) {
         try {
             const webview = window.__TAURI__.webview.getCurrentWebview();
@@ -609,9 +618,11 @@ function main_setup_dragdrop() {
                         window.main_load_pdf_from_path?.(path, true);
                     }
                 }
-            }).catch(() => {});
-        } catch (_) { /* 老 WebView / 无 API：保留上面的 HTML5 回退 */ }
+            }).catch(() => bindHtml5());
+            return;
+        } catch (_) { /* 老 WebView / 无 API：保留 HTML5 回退 */ }
     }
+    bindHtml5();
 }
 
 // 渲染最近打开文件列表
@@ -653,13 +664,26 @@ function format_file_size(bytes) {
  * 于是出现「08:40 显示今天 16:45」这种未来时间。
  * 未来时间（时钟偏差）视为 0 天，归入「今天」。
  */
+// 「今天零点」在同一自然日内的所有行之间共享：列表每行都调一次
+// _calendar_day_delta，旧实现每行都重新构造 now / d / 零点三个 Date。
+let _today_midnight_key = '';
+let _today_midnight_value = 0;
+function _today_midnight(now) {
+    const key = now.getFullYear() + '-' + now.getMonth() + '-' + now.getDate();
+    if (key !== _today_midnight_key) {
+        _today_midnight_key = key;
+        _today_midnight_value = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    }
+    return _today_midnight_value;
+}
+
 function _calendar_day_delta(time) {
     if (!time) return Infinity;
     const d = new Date(time);
     const now = new Date();  // 直接读取系统时间
     // 用本地年月日构造当天零点，避免夏令时/时区下 86400000 不精确
     const dayOf = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
-    const delta = Math.round((dayOf(now) - dayOf(d)) / 86400000);
+    const delta = Math.round((_today_midnight(now) - dayOf(d)) / 86400000);
     return delta < 0 ? 0 : delta; // 未来时间归今天
 }
 
@@ -673,18 +697,24 @@ function time_group_label(time) {
     return '更早';
 }
 
+// 日期格式化器只建一次：带 options 的 toLocale*String 每次调用都会新建一个
+// Intl.DateTimeFormat（构造比格式化本身贵一个数量级），而列表每行都要格式化。
+const TIME_HHMM_FMT = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
+const MONTH_DAY_FMT = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' });
+const FULL_DATE_FMT = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric' });
+
 function format_access_time(time) {
     if (!time) return '';
     const d = new Date(time);
     const now = new Date();
     const days = _calendar_day_delta(time);
-    const hhmm = d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+    const hhmm = TIME_HHMM_FMT.format(d);
     if (days === 0) return '今天 ' + hhmm;
     if (days === 1) return '昨天 ' + hhmm;
     if (d.getFullYear() === now.getFullYear()) {
-        return d.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' }) + ' ' + hhmm;
+        return MONTH_DAY_FMT.format(d) + ' ' + hhmm;
     }
-    return d.toLocaleDateString('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric' });
+    return FULL_DATE_FMT.format(d);
 }
 
 function norm_file_entry(f) {
@@ -803,11 +833,14 @@ window.main_render_recent_files = (files) => {
             if (entry.size != null) {
                 const sizeSpan = document.createElement('span');
                 sizeSpan.className = 'meta-item';
+                // 标记：file_fetch_stat 回来后就地改这一格，不重渲染整表。
+                sizeSpan.dataset.meta = 'size';
                 sizeSpan.textContent = format_file_size(entry.size);
                 metaDiv.appendChild(sizeSpan);
             } else {
                 const emptySpan = document.createElement('span');
                 emptySpan.className = 'meta-item';
+                emptySpan.dataset.meta = 'size';
                 metaDiv.appendChild(emptySpan);
             }
 
@@ -867,15 +900,36 @@ window.main_render_recent_files = (files) => {
 
     dom.recentFileList.appendChild(fragment);
 
-    if (window.ThemeManager?.theme_load_icons) {
-        window.ThemeManager.theme_load_icons();
-    }
+    // 这里不再 theme_load_icons()：文件行里没有 [data-icon]（图标是 assets/*.ico
+    // 的 <img>），旧调用只是每次渲染都全文档扫一遍图标。
     
     // 渲染后根据当前视图过滤
     if (currentView !== 'recent') window.apply_view_filter?.();
     // 渲染后应用工具栏筛选与文件名搜索
     window.apply_toolbar_filters?.();
     window.apply_file_search_filter?.();
+};
+
+/**
+ * 只更新一行的文件大小（file_fetch_stat 返回后调用）。
+ * 整表重渲染会重建每一行的节点与监听，而这里只变了「大小」这一个字段。
+ * @returns {boolean} 是否找到并更新了该行（false 时调用方回退整表渲染）
+ */
+window.main_update_recent_file_row = (filePath, size) => {
+    const list = window.dom?.recentFileList;
+    if (!list || size == null) return false;
+    const rows = list.querySelectorAll('.file-row');
+    let row = null;
+    for (const r of rows) {
+        if (r.dataset.path === filePath) { row = r; break; }
+    }
+    if (!row) return false;
+    row.dataset.size = String(size);
+    const meta = row.querySelector('[data-meta="size"]');
+    if (meta) meta.textContent = format_file_size(size);
+    // 大小筛选与「按大小」排序都读 dataset.size，必须重放一次。
+    window.apply_toolbar_filters?.();
+    return true;
 };
 
 // 黑板懒加载函数
@@ -904,19 +958,21 @@ async function main_init_all() {
     try {
         window.__eraser = Eraser;
 
-        if (window.i18n) {
-            await window.i18n.init_start();
-        }
-
-        // 并行执行独立的 IPC 调用
+        // 三个互不依赖的 IPC 先发出去：旧顺序把它们排在 i18n（内部又一次
+        // settings_fetch_all + locale fetch）之后，白白串行化。
         const oobePromise = window.__TAURI__
             ? window.__TAURI__.core.invoke('oobe_check_active').catch(() => false)
             : Promise.resolve(false);
-        const [isOobeActive, settings] = await Promise.all([
-            oobePromise,
-            settings_load_config(),
-            dir_init_cache_path(),
-        ]);
+        const cachePromise = dir_init_cache_path();
+
+        // 全进程只读一次配置：i18n 的语言也从这份结果里取，不再自己 invoke。
+        const settings = await settings_load_config();
+        if (window.i18n) {
+            await window.i18n.init_from_settings(settings);
+        }
+
+        const isOobeActive = await oobePromise;
+        await cachePromise;
         if (isOobeActive) {
             return;
         }

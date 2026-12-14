@@ -2859,8 +2859,9 @@ html.is-fullscreen .titlebar {
     position: absolute;
     bottom: 8px;
     left: 8px;
+    /* 不用 backdrop-filter：一屏十几个条目就是十几个模糊采样区，且滚动时
+       背景每帧变化。62% 黑底本身已足够托住白字，直接铺半透明色即可。 */
     background: rgb(0 0 0 / 0.62);
-    backdrop-filter: blur(4px);
     color: #fff;
     font-size: 0.75rem;
     font-weight: 600;

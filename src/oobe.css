@@ -97,8 +97,10 @@ button,
 
 .progress-fill {
   height: 100%;
+  width: 100%;
+  transform-origin: 0 50%;
   background: var(--color-primary);
-  transition: width var(--transition);
+  transition: transform var(--transition);
   border-radius: 0 2px 2px 0;
 }
 
@@ -118,7 +120,8 @@ button,
   height: 6px;
   border-radius: 50%;
   background: var(--color-border);
-  transition: all var(--transition);
+  /* 只过渡真正会变的属性；transition: all 让浏览器跟踪该元素的每个属性。 */
+  transition: background-color var(--transition), width var(--transition), border-radius var(--transition), opacity var(--transition);
 }
 
 .step-dot.active {

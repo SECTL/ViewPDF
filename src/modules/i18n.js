@@ -4,13 +4,36 @@
 const i18n = {
     current_locale: 'zh-CN',
     messages: {},
+    // 已成功加载的语言。设置面板每次打开都会再调一次 init_start，
+    // 据此跳过「再读一次配置 + 再 fetch 同一个 JSON」，只重放 DOM 渲染。
+    _loaded_locale: null,
+    // format_translate 的热路径缓存：messages 拍平成 Map<key, string>。
+    // 以 messages 的对象身份为失效依据（load_messages 与外部直接赋值都会换对象）。
+    _flat_messages_cache: null,
+    _flat_messages_src: null,
 
     /**
      * 初始化国际化：读取已保存语言 → 加载翻译文件 → 渲染页面文本
      * @returns {Promise<Object>} i18n 实例
      */
     async init_start() {
+        if (this._loaded_locale && this.messages) {
+            // 语言文件已在内存里：新注入的 DOM（设置面板）仍要渲染，但不必再 IPC/fetch。
+            this.render_page_texts();
+            return this;
+        }
         const saved_locale = await this.fetch_saved_locale();
+        return this.init_from_settings({ language: saved_locale });
+    },
+
+    /**
+     * 用一份已读到的配置初始化国际化。
+     * 启动路径已经取过 settings，不能再为了语言单独 invoke 一次 settings_fetch_all。
+     * @param {Object} [settings] - 含 language 键的配置对象
+     * @returns {Promise<Object>} i18n 实例
+     */
+    async init_from_settings(settings) {
+        const saved_locale = (settings && settings.language) || localStorage.getItem('language') || null;
         if (saved_locale) {
             this.current_locale = saved_locale;
         }
@@ -35,6 +58,7 @@ const i18n = {
 
     // 加载指定语言的翻译 JSON 文件，失败时回退到 zh-CN
     async load_messages(locale) {
+        if (this._loaded_locale === locale && this.messages) return;
         try {
             const response = await fetch(`locales/${locale}.json`);
             if (!response.ok) {
@@ -42,6 +66,7 @@ const i18n = {
             }
             this.messages = await response.json();
             this.current_locale = locale;
+            this._loaded_locale = locale;
         } catch (e) {
             console.error('Failed to load messages:', e);
             if (locale !== 'zh-CN') {
@@ -57,25 +82,46 @@ const i18n = {
      * @returns {string} 翻译后的字符串，未找到时返回 key 本身
      */
     format_translate(key, params = {}) {
-        const keys_list = key.split('.');
-        let value = this.messages;
-
-        for (const key_item of keys_list) {
-            if (value && typeof value === 'object' && key_item in value) {
-                value = value[key_item];
-            } else {
-                console.warn(`Translation not found: ${key}`);
-                return key;
-            }
-        }
-
+        // 拍平后的 Map 查找与旧的逐段 split('.') 遍历等价（见 _flat_messages 的注释），
+        // 但不再为每个节点分配一次 split 数组、也不重复走对象层级。
+        const value = this._flat_messages().get(key);
         if (typeof value !== 'string') {
+            console.warn(`Translation not found: ${key}`);
             return key;
         }
 
+        // 绝大多数文案没有模板参数：连 replace 都不跑。
+        if (value.indexOf('{') === -1) return value;
         return value.replace(/\{(\w+)\}/g, (match, param_key) => {
             return params[param_key] !== undefined ? params[param_key] : match;
         });
+    },
+
+    /**
+     * messages 的拍平缓存（只含字符串叶子）。
+     * 与旧查找语义**完全等价**的两条刻意规则：
+     *  - 键名本身含 '.' 的条目不登记：旧实现 split('.') 后永远走不到它；
+     *  - 非字符串叶子不登记：旧实现到达后返回 key。
+     */
+    _flat_messages() {
+        if (this._flat_messages_cache && this._flat_messages_src === this.messages) {
+            return this._flat_messages_cache;
+        }
+        const flat = new Map();
+        const walk = (node, prefix) => {
+            if (!node || typeof node !== 'object') return;
+            for (const k of Object.keys(node)) {
+                if (k.indexOf('.') !== -1) continue;
+                const path = prefix ? prefix + '.' + k : k;
+                const v = node[k];
+                if (typeof v === 'string') flat.set(path, v);
+                else if (v && typeof v === 'object') walk(v, path);
+            }
+        };
+        walk(this.messages, '');
+        this._flat_messages_cache = flat;
+        this._flat_messages_src = this.messages;
+        return flat;
     },
 
     /**

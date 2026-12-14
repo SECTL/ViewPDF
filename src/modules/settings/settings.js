@@ -709,7 +709,12 @@ async function initSettings() {
         function closeAllSelects() {
             document.querySelectorAll('.sp-custom-select.sp-open').forEach(s => closeOneSelect(s));
         }
-        document.addEventListener('click', closeAllSelects);
+        // 元素用 dataset 去重，document 级监听也必须去重：开发者选项页会再调
+        // 一次本函数，旧写法每调一次就多一个永久监听，点一下空白就重复执行。
+        if (!settings_init_all_selects._docClickBound) {
+            settings_init_all_selects._docClickBound = true;
+            document.addEventListener('click', closeAllSelects);
+        }
         let selectId = 0;
         document.querySelectorAll('.sp-custom-select').forEach(select => {
             const selected = select.querySelector('.sp-select-selected');
@@ -728,18 +733,20 @@ async function initSettings() {
                 selected.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
                 if (opts) {
                     if (isOpen) {
+                        // 先读几何，再写样式：写完再读 rect 就是一次强制同步布局。
                         let rect = selected.getBoundingClientRect();
                         if (opts.parentNode !== document.body) {
                             document.body.appendChild(opts);
                         }
                         opts.style.visibility = 'hidden';
                         opts.style.opacity = '1';
-                        void opts.offsetHeight;
+                        // 读 scrollHeight 本身就会强制布局，不需要再 void offsetHeight 一次。
                         const needed = opts.scrollHeight || 180;
                         // 设置页里永不向上展开：窗口最小高 600px，先把触发项滚到
                         // 视口中部再展开，下方一定够用。上翻会盖住上面的设置项，
                         // 而页面下方本来就有大片空白。其他位置沿用旧的方向判断。
                         const inPanel = !!select.closest?.('#settingsPanel');
+                        // 滚动后位置会变，下面的 rect 必须重读。
                         if (inPanel && window.innerHeight - rect.bottom < needed) {
                             selected.scrollIntoView?.({ block: 'center' });
                             rect = selected.getBoundingClientRect();
@@ -945,13 +952,22 @@ async function initSettings() {
                     b.setAttribute('aria-checked', on ? 'true' : 'false');
                     b.removeAttribute('aria-pressed');
                     // 没有回显值时保持全部可达，别让整组退出 Tab 顺序。
-                    b.tabIndex = (!anyActive || on) ? 0 : -1;
+                    const tabIndex = (!anyActive || on) ? 0 : -1;
+                    if (b.tabIndex !== tabIndex) b.tabIndex = tabIndex;
                 });
             };
             sync();
             if (typeof MutationObserver !== 'undefined') {
-                const obs = new MutationObserver(sync);
-                btns.forEach(b => obs.observe(b, { attributes: true, attributeFilter: ['class'] }));
+                // 一个观察器看整组（只收 class 变更）而不是每个按钮一个目标，
+                // 回调经微任务合批：一次点击可能连着改多个 class，旧写法每次
+                // 回调都对全组重写一遍 aria/tabIndex。
+                let syncQueued = false;
+                const obs = new MutationObserver(() => {
+                    if (syncQueued) return;
+                    syncQueued = true;
+                    queueMicrotask(() => { syncQueued = false; sync(); });
+                });
+                obs.observe(group, { attributes: true, attributeFilter: ['class'], subtree: true });
             }
         });
     }

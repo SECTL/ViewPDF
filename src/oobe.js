@@ -261,7 +261,8 @@ function renderStepContent(stepIndex, direction) {
 function updateUI() {
   const pct = ((state.step + 1) / STEPS.length) * 100;
   const fill = document.getElementById('progressFill');
-  if (fill) fill.style.width = pct + '%';
+  // transform 走合成器；改 width 每帧都要重排整条进度条。
+  if (fill) fill.style.transform = `scaleX(${pct / 100})`;
 
   $$('.step-dot').forEach((d, i) => {
     d.className = 'step-dot';
@@ -288,15 +289,21 @@ function renderNav() {
   // 「返回」按钮已移除（引导流程改为单向）。`.nav-left` 是**必须保留的空占位**：
   // .nav-bar 是 justify-content: space-between，只剩 .nav-right 一个 flex item 时
   // 它会被贴到左边，「下一步」整个跑到左侧。删掉这个 div 不会报错，只会静默错位。
-  nav.innerHTML = html`
-    <div class="nav-left"></div>
-    <div class="nav-right">
-      <button class="btn btn-primary" id="btnNext" type="button">${isImport ? _t('oobe.importSkip') : _t('common.next')} →</button>
-    </div>
-  `;
-
-  const nextBtn = document.getElementById('btnNext');
-  if (nextBtn) nextBtn.addEventListener('click', nextStep);
+  //
+  // 结构只建一次，之后只改文案：每一步都 innerHTML 重建会连带重建按钮与监听。
+  let nextBtn = nav.querySelector('#btnNext');
+  if (!nextBtn) {
+    nav.innerHTML = html`
+      <div class="nav-left"></div>
+      <div class="nav-right">
+        <button class="btn btn-primary" id="btnNext" type="button"></button>
+      </div>
+    `;
+    nextBtn = document.getElementById('btnNext');
+    if (nextBtn) nextBtn.addEventListener('click', nextStep);
+  }
+  const label = (isImport ? _t('oobe.importSkip') : _t('common.next')) + ' →';
+  if (nextBtn.textContent !== label) nextBtn.textContent = label;
 }
 
 // ==================== Navigation ====================

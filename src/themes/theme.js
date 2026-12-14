@@ -259,12 +259,16 @@ const ThemeManager = {
     theme_update_toolbar_text_visibility() {
         const show = this.theme_fetch_toolbar_text();
         if (typeof document === 'undefined') return;
-        document.querySelectorAll('.toolbar .toolbar-btn span:not(img), .bb-toolbar .toolbar-btn span:not(img)').forEach(span => {
-            span.style.display = show ? '' : 'none';
-        });
-        // .hide-text 保留给 CSS 调按钮尺寸（min-height/min-width/padding）。
-        document.querySelectorAll('.toolbar, .bb-toolbar').forEach(el => {
-            el.classList.toggle('hide-text', !show);
+        // 一趟全文档查询取工具栏，再在容器内找文字节点：旧写法是两个复杂选择器
+        // 各扫一遍全文档。写入前比较，值没变就不碰 DOM（settings-changed 一次
+        // 保存会应用多轮，无谓的 style/class 写入每轮都是一次样式失效）。
+        document.querySelectorAll('.toolbar, .bb-toolbar').forEach(bar => {
+            bar.querySelectorAll('.toolbar-btn span:not(img)').forEach(span => {
+                const next = show ? '' : 'none';
+                if (span.style.display !== next) span.style.display = next;
+            });
+            // .hide-text 保留给 CSS 调按钮尺寸（min-height/min-width/padding）。
+            bar.classList.toggle('hide-text', !show);
         });
     },
 
@@ -292,7 +296,10 @@ const ThemeManager = {
     theme_load_icons() {
         if (typeof document === 'undefined') return;
         document.querySelectorAll('[data-icon]').forEach(img => {
-            img.src = this.theme_fetch_icon_path(img.getAttribute('data-icon'));
+            const src = this.theme_fetch_icon_path(img.getAttribute('data-icon'));
+            // 路径没变就不写：给 src 赋同一个值也会让浏览器重新取图/解码，
+            // 而一次设置保存会经过「面板直接应用 + settings-changed 回放」多轮。
+            if (img.getAttribute('src') !== src) img.src = src;
         });
     },
 

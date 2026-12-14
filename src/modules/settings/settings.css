@@ -1002,7 +1002,9 @@
 }
 
 /* 遮罩挂在 #settingsPanel 根节点内（JS 侧 appendChild 到面板），
-   覆盖面板全区域；标题栏在面板之外，不受遮罩影响 */
+   覆盖面板全区域；标题栏在面板之外，不受遮罩影响。
+   不用 backdrop-filter：全屏模糊要回读整窗像素再模糊一次。
+   35% 黑遮罩已经提供了失焦/聚焦效果，铺纯半透明色即可。 */
 .sp-color-picker-overlay {
     position: absolute;
     top: 0;
@@ -1011,8 +1013,6 @@
     bottom: 0;
     z-index: 9999;
     background: rgba(0, 0, 0, 0.35);
-    backdrop-filter: blur(6px);
-    -webkit-backdrop-filter: blur(6px);
 }
 
 .sp-setting-label {

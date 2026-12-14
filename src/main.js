@@ -140,7 +140,21 @@ function main_init_pdfjs() {
     return DocLoader.init_pdfjs();
 }
 
+// 共享的动态加载 Promise：两个标签同时打开文档时只 import 一次。
+let _pdfjs_load_promise = null;
+
 async function main_wait_pdfjs(maxWait = 10000) {
+    // pdf.js 不再随启动 eager 加载（index.html 已移除那个模块脚本）：主页交互
+    // 不需要它，第一次真正打开文档时才付解析成本，main_wait_pdfjs 本就是等待式接口。
+    if (!window.pdfjsLib) {
+        if (!_pdfjs_load_promise) {
+            _pdfjs_load_promise = import('./modules/pdf/pdf.min.mjs').catch((e) => {
+                console.error('[pdf] pdf.js 加载失败:', e);
+                _pdfjs_load_promise = null;   // 允许下次重试
+            });
+        }
+        await _pdfjs_load_promise;
+    }
     return DocLoader.wait_pdfjs(maxWait);
 }
 
@@ -1245,6 +1259,13 @@ function main_setup_pdf_file_open() {
     listen('settings-changed', (event) => {
         const settings = event.payload;
         console.log('收到设置更改通知:', settings);
+
+        // 同一事件里多个分支都要刷笔面板：只查一次 DOM。
+        let penPanel;
+        const getPenPanel = () => {
+            if (penPanel === undefined) penPanel = document.querySelector('.pen-control-panel');
+            return penPanel;
+        };
         
         // 动态分辨率相关设置统一经 ResolutionController 写入（含 dprLimit——
         // 此前遗漏该键，"画面精度"保存后既不进 DRAW_CONFIG 也无从生效），
@@ -1277,17 +1298,17 @@ function main_setup_pdf_file_open() {
             }
             const colorContainer = document.querySelector('.pen-control-panel .pen-color-buttons');
             if (colorContainer) colorContainer.replaceChildren();
-            main_update_color_buttons();
+            main_update_color_buttons(getPenPanel());
             console.log('画笔颜色已更改:', DRAW_CONFIG.penColors);
         }
         
         if (settings.penWidth !== undefined) {
             DRAW_CONFIG.penWidth = settings.penWidth;
-            main_update_color_buttons();
+            main_update_color_buttons(getPenPanel());
         }
         if (settings.eraserSize !== undefined) {
             DRAW_CONFIG.eraserSize = settings.eraserSize;
-            main_update_color_buttons();
+            main_update_color_buttons(getPenPanel());
             if (window.blackboardManager?.drawing_engine) {
                 window.blackboardManager.drawing_engine.refresh_eraser_hint_size();
             }
@@ -1299,7 +1320,7 @@ function main_setup_pdf_file_open() {
             if (DRAW_CONFIG.penSizePresets.length === 0) {
                 DRAW_CONFIG.penSizePresets = [2, 5, 10, 15, 21];
             }
-            const panel = document.querySelector('.pen-control-panel');
+            const panel = getPenPanel();
             if (panel?.dataset.mode === 'comment') panel.querySelector('.pen-size-presets')?.replaceChildren();
             console.log('画笔预设已更改:', DRAW_CONFIG.penSizePresets);
         }
@@ -1310,7 +1331,7 @@ function main_setup_pdf_file_open() {
             if (DRAW_CONFIG.eraserSizePresets.length === 0) {
                 DRAW_CONFIG.eraserSizePresets = [5, 15, 25, 38, 50];
             }
-            const panel = document.querySelector('.pen-control-panel');
+            const panel = getPenPanel();
             if (panel?.dataset.mode === 'eraser') panel.querySelector('.pen-size-presets')?.replaceChildren();
             if (window.blackboardManager?.drawing_engine) {
                 window.blackboardManager.drawing_engine.refresh_eraser_hint_size();
@@ -2255,8 +2276,8 @@ function main_fetch_visible_rect() {
     return cachedVisibleRect;
 }
 
-function main_update_color_buttons() {
-    const panel = document.querySelector('.pen-control-panel');
+function main_update_color_buttons(panel) {
+    panel = panel || document.querySelector('.pen-control-panel');
     if (!panel) return;
     const mode = panel.dataset.mode;
     if (mode === 'comment') {
@@ -2334,6 +2355,10 @@ function main_show_pen_control_panel(triggerBtn, mode) {
         return;
     }
 
+    // 先把触发按钮的几何读出来：下面要写面板内容与样式，写完再读就是一次
+    // 强制同步布局。位置计算需要的只有这两个矩形，集中到最后一起写。
+    const rect = triggerBtn.getBoundingClientRect();
+
     panel.dataset.mode = mode;
     panel.dataset.triggerId = triggerBtn.id;
 
@@ -2356,7 +2381,7 @@ function main_show_pen_control_panel(triggerBtn, mode) {
                 btn.addEventListener('click', (e) => {
                     e.stopPropagation();
                     DRAW_CONFIG.penColor = color;
-                    main_update_color_buttons();
+                    main_update_color_buttons(panel);
                     panel.classList.remove('visible');
                 });
                 colorContainer.appendChild(btn);
@@ -2390,7 +2415,7 @@ function main_show_pen_control_panel(triggerBtn, mode) {
                 } else {
                     DRAW_CONFIG.penWidth = size;
                 }
-                main_update_color_buttons();
+                main_update_color_buttons(panel);
                 panel.classList.remove('visible');
             });
             sizeContainer.appendChild(btn);
@@ -2412,9 +2437,8 @@ function main_show_pen_control_panel(triggerBtn, mode) {
         clearTrack.style.display = mode === 'eraser' ? '' : 'none';
     }
 
-    const rect = triggerBtn.getBoundingClientRect();
-    panel.style.left = '0px';
-    panel.style.top = '0px';
+    // 读 → 写分离：显示后再量一次面板尺寸（这是唯一不可避免的强制布局），
+    // 之后只写位置，不再回读。
     panel.classList.add('visible');
     const panelRect = panel.getBoundingClientRect();
     let left = rect.left + (rect.width - panelRect.width) / 2;
@@ -2751,10 +2775,21 @@ function main_setup_tabs_wheel() {
             e.preventDefault();
         }
     }, { passive: false });
-    // 滚动/尺寸变化时同步两侧渐隐提示
-    el.addEventListener('scroll', main_update_tabs_scroll_fade, { passive: true });
-    window.addEventListener('resize', main_update_tabs_scroll_fade);
+    // 滚动/尺寸变化时同步两侧渐隐提示。scroll 是高频事件，每次都要读
+    // scrollWidth（强制布局），因此用 rAF 合批：一帧最多读一次。
+    el.addEventListener('scroll', main_schedule_tabs_scroll_fade, { passive: true });
+    window.addEventListener('resize', main_schedule_tabs_scroll_fade);
     main_update_tabs_scroll_fade();
+}
+
+// scroll/resize 的 rAF 合批入口（同一帧内只排一次）。
+let _tabs_fade_raf = 0;
+function main_schedule_tabs_scroll_fade() {
+    if (_tabs_fade_raf) return;
+    _tabs_fade_raf = requestAnimationFrame(() => {
+        _tabs_fade_raf = 0;
+        main_update_tabs_scroll_fade();
+    });
 }
 
 /** 依据滚动位置切换标签栏两侧渐隐（fade-left / fade-right 类） */
@@ -2767,12 +2802,51 @@ function main_update_tabs_scroll_fade() {
     el.classList.toggle('fade-right', scrollable && el.scrollLeft < max_scroll - 2);
 }
 
+// 同一任务里 main_update_tabs 常被连调两三次（切标签前后 + main_update_ui_state）。
+// 每次都是全量 replaceChildren：标签节点与它们的点击/中键/右键/拖拽监听全部重建。
+// 状态没变时直接跳过；重试定时器也必须有出口（旧实现容器缺失时每 200ms 永久重试）。
+let _tabs_render_sig = null;
+let _tabs_retry_timer = null;
+let _tabs_retry_count = 0;
+
+function _tabs_state_signature() {
+    const reader = window.documentReaderManager;
+    const settingsPanel = document.getElementById('settingsPanel');
+    const settingsVisible = !!(settingsPanel && settingsPanel.style.display === 'flex');
+    const files = (state.fileList || [])
+        .map(f => (f && f.name ? f.name : '') + (f && f.is_loading ? '\u0001L' : ''))
+        .join('\u0001');
+    return [
+        files,
+        reader?.is_open === true ? 1 : 0,
+        reader?._switching || 0,
+        reader?._loading_index ?? -1,
+        reader?.folder_index ?? -1,
+        state.settingsOpen ? 1 : 0,
+        settingsVisible ? 1 : 0,
+        window.i18n?.current_locale || '',
+    ].join('\u0002');
+}
+
 function main_update_tabs() {
     const tabsContainer = document.getElementById('titlebarTabs');
     if (!tabsContainer) {
-        setTimeout(main_update_tabs, 200);
+        if (_tabs_retry_timer || _tabs_retry_count >= 25) return;
+        _tabs_retry_timer = setTimeout(() => {
+            _tabs_retry_timer = null;
+            _tabs_retry_count++;
+            main_update_tabs();
+        }, 200);
         return;
     }
+    _tabs_retry_count = 0;
+    if (_tabs_retry_timer) {
+        clearTimeout(_tabs_retry_timer);
+        _tabs_retry_timer = null;
+    }
+    const sig = _tabs_state_signature();
+    if (sig === _tabs_render_sig) return;
+    _tabs_render_sig = sig;
     const fileList = state.fileList || [];
     const isReaderOpen = window.documentReaderManager?.is_open === true;
 
@@ -3225,8 +3299,10 @@ function main_setup_maximize_state_sync() {
         .map(id => document.getElementById(id))
         .filter(Boolean);
     let syncing = false;
+    let pending = false;
+    let sync_timer = null;
     const sync = async () => {
-        if (syncing) return;
+        if (syncing) { pending = true; return; }
         syncing = true;
         try {
             const maximized = await getCurrentWindow().isMaximized();
@@ -3236,9 +3312,16 @@ function main_setup_maximize_state_sync() {
             }
         } catch (_) {} finally {
             syncing = false;
+            if (pending) { pending = false; sync(); }
         }
     };
-    getCurrentWindow().onResized(() => { sync(); }).catch(() => {});
+    // 拖拽改变窗口大小会连续产生大量 onResized；isMaximized 是跨进程调用，
+    // 每个事件都发一次只会让 IPC 排队。等尺寸稳定 150ms 再查一次。
+    const schedule_sync = () => {
+        if (sync_timer) clearTimeout(sync_timer);
+        sync_timer = setTimeout(() => { sync_timer = null; sync(); }, 150);
+    };
+    getCurrentWindow().onResized(() => { schedule_sync(); }).catch(() => {});
     sync();
 }
 
@@ -3874,6 +3957,20 @@ window.main_show_close_confirm_dialog = main_show_close_confirm_dialog;
 // 图片导入、拍照保存、PDF处理
 
 
+// imageList 无上限时每个 blob URL 都被永久钉在内存里（唯一的重置函数目前没有
+// 调用点），与 sourceDataStore（50）同口径按最旧淘汰。
+const MAX_IMAGE_LIST_CACHE = 50;
+
+function main_revoke_image_blob(imgData) {
+    if (!imgData) return;
+    if (imgData.full && imgData.full.startsWith('blob:')) {
+        URL.revokeObjectURL(imgData.full);
+    }
+    if (imgData.thumbnail && imgData.thumbnail.startsWith('blob:') && imgData.thumbnail !== imgData.full) {
+        URL.revokeObjectURL(imgData.thumbnail);
+    }
+}
+
 async function main_save_image_to_list_no_highlight(img, name, captureFilter) {
     const blob = await fetch(img.src).then(r => r.blob());
     const blobUrl = URL.createObjectURL(blob);
@@ -3889,6 +3986,9 @@ async function main_save_image_to_list_no_highlight(img, name, captureFilter) {
     };
     
     state.imageList.push(imgData);
+    while (state.imageList.length > MAX_IMAGE_LIST_CACHE) {
+        main_revoke_image_blob(state.imageList.shift());
+    }
 }
 
 window.main_save_image_to_list_no_highlight = main_save_image_to_list_no_highlight;
@@ -3935,14 +4035,7 @@ function main_delete_image_layer() {
 }
 
 function main_delete_image_blob_urls() {
-    state.imageList.forEach(imgData => {
-        if (imgData.full && imgData.full.startsWith('blob:')) {
-            URL.revokeObjectURL(imgData.full);
-        }
-        if (imgData.thumbnail && imgData.thumbnail.startsWith('blob:') && imgData.thumbnail !== imgData.full) {
-            URL.revokeObjectURL(imgData.thumbnail);
-        }
-    });
+    state.imageList.forEach(imgData => main_revoke_image_blob(imgData));
 }
 
 function main_delete_pdf_blob_urls(docNumber) {
@@ -4182,7 +4275,11 @@ function main_add_recent_file(filePath) {
                 }
                 latest[idx].size = size;
                 localStorage.setItem(RECENT_FILES_KEY, JSON.stringify(latest));
-                window.main_render_recent_files?.(latest);
+                // 只补这一个字段：整表重渲染会重建每一行的节点与监听（打开一个
+                // 文件时第二次全量重建）。行不在屏幕上（被过滤/被移除）才回退。
+                if (!window.main_update_recent_file_row?.(filePath, size)) {
+                    window.main_render_recent_files?.(latest);
+                }
             }).catch(() => {});
         }
         files.unshift(entry);
