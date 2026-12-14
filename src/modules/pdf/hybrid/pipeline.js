@@ -20,6 +20,40 @@
 // 单页 span 上限：密集文字页成千上万个 span 是 DOM 卡顿源，超过就不建选择层
 const MAX_TEXT_DIVS = 4000;
 
+/**
+ * 预读文本流并计数（见 MAX_TEXT_DIVS）。TextLayer 对每个带 str 的 item 建一个
+ * span，所以 items 数是 span 数的上界：超限立即取消流，一个 span 都不建。
+ * 未超限时返回 TextLayer 可直接消费的 TextContent（pump 只消费
+ * items/styles/lang，与逐块投递原始流等价）；非流输入（测试桩/旧调用方
+ * 直接给 TextContent）原样返回，只在带 items 时预判。
+ */
+async function _collect_text_content(source, limit) {
+    if (!source || typeof source.getReader !== 'function') {
+        return (source?.items?.length || 0) > limit ? null : source;
+    }
+    const reader = source.getReader();
+    const items = [];
+    const styles = Object.create(null);
+    let lang = null;
+    try {
+        for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            const chunk_items = value?.items || [];
+            if (items.length + chunk_items.length > limit) {
+                try { await reader.cancel(); } catch (_) {}
+                return null;
+            }
+            for (const item of chunk_items) items.push(item);
+            if (value?.styles) Object.assign(styles, value.styles);
+            if (lang == null) lang = value?.lang ?? null;
+        }
+    } finally {
+        try { reader.releaseLock(); } catch (_) {}
+    }
+    return { items, styles, lang };
+}
+
 export function create_hybrid_pipeline(deps) {
     return new HybridPagePipeline(deps);
 }
@@ -89,12 +123,24 @@ class HybridPagePipeline {
             container.style.pointerEvents = 'none';
             el.insertBefore(container, el.firstChild);
 
+            // MAX_TEXT_DIVS 的语义是「密集页不建选择层」，必须在建 span 之前判断：
+            // 先逐块读文本流计数，超限立即取消。
+            const text_content = await _collect_text_content(pdf_page.streamTextContent(), MAX_TEXT_DIVS);
+            if (!text_content) {
+                this._cleanup(container, layer);
+                return false;
+            }
+            if (!alive()) {
+                this._cleanup(container, layer);
+                return false;
+            }
+
             layer = new mod.TextLayer({
-                textContentSource: pdf_page.streamTextContent(),
+                textContentSource: text_content,
                 container, viewport,
             });
             await layer.render();
-            if (!alive() || (layer.textDivs?.length || 0) > MAX_TEXT_DIVS) {
+            if (!alive()) {
                 this._cleanup(container, layer);
                 return false;
             }

@@ -150,13 +150,17 @@ let pdf_doc = null;
 // reqId -> 渲染任务（支持按请求取消；force 重渲染/虚拟化卸载都会触发）
 const render_tasks = new Map();
 
-// pageNum -> PDFPageProxy 的小型 LRU（上限 4 页）：多指令并发下同页重复指令
+// pageNum -> PDFPageProxy 的小型 LRU：多指令并发下同页重复指令
 // （档内缩放重渲染、被抢占后重排、位图缓存失效回源）直接复用已解析页对象，
 // 免去重复 getPage 解析（每页 10~50ms，发生在渲染线程内但仍是总延迟）。
+// 容量必须覆盖翻页预渲染窗口（±10 页、最多 20 页不同页）：预渲染是按距离
+// 逐个访问不同页的，纯 LRU 在窗口大于容量时会把刚渲染完的页立刻驱逐，
+// 用户翻回时必然未命中，预渲染省下的解析全部作废。取 12 覆盖窗口的最近
+// 一半；每个条目是一个已解析页对象（含 operator list），再大内存收益递减。
 // 内存仍有界：仅在 LRU 驱逐时 cleanup；页面有未完成渲染任务时 pdf.js 的
 // cleanup() 是安全空操作（内部会跳过在用数据），驱逐竞态无害。
 const page_cache = new Map();
-const PAGE_CACHE_MAX = 4;
+const PAGE_CACHE_MAX = 12;
 
 async function _get_page(num) {
     let page = page_cache.get(num);
@@ -216,6 +220,14 @@ self.onmessage = async (e) => {
 
             case 'render': {
                 const { req, pageNum, cssW, dpr, rotation } = msg;
+                // 整页画布小池（挂在 worker 全局上跨消息存活）：transferToImageBitmap()
+                // 只把位图移交出去，画布与 2D context 本身仍可复用，同尺寸连续页
+                // （预渲染、缩放重渲染）不必每页重新分配整页 backing store。
+                // 条数/字节双上限：整页画布很大，只按条数封顶在放大态仍会常驻数百 MB。
+                const pool = self.__vp_render_canvas_pool || (self.__vp_render_canvas_pool = {
+                    map: new Map(), bytes: 0, max_entries: 2, max_bytes: 64 * 1024 * 1024,
+                });
+                let slot = null;
                 try {
                     if (!pdf_doc) throw new Error('render worker: document not open');
                     const page = await _get_page(pageNum);
@@ -233,9 +245,25 @@ self.onmessage = async (e) => {
                     const w = Math.max(1, Math.ceil(viewport.width));
                     const h = Math.max(1, Math.ceil(viewport.height));
 
-                    // 每次渲染新建 OffscreenCanvas；transferToImageBitmap 后整体移交主线程
-                    const canvas = new OffscreenCanvas(w, h);
-                    const ctx = canvas.getContext('2d', { alpha: false });
+                    // 复用整页画布（按尺寸池化）；未命中才新建
+                    const ckey = w + 'x' + h;
+                    slot = pool.map.get(ckey) || null;
+                    if (slot) {
+                        pool.map.delete(ckey);
+                        pool.bytes -= slot.bytes;
+                    } else {
+                        const fresh = new OffscreenCanvas(w, h);
+                        slot = {
+                            canvas: fresh,
+                            ctx: fresh.getContext('2d', { alpha: false }),
+                            bytes: w * h * 4,
+                        };
+                    }
+                    const canvas = slot.canvas;
+                    const ctx = slot.ctx;
+                    // transfer 之后画布位图已被重置，白底与变换必须每页重建
+                    // （alpha:false 下不能依赖上一页的残留内容）。
+                    if (typeof ctx.reset === 'function') ctx.reset();
                     ctx.setTransform(1, 0, 0, 1, 0, 0);
                     ctx.fillStyle = '#fff';
                     ctx.fillRect(0, 0, w, h);
@@ -256,6 +284,16 @@ self.onmessage = async (e) => {
                     render_tasks.delete(req);
 
                     const bitmap = canvas.transferToImageBitmap();
+                    // 归还画布：同尺寸已有条目或超上限时直接释放 backing store
+                    if (!pool.map.has(ckey) && pool.map.size < pool.max_entries &&
+                        pool.bytes + slot.bytes <= pool.max_bytes) {
+                        pool.map.set(ckey, slot);
+                        pool.bytes += slot.bytes;
+                    } else {
+                        canvas.width = 0;
+                        canvas.height = 0;
+                    }
+                    slot = null;
                     self.postMessage(
                         { type: 'render-done', req, width: w, height: h, pageW: base.width, pageH: base.height, bitmap },
                         [bitmap]
@@ -264,6 +302,11 @@ self.onmessage = async (e) => {
                     // 同页重复指令直接复用，不重复解析
                 } catch (err) {
                     render_tasks.delete(req);
+                    // 取消/失败：不复用（在途任务可能还在写这块画布），立即释放
+                    if (slot) {
+                        try { slot.canvas.width = 0; slot.canvas.height = 0; } catch (_) {}
+                        slot = null;
+                    }
                     self.postMessage({
                         type: 'render-error',
                         req,
@@ -311,6 +354,14 @@ self.onmessage = async (e) => {
                 render_tasks.forEach(t => { try { t.cancel(); } catch (_) {} });
                 render_tasks.clear();
                 page_cache.clear();
+                // 画布池随文档关闭一起失效：池按尺寸复用、与文档无关，
+                // 但关闭后继续常驻整页 backing store 没有意义。
+                if (self.__vp_render_canvas_pool) {
+                    for (const s of self.__vp_render_canvas_pool.map.values()) {
+                        try { s.canvas.width = 0; s.canvas.height = 0; } catch (_) {}
+                    }
+                    self.__vp_render_canvas_pool = null;
+                }
                 if (pdf_doc) {
                     try { pdf_doc.destroy(); } catch (_) {}
                     pdf_doc = null;
