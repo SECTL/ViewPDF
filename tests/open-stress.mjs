@@ -11,9 +11,10 @@
  * 用法：node tests/open-stress.mjs
  */
 import fs from 'node:fs';
+import { read_reader_source } from './_reader-source.mjs';
 
 const MAIN = fs.readFileSync('src/main.js', 'utf8').replace(/\r\n/g, '\n');
-const DR = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8').replace(/\r\n/g, '\n');
+const DR = read_reader_source().replace(/\r\n/g, '\n');
 
 let pass = 0, fail = 0;
 const ok = (label, cond, extra = '') => {

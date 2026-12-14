@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { read_reader_source } from './_reader-source.mjs';
 
 const HARNESS = 'tests/native-file-io.mjs';
 const FILES = ['src/main.js', 'src-tauri/src/lib.rs', 'src-tauri/src/md5.rs',
@@ -16,10 +17,13 @@ const FILES = ['src/main.js', 'src-tauri/src/lib.rs', 'src-tauri/src/md5.rs',
     // 不能让整个变异套件在 readFileSync 阶段就崩掉（那样一条守卫都跑不到）。
     ].filter(f => fs.existsSync(f));
 const ORIG = Object.fromEntries(FILES.map(f => [f, fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n')]));
+// 阅读器源码已拆分：这一项换成全部 reader 模块的拼接源码（变异锚点照旧唯一匹配）。
+ORIG['src/modules/pdf/document_reader.js'] = read_reader_source();
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'native-io-mut-'));
 fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
 fs.copyFileSync(HARNESS, path.join(tmpDir, HARNESS));
+fs.copyFileSync('tests/_reader-source.mjs', path.join(tmpDir, 'tests', '_reader-source.mjs'));
 for (const f of FILES) {
     const dst = path.join(tmpDir, f);
     fs.mkdirSync(path.dirname(dst), { recursive: true });

@@ -9,6 +9,7 @@
  */
 import fs from 'node:fs';
 import { create_hybrid_pipeline } from '../src/modules/pdf/hybrid/pipeline.js';
+import { read_reader_source } from './_reader-source.mjs';
 
 const read = p => fs.readFileSync(p, 'utf8');
 const strip = t => t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
@@ -240,7 +241,7 @@ console.log('\n=== 2. 关闭开关 / 生命周期 ===');
 /* ══════════ 3. 隔离边界（静态） ══════════ */
 console.log('\n=== 3. 隔离边界 ===');
 {
-    const reader = strip(read('src/modules/pdf/document_reader.js'));
+    const reader = strip(read_reader_source());
     const pipeline = strip(read('src/modules/pdf/hybrid/pipeline.js'));
     const ENTRY = '_hybrid?.render(page_index, page_data, {';
     eq('document_reader.js 中 hybrid 总入口出现 1 次', (reader.split(ENTRY).length - 1), 1);

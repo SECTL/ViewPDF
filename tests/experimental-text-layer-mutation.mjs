@@ -3,11 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { read_reader_source } from './_reader-source.mjs';
 
 const HARNESS = 'tests/experimental-text-layer.mjs';
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hybrid-mut-'));
 fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
 fs.cpSync(HARNESS, path.join(tmpDir, HARNESS));
+fs.copyFileSync('tests/_reader-source.mjs', path.join(tmpDir, 'tests', '_reader-source.mjs'));
 fs.cpSync('src', path.join(tmpDir, 'src'), { recursive: true });
 fs.mkdirSync(path.join(tmpDir, 'src-tauri', 'src'), { recursive: true });
 fs.cpSync('src-tauri/src/lib.rs', path.join(tmpDir, 'src-tauri/src/lib.rs'));
@@ -15,6 +17,10 @@ fs.cpSync('src-tauri/src/lib.rs', path.join(tmpDir, 'src-tauri/src/lib.rs'));
 const P = 'src/modules/pdf/hybrid/pipeline.js';
 const R = 'src/modules/pdf/document_reader.js';
 const C = 'src/styles.css';
+// 阅读器源码已拆分：临时树里删掉 reader 目录，只留拼接后的 document_reader.js，
+// harness 从 cwd 读到的就是这份（变异 R 时也只改它）。
+fs.rmSync(path.join(tmpDir, 'src/modules/pdf/reader'), { recursive: true, force: true });
+fs.writeFileSync(path.join(tmpDir, R), read_reader_source(), 'utf8');
 const M = [
     {
         label: '管线改为接管视觉（return true）',

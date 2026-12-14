@@ -8,6 +8,7 @@
  * 关闭弹窗即销毁，不进标签列表；Word 需先打开。
  */
 import fs from 'node:fs';
+import { read_reader_source } from './_reader-source.mjs';
 
 const read = (p) => fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
 function strip(s) {
@@ -39,7 +40,7 @@ const INIT = strip(read('src/init.js'));
 const MAIN = read('src/main.js');
 const MAIN_STRIP = strip(MAIN);
 const INFO = read('src/modules/pdf/doc-info.js');
-const READER = read('src/modules/pdf/document_reader.js');
+const READER = read_reader_source();
 
 console.log('--- 源码契约 ---');
 ok('入口不在主页侧边栏', !/id="sideDocInfo"/.test(HTML));

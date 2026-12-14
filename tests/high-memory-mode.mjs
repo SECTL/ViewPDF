@@ -1,9 +1,10 @@
 // 高内存模式回归守卫：内存充裕的电脑主动开启后，预加载/预挂载/缓存窗口放大。
 // 默认必须关闭；开关经设置面板 → settings.js → init/main → apply_perf_tier 全链路接通。
 import fs from 'node:fs';
+import { read_reader_source } from './_reader-source.mjs';
 
 const RS = fs.readFileSync('src-tauri/src/lib.rs', 'utf8');
-const DR = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8');
+const DR = read_reader_source();
 const PANEL = fs.readFileSync('src/modules/settings/settings-panel.js', 'utf8');
 const SET = fs.readFileSync('src/modules/settings/settings.js', 'utf8');
 const INIT = fs.readFileSync('src/init.js', 'utf8');

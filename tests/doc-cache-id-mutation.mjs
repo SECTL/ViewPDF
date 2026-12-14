@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { read_reader_source } from './_reader-source.mjs';
 
 const FILES = [
   'src/modules/pdf/document_reader.js',
@@ -18,6 +19,9 @@ const FILES = [
   'src/locales/zh-CN.json',
 ];
 const ORIG = Object.fromEntries(FILES.map(f => [f, fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n')]));
+// 阅读器源码已拆分：document_reader.js 这一项换成全部 reader 模块的拼接源码，
+// 变异锚点照旧在拼接文本上唯一匹配；harness 在临时目录里只读到这份拼接文件。
+ORIG['src/modules/pdf/document_reader.js'] = read_reader_source();
 const DR = FILES[0], PWD = FILES[1], MAIN = FILES[2], LIB = FILES[3], MD5 = FILES[4], ZH = FILES[5];
 const H = 'tests/doc-cache-id.mjs';
 
@@ -41,8 +45,10 @@ const MUT = [
   {
     label: '后台哈希又变回整份读',
     expect: '后台哈希分块读取', file: LIB,
-    from: 'hash_file_streaming(&canonical)',
-    to: "md5::md5_hex(&std::fs::read(&canonical).map_err(|e| e.to_string())?)",
+    // 带上 `match ` 前缀：Word 转换路径也会流式哈希，裸锚点已不唯一。
+    // 这里要钉的是 file_hash_compute 那一处（harness 只扫该函数体）。
+    from: 'match hash_file_streaming(&canonical) {',
+    to: "match md5::md5_hex(&std::fs::read(&canonical).map_err(|e| e.to_string())?) {",
   },
   {
     label: '后台哈希取消重试',
@@ -85,6 +91,7 @@ for (const f of FILES) {
 }
 fs.mkdirSync(path.dirname(path.join(tmp, H)), { recursive: true });
 fs.copyFileSync(H, path.join(tmp, H));
+fs.copyFileSync('tests/_reader-source.mjs', path.join(tmp, 'tests', '_reader-source.mjs'));
 
 let pass = 0, fail = 0;
 for (const m of MUT) {

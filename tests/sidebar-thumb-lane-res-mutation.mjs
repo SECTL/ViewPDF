@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { read_reader_source } from './_reader-source.mjs';
 
 const HARNESS = 'tests/sidebar-thumb-lane-res.mjs';
 const FILES = [
@@ -16,6 +17,8 @@ const FILES = [
   ...fs.readdirSync('src/locales').filter(f => f.endsWith('.json')).map(f => `src/locales/${f}`),
 ];
 const ORIG = Object.fromEntries(FILES.map(f => [f, fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n')]));
+// 阅读器源码已拆分：这一项换成全部 reader 模块的拼接源码（变异锚点照旧唯一匹配）。
+ORIG['src/modules/pdf/document_reader.js'] = read_reader_source();
 const HOST = FILES[0], DR = FILES[1], CSS = FILES[2];
 const ZH = 'src/locales/zh-CN.json';
 
@@ -173,6 +176,7 @@ for (const f of FILES) {
 }
 fs.mkdirSync(path.dirname(path.join(tmp, HARNESS)), { recursive: true });
 fs.copyFileSync(HARNESS, path.join(tmp, HARNESS));
+fs.copyFileSync('tests/_reader-source.mjs', path.join(tmp, 'tests', '_reader-source.mjs'));
 
 let pass = 0, fail = 0;
 for (const m of M) {

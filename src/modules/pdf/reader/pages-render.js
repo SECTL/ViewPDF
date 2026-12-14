@@ -1,0 +1,1104 @@
+/**
+ * 文档阅读器 · 可见性扫描、预渲染队列与泵、页可见/隐藏生命周期、页加载、空闲预加载
+ *
+ * 从 document_reader.js 拆分（纯搬家，行为不变）。方法通过 install_pages_render()
+ * 安装到 DocumentReaderManager.prototype 上，this 语义与拆分前一致。
+ */
+import { NAV_PRERENDER_DISTANCE } from './constants.js';
+
+const pages_render_methods = {
+    /** 手动检查每页是否在视口中（用 offsetTop 数学推算，避免 getBoundingClientRect 布局抖动） */
+    _check_page_visibility() {
+        if (!this._scroll_container || !this.page_manager || !this._zoom_wrapper) return;
+
+        // 安全网：页数变化（惰性加载/动态增页）时重算布局，保证 _page_positions.total
+        // 与 _cached_top 覆盖全部页，移动边界与可见性扫描坐标不脱节。
+        const pl = this.page_manager.pages_list;
+        if (pl && pl.length && pl.length !== (this._page_positions?.tops?.length || 0)) {
+            this._compute_page_layout();
+            this._apply_page_positions();
+        }
+
+        this._dr_diag_sentinel('visibility');
+
+        if (this._dr_transform_changed || !this._cached_container_rect) {
+            this._ensure_container_rect();
+        }
+        const container_top = this._cached_container_rect.top;
+        const container_bottom = this._cached_container_rect.bottom;
+
+        const wrapper_top = this._cached_container_rect.wrapperTop;
+        const s = this.dr_scale;
+
+        let nearest_page = -1;
+        let nearest_dist = Infinity;
+        const viewport_center = (container_top + container_bottom) / 2;
+        const viewport_height = container_bottom - container_top;
+
+        // 滚动方向/速度感知：活动滚动时让预渲染窗口向滚动方向前倾，
+        // 使即将到达的页在入场前就完成栅格化（低 DPR 预渲染），避免白屏/卡顿被用户察觉。
+        // 方向约定（与初始化注释、紧急预渲染泵一致）：1=向文档后方（页码增大，
+        // dr_canvas_y 递减），-1=向文档开头。此前写成 dy>0→1 与约定相反，
+        // 导致下滑时紧急泵向「已滚过的后方页」预渲染——那些页随即被虚拟化
+        // 清理，再预渲染再清理，是快滑期间 mount/unmount 循环的直接燃料。
+        const now = performance.now();
+        let dir = 0;
+        let moving = false;
+        if (this._dr_last_vis_y !== undefined) {
+            const dy = this.dr_canvas_y - this._dr_last_vis_y;
+            if (dy !== 0) {
+                dir = dy < 0 ? 1 : -1;
+                this._dr_scroll_dir = dir;
+                this._dr_scroll_vel = Math.abs(dy);
+                this._dr_last_scroll_t = now;
+            }
+        }
+        this._dr_last_vis_y = this.dr_canvas_y;
+        if (now - (this._dr_last_scroll_t || 0) < 140 && (this._dr_scroll_vel || 0) > 1.5) {
+            moving = true;
+        }
+        // 预加载窗口：静止时前后各 prerender_distance 屏；滑动时前倾更多、
+        // 后方仍保留相当范围（旧实现 behind=1，往回滑一屏就触发现场加载）。
+        // 前倾窗口基于档位而非硬编码，低配机不会因过大窗口而栅格化过载。
+        const idle_span = this._prerender_distance || 10;
+        const ahead_screens = moving ? Math.max(idle_span, 12) : idle_span;
+        const behind_screens = moving ? Math.max(4, Math.floor(idle_span / 2)) : idle_span;
+        const prerender_top = container_top - behind_screens * viewport_height;
+        const prerender_bottom = container_bottom + ahead_screens * viewport_height;
+
+        if (this._page_positions.stale) {
+            this._batch_read_page_positions();
+        }
+        const total_pages = this.page_manager.pages_list.length;
+
+        let visible_pages = [];
+        let prerender_pages = [];
+        // 本帧可见集：hidden 改为差集式触发（见扫描循环后的说明），
+        // is_intersecting 的页先收集，扫描结束后与上一帧集合对比
+        const cur_visible = new Set();
+
+        // 退化防御：正常文档的扫描必然产出最近页（nearest 对所有扫描页无条件更新）。
+        // 全空只可能是位置缓存失效（如面板离屏/content-visibility 未布局时读到的
+        // offsetTop/Height 异常，二分起点越过全部页面）→ 强制重读位置并重扫一次。
+        // 否则首批渲染整体漏空：批注/瓦片/背景全部不初始化，需用户交互才恢复。
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const page_tops = this._page_positions.tops;
+            const page_heights = this._page_positions.heights;
+
+            // 二分查找第一个可能在预渲染范围内的页（page_bottom * s + wrapper_top > prerender_top）
+            const inv_s = s || 1;
+            const min_page_bottom = Math.max(0, (prerender_top - wrapper_top) * inv_s);
+            let start_i = 0;
+            {
+                let lo = 0, hi = total_pages;
+                while (lo < hi) {
+                    const mid = (lo + hi) >> 1;
+                    const pb = (page_tops[mid] ?? 0) + (page_heights[mid] ?? 0);
+                    if (pb < min_page_bottom) lo = mid + 1; else hi = mid;
+                }
+                start_i = lo;
+            }
+
+            for (let i = start_i; i < total_pages; i++) {
+                const page_data = this.page_manager.pages_list[i];
+                if (!page_data) continue;
+                // 虚拟化下远页可能已卸载（page_element 为 null），但缓存坐标仍有效，
+                // 必须继续扫描以在滚回视口时重新挂载；非虚拟化时无卸载，保持原守卫
+                if (!this._dom_virtualize() && !page_data.page_element) continue;
+
+                const page_top = page_tops[i] ?? 0;
+                const page_h = page_heights[i] ?? 0;
+                // 未完成布局的页（零尺寸）不参与可见性/最近页判定，避免把页码器拉到错误页
+                if (!(page_h > 0)) continue;
+                const page_bottom = page_top + page_h;
+
+                const visual_top = wrapper_top + page_top * s;
+                const visual_bottom = wrapper_top + page_bottom * s;
+
+                if (visual_top > prerender_bottom) break;
+
+                const is_intersecting = visual_bottom > container_top && visual_top < container_bottom;
+                const is_in_prerender_range = visual_bottom > prerender_top && visual_top < prerender_bottom;
+
+                if (is_intersecting) {
+                    visible_pages.push(i);
+                    cur_visible.add(i);
+                    this._on_page_visible(i);
+                } else if (is_in_prerender_range && this._prerender_enabled) {
+                    prerender_pages.push(i);
+                    // hidden 不在此处调用：窗口外的页永远扫不到、窗口内的页会被
+                    // 每帧无条件 hidden（重置清理定时器）——统一由扫描后的差集处理
+                }
+
+                const visual_center = (visual_top + visual_bottom) / 2;
+                const dist = Math.abs(visual_center - viewport_center);
+                if (dist < nearest_dist) {
+                    nearest_dist = dist;
+                    nearest_page = i;
+                }
+            }
+
+            if (total_pages > 0 && nearest_page === -1 && attempt === 0) {
+                // 首次扫描常在 transform 写入前测量容器矩形（面板离屏期），
+                // 重读位置与容器矩形后即可命中；仍空则由下方 active 兜底接管
+                this._batch_read_page_positions();
+                this._ensure_container_rect();
+                visible_pages = [];
+                prerender_pages = [];
+                nearest_page = -1;
+                nearest_dist = Infinity;
+                continue;
+            }
+            break;
+        }
+
+        // 终极兜底：两次扫描都空（缓存位置与真实布局在目标区域存在偏差）时，
+        // 至少保证当前页进入渲染管线——否则打开后目标页批注/DPR 全部缺失，
+        // 必须等用户交互触发一次成功扫描才恢复。
+        if (total_pages > 0 && visible_pages.length === 0 &&
+            this.active_page_index >= 0 && this.active_page_index < total_pages) {
+            const act = this.active_page_index;
+            if (this.page_manager.pages_list[act]?.page_element) {
+                this._dr_diag('visibility-active-fallback', { page: act + 1 });
+                cur_visible.add(act);
+                this._on_page_visible(act);
+            }
+        }
+
+        // ===== 精确 hidden（差集式） =====
+        // 扫描用二分起点 + 提前 break，只覆盖预渲染窗口内的页：窗口外的页永远
+        // 不会被 _on_page_hidden 扫到，is_visible 卡在 true（僵尸可见页）——逃过
+        // tile 销毁/虚拟化/blob 释放等全部 GPU 清理，DOM 与画布层只增不减，长文档
+        // 快速滚动时合成层内存暴涨（真机滑动卡顿的主源）；而窗口内的非可见页又被
+        // 每帧无条件 hidden，_gpu_cleanup_delay_ms 防抖定时器被反复重置、形同虚设。
+        // 改为：上帧可见、本帧不在可见集 → 才算真正离开视口，hidden 恰好一次。
+        //
+        // 翻页动画期间例外（2026-12 真机）：动画是 360ms 的 CSS 插值，而本扫描按
+        // **落点逻辑位置**判定。动画第一帧就把「起点可见、落点不可见」的旧页判 hidden，
+        // _on_page_hidden 会立即摘掉它的画布，可屏幕上旧页还在滑出 → 白一下。
+        // 所以动画中只合并进 _dr_prev_visible、不回收；动画结束的补扫（_dr_flip_animate_start
+        // 的定时器）再统一 hidden。
+        const prev_visible = this._dr_prev_visible;
+        if (this._dr_flip_anim_timer !== null) {
+            this._dr_prev_visible = prev_visible
+                ? new Set([...prev_visible, ...cur_visible])
+                : cur_visible;
+        } else {
+            if (prev_visible) {
+                for (const i of prev_visible) {
+                    if (!cur_visible.has(i)) this._on_page_hidden(i);
+                }
+            }
+            this._dr_prev_visible = cur_visible;
+        }
+
+        // 近邻预挂载：活动页前后各 PREMOUNT_NEAR_PAGES 页的真实 DOM 直接建好，
+        // 翻页/小幅滑动时它们已在文档树里，不必等进入视口才现场建 canvas（卡顿源）。
+        // 不走 _mount_allowed_offscreen 门控——那是为「远离视口的大量空壳页」设计的；
+        // 这里只挂 10 页近邻且每帧至多 2 页，成本可控，正是「直接放上去」的诉求。
+        if (this._dom_virtualize() && this._zoom_wrapper && nearest_page >= 0) {
+            let mounted = 0;
+            // 交替向前/向后，保证两侧同时被覆盖（最多 2 帧挂满前后各 5 页）
+            for (const step of [1, -1]) {
+                if (mounted >= 2) break;
+                for (let d = 1; d <= this._premount_near_pages; d++) {
+                    const idx = nearest_page + step * d;
+                    if (idx < 0 || idx >= total_pages) break;
+                    const pd = this.page_manager.pages_list[idx];
+                    if (!pd || pd.page_element) continue;
+                    if (pd.render_mode !== 'pdfjs' && !pd.loaded && !pd.image_url) continue;
+                    this._ensure_page_element(idx);
+                    if (++mounted >= 2) break;
+                }
+            }
+        }
+
+        // 主动预加载 keep_distance 范围内的图片（避免滚动到时白屏）
+        this._preload_nearby_images(nearest_page);
+
+        // 触发预渲染（按距离排序，优先渲染最近的页面）
+        if (prerender_pages.length > 0) {
+            this._schedule_prerender(prerender_pages, nearest_page);
+        }
+
+        // 活动滚动时启动"紧急预渲染泵"：用 rAF（每帧都触发，区别于 requestIdleCallback
+        // 在滚动期间会被浏览器节流/饿死）把滚动方向前方窗口内的页按低 DPR 预先栅格化，
+        // 确保它们真正进入视口前已就绪，用户完全无白屏感知。静止时由上方 idle 队列兜底。
+        //
+        // 必须要求**连续**两帧都在动（勿简化为 `if (moving)`）：单帧冲量不算。
+        // 程序化翻页（点按钮/按键）在几何上就是「一帧内 dy 巨大」，同样满足
+        // moving，泵随即按 _prerender_urgent_span=8 的窗口连续派发 1x 预渲染
+        // 并持续 200ms——实测一次「下一页」连带 4 页 1x 预渲染（80MB 位图、
+        // 4 次画布重分配），全部挤在同一条 48ms 全局提交节流上，翻页后有
+        // ~26 帧的提交尾巴。翻页是离散的、用户下一步只会去相邻页（那一张由
+        // _prerender_for_navigation 按全量 DPR 覆盖），不需要 8 页深的低清前瞻。
+        // 拖拽/惯性/滚轮/捏合的连续运动每帧都满足两帧判据，覆盖不受影响。
+        this._dr_moving_frames = moving ? ((this._dr_moving_frames || 0) + 1) : 0;
+        // 连点期间同样屏蔽泵：连点在几何上表现为连续运动帧，会满足上面的两帧
+        // 判据。但泵派发的是 _prerender_urgent_span=8 页深的 1x 预渲染
+        // （实测连点 8 次多出 p11~p14 四张 1x 位图 ≈ 80MB），这些页远在 4 次
+        // 点击之外，却要和「用户正要看的那一页」抢渲染线程槽位与 48ms 提交
+        // 节流。连点时真正需要的相邻页已由 _prerender_for_navigation 按全量
+        // DPR 覆盖，泵的深前瞻在这里是纯负收益。
+        // 惯性期不得重启紧急泵：_dr_start_momentum 已停泵，但本扫描每 33ms 推进
+        // _dr_last_scroll_t 会把 moving 重新判成 true，令泵在滑行中复活，派发 0.5x
+        // 占位图抢占被限流到 1 的 worker 槽位——正是 stop 想避免的情形。
+        if (moving && this._dr_moving_frames >= 2 && !this._dr_flipping_rapidly()
+            && !this._dr_momentum_active) {
+            this._dr_start_prerender_pump();
+        }
+
+        // 同步翻页器到距离视口中心最近的页。
+        // 防误切护栏：扫描未发现任何可见/预渲染候选（几何瞬态，如面板离屏、
+        // 容器矩形与 transform 不同步）时，nearest 不可信——此时切换 active
+        // 会把"当前页"拉到文档错误端，后续 near_active 门控全部失效
+        // （批注补建/预加载/预渲染都指向错误页），需交互才能恢复。
+        const has_scan_candidates = visible_pages.length > 0 || prerender_pages.length > 0;
+        if (nearest_page >= 0 && nearest_page !== this.active_page_index && has_scan_candidates) {
+            // 远跳两样本确认：布局/变换瞬态期间几何缓存可能单帧算出错误页
+            // （如 4→5 时闪 1/24）。跳变 >1 页需连续两帧一致才应用；
+            // 正常滚动/拖动滚动条每帧位移 ≤1 页，不受影响
+            if (Math.abs(nearest_page - this.active_page_index) > 1 &&
+                nearest_page !== this._pending_far_target) {
+                this._pending_far_target = nearest_page;
+            } else {
+                this._pending_far_target = -1;
+                this.active_page_index = nearest_page;
+                this.page_manager.current_index = nearest_page;
+                this._dr_diag('page', {
+                    to: nearest_page + 1,
+                    ...(this.page_manager.pages_list[nearest_page]?.tile_renderer?.diag_content_ratio?.() || {})
+                });
+                this._update_page_indicator();
+                this._sync_page_buttons();
+
+                // 切换 batch_draw 的 tileRenderer 引用到新页
+                // （无条件赋值：新页尚未建 tile 时置 null 也优于残留上一页引用）
+                if (this.batch_draw && nearest_page < this.page_manager.pages_list.length) {
+                    const pd = this.page_manager.pages_list[nearest_page];
+                    this.batch_draw._tileRenderer = pd.tile_renderer || null;
+                }
+            }
+        } else if (nearest_page === this.active_page_index) {
+            // 停留在原页：清除未确认的远跳登记
+            this._pending_far_target = -1;
+        }
+
+        // 去抖文档级 cleanup（滚动停止约 3 秒后释放 PDF.js 内部缓存）
+        const active_folder = this._get_active_folder();
+        if (active_folder?.pdfDoc?.cleanup) {
+            if (this._doc_cleanup_timer !== null) {
+                clearTimeout(this._doc_cleanup_timer);
+            }
+            this._doc_cleanup_timer = setTimeout(() => {
+                this._doc_cleanup_timer = null;
+                try {
+                    // cleanup() 返回 Promise，悬空调用在内部取消渲染时会抛 Uncaught
+                    active_folder.pdfDoc.cleanup()?.catch?.(() => {});
+                } catch (_) {}
+            }, 3000);
+        }
+    },
+
+    /** 主动预加载 keep_distance 范围内的图片（避免滚动到时白屏） */
+    _preload_nearby_images(active_page) {
+        if (active_page < 0) return;
+        const pages = this.page_manager.pages_list;
+        const start = Math.max(0, active_page - this._image_keep_distance);
+        const end = Math.min(pages.length - 1, active_page + this._image_keep_distance);
+
+        for (let i = start; i <= end; i++) {
+            if (i === active_page) continue;
+            const pd = pages[i];
+            if (!pd || pd.is_virtualized) continue;
+
+            const img = pd._img_el;
+            if (img && !img.hasAttribute('src') && img.dataset.src) {
+                img.src = img.dataset.src;
+            }
+
+            // PDF 页面不在这里加载：_load_pdf_page 对 pdfjs 页会以「可见页」身份
+            // 紧急栅格化（worker 队首），而该页此刻并不在视口，提交时会被
+            // `!is_visible && !is_prerender` 整帧丢弃——打开文档一圈 ±keep_distance
+            // 的页全部白栅格化一遍，还插到真正可见页请求前面。
+            // 离屏页统一交给 _schedule_prerender / 紧急预渲染泵（is_prerender=true，
+            // 结果会进位图缓存），这里只负责图片页。
+            if (pd.render_mode !== 'pdfjs' && !pd.loaded && this.folder_index >= 0) {
+                this._load_pdf_page(i);
+            }
+        }
+    },
+
+    // ====== 预渲染调度 ======
+
+    /** 预渲染候选判据（窗口内单页）：可见/在途/已卸载/无 DOM/已达标/方向后方一律跳过 */
+    _prerender_candidate_ok(i) {
+        const pd = this.page_manager.pages_list[i];
+        if (!pd || pd.is_visible || pd.pdf_render_promise) return false;
+        // 已虚拟化卸载的页不预渲染：主动重建（挂载→渲染）会被
+        // _cleanup_hidden_page_gpu 再次卸载，快滑期间形成每页多次的
+        // mount/unmount 循环（实测 40 页文档下滑一次 ~320 次无效挂载）。
+        // 滚回需要时由位图缓存快速回贴兜底，无需提前重建。
+        if (pd.is_virtualized || !pd.page_element) return false;
+        // 已渲染达标（或密度更高）的页不重复预渲染
+        if (this._prerender_already_adequate(i, pd)) return false;
+        // 已滚离视口（滚动方向后方）的页不预渲染：用户经过时已渲染过，
+        // 此处重渲染的成果只会被随后的虚拟化清掉。方向未知时放行
+        //（此时队列多来自静态 idle 补扫，无方向性浪费）。
+        const dir = this._dr_scroll_dir || 0;
+        if (dir > 0 && i < this.active_page_index) return false;
+        if (dir < 0 && i > this.active_page_index) return false;
+        return true;
+    },
+
+    /** page_indices 由扫描循环按页序 push（升序）；二分确认 idx 真在窗口里
+     *  ——窗口可能因零尺寸页/缺页而不连续，不能只靠首尾边界。 */
+    _prerender_window_has(arr, idx) {
+        let l = 0, r = arr.length - 1;
+        while (l <= r) {
+            const m = (l + r) >> 1;
+            const v = arr[m];
+            if (v === idx) return true;
+            if (v < idx) l = m + 1; else r = m - 1;
+        }
+        return false;
+    },
+
+    /** 调度预渲染任务（按距离排序，使用 requestIdleCallback 或 rAF） */
+    _schedule_prerender(page_indices, active_page) {
+        // 队列深度：与档位的预渲染窗口同源（prerender_urgent_span：low 10 / balanced 16
+        // / high 22），**不要**写死一个小常数。
+        // 曾经写死 5，而预渲染窗口是 prerender_distance 屏（balanced=10 屏）——
+        // 窗口内 90% 的页进不了队列，只能等用户快滑到了才现场栅格化。扫描件
+        // （每页一张 DCTDecode JPEG）那种页的耗时几乎全在解码上，表现就是
+        // 「滑到才加载、滑到就白一下」。队列填满窗口后，翻页/快滑的落点早已就绪。
+        // 上限仍由渲染线程宿主的 _prerender_queue_max（6）兜底，不会无限堆积。
+        const queue_max = Math.max(5, this._prerender_urgent_span || 8);
+        // 按距离从近到远向外收集，收满 queue_max 立即停止：旧实现对整个窗口
+        // filter（每页一次 _prerender_already_adequate → DPR 计算）再 sort，
+        // 缩到 0.25x 时窗口上百页 = 每帧上百次纯计算 + 排序 + 两次数组分配。
+        // 向外推进（同距离先小页）与旧「稳定 sort by |i-active|」的产出逐项一致。
+        const sorted = [];
+        const lo = page_indices[0];
+        const hi = page_indices[page_indices.length - 1];
+        const push = (idx) => {
+            if (idx < lo || idx > hi) return;
+            if (!this._prerender_window_has(page_indices, idx)) return;
+            if (this._prerender_candidate_ok(idx)) sorted.push(idx);
+        };
+        for (let d = 0; sorted.length < queue_max
+            && (active_page - d >= lo || active_page + d <= hi); d++) {
+            if (d === 0) push(active_page);
+            else {
+                push(active_page - d);
+                if (sorted.length < queue_max) push(active_page + d);
+            }
+        }
+        this._prerender_queue = sorted;
+
+        // 如果没有正在预渲染的任务，启动预渲染
+        if (!this._is_prerendering && this._prerender_queue.length > 0) {
+            this._process_prerender_queue();
+        }
+    },
+
+    /** 处理预渲染队列（使用 requestIdleCallback 避免阻塞主线程） */
+    _process_prerender_queue() {
+        if (this._prerender_queue.length === 0 || !this._prerender_enabled) {
+            this._is_prerendering = false;
+            return;
+        }
+
+        this._is_prerendering = true;
+
+        const process_next = () => {
+            if (this._prerender_queue.length === 0 || !this._prerender_enabled) {
+                this._is_prerendering = false;
+                return;
+            }
+
+            const page_index = this._prerender_queue.shift();
+            const page_data = this.page_manager.pages_list[page_index];
+
+            // 如果页面已可见或正在渲染，跳过
+            if (!page_data || page_data.is_visible || page_data.pdf_render_promise) {
+                this._process_prerender_queue();
+                return;
+            }
+
+            // 使用 requestIdleCallback 在空闲时预渲染
+            const prerender_fn = () => {
+                this._prerender_page(page_index).then(() => {
+                    // 继续处理下一个
+                    this._process_prerender_queue();
+                }).catch((err) => {
+                    // 预渲染被取消（页面转为可见、被 force 渲染接管）是预期路径：
+                    // 必须捕获并继续驱动队列，否则既抛 Uncaught 又会让队列永久卡死
+                    if (err?.name !== 'RenderingCancelledException') {
+                        console.warn('[document_reader] 预渲染失败:', err);
+                    }
+                    this._process_prerender_queue();
+                });
+            };
+
+            if (window.requestIdleCallback) {
+                window.requestIdleCallback(prerender_fn, { timeout: 1000 });
+            } else {
+                // 降级：使用 setTimeout
+                setTimeout(prerender_fn, 50);
+            }
+        };
+
+        process_next();
+    },
+
+    /** 预渲染单个页面（PDF 渲染 / 图片预加载）
+     *  @param {boolean} skip_mount_gate - 翻页邻页专用：目标邻域已由调用方在冲量里
+     *   显式挂载并校验过 wrapper_keep 窗口，不能再被「连续移动窗口」挡下——
+     *   那道门是为滚动路径设计的，翻页前若刚滑过一次，100ms 窗口未到期会
+     *   把翻页预渲染整片挡掉，正是「翻页后短暂空白」的成因。默认 false，
+     *   idle 队列 / 紧急泵等其余调用点行为不变。 */
+    async _prerender_page(page_index, skip_mount_gate = false) {
+        const page_data = this.page_manager.pages_list[page_index];
+        if (!page_data || page_data.is_visible || page_data.pdf_render_promise) return;
+
+        // 已虚拟化/已滚离的页不预渲染（理由同 _schedule_prerender 的过滤）：
+        // 重建成果会被虚拟化清理再次卸载，形成 mount/unmount 循环
+        if (page_data.is_virtualized) return;
+        if (this._dom_virtualize() && !this._in_mount_window(page_index)) return;
+        // 滑动期不挂视口外的页：现场建 DOM 正是滑动卡顿的主源，等停手 100ms 再追平
+        if (!skip_mount_gate && !this._mount_allowed_offscreen(page_index)) return;
+        // 已有不低于预渲染目标的成图：重复派发只会空转一轮守卫判定
+        if (this._prerender_already_adequate(page_index, page_data)) return;
+
+        // 确保页面 DOM 已创建：虚拟化下须先建外层包裹（page_element），
+        // 否则 _render_pdf_page_direct 会因 page_element 为 null 直接 return（白预渲染）
+        if (this._dom_virtualize()) this._ensure_page_element(page_index);
+        this._ensure_page_runtime_dom(page_index);
+
+        // 如果是 PDF 页面，提前渲染
+        if (page_data.render_mode === 'pdfjs') {
+            // 与 _load_pdf_page 对 pdfjs 页的语义一致（loaded = 页已初始化）：
+            // 预渲染已建好完整页 DOM 与背景画布，必须让 _cleanup_hidden_page_gpu 的
+            // 虚拟化/卸载判据覆盖它。否则它永远不会被回收（从未成为可见页、也没有
+            // image_url），整页画布常驻到关闭文档。置位后远离窗口时照常 virtualize /
+            // unmount，成图仍由位图缓存与回贴快速路径保留。
+            page_data.loaded = true;
+            await this._render_pdf_page_direct(page_index, false, true);
+        } else {
+            // 图片页面：预加载图片（不初始化 tiles，留给 _on_page_visible 处理）
+            const img = page_data._img_el;
+            if (img && !img.hasAttribute('src') && img.dataset.src) {
+                img.src = img.dataset.src;
+            }
+        }
+    },
+
+    /** 翻页时预渲染前后 10 页，翻到即上屏（不等翻页才渲染）
+     *
+     * 历史：窗口曾是 ±1，理由是避免一次翻页连带 6 次整页栅格化、163MB 位图、
+     * ~26 帧提交尾巴（2026-10-02 实测）。但代价是翻到邻页/远页时经常还是
+     * 白屏或模糊 —— 产品要求改为「前后 10 页直接就绪、翻页零等待」，
+     * 用内存换响应速度。渲染线程宿主仍以 _prerender_queue_max 限制在途数量，
+     * 不会一口气派发 20 页。
+     *
+     * 这些页在 _pdf_desired_render_params 的预渲染分支里按全量 DPR 栅格化
+     * （dist <= NAV_PRERENDER_DISTANCE），翻到时无需再升清一次。 */
+    _prerender_for_navigation(target_index) {
+        if (!this._prerender_enabled) return;
+        // 换目标：上一批 ±10 的排队预渲染已过期，清掉避免跨翻页不断积压；
+        // 正文请求不受影响（cancel_queued_prerenders 只剔除 is_prerender 项）。
+        this._render_host?.cancel_queued_prerenders?.();
+
+        const pages = this.page_manager.pages_list;
+        const prerender_indices = [];
+
+        // 预渲染新页前后各 10 页：翻页后立刻补齐窗口，下次翻页时目标页已就绪
+        for (let offset = -NAV_PRERENDER_DISTANCE; offset <= NAV_PRERENDER_DISTANCE; offset++) {
+            const idx = target_index + offset;
+            if (idx >= 0 && idx < pages.length && idx !== this.active_page_index) {
+                const pd = pages[idx];
+                if (pd && !pd.is_visible && !pd.pdf_render_promise) {
+                    // DOM 预挂载（翻页语义专有，勿删）：
+                    // _schedule_prerender 的过滤条件是 `pd.is_virtualized ||
+                    // !pd.page_element → 丢弃`，理由是「主动重建的页会被随后的
+                    // 虚拟化清理再次卸载，形成 mount/unmount 循环」。该理由只对
+                    // **滚动中**成立——滚动方向的 DOM 预挂载由紧急预渲染泵按
+                    // 1 页/帧推进，而泵仅在 moving 时运转。
+                    // 程序化翻页是单帧冲量：moving 只在那一帧为真，泵来不及
+                    // 把目标邻域挂上，于是 p24~p34 全部因「无 DOM」被过滤掉
+                    // （实测跳转到远页：13 次 _render_pdf_page_direct 里只有
+                    // 2 次真正派发，p31~p35 一个都没预渲染）——跳转之后紧接着
+                    // 的下一页必然重新栅格化，正是「翻页有明显延迟」的来源。
+                    //
+                    // 这里显式挂载是安全的：目标邻域落在 wrapper_keep 窗口内，
+                    // _recycle_execute('unmount') 的卸载判据同为该窗口，
+                    // 挂载后不会被回收；且本次是冲量（无手势暂停），泵不会
+                    // 与本处形成对抗抖动。
+                    //
+                    // 窗口基准必须用 target_index 而非 active_page_index：
+                    // 远跳时 _check_page_visibility 的「远跳两样本确认」会让
+                    // active_page_index 滞后一帧（本函数正是紧跟在其后调用），
+                    // 用旧 active 量距会把目标邻域整片判到窗口外，远跳后预渲染
+                    // 覆盖仍然为零——正是要修的那个症状本身。
+                    if (this._dom_virtualize() && !pd.page_element && this._zoom_wrapper &&
+                        Math.abs(idx - target_index) <= this._wrapper_keep_distance) {
+                        this._ensure_page_element(idx);
+                    }
+                    prerender_indices.push(idx);
+                }
+            }
+        }
+
+        if (prerender_indices.length === 0) return;
+
+        // rAF 而非 rIC（2026-11-21）：_schedule_prerender 用 requestIdleCallback
+        // （timeout 1000ms）派发，但连点翻页本身在持续写 transform + 回贴提交，
+        // 浏览器几乎没有 idle 期——回调要等到 1000ms 超时才跑，那时用户早已
+        // 翻过好几页，预渲染全成废工；紧接着翻到目标页又得现场栅格化，正是
+        // 「翻页卡顿」的直接来源。这里 ±1 最多两页，按 rAF 派发（下一个合成帧
+        // 前必执行），使邻页在用户真正翻到之前就绪。
+        // 不复用 _prerender_queue：那是有方向过滤 + 长度上限的通用队列，
+        // 翻页邻域已在此处显式判定，且 _prerender_page 自带 in-flight /
+        // 虚拟化 / 挂载窗口 / 已达标四重守卫，重复入队反而摊薄目标页带宽。
+        const dispatch = () => {
+            if (!this.is_open || !this._prerender_enabled) return;
+            for (const idx of prerender_indices) {
+                const pd = this.page_manager.pages_list[idx];
+                if (!pd || pd.is_visible || pd.pdf_render_promise) continue;
+                // 邻域已在本方法里显式挂载并校验过 wrapper_keep 窗口，
+                // 不能再被「连续移动窗口」挡下（那道门为滚动设计）：
+                // 翻页前若刚滑过一次，100ms 未到期会挡掉整片翻页预渲染。
+                Promise.resolve(this._prerender_page(idx, true)).catch(() => {});
+            }
+        };
+        if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(dispatch);
+        } else {
+            this._schedule_prerender(prerender_indices, target_index);
+        }
+    },
+
+    /**
+     * 该页是否已有不低于预渲染目标的成图（预渲染调度去重判据）。
+     * 渲染完成后 pdf_render_promise 会被 finally 清空，「无在途承诺」
+     * 不能推出「没渲染过」——泵/队列若不加此判据，每帧都会把已渲染页
+     * 重新捞出来空转一轮（虚拟化过的页更会引发重渲染循环）。
+     */
+    _prerender_already_adequate(page_index, page_data) {
+        if (!page_data.page_element) return false;
+        // 提交挂起中（手势期）：成图已在路上，回贴时才写守卫参数
+        if (page_data._dr_commit_pending) return true;
+        if (!(page_data.pdf_render_css_width > 0)) return false;
+        const want = this._pdf_desired_render_params(page_index, page_data, true);
+        return page_data.pdf_render_css_width === want.css_w &&
+            (page_data.pdf_render_dpr || 0) >= want.target_dpr - 0.001;
+    },
+
+    /** 取消所有预渲染任务 */
+    _cancel_prerender() {
+        this._prerender_queue = [];
+        this._is_prerendering = false;
+        this._dr_stop_prerender_pump();
+    },
+
+    // ====== 紧急预渲染泵（滚动方向前瞻，rAF 驱动，无感知懒加载核心） ======
+
+    /** 启动紧急预渲染泵（幂等） */
+    _dr_start_prerender_pump() {
+        if (this._dr_prerender_pumping || !this._prerender_enabled || this._open_prerender_locked) return;
+        this._dr_prerender_pumping = true;
+        this._dr_prerender_pump_tick();
+    },
+
+    /** 停止紧急预渲染泵并清理 rAF */
+    _dr_stop_prerender_pump() {
+        this._dr_prerender_pumping = false;
+        if (this._dr_prerender_pump_raf !== null) {
+            cancelAnimationFrame(this._dr_prerender_pump_raf);
+            this._dr_prerender_pump_raf = null;
+        }
+    },
+
+    /** 泵单帧：在滚动方向前方窗口内挑出最近一个"未渲染且未可见"的页，低 DPR 预渲染 */
+    _dr_prerender_pump_tick() {
+        if (!this._dr_prerender_pumping || !this._prerender_enabled) {
+            this._dr_prerender_pumping = false;
+            return;
+        }
+        // 滚动已停止（超过容差窗口）→ 交还 idle 队列兜底，停止占用 rAF
+        if (performance.now() - (this._dr_last_scroll_t || 0) >= 200) {
+            this._dr_prerender_pumping = false;
+            return;
+        }
+        if (this._open_prerender_locked) {
+            this._dr_prerender_pumping = false;
+            return;
+        }
+
+        const pages = this.page_manager.pages_list;
+        const dir = this._dr_scroll_dir || 1;
+        const active = this.active_page_index;
+        const span = this._prerender_urgent_span || 9;
+        const step = dir > 0 ? 1 : -1;
+        const lo = Math.min(active, active + dir * span);
+        const hi = Math.max(active, active + dir * span);
+        // 手势期（滚动/惯性）切换泵的产出形态：1x 预渲染成果在停稳前既不上屏
+        // 也不入位图缓存（提交挂起），对滑行中的前缘页毫无即时价值；改派
+        // 0.5x 占位预渲染——占位豁免手势门控与提交挂起，完成立即上屏（页
+        // 尚未入视口就先画好），入视口瞬间有内容，停稳后恢复补扫统一升清。
+        // 占位位图小（0.25 面积）+ worker 队首优先派发，前缘覆盖随泵逐页推进。
+        const gesture = this._dr_renders_paused();
+
+        // DOM 预挂载（每 tick 至多 1 页，成本摊到帧间）：滚动方向前缘若存在
+        // 尚无包裹元素的页（被回收卸载过/虚拟化清理过），先重建骨架。只预挂
+        // wrapper_keep 窗口内的页——与回收窗口对齐，避免「预挂载→立刻被回收」
+        // 的对抗抖动。挂载后这些页进入占位预渲染候选，且入视口时
+        // _on_page_visible 的同步建层成本随之消失。
+        if (this._dom_virtualize() && this._zoom_wrapper) {
+            const keep = this._wrapper_keep_distance;
+            const plo = Math.min(active, active + dir * keep);
+            const phi = Math.max(active, active + dir * keep);
+            for (let i = active + step; i >= plo && i <= phi; i += step) {
+                const pd = pages[i];
+                if (!pd || pd.is_visible || pd.page_element) continue;
+                if (pd.render_mode !== 'pdfjs' && !pd.loaded && !pd.image_url) continue;
+                // 连续移动期不预挂 DOM。这一段是泵自己的挂载路径，**不经过**
+                // _prerender_page，所以 _mount_allowed_offscreen 的门控必须
+                // 在这里也接一道 —— 而滑动期恰好是这里在跑（gesture=true 时
+                // 泵走 _render_pdf_page_direct，同样绕过 _prerender_page）。
+                // 漏掉这一处，「滑动时不加载 DOM」在滑动路径上完全落空。
+                //
+                // 用 break 而非 continue：候选是按滚动方向逐页推进的，第一个
+                // 没有 DOM 的页就是最该挂的；它被挡说明门控生效，后面各页更远，
+                // 没有理由退而求其次去挂更远的页。末尾豁免由判据内部的
+                // MOUNT_TAIL_EXEMPT_PAGES 负责，真滑到最后几页时这里照样放行。
+                if (!this._mount_allowed_offscreen(i)) break;
+                this._ensure_page_element(i);
+                break;
+            }
+        }
+
+        let target = -1;
+        for (let i = active + step; i >= lo && i <= hi; i += step) {
+            const pd = pages[i];
+            if (!pd) continue;
+            if (pd.is_visible || pd.is_virtualized || pd.pdf_render_promise ||
+                pd._dr_commit_pending) continue;
+            // 两种模式通用：未挂载的页 _render_pdf_page_direct 会因 page_element 为
+            // null 直接 return，选它只会每帧空转同一目标（实测跳转到远页时
+            // 一次翻页 13 次调用里有 10 次是这类空转）。DOM 预挂载由本方法
+            // 上方的循环按 1 页/帧推进，挂上后自然进入候选。
+            if (!pd.page_element) continue;
+            if (gesture) {
+                // 占位只服务 pdfjs 页（渲染入口对其它模式直接 return）
+                if (pd.render_mode !== 'pdfjs') continue;
+                // 平移手势中 css_w 恒定：守卫非空 = 已有任何内容（含低清旧占位），
+                // 不重画，继续向前找真正空白的页——泵的意义是前缘覆盖；
+                // 变清晰/换参数由停稳后的恢复补扫统一处理
+                if (pd.pdf_render_css_width > 0) continue;
+                target = i;
+                break;
+            }
+            const can_pre = pd.render_mode === 'pdfjs'
+                ? true
+                : !!(pd._img_el && pd._img_el.dataset && pd._img_el.dataset.src);
+            // 非手势（结算尾段）：维持原 1x 预渲染。已渲染达标的页跳过
+            // （渲染完成后承诺即清空，仅凭承诺判重会每帧空转）；
+            // 未发起过渲染的页纳入前瞻预渲染。
+            if (can_pre && !this._prerender_already_adequate(i, pd)) {
+                target = i;
+                break;
+            }
+        }
+
+        if (target < 0) {
+            // 当前窗口内无待渲染页：若仍在滚动，下一帧继续扫描（span 随 active 推进）；
+            // 否则停止。用 rAF 续帧而非立即退出，覆盖"翻到新页后窗口前移"的情况。
+            this._dr_prerender_pump_raf = requestAnimationFrame(() => {
+                this._dr_prerender_pump_raf = null;
+                this._dr_prerender_pump_tick();
+            });
+            return;
+        }
+
+        this._dr_prerender_pump_raf = requestAnimationFrame(() => {
+            this._dr_prerender_pump_raf = null;
+            const work = gesture
+                ? this._render_pdf_page_direct(target, false, false, true)
+                : this._prerender_page(target);
+            Promise.resolve(work).catch(() => {}).finally(() => {
+                if (this._dr_prerender_pumping) {
+                    this._dr_prerender_pump_raf = requestAnimationFrame(() => {
+                        this._dr_prerender_pump_raf = null;
+                        this._dr_prerender_pump_tick();
+                    });
+                }
+            });
+        });
+    },
+
+    /** 可见页幂等 key：影响 _on_page_visible 后续全部判定的参数集合。
+     *  同一 key 下重跑 _ensure_page_runtime_dom / _resize_page_layout /
+     *  _pdf_desired_render_params / 渲染入口守卫的结果完全一致（见 _on_page_visible 早退）。 */
+    _page_vis_key(page_index, page_data) {
+        const el = page_data?.page_element;
+        if (!el) return null;
+        const want = this._pdf_desired_render_params(page_index, page_data, false);
+        return [
+            want.css_w, want.target_dpr,
+            this._page_rotation | 0,
+            this._get_page_base_width(),
+            this._open_prerender_locked ? 1 : 0,
+            this._cache_ready ? 1 : 0,
+            page_data.render_mode || '',
+        ].join('|');
+    },
+
+    _on_page_visible(page_index) {
+        const page_data = this.page_manager.pages_list[page_index];
+        if (!page_data) return;
+        const was_visible = page_data.is_visible === true;
+        page_data.is_visible = true;
+        if (this._dom_virtualize()) this._ensure_page_element(page_index);
+
+        // 已可见且参数未变：下面的流程在同一参数下完全幂等（DOM 初始化、页盒对齐、
+        // 瓦片补建、DPR 判定、渲染入口守卫都是同一组输入），而拖拽/惯性/滚轮缩放
+        // 会以 30–60Hz 反复扫描同一批可见页。key 覆盖所有会改变判定结果的输入
+        // （含打开期预渲染锁与批注缓存就绪），任一变化都会重新进入完整流程。
+        if (page_data.render_mode === 'pdfjs') {
+            const key = this._page_vis_key(page_index, page_data);
+            if (was_visible && key !== null && page_data._vis_key === key) return;
+            page_data._vis_key = key;
+        } else {
+            page_data._vis_key = null;
+        }
+
+        this._ensure_page_runtime_dom(page_index);
+
+        // 取消「该页」待销毁的 tiles（页面快速滚回可见区域时避免闪烁）。
+        // 定时器必须按页存放：用单个全局 id 时，这里会误取消**另一页**待执行的清理，
+        // 让已隐藏页的瓦片显存一直不回收。
+        if (page_data._visible_cleanup_timeout_id != null) {
+            clearTimeout(page_data._visible_cleanup_timeout_id);
+            page_data._visible_cleanup_timeout_id = null;
+        }
+
+        // 打开期预渲染锁：面板未激活时几何为 0，此时栅格化只会得到错位瓦片、
+        // 并在面板稳定后二次重建。锁定期间只标记可见性，等 _dr_apply_scale 统一渲染。
+        if (this._open_prerender_locked) return;
+
+        if (page_data.render_mode === 'pdfjs') {
+            // 自愈兜底：页面若在缓存恢复前被误标为"空页面延迟创建"，
+            // 而缓存恢复后该页实际有批注，必须清除误标并允许重新初始化，
+            // 否则 is_tiles_initialized=true 会让下方初始化分支永久跳过
+            if (page_data._tiles_deferred && page_data.stroke_history.length > 0) {
+                page_data._tiles_deferred = false;
+                page_data.is_tiles_initialized = false;
+            }
+            if (!page_data.is_tiles_initialized) {
+                // 窗口 resize 发生在该页无 tile 期间时，批注坐标仍是旧基准；
+                // 先对齐布局（尺寸未变时为幂等操作）再初始化 tile，
+                // 避免 tile 用新宽度而笔画坐标是旧值导致批注错位/越界不可见
+                //
+                // 手势期延后：批注瓦片初始化 = TileRenderer 创建 + 全部笔迹
+                // rebuild_all 栅格化，重批注页同步成本可达数十 ms——落在滚动帧内
+                // 就是可感卡顿（快速滑动的最大单点开销）。PDF 背景（0.5x 占位）
+                // 不依赖瓦片层可先行上屏；停稳后恢复补扫重入本分支，经错峰队列补建
+                // （首屏豁免：打开后立即拖动不推迟首屏批注）。
+                //
+                // _dr_flipping_rapidly 与手势同权，但**只用于批注层**：程序化翻页
+                // 刻意不续期渲染暂停窗口（否则目标页要等 290ms，见 _dr_sync_transform），
+                // 那条门控一撤，快速连点就变成「每点一次在输入事件里同步栅格化
+                // 该页全部笔迹」——实测每页 120 笔时是 2×120 笔的 rebuild_all，
+                // 直接落在按键到下一帧之间（用户感知：快速翻页明显卡一下）。
+                if ((this._dr_renders_paused() || this._dr_flipping_rapidly() || this._dr_tile_init_draining) &&
+                    !(this._pending_first_render && page_index === this.active_page_index)) {
+                    this._dr_defer_tile_init(page_index);
+                } else {
+                    this._resize_page_layout(page_index, this._get_page_base_width());
+                    // 不得无条件再初始化一次：_resize_page_layout 在盒尺寸/批注
+                    // 基准需要对齐时会自行 _init_page_tiles（内部还会先 destroy），
+                    // 此处再无条件补一次 = 同一页同一帧被完整重建两遍。
+                    // 仅当它走了 box_ok && coords_ok 的幂等提前返回、确实没建时才补。
+                    if (!page_data.is_tiles_initialized) {
+                        this._init_page_tiles(page_index);
+                    }
+                    this._update_overlay_size(page_index);
+                }
+            }
+            // 背景渲染必须放在盒尺寸对齐之后：_ensure_page_runtime_dom 会把盒宽
+            // 暂时置回 coord_width（旧基准，见 2471 行），先渲染会把 canvas CSS
+            // 尺寸定格在旧宽度，随后 _resize_page_layout 校正盒宽后非强制渲染
+            // 会被参数守卫跳过——画布比页盒窄/矮一截（部分页面长宽错位）
+            //
+            // 升清判定：在途/已完成的渲染达不到当前期望（如相邻页此前只做了
+            // 1x 远景预渲染）时用 force 接管——取消低清任务立即按目标 DPR 重渲染，
+            // 翻到两页中间即开始变清晰，无需等完全翻过去；已达标（含在途的全量
+            // DPR 预渲染）则保持非 force，避免取消-重启抖动
+            const want = this._pdf_desired_render_params(page_index, page_data, false);
+            const inflight = page_data.pdf_render_promise ? page_data.pdf_render_inflight : null;
+            const have_w = inflight ? inflight.css_w : (page_data.pdf_render_css_width || 0);
+            const have_dpr = inflight ? (inflight.dpr || 0) : (page_data.pdf_render_dpr || 0);
+            const need_sharp = have_w !== want.css_w || have_dpr < want.target_dpr - 0.001;
+
+            // 滑动低清占位：手势期（滚动/惯性）渲染启动被统一门控挂起，此处若
+            // 直接触发升清只会静默 return——未加载页在整个手势期都是白屏。
+            // 页面完全无内容（守卫为空 = 从未渲染或已虚拟化卸载、无在途渲染、
+            // 无待回贴提交）时，立即按 0.5x 渲染并即时上屏；渲染线程返回的
+            // ImageBitmap 走预渲染的提交豁免，手势帧内 1~3ms 换帧完成。
+            // 停稳后恢复补扫：inflight/守卫 dpr=0.5 < want → need_sharp force 升清。
+            // _dr_placeholder_done 防止手势期每次可见性扫描重复触发
+            // （位图缓存命中路径/占位渲染承诺已给出内容）。
+            if (need_sharp &&
+                this._dr_renders_paused() &&
+                !page_data.pdf_render_promise &&
+                !this._dr_has_pending_commit(page_index) &&
+                !page_data.pdf_render_css_width &&
+                !page_data._dr_placeholder_done) {
+                page_data._dr_placeholder_done = true;
+                this._render_pdf_page_direct(page_index, false, false, true);
+                return;
+            }
+
+            this._render_pdf_page_direct(page_index, need_sharp);
+            return;
+        }
+
+        // 懒加载图片
+        const img = page_data._img_el;
+        const has_img_src = img?.hasAttribute('src') && img.getAttribute('src');
+        if (img && !has_img_src && img.dataset.src) {
+            img.src = img.dataset.src;
+            img.onload = () => {
+                // 图片加载后设置页面尺寸并初始化 tiles
+                page_data.page_width = img.naturalWidth || img.clientWidth;
+                page_data.page_height = img.naturalHeight || img.clientHeight;
+                this._refresh_page_aspect(page_data);
+                this._resize_page_layout(page_index, this._get_page_base_width());
+                if (!page_data.is_tiles_initialized) {
+                    this._init_page_tiles(page_index);
+                    this._update_overlay_size(page_index);
+                }
+            };
+        } else if (img && has_img_src) {
+            // 已有图片 → 立即初始化 tiles（无延迟，避免白屏）
+            page_data.page_width = img.naturalWidth || img.clientWidth;
+            page_data.page_height = img.naturalHeight || img.clientHeight;
+            this._refresh_page_aspect(page_data);
+            this._resize_page_layout(page_index, this._get_page_base_width());
+            if (!page_data.is_tiles_initialized) {
+                this._init_page_tiles(page_index);
+                this._update_overlay_size(page_index);
+            }
+        }
+
+        // PDF 懒加载：如果页面未加载，则加载
+        if (!page_data.loaded && this.folder_index >= 0) {
+            this._load_pdf_page(page_index);
+        }
+    },
+
+    _on_page_hidden(page_index) {
+        const page_data = this.page_manager.pages_list[page_index];
+        if (!page_data) return;
+        page_data.is_visible = false;
+
+        // 实验性文字选择层：离屏即拆，防止滚动过的页把成千 span 留在 DOM 里
+        this._hybrid?.on_hidden(page_data);
+
+        // 立即归还显示画布到复用池（2026-11-21）：位图在提交时已入 _page_bitmap_cache，
+        // 回翻该页会走缓存快速路径直接回贴，无需重新栅格化；画布本身继续占着
+        // backing store 毫无意义（页面已完全离开视口）。早归还才能让**紧接着的
+        // 下一页**在翻页风暴中直接复用同尺寸画布，省掉每次 ~200ms 的重分配。
+        // 若页面在下面 800ms 清理窗口内重新可见，_on_page_visible 会取消定时器，
+        // 下次渲染重新从池取画布即可。
+        const canvas = page_data.pdf_canvas;
+        if (canvas) {
+            // 必须在还池之前留档：还池后画布可能被复用/清空，且 pdf_canvas 置 null
+            // 会让 _virtualize_page → _release_pdf_page_render 里的留档完全失效。
+            this._archive_page_bitmap(page_index);
+            this._release_display_canvas(canvas);
+            page_data.pdf_canvas = null;
+            page_data.pdf_render_css_width = 0;
+        }
+
+        // 手势期逐页状态复位（缩放/移动偶发白屏）：占位图与挂起提交都只在
+        // 「页面当前可见」这一前提下才有意义——离开视口的占位结果会被 commit
+        // 的 is_visible 守卫丢弃，挂起提交持的也是旧几何下的位图。若把这两个
+        // 标志原样留给回视路径：
+        //   _dr_placeholder_done 残留 → 占位分支被跳过，而真实渲染又被
+        //     _dr_renders_paused 拦住 → 新挂的画布整段手势期全白；
+        //   _dr_commit_pending 残留 → pending 守卫让 _on_page_visible 与
+        //     _render_pdf_page_direct 直接返回，白屏一直钉到手势结束。
+        // 位图按归属收进位图缓存，回视走缓存快速路径即可零栅格化回贴。
+        page_data._dr_placeholder_done = false;
+        page_data.pdf_render_inflight = null;
+        this._dr_cancel_page_deferred_commit(page_index);
+
+        // 离开视口后延迟释放页面 GPU 资源（防抖动 + requestIdleCallback 降 GPU 峰值）。
+        // 定时器挂在 page_data 上（而非全局单变量）：隐藏 A 页后再显示 B 页时，
+        // B 页只该取消自己的清理，不应把 A 页的清理一起取消掉。
+        if (page_data._visible_cleanup_timeout_id != null) {
+            clearTimeout(page_data._visible_cleanup_timeout_id);
+        }
+        page_data._visible_cleanup_timeout_id = setTimeout(() => {
+            page_data._visible_cleanup_timeout_id = null;
+            const destroy_fn = () => this._cleanup_hidden_page_gpu();
+            if (window.requestIdleCallback) {
+                window.requestIdleCallback(destroy_fn, { timeout: 2000 });
+            } else {
+                destroy_fn();
+            }
+        }, this._gpu_cleanup_delay_ms);
+    },
+
+    // ====== PDF 懒加载 ======
+
+    async _load_pdf_page(page_index) {
+        const page_data = this.page_manager.pages_list[page_index];
+        if (!page_data || page_data.loaded) return;
+        if (page_data.render_mode === 'pdfjs') {
+            page_data.loaded = true;
+            return this._render_pdf_page_direct(page_index);
+        }
+        if (page_data.loading_promise) return page_data.loading_promise;
+
+        const folder = this._get_active_folder();
+        if (!folder || !folder.pdfDoc) return;
+
+        page_data.loading_promise = (async () => {
+            const page_num = page_data.page_num;
+            const doc_number = folder.docNumber ?? null;
+
+            const { get_pdf_page_info } = await import('./document_loader.js');
+            const result = await get_pdf_page_info(folder.pdfDoc, page_num, doc_number);
+
+            // 更新页面数据
+            page_data.image_url = null;
+            page_data.thumbnail_url = null;
+            page_data.render_mode = 'pdfjs';
+            page_data.loaded = true;
+            page_data.page_width = result.width;
+            page_data.page_height = result.height;
+            this._refresh_page_aspect(page_data);
+
+            // 移除占位符
+            const placeholder = page_data.page_element?.querySelector('.doc-reader-page-placeholder:not(.doc-reader-page-virtual-placeholder)');
+            if (placeholder) {
+                placeholder.remove();
+            }
+
+            page_data._img_el?.remove();
+            page_data._img_el = null;
+            this._create_pdf_page_layers(page_data);
+            if (!page_data._tiles_container) {
+                const tiles_container = document.createElement('div');
+                tiles_container.className = 'doc-reader-page-tiles';
+                page_data.page_element?.appendChild(tiles_container);
+                page_data._tiles_container = tiles_container;
+            }
+            this._resize_page_layout(page_index, this._get_page_base_width());
+
+            // 更新侧边栏中的页面数据
+            if (folder.pages[page_index]) {
+                folder.pages[page_index].full = null;
+                folder.pages[page_index].thumbnail = null;
+                folder.pages[page_index].loaded = true;
+                folder.pages[page_index].width = result.width;
+                folder.pages[page_index].height = result.height;
+                folder.pages[page_index].renderMode = 'pdfjs';
+            }
+
+            await this._render_pdf_page_direct(page_index);
+        })();
+
+        try {
+            return await page_data.loading_promise;
+        } catch (error) {
+            // 快速滚动时页面被虚拟化/取消渲染属预期，静默处理
+            if (error?.name !== 'RenderingCancelledException') {
+                console.error(`加载 PDF 页面 ${page_index + 1} 失败:`, error);
+            }
+        } finally {
+            page_data.loading_promise = null;
+        }
+    },
+
+    /** 空闲时间预加载附近页面的 PDFPage 到缓存，减少后续滚动/缩放时的 getPage() 延迟 */
+    _idle_preload_pages(center_page) {
+        const folder = this._get_active_folder();
+        if (!folder?.pdfDoc?.getPage) return;
+
+        // 预载窗口与 _pdf_page_cache 上限对齐（2r+1 必须显著小于上限）：
+        // 旧实现半径 10（21 页）> 缓存上限 12，预载自己会把自己装载的页
+        // 不断驱逐出去——getPage 反复装载/清理，纯浪费且抖动解析缓存
+        const radius = Math.min(6, Math.max(3, (this._pdf_page_cache_max >> 1) - 1)); // 12 → 5
+        let yield_count = 0;
+
+        const preload_fn = () => {
+            const total = this.page_manager?.pages_list?.length || 0;
+            if (total === 0 || !this.is_open) return;
+
+            // 活动滚动期让路：与可见性扫描/紧急预渲染泵抢主线程得不偿失，
+            // 推迟到滚动静止后的空闲窗口（最多让路 3 次，长滚动下不至永不执行）
+            if (performance.now() - (this._dr_last_scroll_t || 0) < 400) {
+                if (yield_count++ < 3) {
+                    this._preload_idle_id = window.requestIdleCallback
+                        ? window.requestIdleCallback(preload_fn, { timeout: 3000 })
+                        : setTimeout(preload_fn, 500);
+                }
+                return;
+            }
+
+            const start = Math.max(0, center_page - radius);
+            const end = Math.min(total - 1, center_page + radius);
+            const pages_to_load = [];
+            for (let i = start; i <= end; i++) {
+                if (!this._pdf_page_cache.has(i)) {
+                    const pd = this.page_manager.pages_list[i];
+                    if (pd?.render_mode === 'pdfjs') {
+                        pages_to_load.push(i);
+                    }
+                }
+            }
+
+            // 分批加载，每批并发 3 个，避免阻塞主线程
+            const batch_size = 3;
+            const load_batch = async (indices) => {
+                for (let i = 0; i < indices.length; i += batch_size) {
+                    const batch = indices.slice(i, i + batch_size);
+                    await Promise.all(batch.map(async (idx) => {
+                        if (this._pdf_page_cache.has(idx)) return;
+                        if (!this.is_open) return;
+                        const pd = this.page_manager.pages_list[idx];
+                        if (!pd) return;
+                        try {
+                            const pdf_page = await folder.pdfDoc.getPage(pd.page_num);
+                            if (this.is_open) {
+                                this._pdf_page_cache.set(idx, pdf_page);
+                                this._pdf_page_cache_evict();
+                            } else {
+                                pdf_page.cleanup?.();
+                            }
+                        } catch (_) {
+                            // 单个页面加载失败不影响其他页
+                        }
+                    }));
+                }
+            };
+
+            load_batch(pages_to_load);
+        };
+
+        if (window.requestIdleCallback) {
+            this._preload_idle_id = window.requestIdleCallback(preload_fn, { timeout: 3000 });
+        } else {
+            this._preload_idle_id = setTimeout(preload_fn, 500);
+        }
+    },
+};
+
+export function install_pages_render(DocumentReaderManager) {
+    Object.assign(DocumentReaderManager.prototype, pages_render_methods);
+}

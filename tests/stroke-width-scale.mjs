@@ -3,8 +3,9 @@
 //
 // 真跑 _start_stroke / _save_stroke_point，验的是真代码不是复刻品。
 import fs from 'node:fs';
+import { read_reader_source_from_env } from './_reader-source.mjs';
 
-const SRC = fs.readFileSync(process.env.READER_SRC || 'src/modules/pdf/document_reader.js', 'utf8');
+const SRC = read_reader_source_from_env();
 
 let pass = 0, fail = 0;
 const eq = (label, got, want) => {

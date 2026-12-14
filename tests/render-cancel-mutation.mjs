@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { read_reader_source } from './_reader-source.mjs';
 
 const HARNESS = 'tests/render-cancel.mjs';
 const SRC = 'src/modules/pdf/render-worker-host.js';
@@ -12,6 +13,10 @@ const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-mut-'));
 fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
 fs.mkdirSync(path.join(tmpDir, path.dirname(SRC)), { recursive: true });
 fs.copyFileSync(HARNESS, path.join(tmpDir, HARNESS));
+fs.copyFileSync('tests/_reader-source.mjs', path.join(tmpDir, 'tests', '_reader-source.mjs'));
+// harness 还会读阅读器源码：临时树里放一份拼接后的 document_reader.js。
+fs.mkdirSync(path.join(tmpDir, 'src/modules/pdf'), { recursive: true });
+fs.writeFileSync(path.join(tmpDir, 'src/modules/pdf/document_reader.js'), read_reader_source(), 'utf8');
 const dst = path.join(tmpDir, SRC);
 
 const MUTATIONS = [

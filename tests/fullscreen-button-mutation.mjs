@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { read_reader_source } from './_reader-source.mjs';
 
 const HARNESS = 'tests/fullscreen-button.mjs';
 
@@ -29,6 +30,8 @@ const ORIG = {};
 for (const p of [READER, MAIN, CSS, PANEL, SETTINGS_JS, LIB_RS, CAP, THEME_JS, 'src/themes/theme.css']) {
   ORIG[p] = readNorm(p);
 }
+// 阅读器源码已拆分：READER 这一项换成全部 reader 模块的拼接源码（变异锚点照旧唯一匹配）。
+ORIG[READER] = read_reader_source();
 // 素材不进 ORIG —— 它们是整个 icons 目录一起拷过去的。restore() 认不出来时
 // 直接从真实源重拷一份（见下）。
 const ICON_FILES = [];
@@ -46,6 +49,7 @@ const shadow = (p) => {
 // harness 只认固定的相对路径，所以给一份影子目录树
 fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
 fs.copyFileSync(HARNESS, path.join(tmpDir, 'tests', 'fullscreen-button.mjs'));
+fs.copyFileSync('tests/_reader-source.mjs', path.join(tmpDir, 'tests', '_reader-source.mjs'));
 for (const p of Object.keys(ORIG)) fs.writeFileSync(shadow(p), ORIG[p], 'utf8');
 
 {
@@ -109,12 +113,12 @@ const MUTATIONS = [
     file: READER, orig: ORIG[READER],
     from: `        window.ThemeManager?.theme_load_icons?.();
         this._apply_text_visibility();
-    }
+    },
 
     /**
      * 观测工具栏尺寸`,
     to: `        this._apply_text_visibility();
-    }
+    },
 
     /**
      * 观测工具栏尺寸`,

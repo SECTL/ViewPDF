@@ -9,9 +9,10 @@
 // 天然堆叠；缩放一下又会好（缩放走 bulk=false 的那条分支，会重算）。
 // 三个条件同时成立才看得见，所以只能靠「跑一遍看坐标对不对」来守。
 import fs from 'node:fs';
+import { read_reader_source } from './_reader-source.mjs';
 
 const READER = 'src/modules/pdf/document_reader.js';
-const SRC = fs.readFileSync(READER, 'utf8');
+const SRC = read_reader_source();
 
 let pass = 0, fail = 0;
 const eq = (label, got, want) => {

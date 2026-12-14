@@ -2,6 +2,7 @@
 // The core logic (theme_fetch_icon_path redirect) only exists at runtime, so the
 // three method bodies are cut out of the real source and executed against a mock.
 import fs from 'node:fs';
+import { read_reader_source } from './_reader-source.mjs';
 
 const THEME_SRC = process.env.THEME_SRC || 'src/themes/theme.js';
 const SRC = fs.readFileSync(THEME_SRC, 'utf8');
@@ -192,7 +193,7 @@ const run = () => {
   }
 
   // ===== 11. both "move" buttons go through the resolver =====
-  const reader = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8');
+  const reader = read_reader_source();
   const bb = fs.readFileSync('src/modules/blackboard/blackboard.js', 'utf8');
   ok('reader drBtnMove has data-icon="move"', /id="drBtnMove"[\s\S]{0,120}?data-icon="move"/.test(reader));
   ok('blackboard bbBtnMove uses img(\'move\')', /btn\('bbBtnMove'[\s\S]{0,120}?img\('move'/.test(bb));

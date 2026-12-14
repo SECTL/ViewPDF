@@ -3,17 +3,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { read_reader_source } from './_reader-source.mjs';
 
 const HARNESS = 'tests/render-cancel-exec.mjs';
 const DR = 'src/modules/pdf/document_reader.js';
 const RW = 'src/modules/pdf/render-worker.js';
-const ORIG_DR = fs.readFileSync(DR, 'utf8');
+const ORIG_DR = read_reader_source();
 const ORIG_RW = fs.readFileSync(RW, 'utf8');
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-exec-mut-'));
 fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
 for (const f of [DR, RW]) fs.mkdirSync(path.join(tmpDir, path.dirname(f)), { recursive: true });
 fs.copyFileSync(HARNESS, path.join(tmpDir, HARNESS));
+fs.copyFileSync('tests/_reader-source.mjs', path.join(tmpDir, 'tests', '_reader-source.mjs'));
 
 const MUTATIONS = [
   {

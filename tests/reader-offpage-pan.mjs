@@ -11,8 +11,9 @@
 //
 // READER_SRC 可指向别处 —— 变异测试靠它把改坏的源码喂进来。
 import fs from 'node:fs';
+import { read_reader_source_from_env } from './_reader-source.mjs';
 
-const SRC = fs.readFileSync(process.env.READER_SRC || 'src/modules/pdf/document_reader.js', 'utf8');
+const SRC = read_reader_source_from_env();
 
 let pass = 0, fail = 0;
 const eq = (label, got, want) => {

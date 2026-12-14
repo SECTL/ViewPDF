@@ -6,10 +6,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { read_reader_source } from './_reader-source.mjs';
 
 const SRC_PATH = 'src/modules/pdf/document_reader.js';
 const HARNESS = 'tests/reader-multitouch-stroke.mjs';
-const ORIGINAL = fs.readFileSync(SRC_PATH, 'utf8');
+const ORIGINAL = read_reader_source();
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mt-stroke-mut-'));
 const tmpSrc = path.join(tmpDir, 'document_reader.js');
 

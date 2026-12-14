@@ -6,8 +6,9 @@
 //
 // 判据（_mount_allowed_offscreen）与续期（_dr_mark_render_gesture）都抠真源码执行。
 import fs from 'node:fs';
+import { read_reader_source_from_env } from './_reader-source.mjs';
 
-const SRC = fs.readFileSync(process.env.READER_SRC || 'src/modules/pdf/document_reader.js', 'utf8');
+const SRC = read_reader_source_from_env();
 
 let pass = 0, fail = 0;
 const eq = (label, got, want) => {

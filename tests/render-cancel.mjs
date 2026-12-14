@@ -6,6 +6,7 @@
 // 真正 await 的调用方仍要收到取消异常（否则渲染守卫与 seq 逻辑失效）。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { read_reader_source } from './_reader-source.mjs';
 
 let pass = 0, fail = 0;
 const eq = (label, got, want) => {
@@ -83,7 +84,7 @@ process.on('unhandledRejection', onUnhandled);
 // 日志里曾出现 4× "Uncaught (in promise) RenderingCancelledException: ... page 44"：
 // force 重渲染/页面卸载在 await 之前 cancel 主线程 render task，其 promise 无 awaiter。
 {
-  const dr = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8');
+  const dr = read_reader_source();
   ok('主线程 render_task 创建后立即挂 noop catch（兜底的就是 await 的那个 promise）',
     /const task_promise = render_task\.promise;[\s\S]{0,40}?task_promise\.catch\(\(\) => \{\}\)/.test(dr) &&
     /task_promise\.catch\(\(\) => \{\}\)[\s\S]{0,300}?await task_promise;/.test(dr));

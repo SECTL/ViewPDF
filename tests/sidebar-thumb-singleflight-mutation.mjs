@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { read_reader_source } from './_reader-source.mjs';
 
 const HARNESS = 'tests/sidebar-thumb-singleflight.mjs';
 const SRC = 'src/modules/pdf/document_reader.js';
@@ -11,10 +12,13 @@ const HOST = 'src/modules/pdf/render-worker-host.js';
 const FILES = [SRC, HOST];
 const ORIG = {};
 for (const f of FILES) ORIG[f] = fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n');
+// 阅读器源码已拆分：SRC 换成全部 reader 模块的拼接源码（变异锚点照旧唯一匹配）。
+ORIG[SRC] = read_reader_source();
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sts-mut-'));
 fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
 fs.copyFileSync(HARNESS, path.join(tmpDir, HARNESS));
+fs.copyFileSync('tests/_reader-source.mjs', path.join(tmpDir, 'tests', '_reader-source.mjs'));
 for (const f of FILES) {
     const dst = path.join(tmpDir, f);
     fs.mkdirSync(path.dirname(dst), { recursive: true });

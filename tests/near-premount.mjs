@@ -1,8 +1,9 @@
 // 近邻预挂载回归守卫：活动页前后各 5 页的真实 DOM 要「直接放上去」，
 // 而不是等翻到/进入视口才现场 _ensure_page_element（同步建 canvas 是卡顿源）。
 import fs from 'node:fs';
+import { read_reader_source } from './_reader-source.mjs';
 
-const SRC = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8');
+const SRC = read_reader_source();
 let pass = 0, fail = 0;
 const eq = (label, got, want) => {
   const good = Object.is(got, want);

@@ -7,8 +7,9 @@
 // 方法体直接从真实源码抠出、用 .call(mock) 执行，mock 只提供依赖与计数器，
 // 这样测的是真代码而不是复刻品。
 import fs from 'node:fs';
+import { read_reader_source } from './_reader-source.mjs';
 
-const SRC = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8');
+const SRC = read_reader_source();
 
 let pass = 0, fail = 0;
 const eq = (label, got, want) => {

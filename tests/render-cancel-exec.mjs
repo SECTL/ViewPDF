@@ -6,8 +6,9 @@
 // 只有把真代码跑起来、让 cancel 真的 reject 才能暴露。
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
+import { read_reader_source } from './_reader-source.mjs';
 
-const DR = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8');
+const DR = read_reader_source();
 const RW = fs.readFileSync('src/modules/pdf/render-worker.js', 'utf8');
 
 let pass = 0, fail = 0;

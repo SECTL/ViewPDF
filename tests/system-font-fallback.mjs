@@ -4,6 +4,7 @@
 // 与渲染线程门控 —— 任何一处断开都会静默回到「音符显示成方框」。
 // 门控条件额外做一次真实求值，避免只靠正则看到注释里的同名字样。
 import fs from 'node:fs';
+import { read_reader_source } from './_reader-source.mjs';
 
 let pass = 0, fail = 0;
 const eq = (label, got, want) => {
@@ -20,7 +21,7 @@ const panel = read('src/modules/settings/settings-panel.js');
 const settings = read('src/modules/settings/settings.js');
 const init = read('src/init.js');
 const main = read('src/main.js');
-const reader = read('src/modules/pdf/document_reader.js');
+const reader = read_reader_source();
 
 console.log('--- Rust 默认配置 ---');
 ok('Rust settings_defaults 含 systemFontFallback 且默认关闭',

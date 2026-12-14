@@ -19,8 +19,9 @@
  * 用法：node tests/sidebar-thumb-singleflight.mjs
  */
 import fs from 'node:fs';
+import { read_reader_source } from './_reader-source.mjs';
 
-const DR = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8').replace(/\r\n/g, '\n');
+const DR = read_reader_source().replace(/\r\n/g, '\n');
 
 let pass = 0, fail = 0;
 const failures = [];
@@ -188,7 +189,7 @@ console.log('\n=== 3. reset 作废在途队列 ===');
 console.log('\n=== 4. 位图生命周期（源码契约） ===');
 {
     const strip = s => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
-    const src = strip(fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8'));
+    const src = strip(read_reader_source());
     const render = extractMethod(src, '_render_page_sidebar_pdf_thumbnail');
     ok('拿到位图后记入局部 bitmap 变量', /bitmap = res\?\.bitmap \|\| null;/.test(render));
     ok('位图在 finally 里无条件 close', /finally\s*\{[\s\S]*?bitmap\.close\(\)/.test(render));

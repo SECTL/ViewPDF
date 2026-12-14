@@ -1,9 +1,9 @@
 // 行为测试：真正执行 apply_perf_tier，验证它把参数表落到实例字段上。
 // dpr-harness 的守卫只看源码形状（字符串/正则），无法发现「赋值写错字段」
 // 「该 trim 的池没 trim」「关闭状态下不该做重活」这类只在运行时暴露的问题。
-import fs from 'node:fs';
+import { read_reader_source } from './_reader-source.mjs';
 
-const src = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8');
+const src = read_reader_source();
 
 // --- 抠出参数表 ---
 const tableSrc = /const RENDER_PERF_TIERS\s*=\s*\{[\s\S]*?\n\};/.exec(src);

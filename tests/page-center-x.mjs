@@ -1,8 +1,9 @@
 // 翻页/打开时的 X 居中：dr_canvas_x 必须是 (viewport_w - bounded_w)/2，
 // 不能固定 0（页面宽于视口时会变成左对齐 → 部分 PDF 打开后偏左）。
 import fs from 'node:fs';
+import { read_reader_source } from './_reader-source.mjs';
 
-const SRC = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8');
+const SRC = read_reader_source();
 let pass = 0, fail = 0;
 const eq = (label, got, want) => {
   const good = Object.is(got, want);

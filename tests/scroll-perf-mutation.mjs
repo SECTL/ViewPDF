@@ -3,15 +3,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { read_reader_source } from './_reader-source.mjs';
 
 const HARNESS = 'tests/scroll-perf.mjs';
 const SRC = 'src/modules/pdf/document_reader.js';
-const ORIG = fs.readFileSync(SRC, 'utf8');
+const ORIG = read_reader_source();
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp-mut-'));
 fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
 fs.mkdirSync(path.join(tmpDir, path.dirname(SRC)), { recursive: true });
 fs.copyFileSync(HARNESS, path.join(tmpDir, HARNESS));
+fs.copyFileSync('tests/_reader-source.mjs', path.join(tmpDir, 'tests', '_reader-source.mjs'));
 const dst = path.join(tmpDir, SRC);
 
 const MUTATIONS = [

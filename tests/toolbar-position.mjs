@@ -8,6 +8,7 @@
  * band is still correct once the position changes.
  */
 import fs from 'node:fs';
+import { read_reader_source } from './_reader-source.mjs';
 
 const read = (p) => fs.readFileSync(p, 'utf8');
 const strip = (t) => t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/[^\n]*/g, '$1');
@@ -21,7 +22,7 @@ function eq(label, got, want) {
   ok(label + '  got=' + JSON.stringify(got) + ' want=' + JSON.stringify(want), Object.is(got, want));
 }
 
-const READER = read('src/modules/pdf/document_reader.js');
+const READER = read_reader_source();
 const bodyMatch = /_sync_sidebar_toolbar_band\(\)\s*\{([\s\S]*?)\n    \}/.exec(READER);
 ok('cut _sync_sidebar_toolbar_band out of document_reader.js', !!bodyMatch);
 if (!bodyMatch) process.exit(1);

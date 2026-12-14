@@ -13,6 +13,7 @@
  */
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { read_reader_source } from './_reader-source.mjs';
 
 let pass = 0, fail = 0;
 const failures = [];
@@ -93,7 +94,7 @@ function makePinch() {
 
 /* ══════════ 2. _apply_pinch_mode ══════════ */
 console.log('\n=== 2. _apply_pinch_mode 按模式切换死区 ===');
-const DR = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8').replace(/\r\n/g, '\n');
+const DR = read_reader_source().replace(/\r\n/g, '\n');
 function extractMethod(src, name) {
     const lines = src.split('\n');
     let depth = 0, start = -1, end = -1;

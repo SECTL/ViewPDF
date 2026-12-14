@@ -13,8 +13,9 @@
  */
 import fs from 'node:fs';
 import { PdfRenderWorkerHost } from '../src/modules/pdf/render-worker-host.js';
+import { read_reader_source } from './_reader-source.mjs';
 
-const DR = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8').replace(/\r\n/g, '\n');
+const DR = read_reader_source().replace(/\r\n/g, '\n');
 const CSS = fs.readFileSync('src/styles.css', 'utf8');
 const read = (p) => fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
 const strip = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/[^\n]*/g, '$1');

@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { read_reader_source } from './_reader-source.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url)).replace(/[\\/]$/, '');
 const HARNESS = [
@@ -42,6 +43,11 @@ function copyDir(from, to) {
     }
 }
 copyDir(path.join(ROOT, 'src'), tmpSrc);
+// 阅读器源码已拆分：临时树里删掉 reader 目录，只留拼接后的 document_reader.js。
+// harness 通过 VP_APP_SRC 读临时树，看到的仍是一份完整的阅读器源码；
+// 变异也只改这份文件，不会被未变异的拆分模块掩盖。
+fs.rmSync(path.join(tmpSrc, 'modules/pdf/reader'), { recursive: true, force: true });
+fs.writeFileSync(path.join(tmpSrc, 'modules/pdf/document_reader.js'), read_reader_source(ROOT), 'utf8');
 
 const tmpPath = (f) => path.join(tmpSrc, f);
 

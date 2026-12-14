@@ -9,6 +9,7 @@
 // 这三样静态正则全都看不出来，所以下面的方法体是从真实源码抠出来执行的。
 import fs from 'node:fs';
 import path from 'node:path';
+import { read_reader_source } from './_reader-source.mjs';
 
 const READER = 'src/modules/pdf/document_reader.js';
 const MAIN = 'src/main.js';
@@ -30,7 +31,7 @@ const settle = (p, ms = 500) => Promise.race([
   new Promise(r => setTimeout(() => r({ timeout: true }), ms)),
 ]);
 
-const READER_SRC = fs.readFileSync(READER, 'utf8');
+const READER_SRC = read_reader_source();
 const MAIN_SRC = fs.readFileSync(MAIN, 'utf8');
 
 // 源码断言前必须剥注释：这里新加的注释详细解释了「为什么没有 onFullscreenChange」

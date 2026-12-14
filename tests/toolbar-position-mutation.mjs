@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { read_reader_source } from './_reader-source.mjs';
 
 const HARNESS = 'tests/toolbar-position.mjs';
 const readNorm = (p) => fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
@@ -20,13 +21,20 @@ const FILES = {
 };
 const ORIG = {};
 for (const p of Object.values(FILES)) ORIG[p] = readNorm(p);
+// 阅读器源码已拆分：reader 这一项换成全部 reader 模块的拼接源码。
+ORIG[FILES.reader] = read_reader_source();
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-pos-mut-'));
 fs.cpSync('src', path.join(tmpDir, 'src'), { recursive: true });
+// 临时树里只保留拼接后的 document_reader.js，删掉 reader 目录，
+// 否则 harness 会同时读到「拼接文件 + 未变异的拆分模块」，变异永远抓不到。
+fs.rmSync(path.join(tmpDir, 'src/modules/pdf/reader'), { recursive: true, force: true });
+fs.writeFileSync(path.join(tmpDir, FILES.reader), ORIG[FILES.reader], 'utf8');
 fs.mkdirSync(path.join(tmpDir, 'src-tauri', 'src'), { recursive: true });
 fs.cpSync('src-tauri/src/lib.rs', path.join(tmpDir, 'src-tauri', 'src', 'lib.rs'));
 fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
 fs.copyFileSync(HARNESS, path.join(tmpDir, 'tests', 'toolbar-position.mjs'));
+fs.copyFileSync('tests/_reader-source.mjs', path.join(tmpDir, 'tests', '_reader-source.mjs'));
 
 const MUTATIONS = [
   {

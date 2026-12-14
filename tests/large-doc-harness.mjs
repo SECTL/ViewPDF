@@ -23,6 +23,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { read_reader_source } from './_reader-source.mjs';
 
 // fileURLToPath 而非 URL.pathname + decodeURIComponent：后者在 Windows 上产出
 // "/D:/code/..."，与 '/modules/' 拼接后被 path.resolve 读成 "D:\D:\code\..."。
@@ -129,7 +130,7 @@ if (sb) {
 console.log('\n=== 2. 页数轴（N）：窗口化守卫 ===');
 {
     const strip = t => t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
-    const dr = strip(fs.readFileSync(SRC + 'pdf/document_reader.js', 'utf8'));
+    const dr = strip(read_reader_source(path.dirname(APP)));
     const tr = strip(fs.readFileSync(SRC + 'canvas/tile-renderer.js', 'utf8'));
     const mjs = strip(fs.readFileSync(APP + '/main.js', 'utf8'));
 

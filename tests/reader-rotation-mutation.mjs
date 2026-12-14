@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { read_reader_source } from './_reader-source.mjs';
 
 const HARNESS = 'tests/reader-rotation.mjs';
 const SRC = 'src/modules/pdf/document_reader.js';
@@ -10,11 +11,12 @@ const SRC = 'src/modules/pdf/document_reader.js';
 const EXTRA = ['src/modules/pdf/render-worker.js', 'src/modules/pdf/render-worker-host.js',
     'src/modules/pdf/document_loader.js'];
 const LOCALES = 'src/locales';
-const ORIG = fs.readFileSync(SRC, 'utf8').replace(/\r\n/g, '\n');
+const ORIG = read_reader_source();
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rr-mut-'));
 fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
 fs.copyFileSync(HARNESS, path.join(tmpDir, HARNESS));
+fs.copyFileSync('tests/_reader-source.mjs', path.join(tmpDir, 'tests', '_reader-source.mjs'));
 const dst = path.join(tmpDir, SRC);
 fs.mkdirSync(path.dirname(dst), { recursive: true });
 for (const f of EXTRA) {

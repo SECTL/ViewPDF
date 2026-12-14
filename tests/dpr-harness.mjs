@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import { read_reader_source, read_loadable_reader_source } from './_reader-source.mjs';
 
 // fileURLToPath 而非 new URL(...).pathname：后者在 Windows 上产出
 // "/D:/code/..."，fs 解析时把开头的 "/" 当作当前盘根 → "D:\D:\code\..."
@@ -39,6 +40,8 @@ const scanRaw = (re) => srcFiles.filter((f) => re.test(srcRaw.get(f))).map(relSr
 const SRC = APP + '/modules/canvas/';
 const read = f => fs.readFileSync(SRC + f, 'utf8');
 const read2 = f => fs.readFileSync(path.join(APP, f), 'utf8');
+// 阅读器源码已按功能拆分：统一读全量拼接源码（document_reader.js + reader/*.js）。
+const readReader = () => read_reader_source(path.dirname(APP));
 
 const noop = () => {};
 function make_ctx() {
@@ -380,16 +383,17 @@ vm.runInContext(read('batch-draw.js'), sandbox, { filename: 'batch-draw.js' });
 
 console.log('--- 页面位图宽度上限 _pdf_cap_render_dpr（2026-10-02 翻页性能）---');
 {
-  // 从 document_reader.js 顶层切出纯函数区间（LADDER → class 之前），
-  // 不加载整个模块：这几个函数零依赖，切片即可单测，且避免为探针伪造
-  // pdfjs/document 桩。切不出区间 = 结构漂移，探针必须当场失败。
-  const readerSrc = read2('modules/pdf/document_reader.js');
+  // 从阅读器全量源码切出纯函数区间（LADDER → class 之前），不加载整个模块：
+  // 这几个函数零依赖，切片即可单测，且避免为探针伪造 pdfjs/document 桩。
+  // 切不出区间 = 结构漂移，探针必须当场失败。
+  // 用 loadable 拼接源（去掉 import/export），并切片到核心类声明为止。
+  const readerSrc = read_loadable_reader_source(path.dirname(APP));
   const s = readerSrc.indexOf('const PDF_DPR_LADDER');
   const e = readerSrc.indexOf('class DocumentReaderManager');
   if (s < 0 || e < 0 || e <= s) {
-    eq('能在 document_reader.js 中定位栅格化纯函数区间', false, true);
+    eq('能在阅读器源码中定位栅格化纯函数区间', false, true);
   } else {
-    eq('能在 document_reader.js 中定位栅格化纯函数区间', true, true);
+    eq('能在阅读器源码中定位栅格化纯函数区间', true, true);
     const capSandbox = { Math, console, Number, Number_: Number };
     capSandbox.globalThis = capSandbox;
     vm.createContext(capSandbox);
@@ -492,7 +496,7 @@ console.log('--- 页面位图宽度上限 _pdf_cap_render_dpr（2026-10-02 翻�
 
 console.log('--- 冲量位移豁免（impulse）不变量 ---');
 {
-  const body = read2('modules/pdf/document_reader.js');
+  const body = readReader();
   // 抽出方法体（大括号配平），用于「该函数内不得出现非冲量调用」的负向守卫
   const method = (name) => {
     const i = body.search(new RegExp('\\n    (?:async )?' + name + '\\('));
@@ -570,7 +574,7 @@ console.log('--- 翻页预渲染扇出上限（2026-10-02 翻页延迟）---');
   // 背景：一次「下一页」曾连带派发 6 次整页栅格化 / 163MB 位图 / 14 次画布
   // backing store 重分配（目标 1 次 + 邻页 5 次）。每条提交都要挤 48ms 全局
   // 节流，翻页后有 ~26 帧的提交尾巴。以下三条把扇出钉回「需求驱动最小深度」。
-  const body = read2('modules/pdf/document_reader.js');
+  const body = readReader();
   const method = (name) => {
     const i = body.search(new RegExp('\\n    (?:async )?' + name + '\\('));
     if (i < 0) return null;
@@ -648,7 +652,7 @@ console.log('--- 诊断探针不得留在生产路径（2026-10-02 GPU 回读）
   //   _render_page_strokes / _submit_stroke（每次落笔一次）
   // 而它只把结果塞进 _dr_diag 环形缓冲，非调试时无人读取。
   const tr = read2('modules/canvas/tile-renderer.js');
-  const dr = read2('modules/pdf/document_reader.js');
+  const dr = readReader();
   const method = (name) => {
     const i = dr.search(new RegExp('\\n    (?:async )?' + name + '\\('));
     if (i < 0) return null;
@@ -690,7 +694,7 @@ console.log('--- 运动期降密度 / 停止后升清（2026-10-02 用户指定�
   // 依据真机 trace：卡顿不在主线程（CrRendererMain 无 >=50ms 任务，29/29 卡顿帧
   // 主线程空闲），GPU 进程 >50ms 任务 100% 落在卡顿帧内、单条 GPUTask 最长 314ms。
   // 纹理量是唯一有效杠杆，故运动期把页面栅格密度压到 0.75x（45MB → 11MB）。
-  const dr = read2('modules/pdf/document_reader.js');
+  const dr = readReader();
   const ladder = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8];
   const method = (name) => {
     const i = dr.search(new RegExp('\\n    (?:async )?' + name + '\\('));
@@ -859,7 +863,7 @@ console.log('--- 不得存在常驻 rAF 循环（2026-10-02 trace 实证）---')
      /WEBGL_lose_context[\s\S]{0,40}loseContext\(\)/.test(lt), true);
   eq('LoAF 可用性有留痕（区分"仪器故障"与"应用没卡"）',
      /window\.__loaf_active = true;/.test(lt) && /window\.__loaf_active = false;/.test(lt), true);
-  const rdr = read2('modules/pdf/document_reader.js');
+  const rdr = readReader();
   eq('阅读器打开文档时无条件探测一次 GPU',
      /window\.__probeGpu && window\.__probeGpu\(\);/.test(rdr), true);
   // 懒触发（首条长帧时顺带探一次）可以保留 —— 探测已幂等 + 已有两条无条件路径，
@@ -874,6 +878,9 @@ console.log('--- 源码层不变式守卫 ---');
   const files = srcFiles;
   const bodies = srcBodies;
   const rel = relSrc;
+  // 阅读器源码已按功能拆分：这些断言原本读 document_reader.js 单文件，
+  // 现在读全部 reader 模块的拼接文本（同一批代码，只是换了存放位置）。
+  const readerAll = stripSrc(read_reader_source(path.dirname(APP)));
 
   eq('裸读 devicePixelRatio 仅限控制器',
      scan(/devicePixelRatio/), 'modules/canvas/resolution-controller.js');
@@ -996,7 +1003,7 @@ console.log('--- 源码层不变式守卫 ---');
   // 各处，逐处加一处漏一处，就是静默的无效开关（frameRateMode 的前车之鉴）。
   // 下面这几条把「表 ↔ 应用点 ↔ 配置 ↔ 落盘 ↔ UI」串成闭环，任一环断掉都会红。
   {
-    const reader = bodies.get(files.find(f => rel(f) === 'modules/pdf/document_reader.js'));
+    const reader = readerAll;
     const tierTable = /const RENDER_PERF_TIERS\s*=\s*\{([\s\S]*?)\n\};/.exec(reader || '');
     ok('RENDER_PERF_TIERS 表存在（渲染档位的唯一参数来源）', !!tierTable);
 
@@ -1142,7 +1149,6 @@ const TIER_KEYS = ['renderPerfTier', 'renderPerfTierLow', 'renderPerfTierBalance
   // reader-momentum.mjs 只证明「消费端认脏标记」，证明不了「生产端会置脏」。
   // 少了任一条置脏，几何会用陈旧值钳制运动（贴边钳错、或窗口变化后滑不远），
   // 而单元测试照样全绿 —— 所以这里从源码层锁住两条失效源。
-  const readerAll = bodies.get(files.find(f => rel(f) === 'modules/pdf/document_reader.js')) || '';
   ok('移动边界几何改用脏标记失效（不再依赖 16ms TTL 节流）',
      /!this\._dr_mb_dom_cache \|\| this\._dr_mb_dom_dirty/.test(readerAll));
   ok('布局重算会置脏移动边界几何',

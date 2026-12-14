@@ -8,6 +8,7 @@
 
 import fs from 'node:fs';
 import crypto from 'node:crypto';
+import { read_reader_source } from './_reader-source.mjs';
 
 let pass = 0, fail = 0;
 const ok = (label, cond, extra = '') => {
@@ -152,7 +153,7 @@ ok('file_hash_compute 命中会话缓存（size + mtime 相符即返回，不读
 // WebView 的 console.warn 不进终端：worker 的 `window is not defined` 曾让真机上
 // 「首帧为何在主线程栅格化」完全不可见（白等几轮）。守卫要求留一条有界的结构化记录，
 // 且探针能读到它，同时三处回退点都真的调用。
-const DR = strip(fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8'));
+const DR = strip(read_reader_source());
 ok('渲染线程回退原因被记录，且探针可读',
     /this\._render_fallback_reasons = \[\]/.test(DR)
     && /_note_render_fallback\(reason, detail\)/.test(DR)
@@ -240,7 +241,7 @@ ok('系统字体相关的提示只记一次（不刷屏，也不埋掉真回退�
 }
 // 缩略图仍应显式 annotationMode:0：不为止告警，而是本就不需要批注图形进 list
 {
-    const drRaw = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8');
+    const drRaw = read_reader_source();
     const body = drRaw.match(/const task = pdf_page\.render\(\{[\s\S]{0,400}?transform: \[1, 0, 0, 1, offset_x, offset_y\],?\s*\n\s*annotationMode: 0/);
     ok('缩略图渲染显式 annotationMode:0（缩略图不需要批注图形）',
         !!body && /annotationMode: 0/.test(body[0]));
@@ -390,16 +391,22 @@ ok('系统字体相关的提示只记一次（不刷屏，也不埋掉真回退�
 // 队列深度必须跟档位窗口同源（prerender_urgent_span：low 10 / balanced 16 / high 22），
 // 并且不允许再出现写死的小常数。
 {
-    const drSrc = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8');
+    const drSrc = read_reader_source();
     ok('预渲染队列深度取自档位窗口（不是写死的小常数）',
         /const queue_max = Math\.max\(5, this\._prerender_urgent_span \|\| 8\);/.test(drSrc)
-        && /this\._prerender_queue = sorted\.slice\(0, queue_max\);/.test(drSrc));
+        // 有界收集：收集循环自身受 queue_max 约束，收满即停（不再先全量收集再 slice）
+        && /for \(let d = 0; sorted\.length < queue_max/.test(drSrc)
+        // 最近优先：从活动页向两侧推进，近侧先入队
+        && /push\(active_page - d\)/.test(drSrc)
+        && /if \(sorted\.length < queue_max\) push\(active_page \+ d\)/.test(drSrc)
+        // 队列就是这份有界结果，没有二次截断成别的常数
+        && /this\._prerender_queue = sorted;/.test(drSrc));
     ok('不再有写死的 slice(0, 5) 预渲染队列',
         !/this\._prerender_queue = sorted\.slice\(0, 5\)/.test(drSrc));
     // 执行型：三档各自的深度都必须 > 5，否则等于没改
     {
         const re = /prerender_urgent_span:\s*(\d+)/g;
-        const vals = [...new Set([...fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8')
+        const vals = [...new Set([...read_reader_source()
             .matchAll(re)].map(m => +m[1]))];
         ok(`三档 prerender_urgent_span 都 > 5（${vals.join('/')}）`,
             vals.length >= 3 && vals.every(v => v > 5));
@@ -409,7 +416,7 @@ ok('系统字体相关的提示只记一次（不刷屏，也不埋掉真回退�
 // 全量加载期间所有字节都经过流服务，Rust 的 sent 计数器就是真值；
 // 前端轮询它渲染成一行小字。守卫 JS 侧的接线 + Rust 侧的命令存在性。
 {
-    const drSrc = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8');
+    const drSrc = read_reader_source();
     const libRs = fs.readFileSync('src-tauri/src/lib.rs', 'utf8');
     ok('Rust 侧有 file_stream_progress 命令并向 generate_handler 注册',
         /fn file_stream_progress\(path: String\)/.test(libRs)
@@ -441,7 +448,7 @@ ok('系统字体相关的提示只记一次（不刷屏，也不埋掉真回退�
 }
 ok('后台哈希完成后回填 fileMd5（缓存 id 在打开时已锁定）',
     /hashPromise\.then\(async \(md5\) => \{/.test(MAIN) && /folder\.fileMd5 = md5/.test(MAIN)
-    && /_annotations_cache_id/.test(fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8')));
+    && /_annotations_cache_id/.test(read_reader_source()));
 // md5 到达后必须**重写一次 last-doc 状态**：否则 config.json 里的 file_md5
 // 永远是 null（打开那一刻哈希还没算完），重启后按 md5 定位文档的分支全失效，
 // 只能退回 folder_index——而它会随标签顺序变化。

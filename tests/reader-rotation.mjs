@@ -6,8 +6,9 @@
 //  ② 渲染守卫会不会因 css_w/dpr 未变而拒绝重渲染 → 页面停在旧朝向；
 //  ③ 多标签切换时旋转是否串味。
 import fs from 'node:fs';
+import { read_reader_source, extract_reader_method } from './_reader-source.mjs';
 
-const SRC = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8');
+const SRC = read_reader_source();
 const WORKER = fs.readFileSync('src/modules/pdf/render-worker.js', 'utf8');
 const HOST = fs.readFileSync('src/modules/pdf/render-worker-host.js', 'utf8');
 
@@ -113,12 +114,10 @@ const normalize = new Function('deg', normalizeBody + '\nreturn next;');
 // 文档重载路径（_reload_document 里也有一模一样的两行守卫作废），把它删掉照样通过
 // —— 守卫必须盯住它自己那一处。
 const rotBody = (() => {
-  const i = SRC.search(/    (async )?set_page_rotation\(deg,/);
-  if (i < 0) return '';
-  // 用下一个同缩进的方法定义作为右边界
-  const rest = SRC.slice(i);
-  const m = /\n    \}\n\n    \/\*\*|\n    \}\n\n    _/m.exec(rest);
-  return m ? rest.slice(0, m.index) : rest;
+  // 方法已拆分到 reader/ 模块：按名做配平切片，不再依赖「下一个方法是 _ 开头」
+  // 这种排版假设（对象字面量的方法以 `},` 收尾，旧边界正则匹配不到，
+  // rotBody 会一路吞到文件尾，里面还有别处的同名守卫，变异就抓不到了）。
+  try { return extract_reader_method('set_page_rotation'); } catch (_) { return ''; }
 })();
 ok('定位到 set_page_rotation 函数体', rotBody.length > 200);
 {

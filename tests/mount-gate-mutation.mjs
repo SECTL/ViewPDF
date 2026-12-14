@@ -6,14 +6,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { read_reader_source } from './_reader-source.mjs';
 
 const HARNESS = 'tests/mount-gate.mjs';
 const SRC = 'src/modules/pdf/document_reader.js';
-const ORIG = fs.readFileSync(SRC, 'utf8').replace(/\r\n/g, '\n');
+const ORIG = read_reader_source();
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mgate-mut-'));
 fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
 fs.copyFileSync(HARNESS, path.join(tmpDir, 'tests', 'mount-gate.mjs'));
+fs.copyFileSync('tests/_reader-source.mjs', path.join(tmpDir, 'tests', '_reader-source.mjs'));
 fs.mkdirSync(path.join(tmpDir, 'src', 'modules', 'pdf'), { recursive: true });
 const dst = path.join(tmpDir, SRC);
 

@@ -10,8 +10,9 @@
 //
 // READER_SRC 可指向别处 —— 变异测试靠它把改坏的源码喂进来。
 import fs from 'node:fs';
+import { read_reader_source_from_env } from './_reader-source.mjs';
 
-const SRC = fs.readFileSync(process.env.READER_SRC || 'src/modules/pdf/document_reader.js', 'utf8');
+const SRC = read_reader_source_from_env();
 // 100ms 阈值只有一处定义（gesture/tolerance.js）；这里解析真实值而不是再写一遍，
 // 否则改了常量本测试还会自己绿。
 const TOL_SRC = fs.readFileSync('src/modules/gesture/tolerance.js', 'utf8');

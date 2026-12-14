@@ -1,0 +1,91 @@
+/**
+ * 文档阅读器 · 性能档位应用（apply_perf_tier）
+ *
+ * 从 document_reader.js 拆分（纯搬家，行为不变）。方法通过 install_perf()
+ * 安装到 DocumentReaderManager.prototype 上，this 语义与拆分前一致。
+ */
+import { PREMOUNT_NEAR_PAGES, HIGH_MEMORY_PRELOAD_MULT, RENDER_PERF_TIERS, RENDER_PERF_TIER_NAMES } from './constants.js';
+
+const perf_methods = {
+    // ====== 页面导航 ======
+
+    /**
+     * 应用渲染性能档位（settings.renderPerfTier 的**唯一**运行时落点）。
+     *
+     * 为什么必须收敛到一个入口：本类有 13 个与成本直接相关的实例字段，散落在
+     * 构造函数的各处。逐处监听设置变更必然漏项——`frameRateMode` 就是现成的
+     * 反面教材（`DRAW_CONFIG.frameRateMode` 被两处读取却从未定义，实际永远收不到）。
+     * 所以：档位表在文件顶层，apply_perf_tier 逐字段写入，改档位只改这一处。
+     *
+     * @param {string} tier - 'low' | 'balanced' | 'high'；非法值回退 balanced
+     * @param {boolean} highMemory - 高内存模式：放大预加载/预挂载窗口与位图缓存预算。
+     *   仅内存充裕的电脑主动开启；不改档位表本身（保持 low≤balanced≤high 单调性），
+     *   只在写入实例字段时按倍数放大。
+     * @returns {string} 实际生效的档位
+     */
+    apply_perf_tier(tier, highMemory = false) {
+        const name = RENDER_PERF_TIER_NAMES.includes(tier) ? tier : 'balanced';
+        const p = RENDER_PERF_TIERS[name];
+        this.render_perf_tier = name;
+        this._high_memory_mode = highMemory === true;
+        const mul = this._high_memory_mode ? HIGH_MEMORY_PRELOAD_MULT : 1;
+
+        this._raster_max_dev_w = p.raster_max_dev_w;
+        this._zoom_headroom = p.zoom_headroom;
+        this._DR_MOTION_DPR_MAX = p.motion_dpr_max;
+        this._wrapper_keep_distance = p.wrapper_keep_distance;
+        // 预加载类字段在高内存模式放大：滑动前缘更早建好、缓存更多成图，
+        // 代价是显存/内存占用上升——只在内存充裕时主动开启。
+        this._image_keep_distance = p.image_keep_distance * mul;
+        this._blob_keep_distance = p.blob_keep_distance * mul;
+        this._prerender_distance = p.prerender_distance * mul;
+        this._prerender_urgent_span = p.prerender_urgent_span * mul;
+        this._premount_near_pages = PREMOUNT_NEAR_PAGES * mul;
+        this._bitmap_cache_max_bytes = p.bitmap_cache_bytes * mul;
+        this._bitmap_cache_max_entries = p.bitmap_cache_entries * mul;
+        this._RENDER_MAX = p.render_max;
+        this._canvas_pool_max = p.canvas_pool_max;
+        // 显示画布池与瓦片像素预算：此前写死在构造函数，切档不生效
+        this._display_canvas_pool_max_bytes = p.display_canvas_pool_bytes * mul;
+        this._display_canvas_pool_max_count = p.display_canvas_pool_count;
+        this._canvas_budget_bytes = p.canvas_budget_bytes * mul;
+        this._sidebar_thumbnail_cache_max = p.sidebar_thumbnail_cache_max;
+        // 渲染线程并发与手势期限流同口径（set_throttled 的 on 分支写 1）
+        if (this._render_host) this._render_host.set_throttled?.(false);
+
+        // 预算/窗口变了，旧的缓存条目与已挂载页不再合规：清缓存 + 立刻驱逐超窗页，
+        // 否则降档后常驻纹理仍按旧窗口留着，降档等于没生效。
+        this._bitmap_cache_clear();
+        if (this._canvas_pool.length > p.canvas_pool_max) {
+            this._canvas_pool.length = p.canvas_pool_max;
+        }
+        // 显示画布池超编（降档）时立即裁掉：与位图缓存同理，留着等于降档没生效。
+        while (this._display_canvas_pool.length > this._display_canvas_pool_max_count) {
+            const c = this._display_canvas_pool.shift();
+            this._display_canvas_pool_bytes -= c.width * c.height * 4;
+            c.__pooled = false;
+        }
+        while (this._display_canvas_pool_bytes > this._display_canvas_pool_max_bytes &&
+               this._display_canvas_pool.length) {
+            const c = this._display_canvas_pool.shift();
+            this._display_canvas_pool_bytes -= c.width * c.height * 4;
+            c.__pooled = false;
+        }
+        if (this.is_open) {
+            this._cleanup_hidden_page_gpu();      // 按新 keep 窗口立即回收
+            this._invalidate_page_positions();    // 窗口变了，页盒坐标缓存作废
+            this._dr_motion_dpr_until = 0;
+            this._dr_arm_motion_upgrade();
+            this._check_page_visibility();        // 可见页按新档位重渲染
+        }
+        console.log('[DocumentReader] 渲染档位 → ' + name +
+            (this._high_memory_mode ? ' [高内存模式]' : '') +
+            ' (位图上限 ' + p.raster_max_dev_w + 'px, 缓存 ' +
+            Math.round(this._bitmap_cache_max_bytes / 1048576) + 'MB)');
+        return name;
+    },
+};
+
+export function install_perf(DocumentReaderManager) {
+    Object.assign(DocumentReaderManager.prototype, perf_methods);
+}

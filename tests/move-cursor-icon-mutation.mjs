@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { read_reader_source } from './_reader-source.mjs';
 
 const HARNESS = 'tests/move-cursor-icon.mjs';
 
@@ -27,12 +28,13 @@ const LIB_ORIG = readNorm(LIB_RS);
 const CURSOR_SVG = 'src/themes/icons/move-cursor.svg';
 const CURSOR_ORIG = readNorm(CURSOR_SVG);
 const READER = 'src/modules/pdf/document_reader.js';
-const READER_ORIG = readNorm(READER);
+const READER_ORIG = read_reader_source();
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-mut-'));
 
 fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
 fs.copyFileSync(HARNESS, path.join(tmpDir, 'tests', 'move-cursor-icon.mjs'));
+fs.copyFileSync('tests/_reader-source.mjs', path.join(tmpDir, 'tests', '_reader-source.mjs'));
 
 fs.mkdirSync(path.join(tmpDir, 'src', 'themes'), { recursive: true });
 fs.mkdirSync(path.join(tmpDir, 'src', 'modules', 'settings'), { recursive: true });
@@ -43,6 +45,8 @@ for (const p of [THEME_SRC, PANEL_SRC, SETTINGS_JS, INIT_JS, READER,
   'src/modules/blackboard/blackboard.js', LIB_RS]) {
   fs.writeFileSync(path.join(tmpDir, p), readNorm(p), 'utf8');
 }
+// 阅读器源码已拆分：影子树里只放全部 reader 模块的拼接源码。
+fs.writeFileSync(path.join(tmpDir, READER), READER_ORIG, 'utf8');
 // assets + locales are read-only: copy them so the harness finds them
 fs.mkdirSync(path.join(tmpDir, 'src', 'themes', 'icons'), { recursive: true });
 for (const f of fs.readdirSync('src/themes/icons')) {

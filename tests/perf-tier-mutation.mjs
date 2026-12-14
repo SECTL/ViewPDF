@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { read_reader_source } from './_reader-source.mjs';
 
 const HARNESS = 'tests/dpr-harness.mjs';
 const ALSO = ['tests/perf-tier-apply.mjs', 'tests/perf-tier-scoring.mjs',
@@ -35,6 +36,11 @@ for (const d of EXTRA_DIRS) {
 // 在副本里跑：所有相对路径（SRC/APP/locDir）都解析到 tmpDir
 // 按**路径**作 key：MUTATIONS 表里传的就是 F.reader 这类路径值。
 const orig = Object.fromEntries(Object.values(F).map((p) => [p, fs.readFileSync(p, 'utf8')]));
+// 阅读器源码已拆分：reader 这一项换成全部 reader 模块的拼接源码，
+// 临时树里也删掉 reader 目录、只留这份拼接文件（否则 harness 读到两份）。
+orig[F.reader] = read_reader_source();
+fs.rmSync(path.join(tmpDir, 'src/modules/pdf/reader'), { recursive: true, force: true });
+fs.writeFileSync(path.join(tmpDir, F.reader), orig[F.reader], 'utf8');
 const P = Object.fromEntries(Object.values(F).map((p) => [p, path.join(tmpDir, p)]));
 // 注意：orig 的 value 是**文件内容**，路径要从 P 取。
 // （别把内容当路径传给 writeFileSync —— 会 ENAMETOOLONG。）

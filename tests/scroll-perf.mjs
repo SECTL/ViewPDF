@@ -5,8 +5,9 @@
 //  2) _ensure_container_rect 不再在 transform 变化后读 2 次 getBoundingClientRect
 //     （写 transform → 读 rect 的强制布局是快滑帧的固定开销）。
 import fs from 'node:fs';
+import { read_reader_source } from './_reader-source.mjs';
 
-const SRC = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8');
+const SRC = read_reader_source();
 let pass = 0, fail = 0;
 const eq = (label, got, want) => {
   const good = Object.is(got, want);

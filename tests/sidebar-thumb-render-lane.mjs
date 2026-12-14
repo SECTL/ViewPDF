@@ -17,8 +17,9 @@
  */
 import fs from 'node:fs';
 import { PdfRenderWorkerHost } from '../src/modules/pdf/render-worker-host.js';
+import { read_reader_source } from './_reader-source.mjs';
 
-const DR = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8').replace(/\r\n/g, '\n');
+const DR = read_reader_source().replace(/\r\n/g, '\n');
 
 let pass = 0, fail = 0;
 const failures = [];

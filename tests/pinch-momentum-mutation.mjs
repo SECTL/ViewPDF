@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { read_reader_source } from './_reader-source.mjs';
 
 const HARNESS = 'tests/pinch-momentum.mjs';
 const FILES = [
@@ -21,12 +22,20 @@ const FILES = [
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pinch-mom-mut-'));
 fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
 fs.copyFileSync(HARNESS, path.join(tmpDir, HARNESS));
+fs.copyFileSync('tests/_reader-source.mjs', path.join(tmpDir, 'tests', '_reader-source.mjs'));
 const ORIG = {};
 for (const f of FILES) {
     const dst = path.join(tmpDir, f);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.copyFileSync(f, dst);
     ORIG[f] = fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n');
+}
+// 阅读器源码已拆分：document_reader.js 这一项换成全部 reader 模块的拼接源码，
+// 临时目录里也只放这份拼接文件（harness 从 cwd 读到的就是它）。
+{
+    const f = 'src/modules/pdf/document_reader.js';
+    ORIG[f] = read_reader_source();
+    fs.writeFileSync(path.join(tmpDir, f), ORIG[f], 'utf8');
 }
 
 const M = [

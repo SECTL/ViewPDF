@@ -5,8 +5,9 @@
 // 全部通过。静态检查看不出控制流里的重复赋值，只有真跑一遍才会炸。
 // 这支测试的价值就在于它会真的执行 Promise 与 DOM 交互。
 import fs from 'node:fs';
+import { read_reader_source, extract_reader_method } from './_reader-source.mjs';
 
-const SRC = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8');
+const SRC = read_reader_source();
 
 let pass = 0, fail = 0;
 const eq = (label, got, want) => {
@@ -16,7 +17,13 @@ const eq = (label, got, want) => {
 };
 
 // ---------- 抠出真实方法体 ----------
-const m = /_show_reader_confirm\(title, message\)\s*\{([\s\S]*?)\n    \}\n\n    \/\*\* 画布/.exec(SRC);
+// 方法已拆分到 reader/ 下的模块文件：用统一的按名查找（大括号配平），
+// 不再依赖「方法后面紧跟着某个特定方法」这种排版假设。
+let methodSrc = '';
+try { methodSrc = extract_reader_method('_show_reader_confirm'); } catch (_) {}
+const m = methodSrc
+  ? [methodSrc, methodSrc.slice(methodSrc.indexOf('{') + 1, methodSrc.lastIndexOf('}'))]
+  : null;
 if (!m) {
   console.error('FAIL  未定位到 _show_reader_confirm');
   process.exit(1);
@@ -168,8 +175,12 @@ const confirm = new Function('document', 'window', 'setInterval',
 
   // ---------- 6. 重开弹窗：上一个按取消结算，不得悬挂 ----------
   const p8 = confirm('first', 'm');
+  // 已结算的旧 finish 再被调用：有 done 幂等守卫时是 no-op。
+  // 没有守卫时它会清掉 p8 刚登记的 settle 句柄，下一行重开弹窗就结算不到 p8
+  // → p8 永久悬挂（此前只断言「不抛错」，而重复 resolve 本来就不抛，守卫形同虚设）。
+  finish7(false);
   const p9 = confirm('second', 'm');
-  eq('连开两次：第一个按取消结算', await settle(p8, '连开两次·第一个'), false);
+  eq('连开两次：第一个按取消结算（done 幂等：旧 finish 不干扰新弹窗）', await settle(p8, '连开两次·第一个'), false);
   body.children[body.children.length - 1].find('dr-reader-confirm-btn-danger').fire('click');
   eq('连开两次：第二个正常结算', await settle(p9, '连开两次·第二个'), true);
   eq('DOM 中不残留确认弹窗', body.children.filter((c) => c.className === 'dr-reader-confirm-overlay').length, 0);

@@ -8,9 +8,10 @@
  * 表现为翻页时批注还原异常。
  */
 import fs from 'node:fs';
+import { read_reader_source } from './_reader-source.mjs';
 
 const read = (p) => fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
-const DR = read('src/modules/pdf/document_reader.js');
+const DR = read_reader_source();
 const MAIN = read('src/main.js');
 const LIB = read('src-tauri/src/lib.rs');
 const MD5RS = read('src-tauri/src/md5.rs');

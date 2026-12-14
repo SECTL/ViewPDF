@@ -1,0 +1,672 @@
+/**
+ * 文档阅读器 · 平移/缩放 transform、缩放状态、惯性、pinch 速度、滚轮
+ *
+ * 从 document_reader.js 拆分（纯搬家，行为不变）。方法通过 install_motion()
+ * 安装到 DocumentReaderManager.prototype 上，this 语义与拆分前一致。
+ */
+import { PINCH_ANNOTATE_SCALE_ARM_PX } from '../../gesture/index.js';
+import { PINCH_ANNOTATE_TOLERANCE, PINCH_ANNOTATE_DEAD_BAND_RATIO, PINCH_ANNOTATE_DEAD_BAND_MID_PX, PINCH_START_DELAY_ANNOTATE_MS } from './constants.js';
+
+const motion_methods = {
+    /** 按当前工具模式配置两指缩放死区：批注模式放大，移动模式恢复默认。 */
+    _apply_pinch_mode() {
+        const pinch = this._pinch_source;
+        if (!pinch) return;
+        const annotate = this.draw_mode !== 'move';
+        pinch.startDelayMs = annotate ? PINCH_START_DELAY_ANNOTATE_MS : 0;
+        // 批注模式：两指间距变化不足 40px 前只平移不缩放；移动模式保持即时缩放
+        pinch.scaleArmDistance = annotate ? PINCH_ANNOTATE_SCALE_ARM_PX : 0;
+        if (annotate) {
+            pinch.setToleranceSet(PINCH_ANNOTATE_TOLERANCE);
+            pinch.setDeadBand(PINCH_ANNOTATE_DEAD_BAND_RATIO, PINCH_ANNOTATE_DEAD_BAND_MID_PX);
+        } else {
+            pinch.setToleranceSet(null);
+            pinch.resetDeadBand();
+        }
+    },
+
+    // ====== 缩放与 LOD ======
+
+    /** 计算平移边界：缩放后内容是否超出视口，决定可拖动范围 */
+    _dr_update_move_bound() {
+        if (!this._zoom_wrapper || !this._scroll_container) return;
+        const wrapper = this._zoom_wrapper;
+        const container = this._scroll_container;
+        const mb = this.dr_move_bound;
+        const s = this.dr_scale;
+
+// 读 DOM 布局属性（container.clientWidth/clientHeight 等）。
+        //
+        // 调用方是「捏合缩放逐次 delta」与 `_dr_apply_scale`（滚轮缩放、惯性收尾、
+        // resize），**不是**惯性滑行逐帧 —— 惯性 tick 只调 _dr_update_canvas_position，
+        // 用的是上一次算好的边界。所以这里的节流目标是 60~120Hz 的捏合/滚轮路径。
+        //
+        // 旧实现用 `now - _dr_mb_dom_time > 16` 做节流，注释写着「每帧最多读一次」，
+        // 但这些路径的回调间隔本身就是 ~16.7ms，永远 > 16 → **该缓存从不命中**，
+        // 每次都固定 3 次强制布局读（clientWidth ×2 + clientHeight）。意图对，实现错。
+        //
+        // 改为按「几何是否真的变了」失效：这几个取值只随容器尺寸 / 页面布局变化，
+        // 与逐帧位移无关，两条变化源都有明确的代码入口（_invalidate_page_positions
+        // 与 reader resize 轻量通道），由它们置脏即可。500ms 只是给未登记路径的
+        // 兜底重读上限（2 次/秒），远低于原来的每次一读；真出现陈旧也会在半秒内
+        // 自愈，且只影响贴边钳制，不改变运动轨迹。
+        const now = performance.now();
+        if (!this._dr_mb_dom_cache || this._dr_mb_dom_dirty ||
+            now - this._dr_mb_dom_time > 500) {
+            this._dr_mb_dom_dirty = false;
+            // 内容高度/宽度用权威布局值，不依赖 wrapper.scrollHeight：
+            // flex 容器 + 绝对定位子项下 scrollHeight 可能不撑满显式 height（浏览器实现相关），
+            // 会让移动边界被错误 clamp 到初始懒建窗口（≈±K 页），表现为"只能在前几页滑动、
+            // 无法翻到下一页"。_page_positions.total 由 _compute_page_layout 按全文档页坐标算好，
+            // 与 DOM/CSS 是否正确渲染无关，移动范围始终是完整文档。
+            const pos = this._page_positions;
+            const content_total = (pos && isFinite(pos.total) && pos.total > 0) ? pos.total : wrapper.scrollHeight;
+            const content_w = this._get_page_base_width() || wrapper.scrollWidth;
+            this._dr_mb_dom_cache = {
+                cw: content_w,
+                ch: content_total,
+                vw: container.clientWidth,
+                vh: container.clientHeight
+            };
+            this._dr_mb_dom_time = now;
+        }
+        const { cw: content_w, ch: content_h, vw: viewport_w, vh: viewport_h } = this._dr_mb_dom_cache;
+
+        const needRecompute = this._dr_mb_cache_cw !== content_w ||
+            this._dr_mb_cache_ch !== content_h ||
+            this._dr_mb_cache_vw !== viewport_w ||
+            this._dr_mb_cache_vh !== viewport_h;
+        if (needRecompute) {
+            this._dr_mb_cache_cw = content_w;
+            this._dr_mb_cache_ch = content_h;
+            this._dr_mb_cache_vw = viewport_w;
+            this._dr_mb_cache_vh = viewport_h;
+        }
+        // scale 每帧变化时仍需重算 bounds，但跳过 DOM 读取（数学计算极快）
+
+        // X 方向：内容 + padding 始终居中
+        const bounded_w = content_w * s;
+        if (bounded_w >= viewport_w) {
+            mb.min_x = -(bounded_w - viewport_w);
+            mb.max_x = 0;
+        } else {
+            mb.min_x = (viewport_w - bounded_w) / 2;
+            mb.max_x = (viewport_w - bounded_w) / 2;
+        }
+
+        // Y 方向
+        const bounded_h = content_h * s;
+        if (bounded_h >= viewport_h) {
+            mb.min_y = -(bounded_h - viewport_h);
+            mb.max_y = 0;
+        } else {
+            mb.min_y = (viewport_h - bounded_h) / 2;
+            mb.max_y = (viewport_h - bounded_h) / 2;
+        }
+    },
+
+    /** 将 canvas_x/y 钳制在 move_bound 内 */
+    _dr_update_canvas_position() {
+        const eps = 0.001;
+        const mb = this.dr_move_bound;
+        this.dr_canvas_x = Math.max(mb.min_x - eps, Math.min(mb.max_x + eps, this.dr_canvas_x));
+        this.dr_canvas_y = Math.max(mb.min_y - eps, Math.min(mb.max_y + eps, this.dr_canvas_y));
+    },
+
+    /** 仅同步 transform（无 LOD 更新，用于高频拖拽）
+     *  @param {boolean} impulse - 冲量位移（程序化翻页 / 窗口 resize / Ctrl+0 重置）。
+     *   这些路径会连续调用本方法，但它们**不是手势**：既无手指输入也无惯性。
+     *   若按「缩放未变 = 平移手势帧」的旧判据一律续期渲染暂停窗口，程序化翻页
+     *   会给自己设 120ms 渲染暂停 + 把渲染线程限流到 1 并发 + 武装 170ms 恢复
+     *   定时器——点「下一页」后目标页至少 290ms 内不启动任何全清渲染（只剩 0.5x
+*   模糊占位），连按几下则暂停窗口持续续期、一直停在模糊态。冲量路径传
+ *   true 后这些操作恢复为「立即按目标清晰度渲染」。
+ *   仅缩放的分支另有 ResolutionController.mark_interaction() 冻结，本参数不影响。 */
+    _dr_sync_transform(impulse = false) {
+        if (!this._zoom_wrapper) return;
+        // 仅缩放标记交互：冻结的目的是"缩放中目标 DPR 每帧都在变"；
+        // 纯平移不冻结，平移中新进入视野的瓦片按可见块立即补齐分辨率
+        if (this._dr_last_transform.scale !== this.dr_scale) {
+            window.ResolutionController?.mark_interaction();
+        } else if (!impulse) {
+            // 纯平移也要冻结瓦片 DPR 重建：平移期间每帧调 update_visible_tile_dpr
+            // 走完整 DPR 决策（含强制布局），而瓦片升级在滑行中本无意义。
+            window.ResolutionController?.mark_interaction();
+            // 纯平移手势帧（含惯性滚动）：续期渲染暂停窗口，渲染让路给合成
+            this._dr_mark_render_gesture();
+        }
+        this._zoom_wrapper.style.transform = 'translate3d(' + this.dr_canvas_x + 'px, ' + this.dr_canvas_y + 'px, 0) scale(' + this.dr_scale + ')';
+        this._dr_last_transform.x = this.dr_canvas_x;
+        this._dr_last_transform.y = this.dr_canvas_y;
+        this._dr_last_transform.scale = this.dr_scale;
+        this._dr_transform_changed = true;
+    },
+
+    /** rAF 节流版 sync_transform：合并多帧调用，每帧最多一次 DOM 写入 */
+    _dr_sync_transform_schedule(x, y, scale) {
+        // 同一显示帧内的多次调用只会消费最后一个值：复用同一个对象，
+        // 不要每个 pointermove 都分配一个新对象再丢掉（120–240Hz 下的纯 GC 压力）。
+        const pt = this._dr_pending_transform || (this._dr_pending_transform = { x: 0, y: 0, scale: 1 });
+        pt.x = x; pt.y = y; pt.scale = scale;
+        if (this._dr_transform_raf_id === null) {
+            this._dr_transform_raf_id = requestAnimationFrame(() => {
+                this._dr_transform_raf_id = null;
+                if (pt && this._zoom_wrapper) {
+                    // 仅缩放标记交互（理由同 _dr_sync_transform）
+                    if (this._dr_last_transform.scale !== pt.scale) {
+                        window.ResolutionController?.mark_interaction();
+                    } else {
+                        // 纯平移帧同样冻结瓦片 DPR 重建（理由同 _dr_sync_transform）
+                        window.ResolutionController?.mark_interaction();
+                        // 纯平移帧（触摸拖拽）：续期渲染暂停窗口
+                        this._dr_mark_render_gesture();
+                    }
+                    this._zoom_wrapper.style.transform = 'translate3d(' + pt.x + 'px, ' + pt.y + 'px, 0) scale(' + pt.scale + ')';
+                    this._dr_last_transform.x = pt.x;
+                    this._dr_last_transform.y = pt.y;
+                    this._dr_last_transform.scale = pt.scale;
+                    this._dr_transform_changed = true;
+                    // 平移中同步刷新可见性：新进入视口的页立即触发 _on_page_visible
+                    // 建瓦片（_on_page_visible 对已初始化页有 is_tiles_initialized 守卫，
+                    // 仅新可见页有开销）。缩放进行中跳过，避免与缩放结束批量刷新冲突。
+                    if (!this._dr_is_zooming) {
+                        // transform 仍逐帧写（合成层平滑），但几何扫描/瓦片 DPR
+                        // 与惯性路径统一限频到 ~33ms：60Hz 扫描会让快滑每帧都付
+                        // 全量扫描 + 遍历所有带瓦片页的开销。
+                        const vt = performance.now();
+                        if (vt - (this._dr_drag_vis_t || 0) < 33) return;
+                        this._dr_drag_vis_t = vt;
+                        this._check_page_visibility();
+                        // 平移中新进入视野的瓦片按可见块立即补齐 DPR
+                        //（缩放结束路径由 _dr_set_zooming 的批量刷新负责）
+                        for (const i of this._pages_with_tiles) {
+                            const pd = this.page_manager.pages_list[i];
+                            if (pd && pd.is_visible && pd.tile_renderer) {
+                                pd.tile_renderer.update_visible_tile_dpr(this.dr_scale, false, true);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    },
+
+    /** 应用当前缩放比到 wrapper transform + TileRenderer LOD
+     *  @param {boolean} impulse - 冲量位移，透传给 _dr_sync_transform（见其注释）。
+     *   拖拽/惯性/滚轮/捏合等真实手势路径保持默认 false。 */
+    _dr_apply_scale(impulse = false) {
+        const s = this.dr_scale;
+        this.dr_cached_inv_scale = 1 / s;
+
+        // 使 overlay 缓存失效
+        if (this.batch_draw) {
+            if (this.batch_draw?.overlay) this.batch_draw.overlay.invalidate_transform();
+        }
+
+        this._dr_update_move_bound();
+        this._dr_update_canvas_position();
+        this._dr_sync_transform(impulse);
+
+        // 缩放进行中跳过 tile DPR 更新和可见页重绘，由缩放结束后批量刷新
+        if (this._dr_is_zooming) return;
+
+        // 仅遍历已初始化 tile 的页面（跳过无 tile 页面，200+ 页文档性能提升显著）
+        for (const i of this._pages_with_tiles) {
+            const pd = this.page_manager.pages_list[i];
+            if (pd && (pd.is_visible || this._is_page_near_active(i, this._tile_keep_distance))) {
+                pd.tile_renderer.update_visible_tile_dpr(s, false, true);
+            }
+        }
+
+        // 更新 active 页面的 overlay 尺寸（getBoundingClientRect 已包含 transform 缩放）
+        if (this.active_page_index >= 0) {
+            this._update_overlay_size(this.active_page_index);
+        }
+
+        // 缩放/平移后检查页面可见性（已优化为纯数学计算，不触发每页布局）
+        this._check_page_visibility();
+    },
+
+    /** 标记缩放进行中，延迟 150ms（自最后一次事件起算）后触发批量重绘 */
+    _dr_set_zooming() {
+        // 手势期渲染暂停：续期静默期限 + 限流渲染线程 + 武装恢复定时器
+        this._dr_mark_render_gesture();
+        if (!this._dr_is_zooming) {
+            this._dr_is_zooming = true;
+            if (this.batch_draw) {
+                this.batch_draw.overlay.hide();
+            }
+        }
+        // 只把截止时间后移，不 clear+重建定时器：每个 pinch 帧销毁重建一个
+        // 定时器没有任何收益（截止时间本来就要被推后），却持续分配 Timer、
+        // 维护宿主定时器堆。定时器只在没有在途时创建一次，到期时若截止时间
+        // 又被推后，就按剩余时间续排。
+        this._dr_zoom_deadline = performance.now() + 150;
+        if (this._zoom_complete_timer !== null) return;
+        const finish = () => {
+            const remain = this._dr_zoom_deadline - performance.now();
+            if (remain > 0) {
+                this._zoom_complete_timer = setTimeout(finish, remain);
+                return;
+            }
+            this._zoom_complete_timer = null;
+            this._dr_is_zooming = false;
+            if (this.batch_draw) {
+                // 缩放结束后按统一控制器重算 overlay DPR 再恢复显示
+                this.batch_draw.overlay.sync_dpr_now(this.dr_scale || 1);
+                this.batch_draw.overlay.show();
+            }
+            // 缩放结束后批量重绘可见页 + 更新 tile DPR
+            this._check_page_visibility();
+            // 先回贴手势期挂起的渲染结果（此时静默窗口已过，同步回贴；
+            // 否则 _dr_commit_pending 守卫会挡住下方批量刷新）
+            this._dr_flush_deferred_commits();
+            this._render_host?.set_throttled?.(false);
+            for (const i of this._pages_with_tiles) {
+                const pd = this.page_manager.pages_list[i];
+                if (pd && (pd.is_visible || this._is_page_near_active(i, this._tile_keep_distance))) {
+                    pd.tile_renderer?.update_visible_tile_dpr(this.dr_scale, false, true);
+                }
+            }
+            // PDF 背景：按新缩放刷新可见页分辨率（非强制；守卫过滤参数未变化的页）。
+            // 派发顺序 = 活动页最先：worker 队列是 unshift 插队（后调用先派发），
+            // 因此按「距活动页由远到近」发起，让活动页最后入队、最先渲染——
+            // 频繁缩放后用户视线所在页立即升清，边缘页随后跟上
+            {
+                const pages = this.page_manager.pages_list;
+                const lo = Math.max(0, this.active_page_index - this._image_keep_distance);
+                const hi = Math.min(pages.length - 1, this.active_page_index + this._image_keep_distance);
+                const cands = [];
+                for (let i = lo; i <= hi; i++) {
+                    const pd = pages[i];
+                    if (pd?.is_visible && pd.render_mode === 'pdfjs') cands.push(i);
+                }
+                cands.sort((a, b) =>
+                    Math.abs(b - this.active_page_index) - Math.abs(a - this.active_page_index));
+                for (const i of cands) {
+                    this._render_pdf_page_direct(i);
+                }
+            }
+        };
+        this._zoom_complete_timer = setTimeout(finish, 150);
+    },
+
+    /** 撤销、翻页等操作应强制立即重绘，取消缩放延迟 */
+    _dr_cancel_zoom_debounce() {
+        if (this._zoom_complete_timer !== null) {
+            clearTimeout(this._zoom_complete_timer);
+            this._zoom_complete_timer = null;
+        }
+        // 因缩放而隐藏的 overlay 需在此恢复，否则触控捏合（取消 150ms 定时器）
+        // 后 overlay 会永久保持 hidden，导致之后书写无实时预览
+        if (this._dr_is_zooming) {
+        this._dr_is_zooming = false;
+            if (this.batch_draw) {
+                this.batch_draw.overlay.show();
+            }
+            // 捏合被取消（翻页/撤销等强制路径）：挂起的渲染结果与暂停窗口
+            // 一并收尾，否则 _dr_commit_pending 守卫会让页面滞留在旧画面
+            this._render_pause_until = 0;
+            this._render_host?.set_throttled?.(false);
+            this._dr_flush_deferred_commits();
+        }
+    },
+
+    _dr_enable_smooth_transform() {
+        if (this._smooth_transform_timeout_id !== null) {
+            clearTimeout(this._smooth_transform_timeout_id);
+            this._smooth_transform_timeout_id = null;
+        }
+        if (this._zoom_wrapper) {
+            this._zoom_wrapper.classList.add('smooth-transform');
+        }
+    },
+
+    /**
+     * 开启工具栏翻页的滑动动画。
+     *
+     * 必须在 _scroll_to_page **之前**调用：翻页路径整段无 await（transform
+     * 在同一同步块内写完），类与 duration 就位后这次写入才会被 CSS 过渡接手。
+     * 位移本身由合成器插值，主线程照样去渲染目标页。
+     *
+     * ⚠️ 落点必须补扫可见性：动画期间没有任何 rAF 写入合成器，坐标是 CSS
+     * 插值出来的，t≈0 时那次扫描按旧位置判定可见页 —— 和 overscroll 回弹
+     * 同一个坑（动画结束时新可见的页仍是 hidden 记录、随后被虚拟化卸载，
+     * 表现为「翻页后文档少一截」）。_dr_transform_changed 也要强制置脏，
+     * 否则复用的是 t≈0 的过期容器矩形。
+     */
+    _dr_flip_animate_start() {
+        const w = this._zoom_wrapper;
+        if (!w) return;
+        // 连点翻页：动画中途改目标，CSS 过渡会从当前插值位置继续，视觉连续
+        this._dr_flip_animate_cancel();
+        this._dr_enable_smooth_transform();
+        w.style.transitionDuration = this._dr_flip_anim_ms + 'ms';
+        this._dr_flip_anim_timer = setTimeout(() => {
+            this._dr_flip_anim_timer = null;
+            w.style.transitionDuration = '';
+            this._dr_schedule_disable_smooth_transform();
+            this._dr_transform_changed = true;
+            this._check_page_visibility();
+        }, this._dr_flip_anim_ms);
+    },
+
+    /**
+     * 取消翻页动画：清掉 duration（否则后续逐帧写出的 transform 会被过渡
+     * 拖延一整个动画时长）与落点定时器。
+     *
+     * 用户中途介入（拖拽 / 滚轮 / 捏合 / 惯性）必须走这里，否则手势会被
+     * 一个已失效的动画时长拖成橡皮糖。
+     */
+    _dr_flip_animate_cancel() {
+        if (this._dr_flip_anim_timer !== null) {
+            clearTimeout(this._dr_flip_anim_timer);
+            this._dr_flip_anim_timer = null;
+        }
+        if (this._zoom_wrapper) this._zoom_wrapper.style.transitionDuration = '';
+    },
+
+    /** 延迟移除 will-change: transform（交互结束后 150ms 释放 GPU 资源） */
+    _dr_schedule_disable_smooth_transform() {
+        // 与 _dr_set_zooming 同一口径：只后移截止时间，定时器只建一次。
+        // 滚轮 rAF 每帧都会调到这里，旧实现每帧 clear+set 一个定时器。
+        this._smooth_transform_deadline = performance.now() + 150;
+        if (this._smooth_transform_timeout_id !== null) return;
+        const finish = () => {
+            const remain = this._smooth_transform_deadline - performance.now();
+            if (remain > 0) {
+                this._smooth_transform_timeout_id = setTimeout(finish, remain);
+                return;
+            }
+            this._smooth_transform_timeout_id = null;
+            if (this._zoom_wrapper) {
+                this._zoom_wrapper.classList.remove('smooth-transform');
+            }
+        };
+        this._smooth_transform_timeout_id = setTimeout(finish, 150);
+    },
+
+    // ====== 惯性系统 ======
+
+    _dr_cancel_momentum() {
+        this._dr_momentum_active = false;
+        if (this._dr_momentum_raf !== null) {
+            cancelAnimationFrame(this._dr_momentum_raf);
+            this._dr_momentum_raf = null;
+        }
+    },
+
+    /**
+     * 起笔前把所有「延后到未来」的视图运动一次性收敛到终态。
+     *
+     * 惯性收尾刻意延后到 requestIdleCallback（最迟 500ms），避免末帧做重活；
+     * 但用户在这之前落笔，_dr_apply_scale() 就会在笔画进行中重新钳制位置、
+     * 写 transform、清覆盖层并刷新瓦片 —— 笔迹坐标按起笔时的 rect 折算，
+     * 画布一动就整体错位，那次重活又正好压在书写帧上（表现为顿挫）。
+     * 同理 transform 的 rAF 排队若晚于起笔落地，会把画布写回旧位置。
+     * 这里无条件取消两类延后回调并把当前状态立即写入 DOM；与小黑板的
+     * _bb_snap_smooth_transform 同口径。
+     */
+    _dr_snap_deferred_motion() {
+        this._dr_cancel_momentum();
+        // 起笔即接管：翻页动画的 duration 一并清掉（书写期间 transform 逐帧
+        // 在动会让笔画坐标整体错位，且被拖延的写入晚于起笔落地）
+        this._dr_flip_animate_cancel();
+        if (this._dr_momentum_final_id !== null) {
+            if (window.cancelIdleCallback) window.cancelIdleCallback(this._dr_momentum_final_id);
+            this._dr_momentum_final_id = null;
+            // 收尾中的位置钳制现在就做；瓦片/可见性重活不在起笔帧里做。
+            this._dr_update_move_bound();
+            this._dr_update_canvas_position();
+        }
+        if (this._dr_transform_raf_id !== null) {
+            cancelAnimationFrame(this._dr_transform_raf_id);
+            this._dr_transform_raf_id = null;
+            this._dr_pending_transform = null;
+        }
+        this.dr_cached_inv_scale = 1 / (this.dr_scale || 1);
+        this._dr_sync_transform(true);
+        this.batch_draw?.overlay?.invalidate_transform();
+    },
+
+    _dr_start_momentum() {
+        if (window.DRAW_CONFIG && !window.DRAW_CONFIG.momentumEnabled) return;
+        // 双指手势默认不触发惯性；仅「批注模式 + 用户显式开启
+        // pinchMomentumEnabled」时例外。移动模式双指不受影响（保持无惯性）。
+        if (this._dr_multi_touch_active) {
+            const pinch_ok = this.draw_mode !== 'move' &&
+                window.DRAW_CONFIG?.pinchMomentumEnabled === true;
+            if (!pinch_ok) return;
+        }
+        // 手指松开前已停顿（>120ms 无位移）：旧速度不再代表手势意图，不触发惯性
+        if (this._dr_last_move_time !== null && performance.now() - this._dr_last_move_time > 120) {
+            this._dr_gesture_vx = 0;
+            this._dr_gesture_vy = 0;
+            this._dr_schedule_disable_smooth_transform();
+            this._check_page_visibility();
+            return;
+        }
+        this._dr_cancel_momentum();
+        if (this._dr_momentum_raf !== null) return;
+        this._dr_momentum_active = true;
+        // 预渲染泵必须停：它的停机条件是「距上次滚动 > 200ms」，而 _dr_last_scroll_t
+        // 只由 _check_page_visibility() 推进——惯性期不再调用它（见 _dr_momentum_tick），
+        // 于是时间戳立刻陈旧，泵却仍会再跑最多 200ms。这段时间里它按**早已失效**的
+        // active_page_index / _dr_scroll_dir 派发预渲染：既抢走了渲染线程带宽
+        // （正是滑行最需要带宽的时候），又大概率渲染了用户正在滑离的页。
+        this._dr_stop_prerender_pump();
+        this._dr_momentum_last_ts = null;   // 首帧用参考帧长
+        this._dr_momentum_vis_t = 0;
+        this._dr_momentum_raf = requestAnimationFrame(() => this._dr_momentum_tick());
+    },
+
+    _dr_momentum_tick() {
+        const now = performance.now();
+        const dt = this._dr_momentum_last_ts === null
+            ? 16.7
+            : Math.min(64, Math.max(1, now - this._dr_momentum_last_ts));
+        this._dr_momentum_last_ts = now;
+
+        // 指数衰减、帧率无关：每 16.7ms 保留 94%（≈3.7/s），猛甩约滑行 1s、轻抛约 0.6s
+        const friction = Math.pow(0.94, dt / 16.7);
+        let vx = this._dr_gesture_vx * friction;
+        let vy = this._dr_gesture_vy * friction;
+        this._dr_gesture_vx = vx;
+        this._dr_gesture_vy = vy;
+
+        // 位移同样按 dt 缩放（速度单位是「每 16.7ms 的像素」）
+        const step = dt / 16.7;
+        const prevX = this.dr_canvas_x;
+        const prevY = this.dr_canvas_y;
+        this.dr_canvas_x += vx * step;
+        this.dr_canvas_y += vy * step;
+
+        this._dr_update_canvas_position();
+
+        // 边界碰撞处理：速度归零（防止贴边滑行）
+        if (this.dr_canvas_x === prevX && vx !== 0) {
+            this._dr_gesture_vx = 0;
+            vx = 0;
+        }
+        if (this.dr_canvas_y === prevY && vy !== 0) {
+            this._dr_gesture_vy = 0;
+            vy = 0;
+        }
+
+        if (Math.abs(vx) > 0.5 || Math.abs(vy) > 0.5) {
+            this._dr_sync_transform();
+            // 惯性期也要刷新可见性，且必须限频。
+            //
+            // 旧实现整段惯性只写 transform：滑入视口的页一个都不挂载 → 滑行中
+            // 是一段空白（用户读作「卡」），等 doFinal 里 _dr_apply_scale() 才
+            // 一次性补挂全部新可见页 —— 那一下才是真正的顿挫所在；而且
+            // _dr_last_scroll_t / _dr_scroll_dir 全程不推进，停手瞬间会被
+            // 判定成「刚发生过大幅滚动」，让补扫按移动中的宽窗口再跑一遍。
+            //
+            // 限频到 ~33ms（滑动比拖拽快，每帧都扫会平白多花扫描），
+            // 且落在手势期：_render_pdf_page_direct 在 _dr_renders_paused() 下
+            // 对非占位渲染直接 return，重的栅格化仍被推迟到停手后统一补扫，
+            // 这里只付几何扫描 + 骨架挂载 + 0.5x 占位（占位按设计豁免手势门控，
+            // 正是它让滑行中的前缘页立刻有内容）。
+            if (now - this._dr_momentum_vis_t >= 33) {
+                this._dr_momentum_vis_t = now;
+                this._check_page_visibility();
+            }
+            this._dr_momentum_raf = requestAnimationFrame(() => this._dr_momentum_tick());
+        } else {
+            this._dr_momentum_raf = null;
+            // 延迟重量操作到浏览器空闲时，避免最后一帧 jank
+            const doFinal = () => {
+                this._dr_momentum_final_id = null;
+                this._dr_momentum_active = false;
+                // 这是离散的滑行落点（等同程序化翻页的冲量），不是新手势。
+                // 若用默认 impulse=false，_dr_sync_transform 会续期渲染暂停并把
+                // worker 重新限流到 1 并发——rIC 最迟 500ms 才到，恰好把刚在
+                // resume 启动的全速渲染再次推后 ~170ms，用户读作「滑完还糊半秒」。
+                this._dr_apply_scale(true);
+                this._dr_schedule_disable_smooth_transform();
+                // _dr_apply_scale 内部已按新几何重算边界并刷可见性；只有仍在
+                // 缩放态时它会提前 return，才需要这里补一次（否则是重复全量扫描）
+                if (this._dr_is_zooming) this._check_page_visibility();
+            };
+            if (window.requestIdleCallback) {
+                this._dr_momentum_final_id = window.requestIdleCallback(doFinal, { timeout: 500 }) ?? null;
+            } else {
+                doFinal();
+            }
+        }
+    },
+
+    /**
+     * 双指惯性速度：两根手指**分别**取样、各自平滑，再取平均。
+     *
+     * 不用画布位置：缩放时画布会因锚点变化而移动，纯缩放松手后也会被甩出去。
+     * 分别取样保留了每根手指自己的速度：两指同向平移时平均就是平移速度；
+     * 两指反向张开时互相抵消；一指静止时平均值恰好是中点速度。
+     */
+    _dr_update_pinch_velocity(f0, f1) {
+        const now = performance.now();
+        const dt = now - this._dr_last_move_time;
+        this._dr_last_move_time = now;
+
+        const last0 = this._dr_pinch_last0 || (this._dr_pinch_last0 = { x: f0.x, y: f0.y });
+        const last1 = this._dr_pinch_last1 || (this._dr_pinch_last1 = { x: f1.x, y: f1.y });
+        const dx0 = f0.x - last0.x, dy0 = f0.y - last0.y;
+        const dx1 = f1.x - last1.x, dy1 = f1.y - last1.y;
+        last0.x = f0.x; last0.y = f0.y;
+        last1.x = f1.x; last1.y = f1.y;
+
+        // 停顿 >200ms（拖住不动再继续）：旧速度作废，从零重新估计
+        if (!(dt > 0) || dt > 200) {
+            this._dr_pinch_v0x = 0; this._dr_pinch_v0y = 0;
+            this._dr_pinch_v1x = 0; this._dr_pinch_v1y = 0;
+            this._dr_gesture_vx = 0;
+            this._dr_gesture_vy = 0;
+            return;
+        }
+
+        // 与单指同一套归一化：折算成「每 16.7ms 的位移」再做指数平滑
+        const k = 16.7 / dt;
+        const alpha = 0.5;
+        this._dr_pinch_v0x = this._dr_pinch_v0x * (1 - alpha) + dx0 * k * alpha;
+        this._dr_pinch_v0y = this._dr_pinch_v0y * (1 - alpha) + dy0 * k * alpha;
+        this._dr_pinch_v1x = this._dr_pinch_v1x * (1 - alpha) + dx1 * k * alpha;
+        this._dr_pinch_v1y = this._dr_pinch_v1y * (1 - alpha) + dy1 * k * alpha;
+
+        // 两指速度取平均作为惯性速度
+        this._dr_gesture_vx = (this._dr_pinch_v0x + this._dr_pinch_v1x) / 2;
+        this._dr_gesture_vy = (this._dr_pinch_v0y + this._dr_pinch_v1y) / 2;
+    },
+
+    _dr_update_gesture_velocity() {
+        const now = performance.now();
+        const dt = now - this._dr_last_move_time;
+        this._dr_last_move_time = now;
+        const dx = this.dr_canvas_x - this._dr_last_canvas_x;
+        const dy = this.dr_canvas_y - this._dr_last_canvas_y;
+        this._dr_last_canvas_x = this.dr_canvas_x;
+        this._dr_last_canvas_y = this.dr_canvas_y;
+        // 停顿 >200ms（拖住不动再继续）：旧速度作废，从零重新估计
+        if (!(dt > 0) || dt > 200) {
+            this._dr_gesture_vx = 0;
+            this._dr_gesture_vy = 0;
+            return;
+        }
+        // 事件频率归一化：折算成「每 16.7ms 的位移」，鼠标/触屏/手写笔事件率不同但手感一致
+        const k = 16.7 / dt;
+        const alpha = 0.5;
+        this._dr_gesture_vx = this._dr_gesture_vx * (1 - alpha) + dx * k * alpha;
+        this._dr_gesture_vy = this._dr_gesture_vy * (1 - alpha) + dy * k * alpha;
+    },
+
+    /** 滚轮缩放（以鼠标位置为中心，rAF 节流重计算） */
+    _dr_handle_wheel(e) {
+        if (!this.is_open) return;
+        if (this.is_drawing) return;
+
+        let changed = false;
+        if (e.ctrlKey) {
+            // Ctrl+滚轮 = 缩放
+            e.preventDefault();
+
+            const max_s = this.dr_max_scale;
+            const min_s = this.dr_min_scale;
+            const delta = e.deltaY > 0 ? -0.15 : 0.15;
+            const new_s = Math.max(min_s, Math.min(max_s, this.dr_scale + delta));
+
+            if (new_s !== this.dr_scale) {
+                // 手势期渲染暂停（缩放全程由 _dr_is_zooming 门控，
+                // 此处续期静默期限并限流渲染线程）
+                this._dr_mark_render_gesture();
+                const old_s = this.dr_scale;
+                const ratio = new_s / old_s;
+
+                if (!this._cached_container_rect) this._ensure_container_rect();
+                const container_rect = this._cached_container_rect;
+                const mouse_x = e.clientX - container_rect.left;
+                const mouse_y = e.clientY - container_rect.top;
+
+                this.dr_canvas_x = mouse_x - (mouse_x - this.dr_canvas_x) * ratio;
+                this.dr_canvas_y = mouse_y - (mouse_y - this.dr_canvas_y) * ratio;
+                this.dr_scale = new_s;
+                this.dr_cached_inv_scale = 1 / new_s;
+                if (this.batch_draw) {
+                    if (this.batch_draw?.overlay) this.batch_draw.overlay.invalidate_transform();
+                }
+
+                this._dr_enable_smooth_transform();
+                this._dr_set_zooming();
+                changed = true;
+            }
+        } else {
+            // 普通滚轮 = 上下平移（clamp 由 rAF 中 _dr_apply_scale 处理，避免同步布局）
+            e.preventDefault();
+            // 手势期渲染暂停：平移期间新页渲染与结果提交全部挂起
+            this._dr_mark_render_gesture();
+            const scroll_speed = 2;
+            this.dr_canvas_y -= e.deltaY * scroll_speed;
+
+            this._dr_enable_smooth_transform();
+            changed = true;
+        }
+
+        // 已有一帧在途时不再 cancel+重建：状态（scale/canvas_x/canvas_y）已在
+        // 上面同步更新，rAF 回调读的就是最新值。高分辨率滚轮/触控板一次手势
+        // 上百个事件，旧实现每个事件都销毁重建一个闭包与一个 rAF。
+        if (changed && this._wheel_raf_id === null) {
+            this._dr_wheel_frame_bound ||= this._dr_wheel_frame.bind(this);
+            this._wheel_raf_id = requestAnimationFrame(this._dr_wheel_frame_bound);
+        }
+    },
+
+    /** wheel 的 rAF 落点：一帧只应用一次最新 scale/位移（回调本身常驻，见 _dr_handle_wheel） */
+    _dr_wheel_frame() {
+        this._wheel_raf_id = null;
+        this._dr_apply_scale();
+        this._dr_schedule_disable_smooth_transform();
+    },
+};
+
+export function install_motion(DocumentReaderManager) {
+    Object.assign(DocumentReaderManager.prototype, motion_methods);
+}

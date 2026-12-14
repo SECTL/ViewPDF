@@ -9,8 +9,9 @@
  * 用法：node tests/sidebar-page-follow.mjs
  */
 import fs from 'node:fs';
+import { read_reader_source } from './_reader-source.mjs';
 
-const SRC = fs.readFileSync('src/modules/pdf/document_reader.js', 'utf8');
+const SRC = read_reader_source();
 let pass = 0, fail = 0;
 const failures = [];
 function ok(label, cond, extra = '') {
