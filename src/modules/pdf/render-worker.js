@@ -153,31 +153,57 @@ const render_tasks = new Map();
 // pageNum -> PDFPageProxy 的小型 LRU：多指令并发下同页重复指令
 // （档内缩放重渲染、被抢占后重排、位图缓存失效回源）直接复用已解析页对象，
 // 免去重复 getPage 解析（每页 10~50ms，发生在渲染线程内但仍是总延迟）。
-// 容量必须覆盖翻页预渲染窗口（±10 页、最多 20 页不同页）：预渲染是按距离
-// 逐个访问不同页的，纯 LRU 在窗口大于容量时会把刚渲染完的页立刻驱逐，
-// 用户翻回时必然未命中，预渲染省下的解析全部作废。取 12 覆盖窗口的最近
-// 一半；每个条目是一个已解析页对象（含 operator list），再大内存收益递减。
+// 容量必须覆盖翻页预渲染窗口：NAV_PRERENDER_DISTANCE = 10 → 一次翻页邻域最多
+// 21 个不同页（±10 加活动页）。容量小于窗口时，一轮窗口扫描会把整窗按 LRU 逐出
+// （扫描顺序是近→远，最后留下的是最远页，最可能回翻的近页反而全被驱逐），
+// 下一次翻页 20 页全部重新解析。真实文档实测（105MB / 908 页，dev-tools/perf-audit/
+// probes/large-doc/real-page-cache.mjs）：容量 12 时 10 次翻页解析 210 次、14s；
+// 容量 24 时 30 次、1.4s。每个条目是一个已解析页对象（含 operator list），
+// 常驻堆增量约 15MB（有界）。
 // 内存仍有界：仅在 LRU 驱逐时 cleanup；页面有未完成渲染任务时 pdf.js 的
 // cleanup() 是安全空操作（内部会跳过在用数据），驱逐竞态无害。
 const page_cache = new Map();
-const PAGE_CACHE_MAX = 12;
+const PAGE_CACHE_MAX = 24;
+// 尺寸回填（measure 车道）专用的小缓存。后台回填会顺序访问整份文档的每一页
+// （908 页主书 = 114 批 × 8 页）：若共用正文 LRU，每批都会把翻页预渲染窗口
+// 逐出几页，用户此时翻页必然全部重新解析。measure 每页只访问一次，本来就不
+// 需要大缓存；2 条足够吸收同页的重复测量，且与正文缓存互不干扰。
+const measure_page_cache = new Map();
+const MEASURE_PAGE_CACHE_MAX = 2;
 
-async function _get_page(num) {
-    let page = page_cache.get(num);
+async function _get_page(num, cache = page_cache, max = PAGE_CACHE_MAX) {
+    let page = cache.get(num);
     if (page) {
-        page_cache.delete(num);
-        page_cache.set(num, page);
+        cache.delete(num);
+        cache.set(num, page);
         return page;
     }
     page = await pdf_doc.getPage(num);
-    page_cache.set(num, page);
-    if (page_cache.size > PAGE_CACHE_MAX) {
-        const oldest_num = page_cache.keys().next().value;
-        const oldest = page_cache.get(oldest_num);
-        page_cache.delete(oldest_num);
-        try { oldest.cleanup(); } catch (_) {}
+    cache.set(num, page);
+    if (cache.size > max) {
+        const oldest_num = cache.keys().next().value;
+        const oldest = cache.get(oldest_num);
+        cache.delete(oldest_num);
+        // 所有权：pdf.js 对同一页号返回**同一个** PDFPageProxy，所以 measure 缓存
+        // 与正文缓存可能持有同一个 proxy。cleanup() 会清空它的 operator list，
+        // 在 measure 侧驱逐就等于把正文正在用的解析结果清掉（反之亦然）。
+        // 只有没有任何其它缓存还持有它时才允许 cleanup；等另一侧驱逐时再清。
+        if (!_cached_elsewhere(oldest, cache)) {
+            try { oldest.cleanup(); } catch (_) {}
+        }
     }
     return page;
+}
+
+/** 该页对象是否还被另一个页缓存持有（两个缓存都只有常数条，线性比较可接受）。 */
+function _cached_elsewhere(page, except) {
+    for (const cache of [page_cache, measure_page_cache]) {
+        if (cache === except) continue;
+        for (const p of cache.values()) {
+            if (p === page) return true;
+        }
+    }
+    return false;
 }
 
 self.onmessage = async (e) => {
@@ -187,6 +213,7 @@ self.onmessage = async (e) => {
             case 'open': {
                 // 换文档：先销毁旧文档（释放其解析缓存与内部 worker 侧数据）
                 page_cache.clear();
+                measure_page_cache.clear();
                 if (pdf_doc) {
                     try { await pdf_doc.destroy(); } catch (_) { /* 旧文档销毁失败不阻塞新文档 */ }
                     pdf_doc = null;
@@ -324,7 +351,8 @@ self.onmessage = async (e) => {
                 const { req, pageNum, rotation } = msg;
                 try {
                     if (!pdf_doc) throw new Error('measure worker: document not open');
-                    const page = await _get_page(pageNum);
+                    // 走 measure 专用缓存：后台尺寸回填不得逐出正文 LRU（见上方说明）
+                    const page = await _get_page(pageNum, measure_page_cache, MEASURE_PAGE_CACHE_MAX);
                     // 变量名不与渲染路径的 rot 重合：reader-rotation 守卫统计
                     // render-worker 中带 rotation 的 getViewport 恰好 2 处。
                     // 同样要加上 page.rotate：回填的宽高比必须与渲染路径一致，
@@ -354,6 +382,7 @@ self.onmessage = async (e) => {
                 render_tasks.forEach(t => { try { t.cancel(); } catch (_) {} });
                 render_tasks.clear();
                 page_cache.clear();
+                measure_page_cache.clear();
                 // 画布池随文档关闭一起失效：池按尺寸复用、与文档无关，
                 // 但关闭后继续常驻整页 backing store 没有意义。
                 if (self.__vp_render_canvas_pool) {

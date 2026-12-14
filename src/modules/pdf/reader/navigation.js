@@ -115,6 +115,13 @@ const navigation_methods = {
             this._dr_flip_target = -1;
         }
 
+        // 记录翻页方向：预渲染选页按方向优先（后退时先选 target-1，前进先选
+        // target+1），否则字节预算只够一页时永远留给 +1，后退翻页反而没有就绪邻页。
+        // active_page_index 此时通常仍是起点页（可见性扫描随后才更新），
+        // 相等时保留上一次方向。
+        const prev_page = this.active_page_index;
+        if (page_index !== prev_page) this._dr_nav_dir = page_index < prev_page ? -1 : 1;
+
         // 翻页后预渲染相邻页面
         this._dr_note_flip();
         this._prerender_for_navigation(page_index);

@@ -6,6 +6,12 @@
  */
 import { NAV_PRERENDER_DISTANCE } from './constants.js';
 
+// 预渲染只占位图缓存的一半：另一半留给可见页与刚离场的回访页。
+// 预渲染成果最终都进同一个缓存（render.js:_pdf_commit_render_result 提交即
+// _bitmap_cache_put），4K 下单页 ≈34.5MiB、一次 ±10 扇出 ≈724MiB，远超 96MiB
+// 预算 → 后栅格化的驱逐先前的，用户到达时几乎全部已被驱逐（白栅格化 + 驱逐）。
+const PRERENDER_CACHE_SHARE = 0.5;
+
 const pages_render_methods = {
     /** 手动检查每页是否在视口中（用 offsetTop 数学推算，避免 getBoundingClientRect 布局抖动） */
     _check_page_visibility() {
@@ -476,21 +482,102 @@ const pages_render_methods = {
         if (this._dom_virtualize()) this._ensure_page_element(page_index);
         this._ensure_page_runtime_dom(page_index);
 
-        // 如果是 PDF 页面，提前渲染
-        if (page_data.render_mode === 'pdfjs') {
-            // 与 _load_pdf_page 对 pdfjs 页的语义一致（loaded = 页已初始化）：
-            // 预渲染已建好完整页 DOM 与背景画布，必须让 _cleanup_hidden_page_gpu 的
-            // 虚拟化/卸载判据覆盖它。否则它永远不会被回收（从未成为可见页、也没有
-            // image_url），整页画布常驻到关闭文档。置位后远离窗口时照常 virtualize /
-            // unmount，成图仍由位图缓存与回贴快速路径保留。
-            page_data.loaded = true;
-            await this._render_pdf_page_direct(page_index, false, true);
-        } else {
-            // 图片页面：预加载图片（不初始化 tiles，留给 _on_page_visible 处理）
-            const img = page_data._img_el;
-            if (img && !img.hasAttribute('src') && img.dataset.src) {
-                img.src = img.dataset.src;
+        // 串行闸门（LD-04）：翻页邻域一次覆盖 ±10 = 20 页，dispatch 同帧全部起跑。
+        // 每个 _render_pdf_page_direct 在第一个 await 之前就同步申请一块按目标 DPR
+        // 分配的显示画布（4K 下每页数十 MB），20 块压在同一帧就是一次显存/内存尖峰；
+        // 而宿主本来就把预渲染在途限到 1，实际栅格化仍是逐个执行。闸门只包住
+        // 「进入渲染」这一段：总量与顺序不变，尖峰从 20 页摊成 1 页。FIFO 保证
+        // 先来先渲染（与旧的实际执行顺序一致），finally 释放，取消也不会焊死。
+        //
+        // 关文档时 _cancel_prerender 会 _dr_prerender_reset()：一次永不 resolve 的
+        // 渲染不能让后续预渲染永久排队。代号（gen）用来让 reset 之前持有者的迟到
+        // 释放变成空操作，不会误把新持有者的闸门打开。
+        const gen = await this._dr_prerender_acquire();
+        try {
+            // 如果是 PDF 页面，提前渲染
+            if (page_data.render_mode === 'pdfjs') {
+                // 与 _load_pdf_page 对 pdfjs 页的语义一致（loaded = 页已初始化）：
+                // 预渲染已建好完整页 DOM 与背景画布，必须让 _cleanup_hidden_page_gpu 的
+                // 虚拟化/卸载判据覆盖它。否则它永远不会被回收（从未成为可见页、也没有
+                // image_url），整页画布常驻到关闭文档。置位后远离窗口时照常 virtualize /
+                // unmount，成图仍由位图缓存与回贴快速路径保留。
+                page_data.loaded = true;
+                await this._render_pdf_page_direct(page_index, false, true);
+            } else {
+                // 图片页面：预加载图片（不初始化 tiles，留给 _on_page_visible 处理）
+                const img = page_data._img_el;
+                if (img && !img.hasAttribute('src') && img.dataset.src) {
+                    img.src = img.dataset.src;
+                }
             }
+        } finally {
+            this._dr_prerender_release(gen);
+        }
+    },
+
+    /** 预渲染串行闸门：拿到「进入渲染」的许可（前一个持有者释放后 resolve）。
+     *  resolve 值是本次持有者的代号；reset 之后旧持有者的释放按代号作废。 */
+    _dr_prerender_acquire() {
+        const gate = this._dr_prerender_gate
+            || (this._dr_prerender_gate = { busy: false, waiters: [], gen: 0 });
+        if (!gate.busy) {
+            gate.busy = true;
+            return Promise.resolve(gate.gen);
+        }
+        return new Promise((resolve, reject) => gate.waiters.push({ resolve, reject }));
+    },
+
+    /** 释放闸门：直接把许可交给下一个等待者（保持 busy），无人等待才置闲。 */
+    _dr_prerender_release(gen) {
+        const gate = this._dr_prerender_gate;
+        if (!gate || gen !== gate.gen) return;   // reset 之前持有者的迟到释放：作废
+        const next = gate.waiters.shift();
+        if (next) next.resolve(gen);
+        else gate.busy = false;
+    },
+
+    /**
+     * 复位闸门（关文档/销毁）：拒绝所有等待者并让下一次预渲染立刻可进入。
+     * 不这样做的话，一个永不 resolve 的渲染会让闸门永久 busy，
+     * 之后每次预渲染都挂在等待链上（关掉的文档不再有渲染来唤醒它们）。
+     * 拒绝而不是 resolve：等待者此时已无页可渲染，继续进入只会空转；
+     * 拒绝值按取消语义（RenderingCancelledException），调用方的 catch 都已存在。
+     */
+    _dr_prerender_reset() {
+        const gate = this._dr_prerender_gate;
+        if (!gate) return;
+        gate.gen++;
+        gate.busy = false;
+        const waiters = gate.waiters.splice(0);
+        for (const w of waiters) {
+            const err = new Error('prerender cancelled');
+            err.name = 'RenderingCancelledException';
+            w.reject(err);
+        }
+    },
+
+    /** 预渲染字节预算：位图缓存的一半（另一半留给可见页与回访页）。
+     *  预算未知（未跑 apply_perf_tier / 测试桩）时返回 Infinity，保持旧行为。 */
+    _prerender_byte_budget() {
+        const cache = this._bitmap_cache_max_bytes || 0;
+        if (!(cache > 0)) return Infinity;
+        return Math.floor(cache * PRERENDER_CACHE_SHARE);
+    },
+
+    /**
+     * 估算一页按目标参数栅格化后的位图字节（w*h*4，与 _bitmap_cache_put 的记账
+     * 口径一致）。估不出来（无页盒/测试桩）返回 0 = 不参与预算，绝不因此少渲染。
+     */
+    _estimate_page_bitmap_bytes(page_index, page_data, is_prerender) {
+        try {
+            if (!page_data?.page_element?.style) return 0;
+            const want = this._pdf_desired_render_params(page_index, page_data, is_prerender);
+            const w = Math.ceil((want?.css_w || 0) * (want?.target_dpr || 0));
+            if (!(w > 0)) return 0;
+            const aspect = this._get_page_aspect(page_data) || 0.70710678;
+            return w * Math.ceil(w / aspect) * 4;
+        } catch (_) {
+            return 0;
         }
     },
 
@@ -552,6 +639,34 @@ const pages_render_methods = {
 
         if (prerender_indices.length === 0) return;
 
+        // 字节预算内选页（K4-10）：按距离由近到远、同距离先前向，选到预算用完为止。
+        // 只决定「哪些页真的去栅格化」，±10 窗口本身与派发顺序都不变（下面仍按
+        // prerender_indices 的页序派发）。估不出字节（测试桩）时 budget=Infinity，
+        // 全部选中，行为与旧版完全一致。
+        // 为什么必须按预算而不是纯条数：预渲染成果全部进同一个位图缓存，4K 下
+        // 21 页 ≈724MiB > 96MiB，多栅格化的每一页都在驱逐另一页（包括刚离场的
+        // 回访页），用户到达时反而几乎无页可命中。
+        const budget = this._prerender_byte_budget();
+        const selected = new Set();
+        if (Number.isFinite(budget)) {
+            const in_window = new Set(prerender_indices);
+            // 方向优先：前进先选 +d，后退先选 -d（最近页在翻页方向上）。
+            const dir = this._dr_nav_dir === -1 ? -1 : 1;
+            let used = 0, done = false;
+            for (let d = 0; d <= NAV_PRERENDER_DISTANCE && !done; d++) {
+                for (const idx of (d === 0 ? [target_index] : [target_index + dir * d, target_index - dir * d])) {
+                    if (!in_window.has(idx)) continue;
+                    const bytes = this._estimate_page_bitmap_bytes(idx, this.page_manager.pages_list[idx], true);
+                    // 最近的一页无条件派发：预算再紧也要保证翻页有一个就绪邻页
+                    if (selected.size > 0 && used + bytes > budget) { done = true; break; }
+                    selected.add(idx);
+                    used += bytes;
+                }
+            }
+        } else {
+            for (const idx of prerender_indices) selected.add(idx);
+        }
+
         // rAF 而非 rIC（2026-11-21）：_schedule_prerender 用 requestIdleCallback
         // （timeout 1000ms）派发，但连点翻页本身在持续写 transform + 回贴提交，
         // 浏览器几乎没有 idle 期——回调要等到 1000ms 超时才跑，那时用户早已
@@ -561,9 +676,14 @@ const pages_render_methods = {
         // 不复用 _prerender_queue：那是有方向过滤 + 长度上限的通用队列，
         // 翻页邻域已在此处显式判定，且 _prerender_page 自带 in-flight /
         // 虚拟化 / 挂载窗口 / 已达标四重守卫，重复入队反而摊薄目标页带宽。
+        //
+        // 20 页同帧起跑的突发由 _prerender_page 内部的串行闸门收口（见那里）：
+        // 每个 _render_pdf_page_direct 都会在第一个 await 之前同步申请一块按目标
+        // DPR 分配的显示画布，4K 下每页数十 MB，尖峰不该压在同一帧。
         const dispatch = () => {
             if (!this.is_open || !this._prerender_enabled) return;
             for (const idx of prerender_indices) {
+                if (!selected.has(idx)) continue;
                 const pd = this.page_manager.pages_list[idx];
                 if (!pd || pd.is_visible || pd.pdf_render_promise) continue;
                 // 邻域已在本方法里显式挂载并校验过 wrapper_keep 窗口，
@@ -600,6 +720,9 @@ const pages_render_methods = {
         this._prerender_queue = [];
         this._is_prerendering = false;
         this._dr_stop_prerender_pump();
+        // 关文档：在途预渲染的闸门可能永远等不到释放（渲染被取消/永不 resolve），
+        // 必须拒绝等待者并复位，否则下一次打开文档的预渲染全部永久排队。
+        this._dr_prerender_reset();
     },
 
     // ====== 紧急预渲染泵（滚动方向前瞻，rAF 驱动，无感知懒加载核心） ======

@@ -94,6 +94,11 @@ export class PdfRenderWorkerHost {
                     this._inflight.delete(msg.req);
                     if (this._by_page.get(p.key) === msg.req) this._by_page.delete(p.key);
                     p.resolve({ bitmap: msg.bitmap, width: msg.width, height: msg.height, pageW: msg.pageW, pageH: msg.pageH });
+                } else {
+                    // 无人接收的位图（close_document/worker 崩溃时 _fail_all 已清空在途表，
+                    // 而 worker 已完成的位图仍会 transfer 回来）。ImageBitmap 不吃 GC 提示，
+                    // 不 close 就是一块常驻的位图内存，必须显式释放。
+                    try { msg.bitmap?.close?.(); } catch (_) {}
                 }
                 this._drain();
                 break;
