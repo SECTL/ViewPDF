@@ -43,6 +43,7 @@ const GROUPS = {
     'reader-offpage-pan.mjs',
     'reader-multitouch-stroke.mjs',   // 多指/掌托不污染笔画与拖拽（执行型）
     'flip-hidden-release.mjs',       // 翻页动画中不提前摘画布 + 翻页留档位图（执行型）
+    'reader-blank-page.mjs',         // 缩放/翻页白屏状态机：重试、留档、动画差集、缓存/画布池（执行型）
     'mount-gate.mjs',
     'move-cursor-icon.mjs',
     'fullscreen-button.mjs',
@@ -104,6 +105,7 @@ const GROUPS = {
     'reader-offpage-pan-mutation.mjs',
     'reader-multitouch-stroke-mutation.mjs', // 多指笔画归属守卫的变异自检（14 项）
     'flip-hidden-release-mutation.mjs',      // 翻页 hidden 回收/留档守卫的变异自检（4 项）
+    'reader-blank-page-mutation.mjs',         // 白屏状态机守卫的变异自检（10 项）
     'mount-gate-mutation.mjs',
     'move-cursor-icon-mutation.mjs',
     'fullscreen-button-mutation.mjs',

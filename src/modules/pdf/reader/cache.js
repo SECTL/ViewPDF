@@ -104,10 +104,13 @@ const cache_methods = {
     // 翻回时直接回贴——卸载不再意味着重新栅格化。ImageBitmap 常驻 GPU/共享内存，
     // 回贴只是一次 drawImage，远比重新解析+栅格化便宜；总字节有硬上限。
 
-    /** 精确命中：参数（css_w、dpr）完全一致才返回 */
+    /** 精确命中：参数（css_w、dpr）完全一致才返回。
+     *  入口按文档代次（page_manager 对象身份）过滤：viewKeepAlive 的标签切换
+     *  不经过 close()，缓存表是实例级、按 page_index 索引的，不校验代次就会把
+     *  A 文档第 N 页的位图回贴到 B 文档第 N 页（守卫值一并写满，不再重渲染）。 */
     _bitmap_cache_get(page_index, css_w, dpr) {
         const e = this._page_bitmap_cache.get(page_index);
-        if (!e || e.css_w !== css_w || e.dpr !== dpr) return null;
+        if (!e || e.pm !== this.page_manager || e.css_w !== css_w || e.dpr !== dpr) return null;
         e.last_use = performance.now();
         return e;
     },
@@ -121,7 +124,7 @@ const cache_methods = {
      */
     _bitmap_cache_peek(page_index, css_w, min_dpr = 0) {
         const e = this._page_bitmap_cache.get(page_index);
-        if (!e || e.css_w !== css_w || e.dpr < min_dpr) return null;
+        if (!e || e.pm !== this.page_manager || e.css_w !== css_w || e.dpr < min_dpr) return null;
         e.last_use = performance.now();
         return e;
     },
@@ -131,7 +134,8 @@ const cache_methods = {
         const prev = this._page_bitmap_cache.get(page_index);
         // 0.5x 占位图不能顶替同页已有的全清位图：否则回翻那一页会拿到糊图。
         // 这里直接收掉位图（调用方以 committed=true 认定所有权已转移）。
-        if (is_placeholder && prev && !prev.placeholder) {
+        // 只与本文档的旧条目比较：别的文档的条目不是「同页已有的全清位图」。
+        if (is_placeholder && prev && prev.pm === this.page_manager && !prev.placeholder) {
             try { bitmap.close?.(); } catch (_) {}
             return;
         }
@@ -140,6 +144,7 @@ const cache_methods = {
         const bytes = width * height * 4;
         this._page_bitmap_cache.set(page_index, {
             bitmap, css_w, dpr, bytes, last_use: performance.now(),
+            pm: this.page_manager,
             // 占位/运动期低密度位图在 LRU 中优先被驱逐，别挤掉可用的全清图。
             placeholder: is_placeholder || dpr <= 0.5
         });
@@ -259,18 +264,18 @@ const cache_methods = {
         const css_w = page_data.pdf_render_css_width;
         const dpr = page_data.pdf_render_dpr;
         const w = canvas.width, h = canvas.height;
-        // 快照是异步的：回调里必须复查「还是同一份文档、同一页、同一参数」。
-        // 旧实现无条件写缓存：期间该页按新 DPR 重渲染时，旧快照会顶掉新条目
-        // （新位图被 close，撤销不了）；期间 close() 换文档时，上一份文档的
-        // 整页位图会被写进下一份文档的缓存表。page_manager 每次 open/switch
-        // 都是新对象，以它做文档代次。
+        // 快照是异步的：回调里必须复查「还是同一份文档、同一页、同一代内容」。
+        // 旧实现比较 pdf_render_css_width/dpr：但 _on_page_hidden 在发起快照后
+        // 同步就把守卫清零了，于是每一次离场留档都被判成「页面已变」丢弃
+        // （翻回上一页必然重新栅格化）；唯一能通过的反而是「回调前又重渲染到
+        // 同一参数」的竞态，那会用旧快照覆盖新位图。以 seq（每次渲染/回贴自增）
+        // 为代次：离场本身不换代，重渲染才换代。
+        const seq = page_data.pdf_render_seq;
         const pm = this.page_manager;
         try {
             createImageBitmap(canvas).then(bm => {
                 const pd_now = this.page_manager === pm ? pm?.pages_list?.[page_index] : null;
-                if (!pd_now || pd_now !== page_data
-                    || pd_now.pdf_render_css_width !== css_w
-                    || pd_now.pdf_render_dpr !== dpr) {
+                if (!pd_now || pd_now !== page_data || pd_now.pdf_render_seq !== seq) {
                     try { bm.close?.(); } catch (_) {}
                     return;
                 }

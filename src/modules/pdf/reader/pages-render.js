@@ -863,11 +863,14 @@ const pages_render_methods = {
 
     /** 可见页幂等 key：影响 _on_page_visible 后续全部判定的参数集合。
      *  同一 key 下重跑 _ensure_page_runtime_dom / _resize_page_layout /
-     *  _pdf_desired_render_params / 渲染入口守卫的结果完全一致（见 _on_page_visible 早退）。 */
-    _page_vis_key(page_index, page_data) {
+     *  _pdf_desired_render_params / 渲染入口守卫的结果完全一致（见 _on_page_visible 早退）。
+     *  注意 key 只描述**输入**，不描述上一次的结局：渲染可能被手势门控跳过、
+     *  在途承诺可能被取消、挂起提交可能被上限丢弃。早退必须另行确认该页
+     *  已有内容或在途/挂起的写入者，否则空白页会被永久钉死（见 _on_page_visible）。 */
+    _page_vis_key(page_index, page_data, want) {
         const el = page_data?.page_element;
         if (!el) return null;
-        const want = this._pdf_desired_render_params(page_index, page_data, false);
+        want = want || this._pdf_desired_render_params(page_index, page_data, false);
         return [
             want.css_w, want.target_dpr,
             this._page_rotation | 0,
@@ -889,9 +892,20 @@ const pages_render_methods = {
         // 瓦片补建、DPR 判定、渲染入口守卫都是同一组输入），而拖拽/惯性/滚轮缩放
         // 会以 30–60Hz 反复扫描同一批可见页。key 覆盖所有会改变判定结果的输入
         // （含打开期预渲染锁与批注缓存就绪），任一变化都会重新进入完整流程。
+        //
+        // 但 key 只描述输入，不描述上一次的结局：同一参数下上一次可能什么都没做成
+        // （手势门控跳过渲染、在途承诺被合流取消、挂起提交被字节上限丢弃）。此时
+        // 页面仍是空白且没有任何写入者，早退会把白屏钉死到下一次缩放/旋转改变 key
+        // 为止。所以只有「已有达标内容，或已有在途/挂起的写入者」才允许早退。
         if (page_data.render_mode === 'pdfjs') {
-            const key = this._page_vis_key(page_index, page_data);
-            if (was_visible && key !== null && page_data._vis_key === key) return;
+            const want = this._pdf_desired_render_params(page_index, page_data, false);
+            const key = this._page_vis_key(page_index, page_data, want);
+            const has_content = !!page_data.pdf_canvas &&
+                page_data.pdf_render_css_width > 0 &&
+                (page_data.pdf_render_dpr || 0) >= want.target_dpr - 0.001;
+            if (was_visible && key !== null && page_data._vis_key === key &&
+                (has_content || page_data.pdf_render_promise ||
+                 this._dr_has_pending_commit(page_index))) return;
             page_data._vis_key = key;
         } else {
             page_data._vis_key = null;

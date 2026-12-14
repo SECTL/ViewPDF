@@ -899,12 +899,20 @@ const render_methods = {
 
     /** 丢弃一页的挂起提交（位图按归属收进缓存，不白做栅格化）。
      *  页面离开视口/被卸载时调用：回视后走缓存快速路径回贴，且不会被
-     *  残留的 pending 守卫挡住渲染。 */
+     *  残留的 pending 守卫挡住渲染。
+     *
+     *  归属校验：挂起表是实例级的，标签切换（viewKeepAlive 不经过 close）后
+     *  可能还留着**上一份文档**的任务。那种位图绝不能按新文档的页码写进
+     *  位图缓存（回贴出来就是另一份文档的内容），只能直接释放。 */
     _dr_cancel_page_deferred_commit(page_index) {
         const job = this._deferred_commits.get(page_index);
         if (!job) return false;
         this._deferred_commits.delete(page_index);
-        this._dr_discard_commit_job(job);
+        if (this.page_manager?.pages_list?.[page_index] === job.page_data) {
+            this._dr_discard_commit_job(job);
+        } else {
+            this._dr_drop_commit_job(job);
+        }
         return true;
     },
 
@@ -954,8 +962,9 @@ const render_methods = {
                (this._dr_deferred_commit_bytes() > max_bytes && this._deferred_commits.size > 1)) {
             const victim = this._dr_pick_deferred_victim();
             if (victim == null) break;
-            this._dr_discard_commit_job(this._deferred_commits.get(victim));
-            this._deferred_commits.delete(victim);
+            // 走取消路径而不是 discard+delete：它带文档归属校验，
+            // 跨文档的残留任务只释放、不写进当前文档的位图缓存。
+            this._dr_cancel_page_deferred_commit(victim);
         }
         // 非手势期挂起（=48ms 节流门路径）：必须自动调度回贴。停稳补扫触发的
         // 升清渲染完成时，resume 的 flush 早已跑过（快照不含这些新 job），flush

@@ -896,6 +896,12 @@ class DocumentReaderManager {
         this.is_open = false;
         this._save_ready = false;
         this._ann_save_timer = null;
+        // PDFPage LRU 是实例级、按 page_index 索引的：换到另一份文档后，
+        // 旧文档的 PDFPageProxy 会被新文档同页码的渲染命中并使用（主线程回退
+        // 与侧边栏缩略图都直接读这张表）→ 画出另一份文档的内容。直接清空：
+        // pdf.js 的 PDFDocumentProxy 内部仍缓存已解析页，代价只是一次
+        // getPage 往返，远小于「显示错页」的代价。
+        this._pdf_page_cache?.clear();
     }
 
     _restore_tab_view(index, view) {
