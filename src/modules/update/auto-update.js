@@ -192,10 +192,21 @@ export function create_auto_update_controller(deps = {}) {
                 // Rust 在 updater_download 里持续发 updater-progress（0..100）。
                 // 之前没有任何订阅者，UI 的 progress 永远是 0 —— 大版本更新时
                 // 用户看到进度条冻在 0%，以为卡死了。
+                //
+                // 进度是连续事件：每个事件都 emit 等于把 get_state 重建、全部订阅者
+                // 和主页入口 DOM 各跑一遍（审计 F14）。按整数百分比去重，
+                // 进度条本来就是百分比精度。
+                let last_progress_emit = -1;
                 let unlisten = null;
                 try {
                     unlisten = await run_updater_progress((p) => {
-                        progress = (typeof p === 'number') ? p : (p?.progress ?? progress);
+                        const raw = (typeof p === 'number') ? p : (p?.progress ?? progress);
+                        const next = Number(raw);
+                        if (!Number.isFinite(next)) return;
+                        progress = next;
+                        const pct = Math.floor(next);
+                        if (pct === last_progress_emit) return;
+                        last_progress_emit = pct;
                         emit();
                     });
                 } catch (_) { /* 订阅失败不妨碍下载本身 */ }

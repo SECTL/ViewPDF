@@ -67,7 +67,12 @@ export function create_outline_controller(deps = {}) {
         return items;
     }
 
-    function build_list(list, onNavigate, depth = 0) {
+    /**
+     * 建一层列表。事件不挂在每个节点上：整棵树只在根 ul 上挂一个委托监听
+     * （见 render），几千条书签不再是几千个监听器 + 闭包（审计 F12）。
+     * labels 由 render 算一次传下来，避免每个节点重复查 i18n。
+     */
+    function build_list(list, depth, labels) {
         const ul = doc.createElement('ul');
         ul.className = 'dr-outline-list';
         if (depth > 0) ul.classList.add('dr-outline-nested');
@@ -82,19 +87,9 @@ export function create_outline_controller(deps = {}) {
                 const toggle = doc.createElement('button');
                 toggle.type = 'button';
                 toggle.className = 'dr-outline-toggle';
-                toggle.setAttribute('aria-label', translate('reader.outline.collapse', '折叠'));
+                toggle.dataset.action = 'toggle';
+                toggle.setAttribute('aria-label', labels.collapse);
                 toggle.textContent = '▾';
-                toggle.addEventListener('click', (e) => {
-                    e.stopPropagation();
-                    const nested = li.querySelector(':scope > .dr-outline-list');
-                    if (!nested) return;
-                    const collapsed = nested.hidden;
-                    nested.hidden = !collapsed;
-                    toggle.textContent = collapsed ? '▾' : '▸';
-                    toggle.setAttribute('aria-label',
-                        collapsed ? translate('reader.outline.collapse', '折叠')
-                                  : translate('reader.outline.expand', '展开'));
-                });
                 row.appendChild(toggle);
             } else {
                 const spacer = doc.createElement('span');
@@ -107,19 +102,39 @@ export function create_outline_controller(deps = {}) {
             title.className = 'dr-outline-title';
             title.textContent = String(item.title || '');
             title.title = String(item.title || '');
-            title.addEventListener('click', async (e) => {
-                e.stopPropagation();
-                const resolve = deps.resolve_dest || ((dest) => resolve_outline_dest(pdfDoc, dest));
-                const page = await resolve(item.dest);
-                if (page >= 0) onNavigate?.(page);
-            });
+            title.dataset.action = 'navigate';
+            // dest 是任意结构（数组 / 字符串 / 对象），放不进 dataset，挂在节点上。
+            title._vpDest = item.dest;
             row.appendChild(title);
             li.appendChild(row);
 
-            if (has_children) li.appendChild(build_list(item.items, onNavigate, depth + 1));
+            if (has_children) li.appendChild(build_list(item.items, depth + 1, labels));
             ul.appendChild(li);
         }
         return ul;
+    }
+
+    /** 根节点上的唯一监听：按 data-action 分派（折叠 / 跳转）。 */
+    async function handle_click(e, labels, onNavigate) {
+        const btn = e.target;
+        const action = btn?.dataset?.action;
+        if (!action) return;
+        e.stopPropagation();
+        if (action === 'toggle') {
+            const li = btn.closest ? btn.closest('.dr-outline-item') : null;
+            const nested = li?.querySelector(':scope > .dr-outline-list');
+            if (!nested) return;
+            const collapsed = nested.hidden;
+            nested.hidden = !collapsed;
+            btn.textContent = collapsed ? '▾' : '▸';
+            btn.setAttribute('aria-label', collapsed ? labels.collapse : labels.expand);
+            return;
+        }
+        if (action === 'navigate') {
+            const resolve = deps.resolve_dest || ((dest) => resolve_outline_dest(pdfDoc, dest));
+            const page = await resolve(btn._vpDest);
+            if (page >= 0) onNavigate?.(page);
+        }
     }
 
     function render(container, onNavigate) {
@@ -133,7 +148,13 @@ export function create_outline_controller(deps = {}) {
             container.appendChild(empty);
             return;
         }
-        container.appendChild(build_list(items, onNavigate || (() => {})));
+        const labels = {
+            collapse: translate('reader.outline.collapse', '折叠'),
+            expand: translate('reader.outline.expand', '展开'),
+        };
+        const root = build_list(items, 0, labels);
+        root.addEventListener('click', (e) => handle_click(e, labels, onNavigate || (() => {})));
+        container.appendChild(root);
     }
 
     function clear(container) {

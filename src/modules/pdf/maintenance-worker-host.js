@@ -14,6 +14,12 @@
  */
 
 const CREATE_TIMEOUT_MS = 0; // Worker 创建本身同步失败由 try/catch 捕获
+// 背压：worker 串行处理，每个在途请求都持有一份完整 payload 的结构化克隆，
+// 返回时又是一整条字符串。不设上限的话，一次保存风暴会让堆按
+// 「在途数 × 批注大小」增长（审计 F15）；超出的直接拒绝，调用方回退主线程。
+const MAX_INFLIGHT = 2;
+// 单条请求上限：worker 若卡死，等它的保存流程不能永远悬着。
+const REQUEST_TIMEOUT_MS = 10000;
 
 export class MaintenanceWorkerHost {
     constructor() {
@@ -86,15 +92,31 @@ export class MaintenanceWorkerHost {
     _post(msg, transfer) {
         const worker = this._ensure_worker();
         if (!worker) return Promise.reject(new Error('maintenance worker unavailable'));
+        // 背压：在途请求各自复制一份完整 payload，超过上限就不再接收。
+        if (this._waiters.size >= MAX_INFLIGHT) {
+            return Promise.reject(new Error('maintenance worker busy'));
+        }
         const id = ++this._req_id;
         return new Promise((resolve, reject) => {
-            this._waiters.set(id, { resolve, reject });
+            // 超时后拒绝本条并终止线程：卡死的 worker 不能让保存流程永远等下去。
+            const timer = setTimeout(() => {
+                if (!this._waiters.has(id)) return;
+                this._waiters.delete(id);
+                reject(new Error('maintenance worker timeout'));
+                this._on_worker_down('timeout');
+            }, REQUEST_TIMEOUT_MS);
+            this._waiters.set(id, {
+                resolve: (v) => { clearTimeout(timer); resolve(v); },
+                reject: (e) => { clearTimeout(timer); reject(e); },
+            });
             try {
                 worker.postMessage({ ...msg, id }, transfer || []);
             } catch (e) {
                 // 结构化克隆失败（含不可克隆对象）：按单条失败处理
+                const w = this._waiters.get(id);
                 this._waiters.delete(id);
-                reject(e);
+                clearTimeout(timer);
+                if (w) w.reject(e); else reject(e);
             }
         });
     }

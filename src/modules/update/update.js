@@ -73,18 +73,36 @@ function _ipc(opts) {
  * Rust 侧只放行 `appwrite.sectl.cn`，且**不把非 2xx 当错误** ——
  * 404 + JSON 体是「该通道没有版本」这一正常业务结果的表达方式，
  * 所以状态码必须原样带回前端判断。
+ *
+ * 同一 URL 的在途请求只发一次：自动更新、主页入口、设置更新页、OOBE 四个入口
+ * 都可能并发触发 checkForUpdate，各自打同一组接口（审计 F13）。
+ * 只合并在途请求，不缓存已完成的结论：检查结果会因安装 / 切通道立刻过期，
+ * 短 TTL 缓存会让「检查更新」按钮静默返回旧结论。
  */
+const _inflight_gets = new Map();
+
 async function _api_get(path_and_query, invoke) {
-  const raw = await invoke('update_http_get', { url: SECTL_API_BASE + path_and_query });
-  const parsed = JSON.parse(raw);
-  const status = parsed?.status ?? 0;
-  let body = null;
+  const existing = _inflight_gets.get(path_and_query);
+  if (existing) return existing;
+  const run = (async () => {
+    const raw = await invoke('update_http_get', { url: SECTL_API_BASE + path_and_query });
+    const parsed = JSON.parse(raw);
+    const status = parsed?.status ?? 0;
+    let body = null;
+    try {
+      body = JSON.parse(parsed?.body || 'null');
+    } catch (_) {
+      body = null;
+    }
+    return { status, body };
+  })();
+  _inflight_gets.set(path_and_query, run);
   try {
-    body = JSON.parse(parsed?.body || 'null');
-  } catch (_) {
-    body = null;
+    return await run;
+  } finally {
+    // 成功/失败都摘除：失败后下一次调用必须真的重试，不能被一个 rejected promise 永久卡住。
+    if (_inflight_gets.get(path_and_query) === run) _inflight_gets.delete(path_and_query);
   }
-  return { status, body };
 }
 
 /**
@@ -136,16 +154,20 @@ async function _fetch_distribution(invoke) {
 export async function checkForUpdate(opts = {}) {
   const invoke = _ipc(opts);
   const channel = opts.channel === CHANNEL_PRERELEASE ? CHANNEL_PRERELEASE : CHANNEL_STABLE;
-  const platform = opts.platform || (await invoke('app_fetch_platform'));
+  // platform / 构建身份只是参数，与网络请求互不依赖：并行发出，
+  // 不再让首个网络请求排在两次串行 IPC 之后（审计 F13）。
+  const platform_p = opts.platform || invoke('app_fetch_platform');
 
   // 走 resolve_build_identity 而不是直接 invoke('app_fetch_build_info')：
   // 唯一的差别是它多给开发期覆盖留了个口子（ViewPDFDev.setVersion），
   // 于是「预发布构建不被要求重装自己」这类判定不必改 Cargo 版本重新打包就能验。
   // 形状与 AppBuildInfo 一致，resolve_update 那边一个字都不用改。
-  const build = await resolve_build_identity(invoke);
+  const build_p = resolve_build_identity(invoke);
 
   const tag_url = build_latest_tag_url(channel);
-  const [tagRes, dist] = await Promise.all([_api_get(tag_url, invoke), _fetch_distribution(invoke)]);
+  const [platform, build, tagRes, dist] = await Promise.all([
+    platform_p, build_p, _api_get(tag_url, invoke), _fetch_distribution(invoke),
+  ]);
 
   // ⚠️ 这一段的分岔是**整个更新检查里最要命的一处**：服务端「查不到」和
   // 「这个通道确实没版本」返回的 HTTP 码**都是 404**，body 形状却不同

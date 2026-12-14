@@ -10,18 +10,50 @@ import {
 import { translateGeo } from './telemetry-geo-translate.js';
 
 /**
+ * 进程内 memo：每次心跳都 JSON.parse + translateGeo 一遍 localStorage 缓存
+ * 是纯重复（审计 F10）。以原始串为键，缓存被改写/清空时自然失效；
+ * 过期条目一旦过期就不会再变新鲜，缓存 null 也是安全的。
+ */
+let _geo_raw = null;
+let _geo_value = null;
+let _geo_fetched_at = 0;
+
+/**
  * 从 localStorage 读取地理缓存，判定是否过期
  */
 export function getGeoCache() {
     try {
         const raw = localStorage.getItem(STORAGE_KEY_GEO_CACHE);
-        if (!raw) return null;
+        if (!raw) {
+            _geo_raw = null;
+            _geo_value = null;
+            return null;
+        }
+        if (raw === _geo_raw) {
+            // 原始串没变，但 TTL 是随时间走的：命中 memo 也要重新判过期。
+            if (_geo_value && Date.now() - _geo_fetched_at >= GEO_CACHE_TTL) {
+                _geo_value = null;
+                return null;
+            }
+            return _geo_value;
+        }
         const cached = JSON.parse(raw);
-        if (!cached || !cached.fetched_at) return null;
+        if (!cached || !cached.fetched_at) {
+            _geo_raw = null;
+            _geo_value = null;
+            return null;
+        }
         const age = Date.now() - cached.fetched_at;
-        if (age >= GEO_CACHE_TTL) return null;
+        if (age >= GEO_CACHE_TTL) {
+            _geo_raw = raw;
+            _geo_value = null;
+            return null;
+        }
         // 翻译缓存中的地区名称为中文
-        return translateGeo(cached);
+        _geo_raw = raw;
+        _geo_fetched_at = cached.fetched_at;
+        _geo_value = translateGeo(cached);
+        return _geo_value;
     } catch (e) {
         console.warn('[telemetry] geo cache read failed:', e);
         return null;
@@ -33,6 +65,9 @@ export function getGeoCache() {
  */
 export function saveGeoCache(geo) {
     try {
+        // 写后要让 memo 失效：同毫秒重写时原始串可能恰好相同，按键比较不可靠。
+        _geo_raw = null;
+        _geo_value = null;
         const toSave = geo ? { ...geo, fetched_at: Date.now() } : null;
         if (toSave) {
             localStorage.setItem(STORAGE_KEY_GEO_CACHE, JSON.stringify(toSave));

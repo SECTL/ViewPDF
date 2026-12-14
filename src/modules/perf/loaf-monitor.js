@@ -279,7 +279,10 @@
         } catch (_) { return ''; }
     }
     try {
-        if (performance.memory) {
+        // 纯诊断，默认不常驻：这个 1Hz 定时器没有清除路径，应用活多久就每秒
+        // 唤醒主线程一次，空闲时也在 push/shift 数组（审计 F11）。只有显式打开
+        // window.__loaf_debug 才采样；需要现场堆曲线时在控制台置位后重载即可。
+        if (performance.memory && window.__loaf_debug === true) {
             window.__heap_log = [];
             setInterval(function () {
                 var mem = performance.memory;

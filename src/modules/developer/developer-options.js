@@ -3,7 +3,25 @@
  * 通过关于页面图标点击5次打开
  */
 
+// 在途的初始化：连点入口会并发两次 settings_fetch_all 并各自重建整页（审计 F16）。
+let developer_options_init_inflight = null;
+// 尾迹时长输入的防抖保存句柄放在模块级：整页重建时才能清掉上一页的定时器，
+// 否则旧闭包 300ms 后仍会写设置。
+let developer_options_save_timer = null;
+
 async function developer_options_init() {
+    if (developer_options_init_inflight) return developer_options_init_inflight;
+    const run = developer_options_load();
+    developer_options_init_inflight = run;
+    try {
+        return await run;
+    } finally {
+        // 失败路径也要复位，否则一次异常之后开发者选项再也打不开。
+        if (developer_options_init_inflight === run) developer_options_init_inflight = null;
+    }
+}
+
+async function developer_options_load() {
     // 从后端加载已保存的值（设置面板无 DRAW_CONFIG，必须读后端）
     const invoke = window.__TAURI__?.core?.invoke;
     let savedWidthRatio = 0.4;
@@ -100,6 +118,9 @@ function _devNativeSelect(id, presets, currentValue, currentLabel, parseFn) {
 function developer_options_show_main(currentWidthRatio, currentMaxScale, devModeEnabled, currentFrameDelta, currentTailDuration, ellipseStrokeEnabled) {
     const page = document.getElementById('pageDevOptions');
     if (!page) return;
+    // 整页重建前先清掉上一页未完成的防抖保存：旧闭包不能再写设置。
+    clearTimeout(developer_options_save_timer);
+    developer_options_save_timer = null;
     const devModeOn = devModeEnabled !== false;
     // 事件回调单独取 invoke：它不在 developer_options_init 的词法作用域内
     const invoke = window.__TAURI__?.core?.invoke;
@@ -313,10 +334,10 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
         const input = document.getElementById('devTailDurationInput');
         if (!input) return;
 
-        let saveTimer = null;
         input.addEventListener('input', () => {
-            clearTimeout(saveTimer);
-            saveTimer = setTimeout(() => {
+            clearTimeout(developer_options_save_timer);
+            developer_options_save_timer = setTimeout(() => {
+                developer_options_save_timer = null;
                 const v = parseInt(input.value);
                 if (isNaN(v) || v < 0) return;
                 const val = Math.min(500, Math.max(0, v));
@@ -363,6 +384,9 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
 function developer_options_show_detection() {
     const page = document.getElementById('pageDevOptions');
     if (!page) return;
+    // 同 show_main：离开这一页就作废未完成的防抖保存。
+    clearTimeout(developer_options_save_timer);
+    developer_options_save_timer = null;
 
     const notDetected = _tk('developer.notDetected');
     const detectLabel = _tk('developer.docDetection');

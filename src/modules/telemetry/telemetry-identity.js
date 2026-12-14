@@ -7,11 +7,16 @@
 // 仅在内存里保留的会话级 id：不写 localStorage，避免和 Rust 持久化的
 // identity.json 形成第二份长期标识。每个进程最多生成一次。
 let inMemoryId = null;
+// 进程内 memo：后端 UUID 与平台类型在一次运行里不会变，心跳每 4 分钟重问一次
+// 纯属浪费 IPC（审计 F10）。只缓存拿到的值，失败路径不缓存，下一次仍会重试。
+let cachedUuid = null;
+let cachedDeviceType = null;
 
 /**
  * 读取或生成本机设备 UUID，由 Rust 后端持久化
  */
 export async function getInstallUUID() {
+    if (cachedUuid) return cachedUuid;
     const invoke = window.__TAURI__?.core?.invoke;
     if (!invoke) {
         // 不跑在应用壳里（直接开 index.html 调试）：没有权威持久化 ID，
@@ -20,7 +25,7 @@ export async function getInstallUUID() {
     }
     try {
         const uuid = await invoke('get_device_uuid');
-        if (uuid) return uuid;
+        if (uuid) return (cachedUuid = uuid);
     } catch (e) {
         console.warn('[telemetry] failed to get device UUID from backend:', e);
     }
@@ -44,6 +49,7 @@ export async function getInstallUUID() {
  * 只做「是否 Windows / Linux / Mac」的粗分类，不读取更细的设备特征。
  */
 export async function getDeviceType() {
+    if (cachedDeviceType) return cachedDeviceType;
     let platform = null;
     const invoke = window.__TAURI__?.core?.invoke;
     if (invoke) {
@@ -57,8 +63,8 @@ export async function getDeviceType() {
         platform = navigator.userAgentData?.platform || navigator.platform || '';
     }
     const p = String(platform);
-    if (/win/i.test(p)) return 'windows-desktop';
-    if (/linux/i.test(p)) return 'linux-desktop';
-    if (/mac/i.test(p)) return 'macos-desktop';
-    return 'unknown-desktop';
+    if (/win/i.test(p)) return (cachedDeviceType = 'windows-desktop');
+    if (/linux/i.test(p)) return (cachedDeviceType = 'linux-desktop');
+    if (/mac/i.test(p)) return (cachedDeviceType = 'macos-desktop');
+    return (cachedDeviceType = 'unknown-desktop');
 }

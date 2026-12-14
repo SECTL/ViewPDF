@@ -18,6 +18,8 @@ export function should_show_legacy_hint(result, platform) {
 export function create_legacy_install_controller(deps = {}) {
   const doc = deps.document || globalThis.document;
   let visible = false;
+  // 在途的清理流程：双击/连点只允许一次确认框、一次提权进程（审计 F16）。
+  let cleaning = null;
 
   function el(id) {
     return doc?.getElementById ? doc.getElementById(id) : null;
@@ -90,6 +92,39 @@ export function create_legacy_install_controller(deps = {}) {
     if (slot) slot.textContent = msg;
   }
 
+  /** 清理流程本体（不重入）：由 api.cleanup 的在途闸保证同时只有一份在跑。 */
+  async function cleanup_once(platform) {
+    const entries = await api.inspect();
+    if (!entries.length) {
+      // 检测说有、列表却空了（例如用户刚在设置里手动卸掉）→ 重新判一次
+      await api.check(platform);
+      return false;
+    }
+    const list = describe(entries);
+    const msg = tr('settings.legacyCleanupConfirm',
+      '检测到以下旧版本残留：\n{list}\n\n清理需要管理员权限（会弹出 UAC）。清理过程中本应用可能被关闭。是否继续？',
+      { list });
+    const confirmFn = deps.confirm || ((m) => globalThis.confirm?.(m) === true);
+    let approved = false;
+    try { approved = await confirmFn(msg); } catch (_) { approved = false; }
+    if (!approved) return false;
+
+    try {
+      const invoke = deps.invoke || window.__TAURI__?.core?.invoke;
+      await invoke('legacy_cleanup_run');
+    } catch (e) {
+      const err = String(e);
+      if (err.includes('UAC_CANCELLED')) {
+        notify(tr('settings.legacyCleanupUacCancelled', '已取消权限确认，未做任何清理。'));
+      } else {
+        notify(tr('settings.legacyCleanupFailed', '清理失败：{error}', { error: err }));
+      }
+      return false;
+    }
+    await api.check(platform);
+    return !visible;
+  }
+
   const api = {
     /** 进更新页时调用。检测失败一律静默，不打扰用户。 */
     async check(platform) {
@@ -127,35 +162,16 @@ export function create_legacy_install_controller(deps = {}) {
      */
     async cleanup(platform) {
       if (!visible) return false;
-      const entries = await api.inspect();
-      if (!entries.length) {
-        // 检测说有、列表却空了（例如用户刚在设置里手动卸掉）→ 重新判一次
-        await api.check(platform);
-        return false;
-      }
-      const list = describe(entries);
-      const msg = tr('settings.legacyCleanupConfirm',
-        '检测到以下旧版本残留：\n{list}\n\n清理需要管理员权限（会弹出 UAC）。清理过程中本应用可能被关闭。是否继续？',
-        { list });
-      const confirmFn = deps.confirm || ((m) => globalThis.confirm?.(m) === true);
-      let approved = false;
-      try { approved = await confirmFn(msg); } catch (_) { approved = false; }
-      if (!approved) return false;
-
+      // 双击/连点：复用第一次的流程，不能再弹一个确认框、再起一个提权进程。
+      if (cleaning) return cleaning;
+      const run = cleanup_once(platform);
+      cleaning = run;
       try {
-        const invoke = deps.invoke || window.__TAURI__?.core?.invoke;
-        await invoke('legacy_cleanup_run');
-      } catch (e) {
-        const err = String(e);
-        if (err.includes('UAC_CANCELLED')) {
-          notify(tr('settings.legacyCleanupUacCancelled', '已取消权限确认，未做任何清理。'));
-        } else {
-          notify(tr('settings.legacyCleanupFailed', '清理失败：{error}', { error: err }));
-        }
-        return false;
+        return await run;
+      } finally {
+        // 成功 / 取消 / 失败都复位：下一次点击仍能重试。
+        cleaning = null;
       }
-      await api.check(platform);
-      return !visible;
     },
 
     get_state() {

@@ -137,8 +137,13 @@ export function create_doc_info_dialog(deps = {}) {
         return (typeof v === 'string' && v && v !== key) ? v : fallback;
     });
     let current = null;
+    // 在途 open 的代号：close() / 再次 open() 都会 +1，await 回来的旧调用据此作废。
+    // 连点两次时旧实现会 append 两个对话框，current 只指向第二个，
+    // 第一个的 keydown 捕获监听与 DOM 永远不释放（审计 F16）。
+    let open_gen = 0;
 
     function close() {
+        open_gen++;
         if (!current) return;
         doc.removeEventListener('keydown', current.onKey, true);
         current.el.remove();
@@ -163,7 +168,11 @@ export function create_doc_info_dialog(deps = {}) {
     async function open(pdfDoc, folder, options = {}) {
         if (!pdfDoc || !doc?.body) return;
         close();
+        const gen = open_gen;
         const info = (typeof pdfDoc.getMetadata === 'function') ? await pdfDoc.getMetadata() : {};
+        // await 期间被 close()（或新的 open()）作废：本次结果已过期，
+        // 绝不能再挂一个 current 之外的对话框。
+        if (gen !== open_gen) return;
         let permissions = null;
         try { permissions = (typeof pdfDoc.getPermissions === 'function') ? pdfDoc.getPermissions() : null; } catch (_) {}
         let fileSize = folder?._pdfSize || folder?.fileSize || 0;

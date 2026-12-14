@@ -31,15 +31,26 @@ export function create_home_update_controller(deps = {}) {
         return doc?.getElementById ? doc.getElementById('sideUpdate') : null;
     }
 
+    // 同一按钮、同一状态就不要再写 DOM：进度事件会把 apply 连带上百次，
+    // 每次无条件赋值都会触发样式 / 属性的失效集合（审计 F14）。
+    let applied_el = null;
+    let applied_show = null;
+    let applied_label = null;
+
     function apply() {
         const b = button();
         if (!b) return;
-        b.style.display = (enabled && hasUpdate) ? '' : 'none';
         // 「已下载完，可安装」与「有新版本」是两件事：前者要点一下就能装，
         // 后者还要等下载。标签必须能区分，否则用户会以为点了就能装。
         const label = ready
             ? translate('settings.updateReadyInstall', '更新已就绪，点击安装')
             : translate('settings.updateAvailable', '有可用更新');
+        const show = enabled && hasUpdate;
+        if (b === applied_el && show === applied_show && label === applied_label) return;
+        applied_el = b;
+        applied_show = show;
+        applied_label = label;
+        b.style.display = (enabled && hasUpdate) ? '' : 'none';
         const span = b.querySelector('span');
         if (span && span.textContent !== label) span.textContent = label;
         b.title = label;

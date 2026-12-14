@@ -81,9 +81,12 @@ export async function reportOnline() {
     // 隐私前置闸：getGeo() 会经 telemetry_http_get 向第三方 freeipapi.com 发出
     // 带用户 IP 的请求。必须在调用它之前就确认用户同意，否则「关闭遥测」
     // 仍然泄露 IP。telemetry_post 里那道判据保留作最后兜底。
-    if (!(await telemetry_is_enabled())) return null;
+    // 只读这一次开关，把结果传给 buildOnlineBody：每次心跳 3 次全量设置 IPC
+    // 是审计 F10，identity/geo 也都做了进程内 memo。
+    const enabled = await telemetry_is_enabled();
+    if (!enabled) return null;
     try {
-        const body = await buildOnlineBody();
+        const body = await buildOnlineBody(enabled);
         if (!body) return null;
 
         const parsed = await telemetry_post(API_ENDPOINT_ONLINE, body);
@@ -97,10 +100,11 @@ export async function reportOnline() {
     }
 }
 
-async function buildOnlineBody() {
-    // 第二道前置闸，贴着 getGeo() 调用点：buildOnlineBody 也可能被单独调用，
-    // 不能只靠 reportOnline 那一层。顺序要紧 —— 必须在 Promise.all（含 getGeo）之前。
-    if (!(await telemetry_is_enabled())) return null;
+async function buildOnlineBody(enabled) {
+    // 第二道前置闸，贴着 getGeo() 调用点，顺序要紧 —— 必须在 Promise.all（含 getGeo）之前。
+    // 开关值由 reportOnline 读过后传入，这里不再重复 settings_fetch_all；
+    // 缺省（未传）一律按关闭处理，保持独立调用时的安全性。
+    if (enabled !== true) return null;
 
     const [installId, geo, deviceType] = await Promise.all([
         getInstallUUID(),
