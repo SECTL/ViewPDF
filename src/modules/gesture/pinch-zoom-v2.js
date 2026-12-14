@@ -48,6 +48,9 @@ export class PinchZoomSourceV2 {
         this._pointerFilter = null;
         this.blockStart = null;
         this._eligibleCache = [];
+        // 过滤结果的缓存版本：与 InputSource.activeVersion 对齐，只有指针集合
+        // 增删（或过滤器本身变化）才重算，而不是每个 move 都全表过滤一遍
+        this._eligibleVersion = -1;
 
         this._isPinching = false;
         this._pinchIds = [];
@@ -87,6 +90,8 @@ export class PinchZoomSourceV2 {
         this._onInputDown = this._onInputDown.bind(this);
         this._onInputMove = this._onInputMove.bind(this);
         this._onInputUp = this._onInputUp.bind(this);
+        // rAF 回调只绑定一次：此前每帧新建箭头函数
+        this._boundEmitPinchFrame = this._emit_pinch_frame.bind(this);
 
         inputSource.on('inputDown', this._onInputDown);
         inputSource.on('inputMove', this._onInputMove);
@@ -148,18 +153,25 @@ export class PinchZoomSourceV2 {
      */
     setPointerFilter(fn) {
         this._pointerFilter = typeof fn === 'function' ? fn : null;
+        this._eligibleVersion = -1;
     }
 
     /** 当前可参与 pinch 的活跃指针（无过滤时直接复用 InputSource 的缓存数组） */
     _eligibleEvents() {
         const events = this._input.activeEvents;
         if (!this._pointerFilter) return events;
+        // 指针集合未变且过滤器未换：直接复用上次过滤结果
+        const version = this._input.activeVersion;
+        if (version !== undefined && version === this._eligibleVersion) {
+            return this._eligibleCache;
+        }
         const out = this._eligibleCache;
         let n = 0;
         for (let i = 0; i < events.length; i++) {
             if (this._pointerFilter(events[i].id)) out[n++] = events[i];
         }
         out.length = n;
+        this._eligibleVersion = version;
         return out;
     }
 
@@ -312,7 +324,7 @@ export class PinchZoomSourceV2 {
 
     _schedule_pinch_emit() {
         if (this._emitRafId !== null) return;
-        this._emitRafId = requestAnimationFrame(() => this._emit_pinch_frame());
+        this._emitRafId = requestAnimationFrame(this._boundEmitPinchFrame);
     }
 
     _emit_pinch_frame() {

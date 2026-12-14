@@ -69,7 +69,12 @@ export class DrawingEngine {
         // 橡皮擦提示
         this._eraser_hint = null;
         this._eraser_hint_raf_id = null;
-        this._eraser_hint_pending_pos = null;
+        // 待写位置复用两个字段：同一 rAF 内只保留最后一个事件的位置，
+        // 不再每个 move 事件分配一个 {clientX, clientY} 对象
+        this._eraser_hint_pending_x = null;
+        this._eraser_hint_pending_y = 0;
+        // 最近一次写进 style 的提示直径：width/height 是布局属性，只在变化时写
+        this._eraser_hint_last_size = null;
         // 提示定位基准 rect：一次擦除笔画内不变，show/hide 时失效。
         // 逐帧只读一次且在写样式之前读，避免 read→write 交替触发强制同步布局。
         this._eraser_hint_rect_cache = null;
@@ -196,7 +201,6 @@ export class DrawingEngine {
     _save_stroke_point(from_x, from_y, to_x, to_y, pressure) {
         const stroke = this.current_stroke;
         if (!stroke) return;
-        const DRAW_CONFIG = window.DRAW_CONFIG || {};
 
         const bounds = stroke.bounds;
         if (from_x < bounds.minX) bounds.minX = from_x;
@@ -209,17 +213,16 @@ export class DrawingEngine {
         if (to_y > bounds.maxY) bounds.maxY = to_y;
 
         let currentWidth = stroke.lineWidth;
-        const currentScale = this._fetch_safe_scale();
 
         if (stroke.type === 'draw') {
             this.current_pressure = pressure;
             this.last_line_width = this.current_line_width;
             currentWidth = stroke.lineWidth * (0.9 + pressure * 0.2);
             this.current_line_width = currentWidth;
-            this.cached_draw_line_width = DRAW_CONFIG.penWidth / currentScale;
-        } else if (stroke.type === 'erase') {
-            this.cached_draw_line_width = DRAW_CONFIG.eraserSize / currentScale;
         }
+        // cached_draw_line_width 是「整笔不变」的量（缩放已在 _start_stroke 锁存，
+        // 捏合会先取消笔画），不在此逐点重算：每点一次 _fetch_safe_scale() 只是
+        // 属性读取 + 分支 + 除法，却发生在 120–240Hz 的书写热路径上。
 
         stroke.variableWidths.push(currentWidth);
         stroke.points.push({
@@ -240,7 +243,10 @@ export class DrawingEngine {
                 const stored_widths = this.batch_draw._storedWidths;
                 if (stored_widths &&
                     stored_widths.length === this.current_stroke.points.length) {
-                    this.current_stroke.storedWidths = [...stored_widths];
+                    // _storedWidths 在 batch_draw_handle_end() 里整体换成新数组
+                    // （不是原地清空），此后不会再被写入，直接接管即可；
+                    // 再复制一份只会让同一组宽度长期驻留两份内存。
+                    this.current_stroke.storedWidths = stored_widths;
                 }
             }
 
@@ -518,6 +524,7 @@ export class DrawingEngine {
         this._eraser_hint.style.top = '0px';
         // 新笔画开始：定位 rect 缓存作废，下一帧重新读取一次。
         this._eraser_hint_rect_cache = null;
+        this._eraser_hint_last_size = null;
         this._eraser_hint.classList.add('active');
     }
 
@@ -528,21 +535,24 @@ export class DrawingEngine {
             cancelAnimationFrame(this._eraser_hint_raf_id);
             this._eraser_hint_raf_id = null;
         }
-        this._eraser_hint_pending_pos = null;
+        this._eraser_hint_pending_x = null;
+        this._eraser_hint_pending_y = 0;
         this._eraser_hint_rect_cache = null;
     }
 
     _update_eraser_hint_position(clientX, clientY) {
         if (!this._eraser_hint) return;
-        this._eraser_hint_pending_pos = { clientX, clientY };
+        this._eraser_hint_pending_x = clientX;
+        this._eraser_hint_pending_y = clientY;
         if (this._eraser_hint_raf_id !== null) return;
 
         this._eraser_hint_raf_id = requestAnimationFrame(() => {
             this._eraser_hint_raf_id = null;
-            if (!this._eraser_hint_pending_pos) return;
-
-            const { clientX, clientY } = this._eraser_hint_pending_pos;
-            this._eraser_hint_pending_pos = null;
+            const clientX = this._eraser_hint_pending_x;
+            const clientY = this._eraser_hint_pending_y;
+            if (clientX === null) return;
+            this._eraser_hint_pending_x = null;
+            this._eraser_hint_pending_y = 0;
 
             // ===== 读阶段：所有 DOM 读取必须在任何样式写入之前完成 =====
             const scale = this._fetch_safe_scale();
@@ -567,8 +577,13 @@ export class DrawingEngine {
             // left/top 保持在 show 时写下的 0；translate3d 承担逐帧位移（GPU 合成，
             // 不触发布局/重绘），末尾的 translate(-50%,-50%) 仍让圆圈居中于指针。
             const hint = this._eraser_hint;
-            hint.style.width = eraser_size + 'px';
-            hint.style.height = eraser_size + 'px';
+            // width/height 是布局属性：一笔之内擦除尺寸不变，只在真正变化时写，
+            // 否则每帧写尺寸会抵消位移走合成层的收益（重新布局 + 重绘）。
+            if (eraser_size !== this._eraser_hint_last_size) {
+                this._eraser_hint_last_size = eraser_size;
+                hint.style.width = eraser_size + 'px';
+                hint.style.height = eraser_size + 'px';
+            }
             hint.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
         });
     }
@@ -586,6 +601,7 @@ export class DrawingEngine {
         this.cached_draw_line_width = size / this._fetch_safe_scale();
         this._eraser_hint.style.width = size + 'px';
         this._eraser_hint.style.height = size + 'px';
+        this._eraser_hint_last_size = size;
     }
 
     // ====== 手掌擦除 ======
@@ -601,7 +617,9 @@ export class DrawingEngine {
             this._eraser_hint.parentNode.removeChild(this._eraser_hint);
         }
         this._eraser_hint = null;
-        this._eraser_hint_pending_pos = null;
+        this._eraser_hint_pending_x = null;
+        this._eraser_hint_pending_y = 0;
+        this._eraser_hint_last_size = null;
         this._eraser_hint_rect_cache = null;
         // 覆盖层像素释放 + DOM 摘除统一走 OverlayManager.destroy；
         // 直接置 null 只是丢引用，backing store 要等 GC，长会话反复开关会驻留显存

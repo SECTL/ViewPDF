@@ -83,9 +83,17 @@ class BlackboardManager {
         // 拖拽脏检查统一用 bb_state.last_transform（记录 DOM 当前实际变换）。
         // 曾有一份独立的 _bb_last_transform 只在此初始化、从不更新，导致脏检查
         // 恒为真、每个 inputMove 都排队 rAF，放大「起笔时 DOM 仍是中间态」的窗口。
+        // 拖拽 rAF 帧里瓦片 DPR 决策的限频时间戳（与阅读器同为 33ms）
+        this._last_tile_dpr_sync = 0;
+        // 滚轮缩放的帧级合并（高分辨率滚轮一次手势可发上百个事件）
+        this._wheel_raf_id = null;
+        this._wheel_pending_delta = 0;
+        this._wheel_pending_x = 0;
+        this._wheel_pending_y = 0;
 
         this._smooth_transform_timeout_id = null; // will-change 延迟移除定时器
         this._zoom_complete_timer_id = null;       // 缩放完成延迟重绘定时器
+        this._zoom_complete_deadline = 0;          // 缩放完成截止时间戳（定时器只在到点后重排）
 
         // 惯性（动量）
         this._momentum_raf = null;
@@ -304,28 +312,52 @@ class BlackboardManager {
         // 缩放进行中 / 惯性逐帧：跳过 tile 更新，由收尾路径批量刷新
         if (s.is_zooming || skipHeavy) return;
 
+        // 单指平移的 rAF 帧：目标 DPR 只随 scale 变化，纯平移帧里每帧重跑完整
+        // DPR 决策（_calc_target_dpr + get_visible_keys + 全瓦片遍历，还会反复
+        // cancel/settle 重建队列）纯属浪费。与阅读器一致按 33ms 限频；收尾帧
+        // （is_dragging=false）不受限，最后一帧必定执行。
+        if (s.is_dragging) {
+            const now = performance.now();
+            if (now - this._last_tile_dpr_sync < 33) return;
+            this._last_tile_dpr_sync = now;
+        }
+
         if (this.tile_renderer) {
             this.tile_renderer.update_visible_tile_dpr(s.scale, false, true);
         }
         // 变换停止后确定性补绘当前可视区的脏块（首开未画的块进入视野时立即补全，
-        // 不再纯依赖 idle 兜底，消除缩放/平移后的边角空白延迟）
-        this._bb_schedule_dirty_refresh();
+        // 不再纯依赖 idle 兜底，消除缩放/平移后的边角空白延迟）。
+        // 拖拽期间不排：140ms debounce 在持续手势里永远等不到执行，每帧重建毫无
+        // 收益；松手后的收尾帧会排一次。
+        if (!s.is_dragging) {
+            this._bb_schedule_dirty_refresh();
+        }
     }
 
     /** rAF 节流版 sync_transform：合并多帧调用，每帧最多一次 DOM 写入 */
     _sync_bb_transform_schedule(x, y, scale) {
-        this._pending_bb_transform = { x, y, scale };
+        // 同一显示帧内的多个事件只消费最后一个 pending 值：复用同一个对象，
+        // 不再每个事件都分配一个三字段对象再丢掉（120–240Hz 下每秒数百个短命对象）。
+        const pt = this._pending_bb_transform;
+        if (pt === null) {
+            this._pending_bb_transform = { x, y, scale };
+        } else {
+            pt.x = x;
+            pt.y = y;
+            pt.scale = scale;
+        }
         if (this._bb_transform_raf_id === null) {
             this._bb_transform_raf_id = requestAnimationFrame(() => {
-                const pt = this._pending_bb_transform;
-                this._pending_bb_transform = null;
                 this._bb_transform_raf_id = null;
-                if (pt) {
+                // pending 对象由下一次 schedule 原地复用；只在取消路径（flush/
+                // snap/close）置 null，因此这里读到的就是最新值。
+                const p = this._pending_bb_transform;
+                if (p) {
                     const s = this.bb_state;
                     const saved_x = s.canvas_x;
                     const saved_y = s.canvas_y;
-                    s.canvas_x = pt.x;
-                    s.canvas_y = pt.y;
+                    s.canvas_x = p.x;
+                    s.canvas_y = p.y;
                     this._sync_bb_transform();
                     s.canvas_x = saved_x;
                     s.canvas_y = saved_y;
@@ -355,16 +387,31 @@ class BlackboardManager {
     _set_zooming() {
         const s = this.bb_state;
         if (!s.is_zooming) s.is_zooming = true;
-        if (this._zoom_complete_timer_id !== null) clearTimeout(this._zoom_complete_timer_id);
-        this._zoom_complete_timer_id = setTimeout(() => {
+        // 语义是「最后一帧之后 300ms」：每个手势帧只把截止时间后推，
+        // 定时器只在到点后重排（不逐帧 clearTimeout + setTimeout）。
+        this._zoom_complete_deadline = performance.now() + 300;
+        if (this._zoom_complete_timer_id !== null) return;
+        this._arm_zoom_complete_timer();
+    }
+
+    _arm_zoom_complete_timer() {
+        const tick = () => {
+            const remain = this._zoom_complete_deadline - performance.now();
+            if (remain > 0) {
+                this._zoom_complete_timer_id = setTimeout(tick, remain);
+                return;
+            }
             this._zoom_complete_timer_id = null;
+            this._zoom_complete_deadline = 0;
+            const s = this.bb_state;
             s.is_zooming = false;
             if (this.tile_renderer) {
                 this.tile_renderer.update_visible_tile_dpr(s.scale, false, true);
                 // 缩放结束：补绘当前可视区的脏块（首开未画块进入视野时立即补全）
                 this._bb_refresh_dirty_visible();
             }
-        }, 300);
+        };
+        this._zoom_complete_timer_id = setTimeout(tick, 300);
     }
 
     /** 缩放/平移停止后确定性补绘当前可视区的脏块（不纯靠 idle 兜底） */
@@ -391,6 +438,7 @@ class BlackboardManager {
             clearTimeout(this._zoom_complete_timer_id);
             this._zoom_complete_timer_id = null;
         }
+        this._zoom_complete_deadline = 0;
         s.is_zooming = false;
     }
 
@@ -1262,6 +1310,8 @@ class BlackboardManager {
             clearTimeout(this._zoom_complete_timer_id);
             this._zoom_complete_timer_id = null;
         }
+        this._zoom_complete_deadline = 0;
+        this._cancel_pending_wheel_zoom();
         if (this._smooth_transform_timeout_id !== null) {
             clearTimeout(this._smooth_transform_timeout_id);
             this._smooth_transform_timeout_id = null;
@@ -1323,9 +1373,11 @@ class BlackboardManager {
         input.attach();
 
         // ====== 输入事件（绘制、手掌擦除、拖拽平移） ======
-        input.on('inputDown', async (ev) => {
+        input.on('inputDown', (ev) => {
             if (!this.is_open) return;
             this._cancel_momentum();
+            // 滚动缩放排队的 rAF 若在起笔后落地，会把页面在笔画中途缩放/移位
+            this._cancel_pending_wheel_zoom();
             this.bb_state.cached_inv_scale = 1 / this._fetch_safe_scale();
             // 平滑缩放过渡中起笔：快进到终态，防止笔画坐标按中间态 rect 折算错位
             this._bb_snap_smooth_transform();
@@ -1356,6 +1408,7 @@ class BlackboardManager {
             if (this.draw_mode === 'move') {
                 this.bb_state.is_dragging = true;
                 this._dragFingerId = ev.id;
+                this._last_tile_dpr_sync = 0;      // 新拖拽首帧必定同步一次瓦片 DPR
                 this._multi_touch_active = false;  // 全新单指拖拽：允许惯性
                 this.bb_state.start_drag_x = ev.position.x - this.bb_state.canvas_x;
                 this.bb_state.start_drag_y = ev.position.y - this.bb_state.canvas_y;
@@ -1412,18 +1465,18 @@ class BlackboardManager {
                 return;
             }
 
-            if (this.draw_mode === 'eraser') {
-                this.drawing_engine._update_eraser_hint_position(ev.position.x, ev.position.y);
-            }
-
-            // PointerEvent / MouseEvent 路径
+            // PointerEvent / MouseEvent 路径（橡皮提示由 handle_pointer_move 统一更新，
+            // 此处不再先写一次，否则同一 move 事件做两倍工作）
             if (window.PointerEvent || ev.originEvent?.type === 'mousemove') {
                 this.drawing_engine.handle_pointer_move(ev.originEvent);
                 return;
             }
 
-            // TouchEvent 路径
+            // TouchEvent 路径（降级路径没有 handle_pointer_move，提示在这里更新）
             if (!window.PointerEvent && ev.originEvent?.touches?.length === 1 && this.drawing_engine.is_drawing) {
+                if (this.draw_mode === 'eraser') {
+                    this.drawing_engine._update_eraser_hint_position(ev.position.x, ev.position.y);
+                }
                 this.drawing_engine._handle_single_touch_draw(ev.originEvent.touches[0]);
             }
         });
@@ -1752,10 +1805,28 @@ class BlackboardManager {
 
         // 滚轮（含 Ctrl+滚轮）= 以鼠标位置为锚点缩放
         e.preventDefault();
+
+        // 帧级合并：高分辨率滚轮/触控板一次手势可发上百个事件，逐个跑边界
+        // 重算 + DOM 写 + 200ms 过渡重建纯属浪费，同一帧只应用一次最终值。
+        this._wheel_pending_delta += e.deltaY > 0 ? -0.1 : 0.1;
+        this._wheel_pending_x = e.clientX;
+        this._wheel_pending_y = e.clientY;
+        if (this._wheel_raf_id !== null) return;
+        this._wheel_raf_id = requestAnimationFrame(() => {
+            this._wheel_raf_id = null;
+            const delta = this._wheel_pending_delta;
+            this._wheel_pending_delta = 0;
+            // 排队期间可能已经关板/起笔：此时应用缩放会破坏笔画坐标系
+            if (!this.is_open || this.drawing_engine?.is_drawing) return;
+            this._apply_wheel_zoom(this._wheel_pending_x, this._wheel_pending_y, delta);
+        });
+    }
+
+    /** 应用合并后的一帧滚轮缩放（调用方已做帧级合并） */
+    _apply_wheel_zoom(clientX, clientY, delta) {
         const s = this.bb_state;
         const max_scale = window.DRAW_CONFIG ? window.DRAW_CONFIG.maxScaleImage : 3;
         const min_scale = window.DRAW_CONFIG ? window.DRAW_CONFIG.minScale : 0.5;
-        const delta = e.deltaY > 0 ? -0.1 : 0.1;
         const new_scale = Math.max(min_scale, Math.min(max_scale, s.scale + delta));
 
         if (new_scale === s.scale) return;
@@ -1765,8 +1836,8 @@ class BlackboardManager {
             this._cached_container_rect = this._el.canvasWrap.getBoundingClientRect();
         }
         const wrap_rect = this._cached_container_rect;
-        const mouse_x = e.clientX - wrap_rect.left;
-        const mouse_y = e.clientY - wrap_rect.top;
+        const mouse_x = clientX - wrap_rect.left;
+        const mouse_y = clientY - wrap_rect.top;
 
         const old_scale = s.scale;
         const scale_ratio = new_scale / old_scale;
@@ -1780,6 +1851,15 @@ class BlackboardManager {
         this._update_move_bound();
         this._update_canvas_position();
         this._sync_bb_transform_smooth(s.canvas_x, s.canvas_y, s.scale, 200);
+    }
+
+    /** 丢弃尚未应用的滚轮缩放（关板 / 起笔时） */
+    _cancel_pending_wheel_zoom() {
+        if (this._wheel_raf_id !== null) {
+            cancelAnimationFrame(this._wheel_raf_id);
+            this._wheel_raf_id = null;
+        }
+        this._wheel_pending_delta = 0;
     }
 
     setup_toolbar_events() {

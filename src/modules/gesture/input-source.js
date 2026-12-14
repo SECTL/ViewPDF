@@ -31,7 +31,10 @@ export class InputSource {
 
         // 缓存：避免热路径中每帧创建新数组/对象
         this._activeEventsCache = [];
-        this._activeEventsDirty = true;
+        // 活跃指针集合的版本号：getter 只在增删后重建一次，而不是每次访问都
+        // 迭代 Map 并回写数组（消费者每事件会访问多次）
+        this._activeVersion = 0;
+        this._activeEventsVersion = -1;
         this._positionsCache = [{ x: 0, y: 0 }, { x: 0, y: 0 }];
         this._positionsLen = 0;
         this._relPosCache = [{ x: 0, y: 0 }, { x: 0, y: 0 }];
@@ -143,6 +146,9 @@ export class InputSource {
 
     /** 获取当前活跃指针的事件列表（缓存复用，避免每帧 GC） */
     get activeEvents() {
+        if (this._activeEventsVersion === this._activeVersion) {
+            return this._activeEventsCache;
+        }
         let i = 0;
         for (const ev of this._activePointers.values()) {
             if (i < this._activeEventsCache.length) {
@@ -153,7 +159,22 @@ export class InputSource {
             i++;
         }
         this._activeEventsCache.length = i;
+        this._activeEventsVersion = this._activeVersion;
         return this._activeEventsCache;
+    }
+
+    /** 活跃指针集合版本号（增删时变化；位置更新不算） */
+    get activeVersion() {
+        return this._activeVersion;
+    }
+
+    _trackPointer(id, ev) {
+        this._activePointers.set(id, ev);
+        this._activeVersion++;
+    }
+
+    _untrackPointer(id) {
+        if (this._activePointers.delete(id)) this._activeVersion++;
     }
 
     /**
@@ -222,7 +243,7 @@ export class InputSource {
 
         const pos = { x: event.clientX, y: event.clientY };
         const ev = new DeviceInputEvent(id, pos, deviceType, button, event);
-        this._activePointers.set(id, ev);
+        this._trackPointer(id, ev);
 
         try {
             event.target?.setPointerCapture?.(id);
@@ -259,7 +280,7 @@ export class InputSource {
         existing.position.x = event.clientX;
         existing.position.y = event.clientY;
         existing.originEvent = event;
-        this._activePointers.delete(id);
+        this._untrackPointer(id);
 
         this._emit('inputUp', existing);
 
@@ -280,7 +301,7 @@ export class InputSource {
         if (existing) {
             existing.virtualType = VirtualDeviceType.LostCapture;
             existing.originEvent = event;
-            this._activePointers.delete(id);
+            this._untrackPointer(id);
             this._emit('inputUp', existing);
         }
 
@@ -303,6 +324,7 @@ export class InputSource {
             this._emit('inputUp', ev);
         }
         this._activePointers.clear();
+        this._activeVersion++;
 
         if (this._started) {
             this._started = false;
@@ -336,7 +358,7 @@ export class InputSource {
             const t = event.changedTouches[i];
             const pos = { x: t.clientX, y: t.clientY };
             const ev = new DeviceInputEvent(t.identifier, pos, deviceType, button, event);
-            this._activePointers.set(t.identifier, ev);
+            this._trackPointer(t.identifier, ev);
             this._emit('inputDown', ev);
         }
     }
@@ -366,7 +388,7 @@ export class InputSource {
                 existing.position.x = t.clientX;
                 existing.position.y = t.clientY;
                 existing.originEvent = event;
-                this._activePointers.delete(t.identifier);
+                this._untrackPointer(t.identifier);
                 this._emit('inputUp', existing);
             }
         }
@@ -387,7 +409,7 @@ export class InputSource {
             if (existing) {
                 existing.virtualType = VirtualDeviceType.LostCapture;
                 existing.originEvent = event;
-                this._activePointers.delete(t.identifier);
+                this._untrackPointer(t.identifier);
                 this._emit('inputUp', existing);
             }
         }
