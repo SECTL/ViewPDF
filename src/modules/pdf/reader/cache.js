@@ -112,10 +112,16 @@ const cache_methods = {
         return e;
     },
 
-    /** 宽松命中：只要求 css_w 一致（用于低清占位防白屏） */
-    _bitmap_cache_peek(page_index, css_w) {
+    /**
+     * 宽松命中：只要求 css_w 一致（用于低清占位防白屏）。
+     * @param {number} [min_dpr] - 最低可接受密度。留档路径必须传当前渲染 dpr：
+     *   否则一条同宽的 0.5x 占位条目会让 1x 画布的留档被跳过，回访拿到糊图后
+     *   need_sharp 必然再栅格化一次（同一页同一缩放两次不同质量的光栅化）。
+     *   占位回贴路径不传，保持「任意密度都比空白好」的旧语义。
+     */
+    _bitmap_cache_peek(page_index, css_w, min_dpr = 0) {
         const e = this._page_bitmap_cache.get(page_index);
-        if (!e || e.css_w !== css_w) return null;
+        if (!e || e.css_w !== css_w || e.dpr < min_dpr) return null;
         e.last_use = performance.now();
         return e;
     },
@@ -210,15 +216,17 @@ const cache_methods = {
             // 先按质量分档：占位/低密度位图排在前面优先被淘汰，同样质量再按 LRU。
             .sort((a, b) => (Number(b[1].placeholder) - Number(a[1].placeholder))
                 || (a[1].last_use - b[1].last_use));
-        // 两轮驱逐：先跳过可见页/活动页（回访概率最高），仍超预算才动它们
-        for (const pass of [0, 1]) {
-            for (const [idx] of entries) {
-                if (!over_budget()) return;
-                if (!this._page_bitmap_cache.has(idx)) continue;
-                const pd = this.page_manager?.pages_list?.[idx];
-                if (pass === 0 && (pd?.is_visible || idx === this.active_page_index)) continue;
-                this._bitmap_cache_delete(idx);
-            }
+        // 可见页/活动页永不因预算被驱逐：它们的画布就在 DOM 里，缓存条目是**副本**，
+        // 删掉不释放任何正在显示的内容，却让下次离场/回访少一份可回贴的位图。
+        // 早先的「两轮：第二轮连可见页一起清」在 4K 下必然触发——单张整页位图
+        // 就可能超过预算，第二轮随即把刚看过的页删掉，回访只能重新栅格化。
+        // 代价是有界的：超预算量 ≤ 可见页数 × 单页字节，它们一离场就恢复回收。
+        for (const [idx] of entries) {
+            if (!over_budget()) return;
+            if (!this._page_bitmap_cache.has(idx)) continue;
+            const pd = this.page_manager?.pages_list?.[idx];
+            if (pd?.is_visible || idx === this.active_page_index) continue;
+            this._bitmap_cache_delete(idx);
         }
     },
 
@@ -239,7 +247,9 @@ const cache_methods = {
         const canvas = page_data?.pdf_canvas;
         if (!canvas || !(canvas.width > 0) || !(canvas.height > 0)) return;
         if (!(page_data.pdf_render_css_width > 0) || !(page_data.pdf_render_dpr > 0)) return;
-        if (this._bitmap_cache_peek(page_index, page_data.pdf_render_css_width)) return;
+        // 只在缓存里已有**不低于**当前密度的条目时跳过：同宽的 0.5x 占位条目
+        // 不该挡住 1x 画布的留档（见 _bitmap_cache_peek 的 min_dpr）。
+        if (this._bitmap_cache_peek(page_index, page_data.pdf_render_css_width, page_data.pdf_render_dpr)) return;
         // 连续滑动期 createImageBitmap 是 GPU→CPU 同步回读，滑行中翻回概率极低，不值。
         // 但离散翻页不在此列：翻页动画（_dr_flip_anim_timer 非空）期间主线程是空闲的，
         // 而翻回上一页是常见操作 —— 跳过留档会让它必然重新栅格化（白一下再重渲）。

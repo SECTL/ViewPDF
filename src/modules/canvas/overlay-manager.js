@@ -42,15 +42,26 @@ class OverlayManager {
         this._anchorScale = 0;
 
         this._contextAttributes = options.contextAttributes || { willReadFrequently: false };
+
+        // 空闲隐藏：clear() 之后覆盖层是空的，却仍是一张全视口透明图层参与每帧合成
+        // （4K@150% 达 14.7M 设备像素 / 59MB）。下一次落笔的 flush 第一步就是
+        // sync_transform()，在那里恢复可见即可保证绘制不丢。与显式 hide()（缩放期、
+        // 由 _forcedHidden 记录）分开，缩放隐藏不会被一次 flush 提前解除。
+        this._idleHidden = false;
+        this._forcedHidden = false;
     }
 
     _res() {
         return this.resolution || window.ResolutionController;
     }
 
-    _calc_dpr(scale) {
+    _calc_dpr(scale, css_w, css_h) {
         const res = this._res();
-        if (res && res.calc_overlay_dpr) return res.calc_overlay_dpr(scale);
+        if (res && res.calc_overlay_dpr) {
+            // 画布尺寸只用于像素预算收敛（4K 上 6x 超采样面积是 1080p 的 4 倍）；
+            // 不传时与控制器的旧口径完全一致。
+            return res.calc_overlay_dpr(scale, { css_w, css_h });
+        }
         // 控制器缺失属于加载顺序被破坏（index.html 已保证 Wave 0 先加载它）。
         // 此处刻意**不复刻**一套公式：复刻出的第二份实现会与控制器的口径静默
         // 漂移，让"唯一事实来源"名存实亡。退回 1x 是安全降级，报错让问题可见。
@@ -128,9 +139,12 @@ class OverlayManager {
     attach(canvas, ctx, screenW, screenH) {
         this.canvas = canvas;
         this.ctx = ctx || (canvas ? canvas.getContext('2d', this._contextAttributes) : null);
+        this._idleHidden = false;
+        this._forcedHidden = false;
+        if (canvas) canvas.style.visibility = '';
         this._displayW = 0;   // 先清空旧值，让 _apply_geometry 不做「同尺寸」判定
         this._displayH = 0;
-        this.dpr = this._calc_dpr(1);
+        this.dpr = this._calc_dpr(1, screenW, screenH);
         this._apply_geometry(screenW, screenH, this.dpr, true);
         if (this.ctx) this.ctx.imageSmoothingEnabled = false;
         this.invalidate_transform();
@@ -148,7 +162,7 @@ class OverlayManager {
      *     （高度变化、面板显隐等），视口本身未变时纯属白清空一次。
      */
     resize(screenW, screenH) {
-        this._apply_geometry(screenW, screenH, this._calc_dpr(1));
+        this._apply_geometry(screenW, screenH, this._calc_dpr(1, screenW, screenH));
         // 展示尺寸未变但锚点元素可能已移动，变换缓存照样作废，下一帧重新对齐
         this.invalidate_transform();
     }
@@ -184,7 +198,9 @@ class OverlayManager {
         // 黑板 resize），每次新建一张与覆盖层等大的画布（DPR 可到 6）等于
         // 每次把整张纹理再分配一遍，瞬时显存翻倍后立刻丢弃等 GC。
         let snapshot = null;
-        if (this.ctx && this.canvas.width > 0 && this.canvas.height > 0) {
+        // 空闲隐藏 = 上一次 clear 之后没有任何绘制（任何绘制前都会先 sync_transform，
+        // 它会解除隐藏）。此时画布必为空，快照纯属把整张覆盖层再拷一遍。
+        if (this.ctx && !this._idleHidden && this.canvas.width > 0 && this.canvas.height > 0) {
             if (!this._snapshotCanvas) this._snapshotCanvas = document.createElement('canvas');
             snapshot = this._snapshotCanvas;
             if (snapshot.width !== this.canvas.width) snapshot.width = this.canvas.width;
@@ -227,7 +243,8 @@ class OverlayManager {
      * 提前返回，不会白清空一次画布。
      */
     sync_dpr_now(scale) {
-        this._apply_dpr(this._calc_dpr(scale));
+        const size = this._ensure_display_size();
+        this._apply_dpr(this._calc_dpr(scale, size.w, size.h));
     }
 
     /**
@@ -295,6 +312,12 @@ class OverlayManager {
 
     sync_transform() {
         if (!this.ctx) return;
+        // 落笔前的第一步：解除空闲隐藏。必须在下面的 transform 早退**之前**，
+        // 否则纯平移后 transform 未变，画布会一直隐藏、实时预览看不见。
+        if (this._idleHidden) {
+            this._idleHidden = false;
+            if (!this._forcedHidden) this.canvas.style.visibility = '';
+        }
         const dpr = this.dpr;
         const { scale, originX, originY } = this._fetch_view_transform();
         if (this._transformScale === scale &&
@@ -350,11 +373,21 @@ class OverlayManager {
         } else {
             this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
         }
+        // 清完即为空：隐藏空图层，省掉每帧一次全视口透明合成本。
+        // 下一次绘制前的 sync_transform() 会恢复可见。
+        if (!this._forcedHidden) {
+            this._idleHidden = true;
+            this.canvas.style.visibility = 'hidden';
+        }
         this.invalidate_transform();
     }
 
-    hide() { if (this.canvas) this.canvas.style.visibility = 'hidden'; }
-    show() { if (this.canvas) this.canvas.style.visibility = ''; }
+    hide() { this._forcedHidden = true; if (this.canvas) this.canvas.style.visibility = 'hidden'; }
+    show() {
+        this._forcedHidden = false;
+        this._idleHidden = false;
+        if (this.canvas) this.canvas.style.visibility = '';
+    }
 
     /**
      * 释放覆盖层：清像素（释放 backing store，仅丢引用要等 GC）+ DOM 摘除。
@@ -387,6 +420,8 @@ class OverlayManager {
         this._transformProvider = null;
         this._anchorOrigin = null;
         this._anchorScale = 0;
+        this._idleHidden = false;
+        this._forcedHidden = false;
     }
 }
 

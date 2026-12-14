@@ -943,8 +943,15 @@ const render_methods = {
         // 但页面尺寸可差 4 倍以上（横版/竖版、DPR 不同）。
         // 超限时优先丢弃离活动页最远的预渲染条目，其次最旧的（插入序）；
         // 丢弃的位图按归属收进缓存，不白做栅格化。
+        //
+        // ⚠️ 字节上限至少保留 1 条（勿回退成「无脑丢」）：4K@150% 一张整页位图
+        // ≈36MB，已超过 balanced 档的 24MB 上限——旧循环会把**刚挂起的唯一一条**
+        // 立刻丢掉，随后该页必然再栅格化一次（两次渲染只换来一次可见结果）。
+        // 丢弃并不省内存：位图只是被移入位图缓存（_dr_discard_commit_job）。
+        // 保留 1 条的代价上界 = 上限 + 单张最大位图，且只在「一张就超限」时发生。
         const max_bytes = Math.max(16 * 1024 * 1024, (this._bitmap_cache_max_bytes || 0) / 4);
-        while (this._deferred_commits.size > 8 || this._dr_deferred_commit_bytes() > max_bytes) {
+        while (this._deferred_commits.size > 8 ||
+               (this._dr_deferred_commit_bytes() > max_bytes && this._deferred_commits.size > 1)) {
             const victim = this._dr_pick_deferred_victim();
             if (victim == null) break;
             this._dr_discard_commit_job(this._deferred_commits.get(victim));

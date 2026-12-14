@@ -36,6 +36,14 @@ class ResolutionController {
         // 超过它画面无增益、显存爆炸，导入设置时也在此处兜底
         this.OVERLAY_DPR_HARD_MAX = 6;
 
+        // 覆盖层像素预算：倍率上限是**相对**的，同样 6x 在不同视口下差几十倍面积
+        // （4K@100% 是 1080p 的 4 倍宽高 = 16 倍像素）。这里给一个绝对上限，
+        // 取 1080p 视口 6x 的像素数（1920×1080×36 ≈ 74.6M），即「既有硬上限在
+        // 标定视口上所能产生的最大画布」——1080p 及更小的覆盖层行为完全不变，
+        // 只有更大视口上的超采样被收敛。显示 DPR 本身远低于该预算
+        // （4K@200% 默认 2x 只有 8.3M 像素），故正常路径不受影响。
+        this.MAX_OVERLAY_PIXELS = 1920 * 1080 * 6 * 6;
+
         // 显示 DPR 变化监听器（跨显示器 / 系统缩放变更）
         this._dprWatcher = null;
     }
@@ -193,16 +201,47 @@ class ResolutionController {
      * 显式设置值允许到 6x（绘画时 DPR）：1x 屏上超采样可以让笔迹预览
      * 边缘更细腻，但必须钳制在 [0.5, 6]——导入的异常大值会把覆盖层
      * 画布的像素尺寸放大到失控（1920×1080 @6x ≈ 75M 像素）。
+     *
+     * 传了画布尺寸（opts.css_w/css_h）时再按 MAX_OVERLAY_PIXELS 收敛：倍率上限
+     * 对 4K 视口失去意义（同 6x 面积是 1080p 的 4 倍），而像素预算让「最大画布」
+     * 与视口无关。不传尺寸时行为与旧实现逐值一致（纯计算接口的既有调用方）。
      */
-    calc_overlay_dpr(scale) {
+    calc_overlay_dpr(scale, opts = {}) {
         const cfg = this._cfg();
+        let dpr;
         if (cfg.overlayDpr != null && cfg.overlayDpr > 0) {
-            return Math.min(Math.max(cfg.overlayDpr, 0.5), this.OVERLAY_DPR_HARD_MAX);
+            dpr = Math.min(Math.max(cfg.overlayDpr, 0.5), this.OVERLAY_DPR_HARD_MAX);
+        } else if (cfg.dynamicDprEnabled === false) {
+            dpr = Math.min(this.static_dpr(), 2);
+        } else {
+            dpr = Math.min(this.display_dpr(), cfg.dprMax || 4);
         }
-        if (cfg.dynamicDprEnabled === false) {
-            return Math.min(this.static_dpr(), 2);
-        }
-        return Math.min(this.display_dpr(), cfg.dprMax || 4);
+        return this._clamp_overlay_pixels(dpr, opts);
+    }
+
+    /**
+     * 把覆盖层 DPR 夹到像素预算内（只在调用方提供了画布尺寸时生效）。
+     * 向下取到 dpr_step 的整数倍：倍率是画布重建的粒度，不量化的话窗口
+     * 每变化 1px 都会得到一个新 DPR，使 _apply_geometry 反复重建。
+     *
+     * 清晰度下限优先于预算：结果永不低于 min(入参, 显示 DPR)，即这次夹取
+     * 绝不会把一个「原本达到显示物理分辨率」的覆盖层压到它以下（那才是
+     * 用户可见的模糊）。只有视口大到连显示密度本身都放不进预算时（CSS 面积
+     * > 预算/displayDpr²，例如 8K CSS @ DPR2）才会突破预算——那种视口已经
+     * 超出现有画布能力，宁可多占内存也不糊。
+     * @param {number} dpr
+     * @param {{css_w?:number, css_h?:number}} opts
+     * @returns {number}
+     */
+    _clamp_overlay_pixels(dpr, opts = {}) {
+        const w = Number(opts.css_w), h = Number(opts.css_h);
+        if (!(w > 0) || !(h > 0)) return dpr;
+        const maxDpr = Math.sqrt(this.MAX_OVERLAY_PIXELS / (w * h));
+        if (!(maxDpr < dpr)) return dpr;
+        const step = this.dpr_step();
+        const stepped = Math.floor((maxDpr + 1e-6) / step) * step;
+        const sharp_floor = Math.min(dpr, this.display_dpr());
+        return Math.max(0.5, sharp_floor, Number(stepped.toFixed(3)));
     }
 
     /**
