@@ -32,6 +32,7 @@ const GROUPS = {
     'render-cancel-exec.mjs',         // page.render() 三路径取消的执行守卫（整页/缩略图/渲染线程）
     'flip-perf.mjs',
     'flip-prerender-layout.mjs',
+    'flip-perf-probe.mjs',           // 翻页开销基线：4 轮轨迹 + 加权总分 + 流畅性/输出等价守卫（执行型）
     'prerender-budget.mjs',           // 预渲染并发闸门：±10 后台渲染不挤占正文槽位（执行型）
     'display-canvas-pool.mjs',
     'zoom-raster-probe.mjs',            // 缩放轨迹：栅格化/提交节流/运动期 DPR/画布池开销（执行型探针）
@@ -72,6 +73,7 @@ const GROUPS = {
     'home-update-entry.mjs',         // 主页更新入口：默认关闭/显示条件/跳转接线
     'theme-mode.mjs',                // 外观重构：深浅/强调色/工具栏位置 + 旧 theme 键迁移
     'toolbar-position.mjs',          // 阅读器工具栏三位置：侧边栏让位实跑 + CSS/接线
+    'toolbar-square-with-text.mjs',   // 工具栏显示文字时按钮仍为正方形：宽高同源 / 文字截断 / 三档位置不变（执行型）
     'auto-update.mjs',               // 自动更新：周期检查/后台静默下载/就绪安装（执行型）
     'pdf-password.mjs',              // 加密 PDF：不弹框/问一次/重试/取消/次数用尽/会话缓存
     'doc-info.mjs',                  // 文档信息：元数据/日期/权限位/字节格式
@@ -112,6 +114,7 @@ const GROUPS = {
     'option-group-a11y.mjs',          // 选项组 radio 语义：aria-checked 与 aria-pressed 不共存（执行型）
     'option-group-indicator.mjs',     // 选项组滑块：每档取值都有位移规则且互不相同
     'settings-select-direction.mjs',  // 下拉展开方向：设置页优先向下、空间封顶（执行型）
+    'eraser-size-persist.mjs',        // 工具粗细持久化 + 双 UI 同步（执行型）
   ],
   mutation: [
     'perf-tier-mutation.mjs',
@@ -140,6 +143,7 @@ const GROUPS = {
     'render-cancel-exec-mutation.mjs', // 三路径取消守卫的变异自检（8 项）
     'flip-perf-mutation.mjs',
     'flip-prerender-layout-mutation.mjs',
+    'flip-perf-probe-mutation.mjs',     // 翻页探针守卫的变异自检（4 项）
     'prerender-budget-mutation.mjs',    // 预渲染闸门守卫的变异自检（3 项）
     'display-canvas-pool-mutation.mjs',
     'zoom-raster-probe-mutation.mjs',  // 缩放探针上限守卫的变异自检（9 项）
@@ -170,9 +174,11 @@ const GROUPS = {
     'filetype-elevated-mutation.mjs', // 提权设为默认守卫的变异自检（5 项）
     'option-group-indicator-mutation.mjs', // 选项组指示器守卫的变异自检（3 项）
     'settings-select-direction-mutation.mjs', // 下拉方向守卫的变异自检（3 项）
+    'eraser-size-persist-mutation.mjs', // 工具粗细持久化不变式的变异自检（19 条）
     'doc-cache-id-mutation.mjs',     // 缓存 id / 大文档哈希守卫的变异自检（9 项）
     'theme-mode-mutation.mjs',       // 外观守卫的变异自检
     'toolbar-position-mutation.mjs', // 工具栏位置守卫的变异自检
+    'toolbar-square-with-text-mutation.mjs', // 正方形按钮守卫的变异自检（23 项）
     'auto-update-mutation.mjs',      // 自动更新守卫的变异自检（20 项）
     'oobe-appearance-mutation.mjs',  // OOBE 外观步守卫的变异自检（15 项）
     'updater-install-mutation.mjs',  // 应用内更新守卫的变异自检（38 项）
