@@ -7,6 +7,36 @@
 import { create_outline_controller } from '../outline.js';
 import { SIDEBAR_THUMB_MAX_W, SIDEBAR_ITEM_CONTENT_W, SIDEBAR_ITEM_GAP, SIDEBAR_ITEM_MIN_H, SIDEBAR_ITEM_MAX_H, SIDEBAR_ITEM_DEFAULT_ASPECT, NAV_PRERENDER_DISTANCE } from './constants.js';
 
+/**
+ * 高清缩略图的倍率区间。
+ *
+ * 普通档仍是 calc_ui_dpr(1,1)：缩略图不是阅读对象，1 CSS px 1 个位图 px 足够。
+ * 高清档必须至少达到「显示设备像素 1:1」，也就是 css 宽 × 显示 DPR：
+ *  - 显示 DPR ≤ 2 的屏幕保持原来的 2x 超采样（画质不降；DPR=2 时正好 1:1）；
+ *  - DPR 3/4 的高分屏按显示密度栅格化。固定 2x 在 3x 屏上只有 2/3 密度，
+ *    这正是「高清档仍然糊」的来源。
+ * 上限 4 是设备像素预算：css 宽 ≤ SIDEBAR_THUMB_MAX_W(280) → 设备宽 ≤ 1120，
+ * A4 面积约 1120×1586 ≈ 1.78M px，RGBA 临时画布约 7.1MB（DPR=2 时仅 1.8MB）。
+ * 再高的倍率肉眼无增益，只增加栅格化与 JPEG 编码成本。
+ */
+const SIDEBAR_THUMB_HD_MIN_DPR = 2;
+const SIDEBAR_THUMB_HD_MAX_DPR = 4;
+
+/**
+ * 已编码缩略图的二级缓存（archive）预算。
+ *
+ * 缩略图 LRU（12/24/30，按性能档位）只保留「最近显示的页」；用户来回滚动时，
+ * 被驱逐的页再次进入窗口就要重走 栅格化/复用绘制 + JPEG 编码。已编码的 JPEG
+ * blob 本身很小（一张 556×794 的文本页约 30~80KB），按内容留在二级缓存里，
+ * 重入就只是一次 Map 查找，不再重栅格化。
+ *
+ * 8MB ≈ 100~200 张高清缩略图；240 条是条目数上限，防止极小的 blob 占满 Map。
+ * 预算放在实例字段（`_sidebar_thumb_archive()`）而不是直接读常量：内存紧张时
+ * 可以运行时设成 0 关闭，行为与改动前完全一致。
+ */
+const SIDEBAR_THUMB_ARCHIVE_MAX_BYTES = 8 * 1024 * 1024;
+const SIDEBAR_THUMB_ARCHIVE_MAX_ENTRIES = 240;
+
 const sidebar_methods = {
     /**
      * 让页面侧边栏跟随当前页：标题、高亮项、并把活动项滚进视口。
@@ -328,12 +358,22 @@ const sidebar_methods = {
     },
 
     /**
-     * 缩略图栅格化倍率：默认 1x（calc_ui_dpr(1,1)，不随屏幕 DPR 翻倍）；
-     * 「缩略图高清」开启时 2x 超采样（像素 ×4，更清晰也更占显存）。
+     * 缩略图栅格化倍率。
+     *
+     * 普通档：1x（calc_ui_dpr(1,1)，不随屏幕 DPR 翻倍）。
+     * 高清档：至少「显示设备像素 1:1」，且不低于原来的 2x 超采样
+     * （倍率区间与像素预算见 SIDEBAR_THUMB_HD_* 注释）。显示 DPR 只从
+     * ResolutionController 取，本文件不自行读 devicePixelRatio。
+     *
      * 设置改动重启后生效（缓存里是本次会话的旧位图）。
      */
     _sidebar_thumb_dpr() {
-        if (window.DRAW_CONFIG?.sidebarThumbHighRes === true) return 2;
+        if (window.DRAW_CONFIG?.sidebarThumbHighRes === true) {
+            const rc = window.ResolutionController;
+            const display = rc && typeof rc.display_dpr === 'function' ? rc.display_dpr() : 1;
+            return Math.min(SIDEBAR_THUMB_HD_MAX_DPR,
+                Math.max(SIDEBAR_THUMB_HD_MIN_DPR, Number(display) || 1));
+        }
         const rc = window.ResolutionController;
         return rc && rc.calc_ui_dpr ? rc.calc_ui_dpr(1, 1) : 1;
     },
@@ -580,11 +620,16 @@ const sidebar_methods = {
     /** 条目已在文档树里后调用：命中缩略图缓存就立即回贴，省掉一次 IO 往返 */
     _sidebar_apply_cached_thumb(item, i) {
         if (!item || item.dataset.thumb_src) return;
-        const cached = this._sidebar_thumbnail_cache.get(i);
-        if (cached === undefined) return;
-        // 命中即刷新 Map 顺序（真 LRU；迭代序是插入序）
-        this._sidebar_thumbnail_cache.delete(i);
-        this._sidebar_thumbnail_cache.set(i, cached);
+        let cached = this._sidebar_thumbnail_cache.get(i);
+        if (cached === undefined) {
+            // LRU 里没有：已编码的二级缓存命中同样零栅格化（见 archive 常量注释）
+            cached = this._sidebar_thumb_archive_take?.(i) ?? undefined;
+            if (cached === undefined) return;
+        } else {
+            // 命中即刷新 Map 顺序（真 LRU；迭代序是插入序）
+            this._sidebar_thumbnail_cache.delete(i);
+            this._sidebar_thumbnail_cache.set(i, cached);
+        }
         this._set_sidebar_thumbnail_src(item.querySelector('.dr-page-sidebar-thumb'), i, cached);
         item.dataset.thumb_src = '1';
     },
@@ -627,6 +672,13 @@ const sidebar_methods = {
         const page = this.page_manager.pages_list[page_index];
         if (!page) return;
         if (this._sidebar_thumbnail_cache.has(page_index)) return;
+        // 已编码的二级缓存里有：直接回贴，不重新排队（否则驱逐后每次滚回都重栅格化）
+        const archived = this._sidebar_thumb_archive_take?.(page_index);
+        if (archived) {
+            this._set_sidebar_thumbnail_src?.(img, page_index, archived);
+            img.closest?.('.dr-page-sidebar-item')?.setAttribute('data-thumb_src', '1');
+            return;
+        }
         this._sidebar_thumb_prune();
         this._sidebar_thumb_queued.add(page_index);
         this._sidebar_thumb_queue.push({ page_index, img, page, gen: this._sidebar_thumb_gen, prefetch });
@@ -828,6 +880,8 @@ const sidebar_methods = {
                 const page = pages[i];
                 if (!page || page.render_mode !== 'pdfjs') continue;
                 if (this._sidebar_thumbnail_cache.has(i) || this._sidebar_thumb_queued.has(i)) continue;
+                // 二级缓存里已有编码产物：预取它纯属重复栅格化
+                if (this._sidebar_thumb_archive_has?.(i)) continue;
                 candidates.push(i);
             }
         }
@@ -946,11 +1000,13 @@ const sidebar_methods = {
         const page = this.page_manager.pages_list[page_index];
         if (!page || !img) return;
 
-        // 检查缓存（命中刷新 LRU 顺序）
-        const cached_url = this._sidebar_thumbnail_cache.get(page_index);
+        // 检查缓存（命中刷新 LRU 顺序）；LRU 未命中再看已编码的二级缓存
+        let cached_url = this._sidebar_thumbnail_cache.get(page_index);
         if (cached_url !== undefined) {
             this._sidebar_thumbnail_cache.delete(page_index);
             this._sidebar_thumbnail_cache.set(page_index, cached_url);
+        } else {
+            cached_url = this._sidebar_thumb_archive_take?.(page_index) ?? null;
         }
         if (cached_url) {
             this._set_sidebar_thumbnail_src(img, page_index, cached_url);
@@ -1101,6 +1157,8 @@ const sidebar_methods = {
         const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.85));
         if (!blob) return null;
         const url = URL.createObjectURL(blob);
+        // 字节账本：二级缓存按字节设预算，编码产物的真实大小只有这里知道
+        (this._sidebar_thumb_blob_bytes ??= new Map()).set(url, Number(blob.size) || 0);
         this._sidebar_thumbnail_cache.set(page_index, url);
         this._sidebar_thumbnail_cache_evict();
         return url;
@@ -1179,7 +1237,11 @@ const sidebar_methods = {
             Math.round((canvas_w - dw) / 2), Math.round((canvas_h - dh) / 2), dw, dh);
         // 位图引用到此结束：闭包只捕获画布，编码读的是画布像素。
         return new Promise(resolve => {
-            thumb_el.toBlob(blob => resolve(blob ? URL.createObjectURL(blob) : null), 'image/jpeg', 0.7);
+            thumb_el.toBlob(blob => {
+                const url = blob ? URL.createObjectURL(blob) : null;
+                if (url) (this._sidebar_thumb_blob_bytes ??= new Map()).set(url, Number(blob.size) || 0);
+                resolve(url);
+            }, 'image/jpeg', 0.7);
         });
     },
 
@@ -1234,9 +1296,9 @@ const sidebar_methods = {
                         this._set_sidebar_thumbnail_src(canvas, page_index, raced_cached);
                         return;
                     }
-                    // 降分辨率：默认 1x（calc_ui_dpr(1,1)），不随屏幕 DPR 翻倍（那是
-                    // 4 倍像素）；「缩略图高清」开启时 2x 超采样。框的比例跟页面自身
-                    // 宽高比一致，显示由 CSS 放大。
+                    // 降分辨率：普通档 1x（calc_ui_dpr(1,1)，不随屏幕 DPR 翻倍，那是
+                    // 4 倍像素）；高清档按显示密度栅格化（见 _sidebar_thumb_dpr）。
+                    // 框的比例跟页面自身宽高比一致，显示由 CSS 放大。
                     const aspect = page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
                     const css_h = Math.round(css_w / aspect);
                     const canvas_w = Math.ceil(css_w * dpr);
@@ -1262,7 +1324,9 @@ const sidebar_methods = {
                     }
                     const blob_url = await new Promise(resolve => {
                         canvas.toBlob(blob => {
-                            resolve(blob ? URL.createObjectURL(blob) : null);
+                            const url = blob ? URL.createObjectURL(blob) : null;
+                            if (url) (this._sidebar_thumb_blob_bytes ??= new Map()).set(url, Number(blob.size) || 0);
+                            resolve(url);
                         }, 'image/jpeg', 0.7);
                     });
                     if (blob_url) {
@@ -1304,7 +1368,8 @@ const sidebar_methods = {
             // 少了 /Rotate，缩略图会和正文朝向不一致——正文倒的页缩略图却是正的。
             const rot = this._page_view_rot(pdf_page);
             const base_viewport = pdf_page.getViewport({ scale: 1, rotation: rot });
-            // 与渲染线程路径同口径：宽封顶 + 页面自身比例 + 默认 1x / 高清 2x（见模块顶部常量）
+            // 与渲染线程路径同口径：宽封顶 + 页面自身比例 + 普通 1x / 高清按显示密度
+            // （见 _sidebar_thumb_dpr 与模块顶部常量）
             const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
                 Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || Number(canvas.dataset.cssW) || SIDEBAR_THUMB_MAX_W)));
             const aspect = page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
@@ -1354,11 +1419,9 @@ const sidebar_methods = {
             // 将渲染结果转换为blob URL并缓存
             const blob_url = await new Promise(resolve => {
                 canvas.toBlob(blob => {
-                    if (blob) {
-                        resolve(URL.createObjectURL(blob));
-                    } else {
-                        resolve(null);
-                    }
+                    const url = blob ? URL.createObjectURL(blob) : null;
+                    if (url) (this._sidebar_thumb_blob_bytes ??= new Map()).set(url, Number(blob.size) || 0);
+                    resolve(url);
                 }, 'image/jpeg', 0.7);
             });
 
@@ -1420,29 +1483,112 @@ const sidebar_methods = {
     },
 
     _release_sidebar_thumbnail_cache() {
-        // 释放所有缓存的blob URL
+        // 释放所有缓存的 blob URL：LRU 与二级缓存都归这里收口
         for (const blob_url of this._sidebar_thumbnail_cache.values()) {
             if (blob_url && blob_url.startsWith('blob:')) {
                 URL.revokeObjectURL(blob_url);
             }
         }
         this._sidebar_thumbnail_cache.clear();
+        const arch = this._sidebar_thumb_archive_store;
+        if (arch) {
+            for (const hit of arch.entries.values()) {
+                if (hit.url && hit.url.startsWith('blob:')) URL.revokeObjectURL(hit.url);
+            }
+            arch.entries.clear();
+            arch.bytes = 0;
+        }
+        this._sidebar_thumb_blob_bytes?.clear();
     },
 
-    /** LRU 驱逐：超出上限时撤销最久未用缩略图的 blob URL（命中由 _sidebar_thumbnail_cache_touch 刷新） */
+    /** 撤销一个缩略图 URL（连同字节账本）；所有 revoke 统一走这里 */
+    _sidebar_revoke_thumb_url(url) {
+        if (!url) return;
+        if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+        this._sidebar_thumb_blob_bytes?.delete(url);
+    },
+
+    /**
+     * 已编码缩略图的二级缓存（见 SIDEBAR_THUMB_ARCHIVE_* 注释）。
+     * 预算放在实例字段而非常量直读：内存紧张时可运行时设成 0 关闭。
+     */
+    _sidebar_thumb_archive() {
+        if (!this._sidebar_thumb_archive_store) {
+            this._sidebar_thumb_archive_store = {
+                entries: new Map(), bytes: 0,
+                max_bytes: SIDEBAR_THUMB_ARCHIVE_MAX_BYTES,
+                max_entries: SIDEBAR_THUMB_ARCHIVE_MAX_ENTRIES,
+            };
+        }
+        return this._sidebar_thumb_archive_store;
+    },
+
+    _sidebar_thumb_archive_has(page_index) {
+        return this._sidebar_thumb_archive().entries.has(page_index);
+    },
+
+    /**
+     * LRU 驱逐出来的 URL 收进二级缓存，返回 true = URL 仍然有效。
+     *
+     * 预算为 0 / 单张就超过预算时立即撤销并返回 false：调用方据此复位条目
+     * DOM，行为与改动前完全一致（这也是性能探针的基线开关）。
+     * 超出预算时淘汰最旧的条目，并复位仍引用它的条目 DOM。
+     */
+    _sidebar_thumb_archive_put(page_index, url) {
+        const arch = this._sidebar_thumb_archive();
+        if (!url || !url.startsWith('blob:')) return false;
+        const bytes = this._sidebar_thumb_blob_bytes?.get(url) || 0;
+        if (!(arch.max_bytes > 0) || bytes > arch.max_bytes) {
+            this._sidebar_revoke_thumb_url(url);
+            return false;
+        }
+        const prev = arch.entries.get(page_index);
+        if (prev) {
+            arch.entries.delete(page_index);
+            arch.bytes -= prev.bytes;
+            if (prev.url !== url) this._sidebar_revoke_thumb_url(prev.url);
+        }
+        arch.entries.set(page_index, { url, bytes });
+        arch.bytes += bytes;
+        while (arch.entries.size > arch.max_entries || arch.bytes > arch.max_bytes) {
+            const oldest = arch.entries.keys().next().value;
+            const hit = arch.entries.get(oldest);
+            arch.entries.delete(oldest);
+            arch.bytes -= hit.bytes;
+            this._sidebar_revoke_thumb_url(hit.url);
+            // URL 真的没了：仍引用它的条目必须复位成待加载，否则是破图。
+            this._sidebar_reset_thumb_for_reload(oldest);
+        }
+        return true;
+    },
+
+    /** 从二级缓存取回一页并放回 LRU（命中返回 URL，未命中 null） */
+    _sidebar_thumb_archive_take(page_index) {
+        const arch = this._sidebar_thumb_archive();
+        const hit = arch.entries.get(page_index);
+        if (!hit) return null;
+        arch.entries.delete(page_index);
+        arch.bytes -= hit.bytes;
+        this._sidebar_thumbnail_cache.set(page_index, hit.url);
+        this._sidebar_thumbnail_cache_evict();
+        return hit.url;
+    },
+
+    /** LRU 驱逐：超出上限时把最久未用的缩略图移交二级缓存（装不下才撤销） */
     _sidebar_thumbnail_cache_evict() {
         while (this._sidebar_thumbnail_cache.size > this._sidebar_thumbnail_cache_max) {
             const oldest_key = this._sidebar_thumbnail_cache.keys().next().value;
             const blob_url = this._sidebar_thumbnail_cache.get(oldest_key);
-            if (blob_url && blob_url.startsWith('blob:')) {
-                URL.revokeObjectURL(blob_url);
-            }
             this._sidebar_thumbnail_cache.delete(oldest_key);
-            // 撤销 URL 后条目 DOM 仍可能引用它：条目缓存上限（200）远大于
-            // 缩略图缓存上限（12/24/30）。不重置的话 <img src="blob:…"> 指向
-            // 已撤销 URL，而 _sidebar_apply_cached_thumb 只查缓存、_setup... 只收
-            // is-loading 节点，这个条目再也不会重新入队 → 破图/空白，直到整页重栅格化。
-            this._sidebar_reset_thumb_for_reload(oldest_key);
+            // 先尝试留进二级缓存：条目 DOM 往往还引用着这张图，URL 保活就
+            // 省掉一次「重新栅格化 + 编码」。只有装不下时才真正撤销并复位。
+            // 复位的原因：条目缓存上限（200）远大于缩略图缓存上限（12/24/30），
+            // 不重置的话 <img src="blob:…"> 指向已撤销 URL，而
+            // _sidebar_apply_cached_thumb 只查缓存、_setup... 只收 is-loading 节点，
+            // 这个条目再也不会重新入队 → 破图/空白，直到整页重栅格化。
+            if (!this._sidebar_thumb_archive_put(oldest_key, blob_url)) {
+                this._sidebar_reset_thumb_for_reload(oldest_key);
+            }
         }
     },
 

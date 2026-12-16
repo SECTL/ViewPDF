@@ -42,6 +42,7 @@ const GROUPS = {
     'sidebar-thumb-singleflight.mjs',   // 缩略图加载单飞队列：并发收 1 / 去重 / reset 作废 / 位图 close（执行型）
     'sidebar-thumb-reuse.mjs',          // 缩略图复用正文/预渲染位图：不派发渲染 / 不 close / 外观等价（执行型）
     'sidebar-thumb-sharpness.mjs',      // 缩略图清晰度：1:1 backing / 高质量下采样 / 复用优先 / 工作量不超基线（执行型）
+    'sidebar-thumb-perf-probe.mjs',     // 缩略图高清档：分辨率 1:1 + 已编码二级缓存的加权工作量（执行型）
     'sidebar-thumb-render-lane.mjs',  // 侧边栏缩略图与正文渲染通道隔离 + 虚拟窗口重建
     'update-release-notes.mjs',      // 更新页更新日志：标题/空态/GitHub Release 链接
     'reader-rotation.mjs',
@@ -51,6 +52,7 @@ const GROUPS = {
     'flip-hidden-release.mjs',       // 翻页动画中不提前摘画布 + 翻页留档位图（执行型）
     'reader-blank-page.mjs',         // 缩放/翻页白屏状态机：重试、留档、动画差集、缓存/画布池（执行型）
     'zoom-blank-probe.mjs',          // 完整缩放时间线：进入页写入者、hidden 差集、占位自愈、随机序列（执行型）
+    'annotate-pinch-blank-probe.mjs', // 批注捏合真实输入链：40px 启动距离、松手收尾、overlay DPR、离场回收（执行型）
     'zoom-commit-optimize.mjs',      // 缩放期提交：画布换帧 / 离屏 idle 换帧 / 不重复回贴 / 暂停预渲染（执行型）
     'mount-gate.mjs',
     'move-cursor-icon.mjs',
@@ -119,6 +121,7 @@ const GROUPS = {
     'flip-hidden-release-mutation.mjs',      // 翻页 hidden 回收/留档守卫的变异自检（4 项）
     'reader-blank-page-mutation.mjs',         // 白屏状态机守卫的变异自检（10 项）
     'zoom-blank-probe-mutation.mjs',          // 缩放时间线守卫的变异自检（11 项）
+    'annotate-pinch-blank-probe-mutation.mjs', // 批注捏合收尾守卫的变异自检（13 项）
     'mount-gate-mutation.mjs',
     'move-cursor-icon-mutation.mjs',
     'fullscreen-button-mutation.mjs',
@@ -149,6 +152,7 @@ const GROUPS = {
     'sidebar-thumb-singleflight-mutation.mjs', // 单飞队列守卫的变异自检（12 项）
     'sidebar-thumb-reuse-mutation.mjs',        // 位图复用守卫的变异自检（20 项）
     'sidebar-thumb-sharpness-mutation.mjs',    // 清晰度守卫的变异自检（13 项）
+    'sidebar-thumb-perf-probe-mutation.mjs',   // 高清/二级缓存守卫的变异自检（15 项）
     'update-release-notes-mutation.mjs',      // 更新日志守卫的变异自检
     'oobe-skip-check-mutation.mjs',
     // 严格形式化验证：新增模块的变异测试

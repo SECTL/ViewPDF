@@ -147,7 +147,14 @@ console.log('\n=== 5. 降分辨率 ===');
     ok('回退主线程路径同样走统一倍率', /const dpr = this\._sidebar_thumb_dpr\(\)/.test(fallback_path));
     const helper = extract(DR, '_sidebar_thumb_dpr');
     ok('默认仍 1x（不按屏幕 DPR 翻倍）', /calc_ui_dpr\(1, 1\)/.test(helper));
-    ok('「缩略图高清」开启时 2x', /sidebarThumbHighRes === true\) return 2/.test(helper));
+    // 高清档 = 至少「设备像素 1:1」且不低于旧的 2x 超采样：显示 DPR 只能来自
+    // ResolutionController，固定写死 2 会在 3x 屏上又退回 2/3 密度。
+    ok('「缩略图高清」按显示 DPR 取倍率（不低于 2x 超采样）',
+        /sidebarThumbHighRes === true/.test(helper) &&
+        /display_dpr\(\)/.test(helper) &&
+        /SIDEBAR_THUMB_HD_MIN_DPR/.test(helper) &&
+        /SIDEBAR_THUMB_HD_MAX_DPR/.test(helper) &&
+        !/sidebarThumbHighRes === true\) return 2/.test(helper));
     ok('回退路径也封顶宽度', /Math\.min\(SIDEBAR_THUMB_MAX_W/.test(fallback_path));
     ok('回退路径的框比例同样跟页面宽高比',
         /const aspect = page\.aspect_ratio > 0 \? page\.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;/.test(fallback_path) &&

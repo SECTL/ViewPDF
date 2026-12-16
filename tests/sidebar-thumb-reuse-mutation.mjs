@@ -56,8 +56,8 @@ const M = [
   {
     label: '编码格式变了（JPEG → PNG）',
     expect: '缩略图按 JPEG 0.7 编码',
-    from: "thumb_el.toBlob(blob => resolve(blob ? URL.createObjectURL(blob) : null), 'image/jpeg', 0.7);",
-    to: "thumb_el.toBlob(blob => resolve(blob ? URL.createObjectURL(blob) : null), 'image/png', 0.7);",
+    from: "            thumb_el.toBlob(blob => {\n                const url = blob ? URL.createObjectURL(blob) : null;\n                if (url) (this._sidebar_thumb_blob_bytes ??= new Map()).set(url, Number(blob.size) || 0);\n                resolve(url);\n            }, 'image/jpeg', 0.7);",
+    to: "            thumb_el.toBlob(blob => {\n                const url = blob ? URL.createObjectURL(blob) : null;\n                if (url) (this._sidebar_thumb_blob_bytes ??= new Map()).set(url, Number(blob.size) || 0);\n                resolve(url);\n            }, 'image/png', 0.7);",
   },
   {
     label: '复用后 close 了缓存位图（别人的所有权）',
