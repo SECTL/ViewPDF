@@ -66,7 +66,7 @@ const M = [
         label: '翻页动画期照常回收',
         expect: '动画中不回收起点可见页',
         from: `        const prev_visible = this._dr_prev_visible;
-        if (this._dr_flip_anim_timer !== null) {`,
+        if (this._dr_scan_visible_only || this._dr_flip_anim_timer !== null) {`,
         to: `        const prev_visible = this._dr_prev_visible;
         if (false) {`,
     },

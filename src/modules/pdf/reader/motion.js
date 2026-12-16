@@ -142,6 +142,23 @@ const motion_methods = {
         this._dr_transform_changed = true;
     },
 
+    /**
+     * 连续运动（拖拽 / 捏合 / 滚轮缩放）中的限频可见性补扫（~33ms）。
+     *
+     * 缩放中必须传 visible_only：它只让**新进入**视口的页拿到写入者
+     * （挂载 + 0.5x 占位/升清），不做隐藏差集。离场页的画布留到缩放结束的
+     * 批量刷新统一留档/回收（那里不是手势期，可以做 GPU 回读），反向缩放时
+     * 直接回贴，不出现整页白屏。缩放中原本一次扫描都不跑，滑入视口的页
+     * 在整段手势里既不被标记也不渲染 —— 正是「缩放时白屏、松手恢复」的来源。
+     */
+    _dr_motion_scan() {
+        const vt = performance.now();
+        if (vt - (this._dr_drag_vis_t || 0) < 33) return false;
+        this._dr_drag_vis_t = vt;
+        this._check_page_visibility({ visible_only: this._dr_is_zooming });
+        return true;
+    },
+
     /** rAF 节流版 sync_transform：合并多帧调用，每帧最多一次 DOM 写入 */
     _dr_sync_transform_schedule(x, y, scale) {
         // 同一显示帧内的多次调用只会消费最后一个值：复用同一个对象，
@@ -168,15 +185,10 @@ const motion_methods = {
                     this._dr_transform_changed = true;
                     // 平移中同步刷新可见性：新进入视口的页立即触发 _on_page_visible
                     // 建瓦片（_on_page_visible 对已初始化页有 is_tiles_initialized 守卫，
-                    // 仅新可见页有开销）。缩放进行中跳过，避免与缩放结束批量刷新冲突。
-                    if (!this._dr_is_zooming) {
-                        // transform 仍逐帧写（合成层平滑），但几何扫描/瓦片 DPR
-                        // 与惯性路径统一限频到 ~33ms：60Hz 扫描会让快滑每帧都付
-                        // 全量扫描 + 遍历所有带瓦片页的开销。
-                        const vt = performance.now();
-                        if (vt - (this._dr_drag_vis_t || 0) < 33) return;
-                        this._dr_drag_vis_t = vt;
-                        this._check_page_visibility();
+                    // 仅新可见页有开销）。缩放进行中只做 visible_only 补扫，
+                    // 瓦片 DPR 仍留给缩放结束的批量刷新（见 _dr_motion_scan）。
+                    const scanned = this._dr_motion_scan();
+                    if (scanned && !this._dr_is_zooming) {
                         // 平移中新进入视野的瓦片按可见块立即补齐 DPR
                         //（缩放结束路径由 _dr_set_zooming 的批量刷新负责）
                         for (const i of this._pages_with_tiles) {
@@ -207,8 +219,12 @@ const motion_methods = {
         this._dr_update_canvas_position();
         this._dr_sync_transform(impulse);
 
-        // 缩放进行中跳过 tile DPR 更新和可见页重绘，由缩放结束后批量刷新
-        if (this._dr_is_zooming) return;
+        // 缩放进行中跳过 tile DPR 更新和覆盖层尺寸，由缩放结束后批量刷新；
+        // 但可见性补扫不能停：进入视口的页必须在手势期内拿到占位写入者。
+        if (this._dr_is_zooming) {
+            this._dr_motion_scan();
+            return;
+        }
 
         // 仅遍历已初始化 tile 的页面（跳过无 tile 页面，200+ 页文档性能提升显著）
         for (const i of this._pages_with_tiles) {

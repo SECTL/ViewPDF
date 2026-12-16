@@ -13,8 +13,19 @@ import { NAV_PRERENDER_DISTANCE } from './constants.js';
 const PRERENDER_CACHE_SHARE = 0.5;
 
 const pages_render_methods = {
-    /** 手动检查每页是否在视口中（用 offsetTop 数学推算，避免 getBoundingClientRect 布局抖动） */
-    _check_page_visibility() {
+    /** 手动检查每页是否在视口中（用 offsetTop 数学推算，避免 getBoundingClientRect 布局抖动）
+     *
+     *  @param {{visible_only?: boolean}} [options] - visible_only：运动中的补扫。
+     *    只处理**进入**视口的页（挂载 + 占位/升清），不做 hidden 差集：
+     *    离场页的画布必须保留到运动结束的批量刷新，那里才允许位图留档
+     *    （GPU 回读）与回收。运动中途摘画布会让反向运动时整页白屏。
+     *    可见集以并集记入 _dr_prev_visible，结束时由正常扫描统一收敛
+     *    （与翻页动画的并集保护同一语义），避免「只标记不收敛」的僵尸可见页。
+     */
+    _check_page_visibility(options) {
+        // visible_only 记在实例字段上：hidden 差集块被多个测试按源码切片单独
+        // 执行（flip-hidden-release / reader-blank-page），块内不能引用方法参数。
+        this._dr_scan_visible_only = options?.visible_only === true;
         if (!this._scroll_container || !this.page_manager || !this._zoom_wrapper) return;
 
         // 安全网：页数变化（惰性加载/动态增页）时重算布局，保证 _page_positions.total
@@ -121,7 +132,12 @@ const pages_render_methods = {
                 const visual_top = wrapper_top + page_top * s;
                 const visual_bottom = wrapper_top + page_bottom * s;
 
-                if (visual_top > prerender_bottom) break;
+                if (this._dr_scan_visible_only) {
+                    // 运动中的补扫只服务可见页：页顶越过视口下沿后不可能再有
+                    // 可见页，提前收手。否则每次补扫都要走完整个预渲染窗口
+                    // （缩小到 0.25x 时上百页），也正是缩放期 page_visit 的来源。
+                    if (visual_top > container_bottom) break;
+                } else if (visual_top > prerender_bottom) break;
 
                 const is_intersecting = visual_bottom > container_top && visual_top < container_bottom;
                 const is_in_prerender_range = visual_bottom > prerender_top && visual_top < prerender_bottom;
@@ -130,7 +146,7 @@ const pages_render_methods = {
                     visible_pages.push(i);
                     cur_visible.add(i);
                     this._on_page_visible(i);
-                } else if (is_in_prerender_range && this._prerender_enabled) {
+                } else if (!this._dr_scan_visible_only && is_in_prerender_range && this._prerender_enabled) {
                     prerender_pages.push(i);
                     // hidden 不在此处调用：窗口外的页永远扫不到、窗口内的页会被
                     // 每帧无条件 hidden（重置清理定时器）——统一由扫描后的差集处理
@@ -184,8 +200,14 @@ const pages_render_methods = {
         // _on_page_hidden 会立即摘掉它的画布，可屏幕上旧页还在滑出 → 白一下。
         // 所以动画中只合并进 _dr_prev_visible、不回收；动画结束的补扫（_dr_flip_animate_start
         // 的定时器）再统一 hidden。
+        //
+        // 运动中的 visible_only 补扫同一语义（缩放 rAF 每 33ms 调一次）：它只负责
+        // 让**新进入**视口的页拿到写入者（挂载 + 0.5x 占位/升清），可见集并进
+        // _dr_prev_visible 就返回。离场页的画布必须留到运动结束的批量刷新：
+        // 那里 _dr_renders_paused() 已为假，_archive_page_bitmap 才能做 GPU 回读
+        // 留档，回翻零栅格化；在运动中摘掉画布，缩回去时就是整页白屏。
         const prev_visible = this._dr_prev_visible;
-        if (this._dr_flip_anim_timer !== null) {
+        if (this._dr_scan_visible_only || this._dr_flip_anim_timer !== null) {
             this._dr_prev_visible = prev_visible
                 ? new Set([...prev_visible, ...cur_visible])
                 : cur_visible;
@@ -987,6 +1009,15 @@ const pages_render_methods = {
             // 停稳后恢复补扫：inflight/守卫 dpr=0.5 < want → need_sharp force 升清。
             // _dr_placeholder_done 防止手势期每次可见性扫描重复触发
             // （位图缓存命中路径/占位渲染承诺已给出内容）。
+            // 占位资格的自愈：标志只在「占位在途」时有意义。没有在途渲染也没有内容时，
+            // 它就是上一次占位被 force 接管/取消后的残留（接管者在暂停门控处直接
+            // 返回，不会重置它）→ 清掉，让本次扫描重新发起占位。否则同一手势内
+            // 占位分支被永久跳过，真实渲染又被 _dr_renders_paused 拦住 →
+            // 新挂的空白画布整段手势无人上屏（缩放/移动偶发白屏的残留路径）。
+            if (page_data._dr_placeholder_done && !page_data.pdf_render_promise
+                && !page_data.pdf_render_css_width) {
+                page_data._dr_placeholder_done = false;
+            }
             if (need_sharp &&
                 this._dr_renders_paused() &&
                 !page_data.pdf_render_promise &&

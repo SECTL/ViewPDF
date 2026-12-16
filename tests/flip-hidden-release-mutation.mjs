@@ -19,7 +19,7 @@ const MUTATIONS = [
     label: '动画期间照常回收（旧页滑出途中被摘画布）',
     expect: '动画中不隐藏起点可见页',
     from: `        const prev_visible = this._dr_prev_visible;
-        if (this._dr_flip_anim_timer !== null) {`,
+        if (this._dr_scan_visible_only || this._dr_flip_anim_timer !== null) {`,
     to: `        const prev_visible = this._dr_prev_visible;
         if (false) {`,
   },
