@@ -173,11 +173,22 @@ ThemeManager.theme_on_mode_change((mode) => {
     console.log('系统深浅色变化 →', mode, bg);
 });
 
+// === 工具粗细（画笔 / 橡皮）的唯一定义 ===
+// 默认值、合法范围、DRAW_CONFIG 键与笔工具面板模式只在这里写一次：
+// 启动回放（init.js）、工具栏预设、设置面板默认点、持久化全部从这里取。
+// 范围取整数口径（预设输入框上限 100 / 200），且落在 Rust
+// config_sanitize_value 允许的 0.5..500 之内。
+const TOOL_SIZE_SPEC = Object.freeze({
+    pen: Object.freeze({ key: 'penWidth', mode: 'comment', default: 5, min: 1, max: 100 }),
+    eraser: Object.freeze({ key: 'eraserSize', mode: 'eraser', default: 15, min: 1, max: 200 }),
+});
+window.TOOL_SIZE_SPEC = TOOL_SIZE_SPEC;
+
 const DRAW_CONFIG = {
     penColor: null,
-    penWidth: 5,
+    penWidth: TOOL_SIZE_SPEC.pen.default,
     penSizePresets: [2, 5, 10, 15, 21],
-    eraserSize: 15,
+    eraserSize: TOOL_SIZE_SPEC.eraser.default,
     eraserSizePresets: [5, 15, 25, 38, 50],
     // 拖拽平移松手后的惯性滑动（阅读器/小黑板 move 模式；主画布无拖拽平移不涉及）
     momentumEnabled: true,
@@ -1407,15 +1418,10 @@ function main_setup_pdf_file_open() {
         }
         
         if (settings.penWidth !== undefined) {
-            DRAW_CONFIG.penWidth = settings.penWidth;
-            main_update_color_buttons(getPenPanel());
+            main_apply_tool_size('pen', settings.penWidth);
         }
         if (settings.eraserSize !== undefined) {
-            DRAW_CONFIG.eraserSize = settings.eraserSize;
-            main_update_color_buttons(getPenPanel());
-            if (window.blackboardManager?.drawing_engine) {
-                window.blackboardManager.drawing_engine.refresh_eraser_hint_size();
-            }
+            main_apply_tool_size('eraser', settings.eraserSize);
         }
         
         if (settings.penSizePresets && Array.isArray(settings.penSizePresets)) {
@@ -2410,6 +2416,90 @@ function main_update_color_buttons(panel) {
     if (label) label.textContent = currentSize + 'px';
 }
 
+// === 工具粗细：单一写入口 ===
+// 工具栏预设、设置面板「默认粗细」圆点、启动回放、settings-changed 全部走
+// main_set_tool_size / main_apply_tool_size；别处不再直接赋值 DRAW_CONFIG。
+
+/** 收进 TOOL_SIZE_SPEC 的范围。返回 null 表示输入无效（不写状态、不落盘）。 */
+function main_clamp_tool_size(kind, value) {
+    const spec = TOOL_SIZE_SPEC[kind];
+    if (!spec) return null;
+    // 只接受数字或数字字符串：null / undefined / 布尔 / 对象都不能被 Number()
+    // 悄悄转成 0 或 1 再写进配置。
+    if (typeof value !== 'number' && typeof value !== 'string') return null;
+    if (typeof value === 'string' && value.trim() === '') return null;
+    const n = Number(value);
+    if (!Number.isFinite(n)) return null;
+    return Math.min(spec.max, Math.max(spec.min, Math.round(n)));
+}
+
+/** 只写内存并刷新 UI（启动 / settings-changed 回放用）。 */
+function main_apply_tool_size(kind, value) {
+    const spec = TOOL_SIZE_SPEC[kind];
+    if (!spec) return false;
+    const size = main_clamp_tool_size(kind, value);
+    if (size === null) return false;
+    DRAW_CONFIG[spec.key] = size;
+    main_refresh_tool_size_ui(kind);
+    return true;
+}
+
+/** 唯一改值入口：校验 → 写 DRAW_CONFIG → 刷新镜像 UI → 落盘一次。 */
+async function main_set_tool_size(kind, value, opts = {}) {
+    const spec = TOOL_SIZE_SPEC[kind];
+    if (!spec || !main_apply_tool_size(kind, value)) return false;
+    if (opts.persist !== false) {
+        await main_persist_tool_size(spec.key, DRAW_CONFIG[spec.key]);
+    }
+    return true;
+}
+
+/** 刷新所有镜像同一份粗细的 UI：笔面板、橡皮光标提示、设置面板默认点。 */
+function main_refresh_tool_size_ui(kind) {
+    const spec = TOOL_SIZE_SPEC[kind];
+    if (!spec) return;
+    const panel = document.querySelector('.pen-control-panel');
+    if (panel && panel.dataset.mode === spec.mode) main_update_color_buttons(panel);
+    if (kind === 'eraser') {
+        window.blackboardManager?.drawing_engine?.refresh_eraser_hint_size?.();
+        const reader = window.documentReaderManager;
+        if (reader?._eraser_hint?.classList?.contains('active')) {
+            // 阅读器提示圈每次 show 都从 DRAW_CONFIG 重算尺寸。
+            reader._show_eraser_hint?.();
+        }
+    }
+    window.settings_sync_tool_size?.(kind, DRAW_CONFIG[spec.key]);
+}
+
+/**
+ * 设置写盘的唯一底层实现：settings.js 的 settings_save_all_local 也委托到这里。
+ * 设置面板是懒加载模块，工具栏改粗细时它可能还没加载，所以实现必须住在常驻的
+ * main.js，而不是只在面板打开后才存在的模块里。
+ */
+async function main_save_settings_patch(patch) {
+    if (!window.__TAURI__) return false;
+    try {
+        const { invoke } = window.__TAURI__.core;
+        const { emit } = window.__TAURI__.event;
+        await invoke('settings_save_all', { settings: patch });
+        await emit('settings-changed', patch);
+        return true;
+    } catch (error) {
+        console.error('保存设置失败:', error);
+        return false;
+    }
+}
+
+function main_persist_tool_size(key, size) {
+    const patch = { [key]: size };
+    // 设置面板已加载时走它的入口（顺带更新 _loadedSettings 快照）；
+    // 未加载时直接走同一个底层写盘函数。
+    if (typeof window.settings_save_all_local === 'function') {
+        return window.settings_save_all_local(patch);
+    }
+    return main_save_settings_patch(patch);
+}
+
 function main_show_pen_control_panel(triggerBtn, mode) {
     let panel = document.querySelector('.pen-control-panel');
     if (!panel) {
@@ -2524,15 +2614,8 @@ function main_show_pen_control_panel(triggerBtn, mode) {
             btn.style.setProperty('--dot-size', Math.max(4, Math.min(size * 1.2, 24)) + 'px');
             btn.addEventListener('click', (e) => {
                 e.stopPropagation();
-                if (mode === 'eraser') {
-                    DRAW_CONFIG.eraserSize = size;
-                    if (window.blackboardManager?.drawing_engine) {
-                        window.blackboardManager.drawing_engine.refresh_eraser_hint_size();
-                    }
-                } else {
-                    DRAW_CONFIG.penWidth = size;
-                }
-                main_update_color_buttons(panel);
+                // 唯一入口：写 DRAW_CONFIG、刷新面板/光标/设置面板圆点并落盘。
+                main_set_tool_size(mode === 'eraser' ? 'eraser' : 'pen', size);
                 panel.classList.remove('visible');
             });
             sizeContainer.appendChild(btn);
@@ -4467,6 +4550,9 @@ window.main_update_canvas_bg_color = main_update_canvas_bg_color;
 window.main_calc_rgb_to_hex = main_calc_rgb_to_hex;
 window.main_update_color_buttons = main_update_color_buttons;
 window.main_show_pen_control_panel = main_show_pen_control_panel;
+window.main_set_tool_size = main_set_tool_size;
+window.main_apply_tool_size = main_apply_tool_size;
+window.main_save_settings_patch = main_save_settings_patch;
 window.main_update_ui_state = main_update_ui_state;
 window.main_delete_image_blob_urls = main_delete_image_blob_urls;
 window.main_delete_all_pdf_blob_urls = main_delete_all_pdf_blob_urls;

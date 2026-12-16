@@ -176,12 +176,16 @@ async function initSettings() {
 
     /**
      * 同步"默认粗细"指示点（画笔/橡皮擦）
+     *
+     * 当前值以 DRAW_CONFIG 为准（工具粗细的唯一运行期事实来源），设置快照只在
+     * DRAW_CONFIG 尚未初始化时兜底；默认值/键名来自 main.js 的 TOOL_SIZE_SPEC，
+     * 这里不再各写一份 5 / 15。
      * @param {string} group - 'pen' | 'eraser'
      */
     function settings_update_default_dots(group) {
-        const saved = group === 'pen'
-            ? (_loadedSettings.penWidth !== undefined ? _loadedSettings.penWidth : 5)
-            : (_loadedSettings.eraserSize !== undefined ? _loadedSettings.eraserSize : 15);
+        const spec = window.TOOL_SIZE_SPEC?.[group];
+        if (!spec) return;
+        const saved = window.DRAW_CONFIG?.[spec.key] ?? _loadedSettings[spec.key] ?? spec.default;
         document.querySelectorAll(`.sp-preset-default-dot[data-default="${group}"]`).forEach(dot => {
             const idx = parseInt(dot.dataset.index);
             const input = document.getElementById((group === 'pen' ? 'penPreset' : 'eraserPreset') + idx);
@@ -189,6 +193,17 @@ async function initSettings() {
             dot.classList.toggle('sp-active', val === saved);
         });
     }
+
+    /**
+     * 工具粗细变化后回写设置面板（由 main.js 的 main_refresh_tool_size_ui 调用）。
+     * 面板未打开时 DOM 查询为空，安全。
+     */
+    function settings_sync_tool_size(group, size) {
+        const spec = window.TOOL_SIZE_SPEC?.[group];
+        if (spec) _loadedSettings = { ..._loadedSettings, [spec.key]: size };
+        settings_update_default_dots(group);
+    }
+    window.settings_sync_tool_size = settings_sync_tool_size;
 
     // ==================== DOM 元素引用 ====================
     const auroraBg = document.getElementById('auroraBg');
@@ -649,25 +664,22 @@ async function initSettings() {
     }
     
     async function settings_save_all_local(settings) {
-        if (window.__TAURI__) {
-            try {
-                const { invoke } = window.__TAURI__.core;
-                const { emit } = window.__TAURI__.event;
-                await invoke('settings_save_all', { settings });
-                // 同步内存快照：默认粗细指示点、更新通道回显等都把它当「当前值」读。
-                // 只写盘不更新快照的话，切完通道再进更新页会被旧值弹回去。
-                _loadedSettings = { ..._loadedSettings, ...settings };
-
-                await emit('settings-changed', settings);
-                
-                return true;
-            } catch (error) {
-                console.error('保存设置失败:', error);
-                return false;
-            }
+        // 写盘原语只有一份，住在常驻的 main.js（工具栏改粗细时本模块可能还没加载）。
+        if (typeof window.main_save_settings_patch !== 'function') {
+            console.error('设置写盘入口未初始化');
+            return false;
         }
-        return false;
+        const saved = await window.main_save_settings_patch(settings);
+        if (saved) {
+            // 同步内存快照：默认粗细指示点、更新通道回显等都把它当「当前值」读。
+            // 只写盘不更新快照的话，切完通道再进更新页会被旧值弹回去。
+            _loadedSettings = { ..._loadedSettings, ...settings };
+        }
+        return saved;
     }
+    // 工具粗细的持久化入口在 main.js；它优先复用这里的保存函数（面板已加载时），
+    // 所以必须挂到全局，否则工具栏改粗细会走另一条没有快照更新的路径。
+    window.settings_save_all_local = settings_save_all_local;
 
     // 横幅与版本号共用这一次构建身份查询，见 settings_load_version 的注释。
     settings_load_version();
@@ -1449,10 +1461,8 @@ async function initSettings() {
             if (!input) return;
             const val = parseInt(input.value);
             if (isNaN(val)) return;
-            const key = group === 'pen' ? 'penWidth' : 'eraserSize';
-            document.querySelectorAll(`.sp-preset-default-dot[data-default="${group}"]`).forEach(d => d.classList.remove('sp-active'));
-            dot.classList.add('sp-active');
-            await settings_save_all_local({ [key]: val });
+            // 唯一入口：校验、写 DRAW_CONFIG、刷新工具栏/光标/圆点并落盘一次。
+            await window.main_set_tool_size?.(group, val);
         });
     });
 

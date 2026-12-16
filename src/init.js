@@ -130,6 +130,12 @@ async function settings_load_config() {
                 window.DRAW_CONFIG.penEffectMode = settings.penEffectMode;
             }
 
+            // 工具粗细（画笔 / 橡皮）：与 DPR 同理，这是首帧前唯一一次回放机会。
+            // 取值范围/默认值只在 main.js 的 TOOL_SIZE_SPEC 里定义，这里不重复写 5/15；
+            // 配置里没有这两个键时 DRAW_CONFIG 保留 TOOL_SIZE_SPEC 的默认值。
+            window.main_apply_tool_size?.('pen', settings.penWidth);
+            window.main_apply_tool_size?.('eraser', settings.eraserSize);
+
             // DPR 相关设置回放到 DRAW_CONFIG：这是唯一一次在首帧渲染前
             // 把持久化画质设置落地的机会。此前只由设置面板在"被打开并改动"
             // 时写入，导致「画面精度已更改，建议重启应用」的提示实际不成立
