@@ -963,6 +963,12 @@ const sidebar_methods = {
 
             page.sidebar_thumbnail_loading = true;
             try {
+                // 正文/预渲染已经栅格化过这一页 → 借它的位图，不再派发 worker 渲染。
+                // 复用仍在本单飞队列里（本方法只由 _sidebar_thumb_drain 串行调用）。
+                if (await this._sidebar_apply_page_bitmap_thumb(page_index, img)) {
+                    page._thumb_retry = 0;
+                    return;
+                }
                 await this._render_page_sidebar_pdf_thumbnail(page_index, img);
                 page._thumb_retry = 0;
             } catch (error) {
@@ -1036,7 +1042,7 @@ const sidebar_methods = {
     async _sidebar_apply_image_thumb(page_index, thumb_el, src) {
         if (!thumb_el || !src) return;
         try {
-            const url = await this._sidebar_make_image_thumb(page_index, src);
+            const url = await this._sidebar_make_image_thumb(page_index, src, thumb_el);
             if (url) {
                 this._set_sidebar_thumbnail_src(thumb_el, page_index, url);
                 return;
@@ -1048,7 +1054,7 @@ const sidebar_methods = {
     },
 
     /** 缩小图片页原图；返回 blob URL（同时写入缩略图缓存），无法生成时返回 null */
-    async _sidebar_make_image_thumb(page_index, src) {
+    async _sidebar_make_image_thumb(page_index, src, thumb_el = null) {
         const cached = this._sidebar_thumbnail_cache.get(page_index);
         if (cached !== undefined) {
             this._sidebar_thumbnail_cache.delete(page_index);
@@ -1065,7 +1071,10 @@ const sidebar_methods = {
         });
         if (!image.naturalWidth || !image.naturalHeight) return null;
         const dpr = this._sidebar_thumb_dpr();
-        const css_w = SIDEBAR_THUMB_MAX_W;
+        // 与 PDF 缩略图同一口径：以条目实际显示宽为准，量不到（节点未上屏）才回退常量。
+        // 旧代码固定用常量，一旦常量小于 CSS 拉开的宽度，浏览器就会放大整张位图。
+        const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
+            Math.round(thumb_el?.clientWidth || thumb_el?.closest?.('.dr-page-sidebar-item')?.clientWidth || Number(thumb_el?.dataset?.cssW) || SIDEBAR_THUMB_MAX_W)));
         const aspect = page?.aspect_ratio > 0
             ? page.aspect_ratio
             : (image.naturalWidth / image.naturalHeight) || SIDEBAR_ITEM_DEFAULT_ASPECT;
@@ -1076,6 +1085,11 @@ const sidebar_methods = {
         canvas.height = canvas_h;
         const ctx = canvas.getContext('2d', { alpha: false });
         if (!ctx) return null;
+        // 原图（整页扫描可达数千像素）压到 ~280px：默认的 'low' 只做双线性采样，
+        // 十倍以上的下采样会抹掉细笔画、出摩尔纹；'high' 走带 mipmap 的过滤，
+        // 目标画布只有十几万像素，成本可忽略。
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
         ctx.fillStyle = '#fff';
         ctx.fillRect(0, 0, canvas_w, canvas_h);
         // 等比装入框：与 PDF 缩略图路径同一口径（不裁切、不拉伸）
@@ -1090,6 +1104,83 @@ const sidebar_methods = {
         this._sidebar_thumbnail_cache.set(page_index, url);
         this._sidebar_thumbnail_cache_evict();
         return url;
+    },
+
+    /**
+     * 复用正文/预渲染已经栅格化的整页位图生成缩略图。
+     *
+     * 命中返回 true（缩略图已进缓存并贴到元素上），未命中返回 false（调用方走渲染链路）。
+     * 只由 _sidebar_thumb_drain 串行调用，因此复用同样受单飞队列的限流与去重约束。
+     */
+    async _sidebar_apply_page_bitmap_thumb(page_index, thumb_el) {
+        const gen = this._sidebar_thumb_gen;
+        const blob_promise = this._sidebar_paint_cached_bitmap(page_index, thumb_el);
+        if (!blob_promise) return false;
+        const blob_url = await blob_promise;
+        // 画布像素在同步段已拷贝完成：从这里起不再引用缓存位图，它随时可被 LRU 关闭。
+        if (gen !== this._sidebar_thumb_gen) {
+            // 期间关侧边栏/换文档/旋转：缓存已清空，旧朝向的缩略图不得写回。
+            if (blob_url) URL.revokeObjectURL(blob_url);
+            return true;
+        }
+        if (!blob_url) return false; // 编码失败：回退渲染链路（画布内容会被覆盖）
+        this._sidebar_thumbnail_cache.set(page_index, blob_url);
+        this._sidebar_thumbnail_cache_evict();
+        this._set_sidebar_thumbnail_src(thumb_el, page_index, blob_url);
+        return true;
+    },
+
+    /**
+     * 把 _page_bitmap_cache 里的整页位图**同步**画进缩略图画布，返回 toBlob 的
+     * promise（首个 await 之前 drawImage 已完成），未命中返回 null。
+     *
+     * 外观等价判据（宁可重渲染，也不接受更糊的缩略图）：
+     *  - 只复用整页、完整的位图；缓存标记为 placeholder 的 0.5x 半成品一律不复用；
+     *  - 位图必须至少覆盖目标画布（不放大）：缩放比 fit > 1 意味着每个目标像素
+     *    要凭空插值，一定比侧边栏按 240px 直接矢量栅格化更糊。
+     * 装入框/白底/JPEG 质量与 _render_page_sidebar_pdf_thumbnail 同一口径。
+     *
+     * 位图归 _page_bitmap_cache 所有：这里只 drawImage，绝不 close。
+     */
+    _sidebar_paint_cached_bitmap(page_index, thumb_el) {
+        if (!thumb_el || thumb_el.tagName !== 'CANVAS') return null;
+        const entry = this._bitmap_cache_borrow(page_index);
+        if (!entry || entry.placeholder) return null;
+        const bitmap = entry.bitmap;
+        const page = this.page_manager.pages_list[page_index];
+        const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
+            Math.round(thumb_el.clientWidth || thumb_el.closest('.dr-page-sidebar-item')?.clientWidth || Number(thumb_el.dataset.cssW) || SIDEBAR_THUMB_MAX_W)));
+        const dpr = this._sidebar_thumb_dpr();
+        const aspect = page && page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
+        const css_h = Math.round(css_w / aspect);
+        const canvas_w = Math.ceil(css_w * dpr);
+        const canvas_h = Math.ceil(css_h * dpr);
+        // 不放大：源位图必须覆盖目标画布，否则缩略图比矢量渲染更糊。
+        if (!(bitmap.width >= canvas_w) || !(bitmap.height >= canvas_h)) return null;
+        thumb_el.width = canvas_w;
+        thumb_el.height = canvas_h;
+        thumb_el.style.width = '100%';
+        thumb_el.style.height = '100%';
+        const ctx = thumb_el.getContext('2d', { alpha: false });
+        if (!ctx) return null;
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        // 整页高清位图压到缩略图尺寸：下采样质量必须显式拉高。默认的 'low'
+        // 每输出像素只读 2×2 源像素，6~8 倍缩小会把细笔画抹平；'high' 让 Skia
+        // 走带 mipmap 的过滤。目标画布只有十几万像素，成本可忽略。
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, canvas_w, canvas_h);
+        // 与渲染路径同一口径：等比装入框，不裁切、不拉伸
+        const fit = Math.min(canvas_w / bitmap.width, canvas_h / bitmap.height);
+        const dw = Math.max(1, Math.round(bitmap.width * fit));
+        const dh = Math.max(1, Math.round(bitmap.height * fit));
+        ctx.drawImage(bitmap,
+            Math.round((canvas_w - dw) / 2), Math.round((canvas_h - dh) / 2), dw, dh);
+        // 位图引用到此结束：闭包只捕获画布，编码读的是画布像素。
+        return new Promise(resolve => {
+            thumb_el.toBlob(blob => resolve(blob ? URL.createObjectURL(blob) : null), 'image/jpeg', 0.7);
+        });
     },
 
     async _render_page_sidebar_pdf_thumbnail(page_index, canvas) {
@@ -1122,7 +1213,7 @@ const sidebar_methods = {
                 let bitmap = null; // 任何路径拿到位图后都必须在 finally 里 close
                 try {
                     const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
-                        Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || Number(canvas.dataset.cssW) || 180)));
+                        Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || Number(canvas.dataset.cssW) || SIDEBAR_THUMB_MAX_W)));
                     const dpr = this._sidebar_thumb_dpr();
                     // coalesce_key：缩略图是独立消费方，不能与正文共用按页合流记录
                     // （共用时它会取消正文可见页的在途渲染，而那个取消无人重试 → 空白）。
@@ -1156,6 +1247,9 @@ const sidebar_methods = {
                     canvas.style.height = '100%';
                     const ctx = canvas.getContext('2d', { alpha: false });
                     ctx.setTransform(1, 0, 0, 1, 0, 0);
+                    // 与复用路径同一口径：缩放绘制一律高质量采样（默认 'low'）。
+                    ctx.imageSmoothingEnabled = true;
+                    ctx.imageSmoothingQuality = 'high';
                     ctx.fillStyle = '#fff';
                     ctx.fillRect(0, 0, canvas_w, canvas_h);
                     // 位图（页面原始比例）等比装入同比例框，正常情况正好铺满
@@ -1212,7 +1306,7 @@ const sidebar_methods = {
             const base_viewport = pdf_page.getViewport({ scale: 1, rotation: rot });
             // 与渲染线程路径同口径：宽封顶 + 页面自身比例 + 默认 1x / 高清 2x（见模块顶部常量）
             const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
-                Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || Number(canvas.dataset.cssW) || 180)));
+                Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || Number(canvas.dataset.cssW) || SIDEBAR_THUMB_MAX_W)));
             const aspect = page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
             const css_h = Math.round(css_w / aspect);
             const dpr = this._sidebar_thumb_dpr();
@@ -1230,6 +1324,9 @@ const sidebar_methods = {
 
             const ctx = canvas.getContext('2d', { alpha: false });
             ctx.setTransform(1, 0, 0, 1, 0, 0);
+            // 与复用路径同一口径：pdf.js 视口按目标尺寸算，但取整后仍可能缩放。
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
             ctx.fillStyle = '#fff';
             ctx.fillRect(0, 0, canvas_w, canvas_h);
 
