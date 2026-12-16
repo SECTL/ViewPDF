@@ -413,39 +413,34 @@ ok('系统字体相关的提示只记一次（不刷屏，也不埋掉真回退�
             vals.length >= 3 && vals.every(v => v > 5));
     }
 }
-// ===== RS 侧推送进度 =====
-// 全量加载期间所有字节都经过流服务，Rust 的 sent 计数器就是真值；
-// 前端轮询它渲染成一行小字。守卫 JS 侧的接线 + Rust 侧的命令存在性。
+// ===== RS 侧推送进度：Rust 真值查询保留，前端进度小字已移除 =====
+// 全量加载期间所有字节都经过流服务，Rust 的 sent 计数器仍是真值来源；
+// file_stream_progress / file_stream_progress_raw 是诊断与探针的查询口，必须保留。
+// 前端曾轮询它渲染「全文加载 xx%」小字，该显示层已移除：这里改为反向守卫，
+// 确保轮询入口、IPC 调用、元素类名与样式规则不会悄悄回来。
 {
     const drSrc = read_reader_source();
+    // 必须先剥注释：解释性注释里会提到标识符，直接断言原文会误判
+    const stripped = strip(drSrc);
+    const css = fs.readFileSync('src/styles.css', 'utf8');
     const libRs = fs.readFileSync('src-tauri/src/lib.rs', 'utf8');
-    ok('Rust 侧有 file_stream_progress 命令并向 generate_handler 注册',
+    ok('Rust 侧保留 file_stream_progress / file_stream_progress_raw 并注册',
         /fn file_stream_progress\(path: String\)/.test(libRs)
-        && /file_stream_progress,/.test(libRs));
+        && /fn file_stream_progress_raw\(path: String\)/.test(libRs)
+        && /file_stream_progress,/.test(libRs)
+        && /file_stream_progress_raw,/.test(libRs));
     ok('流服务统计已推送字节（progress 的真值来源）',
         /sent: Arc<AtomicU64>/.test(STREAM)
-        // 两条发送路径（零拷贝 + 缓冲复制）都必须计数，否则进度条在其中一条上永远不动
+        // 两条发送路径（零拷贝 + 缓冲复制）都必须计数，否则进度数据在其中一条上永远不动
         && (STREAM.match(/sent\.fetch_add\(n as u64, Ordering::Relaxed\)/g) || []).length >= 2
         && /pub fn sent\(&self\) -> u64/.test(STREAM)
         && /pub total: u64/.test(STREAM));
-    ok('前端首屏到位后启动进度轮询',
-        /_start_full_load_progress\(folder\.reloadPath\)/.test(drSrc)
-        && /_start_full_load_progress\(reload_path\) \{/.test(drSrc));
-    ok('轮询查询 file_stream_progress 且有间隔（不每帧打 IPC）',
-        /invoke\('file_stream_progress', \{ path: this\._fl_path \}\)/.test(drSrc)
-        && /setTimeout\(tick, 500\)/.test(drSrc));
-    // close 时必须停：轮询泄漏到下一次打开会产生"上一个文档的进度"
-    {
-        const closeBody = drSrc.match(/\n    async close\([\s\S]*?\n    \}/)?.[0] || '';
-        ok('close() 停掉进度轮询（不泄漏到下一次打开）',
-            /_stop_full_load_progress\(\);/.test(closeBody));
-    }
-    // 进度必须 clamp：sent 是累加值，多客户端/重复 Range 下可能超过 total
-    ok('百分比有上限 clamp（sent 累加可能超过 total）',
-        /Math\.min\(100, Math\.round\(sent \/ total \* 100\)\)/.test(drSrc));
-    ok('进度元素有样式且不拦截交互',
-        /\.dr-full-load-progress/.test(fs.readFileSync('src/styles.css', 'utf8'))
-        && /pointer-events: none/.test(fs.readFileSync('src/styles.css', 'utf8')));
+    ok('前端不再有全文加载进度轮询（无入口、无 IPC、无元素类名）',
+        !/_start_full_load_progress/.test(stripped)
+        && !/file_stream_progress/.test(stripped)
+        && !/dr-full-load-progress/.test(stripped));
+    ok('进度小字的样式规则已删除',
+        !/\.dr-full-load-progress/.test(css));
 }
 ok('后台哈希完成后回填 fileMd5（缓存 id 在打开时已锁定）',
     /hashPromise\.then\(async \(md5\) => \{/.test(MAIN) && /folder\.fileMd5 = md5/.test(MAIN)

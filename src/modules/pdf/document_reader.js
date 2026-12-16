@@ -178,11 +178,6 @@ class DocumentReaderManager {
         this._panel_settle_raf = null;       // 连续两帧 clientWidth 探针的 rAF 句柄
         this._panel_settle_finish = null;    // 等待句柄（close 时强制完成，避免悬挂）
 
-        // 首屏后的「全文加载」进度轮询（RS 侧推送进度，见 _start_full_load_progress）
-        this._fl_timer = null;               // 轮询定时器句柄
-        this._fl_el = null;                  // 角落那行小字
-        this._fl_path = null;                // 正在查询的 reloadPath
-        this._fl_done = true;                // 初始即"已完成"，close 里的清理不会误判
         this._open_watchdog_timer = null;    // 开页自愈看门狗定时器
         this._last_resize_base_w = -1;       // 上次重布局的基准页宽（未变化则跳过重量通道）
         this._last_resize_container_h = -1;  // 上次重布局的容器高（高度变化仅需轻量校正）
@@ -1237,8 +1232,6 @@ class DocumentReaderManager {
             clearTimeout(this._zoom_complete_timer);
             this._zoom_complete_timer = null;
         }
-        // 全量加载进度轮询与它的小浮层：关文档必须一起停（否则轮询泄漏到下一次打开）
-        this._stop_full_load_progress();
         this._dr_is_zooming = false;
 
         // 手势期渲染暂停状态收尾：恢复定时器与挂起提交（位图按归属释放）

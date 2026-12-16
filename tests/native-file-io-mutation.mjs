@@ -299,10 +299,16 @@ const M = [
         from: 'url: pdfUrl, disableStream: true', to: 'url: pdfUrl',
     },
     {
-        label: 'Rust 侧删掉 file_stream_progress 命令（前端进度没数据源）',
+        label: 'Rust 侧删掉 file_stream_progress 命令（诊断/探针没数据源）',
         file: 'src-tauri/src/lib.rs',
-        expect: 'Rust 侧有 file_stream_progress 命令并向 generate_handler 注册',
+        expect: 'Rust 侧保留 file_stream_progress',
         from: 'fn file_stream_progress(path: String)', to: 'fn file_stream_progress_removed(path: String)',
+    },
+    {
+        label: 'Rust 侧不再注册 file_stream_progress_raw（探针读不到未钳制真值）',
+        file: 'src-tauri/src/lib.rs',
+        expect: 'Rust 侧保留 file_stream_progress',
+        from: '            file_stream_progress_raw,\n', to: '',
     },
     {
         label: '流服务不再累加已推送字节（进度永远不动）',
@@ -313,22 +319,20 @@ const M = [
         to: '        left -= n as u64;',
     },
     {
-        label: '前端不再轮询 file_stream_progress（进度小字不出现）',
+        label: '前端进度小字被塞回来（轮询入口复活）',
         file: 'src/modules/pdf/document_reader.js',
-        expect: '轮询查询 file_stream_progress 且有间隔（不每帧打 IPC）',
-        from: "invoke('file_stream_progress', { path: this._fl_path })", to: 'Promise.resolve(null)',
+        expect: '前端不再有全文加载进度轮询',
+        // 反向守卫的变异：把已删除的调用插回首屏渲染完成处。锚点带缩进 + 相邻语句，
+        // 因为 `_pending_first_render = false` 在打开超时兜底里还有一处（缩进不同）。
+        from: '            this._pending_first_render = false;\n            this._hide_reader_loading();',
+        to: '            this._pending_first_render = false;\n            this._hide_reader_loading();\n            this._start_full_load_progress(this._active_folder?.reloadPath);',
     },
     {
-        label: 'close 不停掉进度轮询（泄漏到下一次打开）',
-        file: 'src/modules/pdf/document_reader.js',
-        expect: 'close() 停掉进度轮询（不泄漏到下一次打开）',
-        from: 'this._stop_full_load_progress();\n        this._dr_is_zooming = false;', to: 'this._dr_is_zooming = false;',
-    },
-    {
-        label: '百分比去掉 clamp（sent 累加会超过 100%）',
-        file: 'src/modules/pdf/document_reader.js',
-        expect: '百分比有上限 clamp（sent 累加可能超过 total）',
-        from: 'Math.min(100, Math.round(sent / total * 100))', to: 'Math.round(sent / total * 100)',
+        label: '进度小字的样式规则被塞回来',
+        file: 'src/styles.css',
+        expect: '进度小字的样式规则已删除',
+        from: '@keyframes fadeIn {',
+        to: '.dr-full-load-progress { pointer-events: none; }\n@keyframes fadeIn {',
     },
 ];
 
