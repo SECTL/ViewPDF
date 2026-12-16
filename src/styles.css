@@ -1401,6 +1401,7 @@ html.is-fullscreen .titlebar {
 /* ===== 阅读器工具栏（utilities 层覆盖主题 .toolbar 的定位） ===== */
 @layer utilities {
     .dr-toolbar {
+        --dr-toolbar-btn-square: 48px;
         position: fixed;
         bottom: 10px;
         right: 10px;
@@ -1450,6 +1451,39 @@ html.is-fullscreen .titlebar {
     display: flex;
     align-items: center;
     gap: 2px;
+}
+
+/* ===== 阅读器工具栏按钮：显示文字时仍必须是正方形 =====
+   根因：.toolbar-btn（theme.css）是 column flex，只有 min-width: 40px，
+   没有宽度上限 —— 打开「显示工具栏文字」后，宽度由最宽的 <span> 决定，
+   按钮被文字撑成横向长条，而且每个按钮宽窄不一。
+   修法：文字模式下把外框钉成同一个边长的正方形（宽高引用同一个变量，
+   不可能只改一边），文字留在图标下方、超出就截断；关闭文字（.hide-text）
+   时本组规则整体不匹配，原有尺寸/间距/三档位置一律不变。
+   另外两条都是「否则正方形只是碰巧成立」：
+   · 工具栏是 flex 行，按钮默认 flex-shrink: 1，窗口一窄就只压宽度；
+   · 基础规则还有 min-width/min-height: 40px，尺寸调小时会把外框夹回长条。
+   注意：本组规则必须留在 @layer 之外。theme.css 的 .toolbar-btn 是未分层的，
+   放进任何 @layer 都会让基础 padding/min-width 反过来压过这里的覆盖。 */
+.dr-toolbar:not(.hide-text) .toolbar-btn {
+    width: var(--dr-toolbar-btn-square);
+    height: var(--dr-toolbar-btn-square);
+    min-width: 0;
+    min-height: 0;
+    aspect-ratio: 1 / 1;
+    flex: none;
+    padding: 4px 2px;
+    gap: 2px;
+    justify-content: center;
+}
+
+.dr-toolbar:not(.hide-text) .toolbar-btn span {
+    max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    line-height: 1.2;
 }
 
 /* 全屏按钮的进入/退出两枚图标二选一，is-fullscreen 类由 JS 按 isFullscreen()
