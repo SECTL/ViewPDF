@@ -115,6 +115,7 @@ if (archive) {
         }],
       },
       _bitmap_cache_peek: () => null,
+      _bitmap_l2_lookup: () => null,
       _bitmap_cache_put: (...a) => puts.push(a),
     };
     const createImageBitmap = () => {

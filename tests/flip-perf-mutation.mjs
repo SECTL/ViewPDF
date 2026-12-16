@@ -41,6 +41,24 @@ const M = [
         from: '        const is_active_real = !is_prerender && !is_placeholder &&\n            page_data.is_visible && page_index === this.active_page_index;',
         to: '        const is_active_real = !is_prerender && !is_placeholder &&\n            page_data.is_visible;',
     },
+    {
+        label: '瓦片 DPR 刷新退回「同一缩放下也刷邻近页」（空转）',
+        expect: '缩放未变时只刷新可见页',
+        from: '            if (!pd.is_visible &&\n                !(scale_changed && this._is_page_near_active(i, this._tile_keep_distance))) continue;',
+        to: '            if (!(pd.is_visible || this._is_page_near_active(i, this._tile_keep_distance))) continue;',
+    },
+    {
+        label: '缩放变化时不再刷新邻近页（滚入前没升清）',
+        expect: '缩放变化时邻近页重新刷新',
+        from: '                !(scale_changed && this._is_page_near_active(i, this._tile_keep_distance))) continue;',
+        to: '                !(false && this._is_page_near_active(i, this._tile_keep_distance))) continue;',
+    },
+    {
+        label: '瓦片 DPR 刷新不再限制邻近距离（远近全刷）',
+        expect: '首次不碰远页',
+        from: '                !(scale_changed && this._is_page_near_active(i, this._tile_keep_distance))) continue;',
+        to: '                !(scale_changed && true)) continue;',
+    },
 ];
 
 let pass = 0, fail = 0;

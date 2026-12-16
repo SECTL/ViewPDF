@@ -494,6 +494,17 @@ class DocumentReaderManager {
         this._bitmap_cache_max_bytes = 128 * 1024 * 1024;
         this._bitmap_cache_max_entries = 10;
 
+        // 二级位图缓存（L2）：L1 驱逐时把「可回访」页的像素无损编码（PNG）成
+        // blob 存这里，回访时解码回贴。L1 是解码后的整页位图（一页几十 MB），
+        // L2 是压缩副本（独立字节上限），两者容量互不挤占。
+        this._page_bitmap_l2 = new Map();      // page_index -> {blob, css_w, dpr, width, height, bytes, last_use, pm}
+        this._bitmap_l2_bytes = 0;
+        this._bitmap_l2_max_bytes = 24 * 1024 * 1024;
+        this._bitmap_l2_epoch = 0;             // 清空代号：关文档/换档时作废在途编解码
+        this._bitmap_l2_pending = new Map();   // page_index -> 在途编码的令牌（最新者胜）
+        this._bitmap_l2_decoding = new Map();  // page_index -> 在途解码的 key（同页只解一份）
+        this._bitmap_l2_encoding = 0;          // 在途编码数（每份含一块整页画布，必须封顶）
+
         // 文档级 cleanup 去抖定时器
         this._doc_cleanup_timer = null;
 

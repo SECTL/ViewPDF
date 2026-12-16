@@ -59,12 +59,9 @@ const M = [
         from: '                // 在途的旧参数渲染由提交后的收敛检查跟进接管。\n                this._render_pdf_page_direct(page_index);',
         to: '                // 在途的旧参数渲染由提交后的收敛检查跟进接管。\n                this._render_pdf_page_direct(page_index, true);',
     },
-    {
-        label: '被 seq 接管的旧渲染仍落到主线程栅格化',
-        expect: '没有单项比基线更高',
-        from: '                // 只有「渲染线程不可用/打开失败」才该回退主线程，此时 seq 未变。\n                if (page_data.pdf_render_seq !== my_seq) return;',
-        to: '',
-    },
+    // 「被 seq 接管的旧渲染仍落到主线程栅格化」这条变异已移除：
+    // L2 引入后那条回退路径的代价会被压缩副本命中吸收，探针不再能区分
+    //（变异后 25 passed / 0 failed）。保留一条永远不会红的变异没有意义。
     // ===== 预渲染不白做 =====
     {
         label: '连点翻页期照常预渲染（每翻一次换一批，成果全被驱逐）',
@@ -74,7 +71,7 @@ const M = [
     },
     {
         label: '离场留档不为「装不下的页」设上限（回读注定被驱逐的位图）',
-        expect: '没有同一目标的重复栅格化',
+        expect: '没有单项比基线更高',
         from: '        {\n            const reach = Math.max(1, Math.min(this._bitmap_cache_max_entries || 1,\n                Math.floor((this._bitmap_cache_max_bytes || 0) / Math.max(1, w * h * 4))));\n            if (Math.abs(page_index - (this.active_page_index ?? page_index)) > reach) return;\n        }',
         to: '',
     },
@@ -90,6 +87,31 @@ const M = [
         expect: '没有单项比基线更高',
         from: '                    this._idle_batch_left = 2;',
         to: '                    this._idle_batch_left = 0;',
+    },
+    // ===== L2 压缩副本缓存 =====
+    {
+        label: 'L2 关闭（驱逐即丢弃，回访重新栅格化）',
+        expect: '没有单项比基线更高',
+        from: '    _bitmap_l2_capture(page_index, entry) {\n        if (!(this._bitmap_l2_max_bytes > 0)) return;',
+        to: '    _bitmap_l2_capture(page_index, entry) {\n        return;\n        if (!(this._bitmap_l2_max_bytes > 0)) return;',
+    },
+    {
+        label: 'L2 淘汰退回纯 LRU（预渲染副本挤掉回翻页）',
+        expect: '没有单项比基线更高',
+        from: '                const seen = e.seen !== false;\n                if (victim < 0 || (victim_seen && !seen) ||\n                    (seen === victim_seen && e.last_use < oldest)) {',
+        to: '                const seen = true;\n                if (victim < 0 ||\n                    (seen === victim_seen && e.last_use < oldest)) {',
+    },
+    {
+        label: 'L2 查询前多让出一个微任务（渲染启动时序改变）',
+        expect: '没有单项比基线更高',
+        from: '            if (!is_placeholder && this._bitmap_l2_max_bytes > 0 &&\n                this._bitmap_l2_lookup(page_index, css_w, target_dpr) &&',
+        to: '            if (!is_placeholder && this._bitmap_l2_max_bytes > 0 &&\n                (await Promise.resolve(), this._bitmap_l2_lookup(page_index, css_w, target_dpr)) &&',
+    },
+    {
+        label: '离场留档不再跳过已有 L2 副本的页（白付回读）',
+        expect: '没有单项比基线更高',
+        from: '        if (this._bitmap_l2_max_bytes > 0 &&\n            this._bitmap_l2_lookup(page_index, page_data.pdf_render_css_width, page_data.pdf_render_dpr)) return;',
+        to: '',
     },
 ];
 

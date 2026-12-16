@@ -63,8 +63,8 @@ const M = [
     {
         label: 'idle 换帧不先写位图缓存（位图悬空/丢失）',
         expect: '位图已进位图缓存',
-        from: '        if (job.cacheable) {\n            this._bitmap_cache_put(job.page_index, job.source, job.css_w, job.target_dpr,\n                job.src_w, job.src_h, job.is_placeholder === true);',
-        to: '        if (false) {\n            this._bitmap_cache_put(job.page_index, job.source, job.css_w, job.target_dpr,\n                job.src_w, job.src_h, job.is_placeholder === true);',
+        from: '        if (job.cacheable) {\n            this._bitmap_cache_put(job.page_index, job.source, job.css_w, job.target_dpr,\n                job.src_w, job.src_h, job.is_placeholder === true,\n                job.page_data?.is_visible === true);',
+        to: '        if (false) {\n            this._bitmap_cache_put(job.page_index, job.source, job.css_w, job.target_dpr,\n                job.src_w, job.src_h, job.is_placeholder === true,\n                job.page_data?.is_visible === true);',
     },
     {
         label: 'idle 回填不丢弃已可见页（在可见画布上重分配）',

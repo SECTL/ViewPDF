@@ -43,6 +43,9 @@ const perf_methods = {
         this._premount_near_pages = PREMOUNT_NEAR_PAGES * mul;
         this._bitmap_cache_max_bytes = p.bitmap_cache_bytes * mul;
         this._bitmap_cache_max_entries = p.bitmap_cache_entries * mul;
+        // L2 与 L1 同受档位/高内存模式约束：预算在缓存被清空之前写入，
+        // 清空之后 L2 才按新上限重新积累。
+        this._bitmap_l2_max_bytes = p.bitmap_l2_bytes * mul;
         this._RENDER_MAX = p.render_max;
         this._canvas_pool_max = p.canvas_pool_max;
         // 显示画布池与瓦片像素预算：此前写死在构造函数，切档不生效

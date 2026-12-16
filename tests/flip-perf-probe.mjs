@@ -103,6 +103,12 @@ const WEIGHTS = {
     bitmap_evict: 300,
     // 离场留档：createImageBitmap 是 GPU→CPU 同步回读。
     archive_readback: 2000,
+    // L2 编码：整页 drawImage 到离屏画布 + PNG 编码（读回 + 压缩）。
+    // 与 raster_page（5000 ≈ 0.6~1.2s）同口径：PNG 编码一页约 100~200ms ≈ 1/5。
+    // 即便真实值差 5 倍，一次重复栅格化（≥15000）仍远贵于一次编解码。
+    l2_encode: 1000,
+    // L2 解码：createImageBitmap(blob) ≈ 30~80ms ≈ 1/10 次栅格化。
+    l2_decode: 400,
     // 一帧 rAF 调度。
     raf_callback: 20,
     // 一次可见性扫描的固定开销（二分 + 差集 + 状态机）。
@@ -193,6 +199,8 @@ C.layout_pages = 0;       // _compute_page_layout 遍历的页数（归因，不
 C.scan_pages = 0;         // _check_page_visibility 扫描的页数（归因，不重复计分）
 C.bitmap_hit = 0;
 C.bitmap_miss = 0;
+C.l2_lookup = 0;
+C.l2_hit = 0;
 C.commit_flush = 0;
 C.raster_completed = 0;
 C.nav_rAF = 0;
@@ -269,6 +277,19 @@ const RENDERED_KEYS = new Set();
 const REPEAT_LOG = [];
 const LAST_REQUEST = new Map();
 const WORKER = { running: [], main: [], pre: [], seq: 0, maxInflight: 2, maxPre: 1 };
+// L2 压缩比模型：PNG 对渲染页的实际压缩比取决于内容（文本页 20:1 以上，
+// 扫描页 3~5:1）。取 4:1 是偏保守的中值：真实文本页会让 L2 装下更多页，
+// 即探针给出的 L2 命中数只会低估、不会高估。
+const L2_MODEL_COMPRESSION = 4;
+class BlobMock {
+    constructor(w, h, type) {
+        this.width = w;
+        this.height = h;
+        this.type = type || '';
+        this.size = Math.max(1, Math.ceil(w * h * 4 / L2_MODEL_COMPRESSION));
+        this.__is_blob = true;
+    }
+}
 class ImageBitmapMock {
     constructor(w = 0, h = 0) { this.width = w; this.height = h; this.closed = false; }
     close() { this.closed = true; this.width = 0; this.height = 0; }
@@ -407,6 +428,16 @@ function findAllDescendants(el, cls, out = []) {
         findAllDescendants(c, cls, out);
     }
     return out;
+}
+
+/** L2 编码画布：1:1 拷贝 + PNG 编码，不是显示提交（不进 commit_draw）。 */
+class OffscreenCanvasMock {
+    constructor(w, h) { this.width = w; this.height = h; }
+    getContext() { return makeCtx(() => null); }
+    convertToBlob(opts) {
+        count('l2_encode');
+        return Promise.resolve(new BlobMock(this.width, this.height, opts?.type));
+    }
 }
 
 function makeElement(tag = 'div') {
@@ -627,11 +658,15 @@ if (start < 0 || end < 0) throw new Error('找不到 DocumentReaderManager 的�
 const ReaderClass = new Function('window', 'document', 'performance', 'requestAnimationFrame',
     'cancelAnimationFrame', 'requestIdleCallback', 'setTimeout', 'clearTimeout',
     'ImageBitmap', 'createImageBitmap', 'localStorage', 'getComputedStyle',
-    'ResizeObserver', 'IntersectionObserver', 'console', 'Worker',
+    'ResizeObserver', 'IntersectionObserver', 'console', 'Worker', 'OffscreenCanvas',
     stubs + SRC.slice(start, end) + '\nreturn DocumentReaderManager;')(
     windowMock, documentMock, performanceMock, fakeRAF, fakeCancelRAF,
     fakeRIC, fakeSetTimeout, fakeClearTimeout,
     ImageBitmapMock, (canvas) => {
+        if (canvas && canvas.__is_blob) {
+            count('l2_decode');
+            return Promise.resolve(new ImageBitmapMock(canvas.width, canvas.height));
+        }
         count('archive_readback');
         return Promise.resolve(new ImageBitmapMock(canvas.width, canvas.height));
     },
@@ -639,7 +674,7 @@ const ReaderClass = new Function('window', 'document', 'performance', 'requestAn
     () => ({ paddingTop: '16px', rowGap: '16px', gap: '16px' }),
     function ResizeObserver() { this.observe = () => {}; this.disconnect = () => {}; },
     function IntersectionObserver() { this.observe = () => {}; this.disconnect = () => {}; },
-    quietConsole, function Worker() {});
+    quietConsole, function Worker() {}, OffscreenCanvasMock);
 
 /* ════════════════════════════════════════════════════════════════════════
  * 固定场景
@@ -875,6 +910,13 @@ const realBitmapPut = reader._bitmap_cache_put.bind(reader);
 reader._bitmap_cache_put = function (...a) { count('bitmap_put'); return realBitmapPut(...a); };
 const realBitmapDelete = reader._bitmap_cache_delete.bind(reader);
 reader._bitmap_cache_delete = function (...a) { if (reader._page_bitmap_cache.has(a[0])) count('bitmap_evict'); return realBitmapDelete(...a); };
+const realL2Lookup = reader._bitmap_l2_lookup.bind(reader);
+reader._bitmap_l2_lookup = function (...a) {
+    C.l2_lookup++;
+    const e = realL2Lookup(...a);
+    if (e) C.l2_hit++;
+    return e;
+};
 
 // 挂起提交：记录原因与等待时长
 const DEFERRED_LOG = [];
@@ -1155,28 +1197,29 @@ for (const u of UNITS) {
 // 总分不得超过它（防回退），OUTPUT_BASELINE 则是必须逐项相等的用户可见输出。
 // 优化前的总分另记在 PRE_OPT_TOTAL，用来证明降幅而不只是「没变差」。
 const BASELINE = {
-    total: 850481,
+    total: 559201,
     units: {
         layout_read: 24,
-        page_visit: 10116,
+        page_visit: 9896,
         layout_recompute: 12,
-        raster_page: 47,
-        raster_megapixel: 282,
-        raster_repeat: 22,
-        render_call: 93,
-        raster_requested: 47,
-        prerender_dispatch: 54,
-        prerender_noop: 27,
+        raster_page: 25,
+        raster_megapixel: 150,
+        raster_repeat: 4,
+        render_call: 95,
+        raster_requested: 25,
+        prerender_dispatch: 53,
+        prerender_noop: 25,
         canvas_realloc_fresh: 88,
         commit_draw: 50,
-        commit_deferred: 21,
-        bitmap_get: 62,
-        bitmap_put: 36,
-        bitmap_evict: 32,
-        archive_readback: 4,
-        raf_callback: 125,
+        commit_deferred: 12,
+        bitmap_get: 53,
+        bitmap_put: 21,
+        bitmap_evict: 17,
+        l2_encode: 16,
+        l2_decode: 20,
+        raf_callback: 43,
         visibility_scan: 94,
-        tile_dpr_update: 523,
+        tile_dpr_update: 209,
         transform_write: 81,
         timer_arm: 975,
         idle_arm: 52,
@@ -1201,6 +1244,10 @@ const BASELINE_OUTPUT = {
 const PRE_OPT_TOTAL = 1367824;
 // 目标降幅：优化后必须达到。
 const TARGET_REDUCTION = 0.30;
+// 本轮（L2 压缩副本缓存）的起点 = 上一轮钉死的基线。单独记一份，让「本轮再降 25%」
+// 在 BASELINE 被更新之后仍然可检验：调高 BASELINE 不能掩盖 L2 失效。
+const ROUND_START_TOTAL = 819081;
+const ROUND_TARGET_REDUCTION = 0.25;
 
 if (PRINT_BASELINE) {
     console.log('const BASELINE = {');
@@ -1289,6 +1336,11 @@ if (BASELINE.total > 0) {
     ok('钉死的基线本身相对优化前降幅 ≥ ' + (TARGET_REDUCTION * 100) + '%',
         BASELINE.total <= Math.floor(PRE_OPT_TOTAL * (1 - TARGET_REDUCTION)),
         'baseline=' + BASELINE.total + ' preOpt=' + PRE_OPT_TOTAL);
+    ok('加权总分相对本轮起点再降 ≥ ' + (ROUND_TARGET_REDUCTION * 100) + '%',
+        total <= Math.floor(ROUND_START_TOTAL * (1 - ROUND_TARGET_REDUCTION)),
+        'total=' + total + ' target≤' + Math.floor(ROUND_START_TOTAL * (1 - ROUND_TARGET_REDUCTION)) +
+        '（本轮起点 ' + ROUND_START_TOTAL + '，降幅 ' +
+        ((1 - total / ROUND_START_TOTAL) * 100).toFixed(1) + '%）');
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -1334,6 +1386,7 @@ rows.slice(0, 3).forEach((r, i) => {
 console.log('\n辅助计数（不进总分）：');
 console.log('  栅格化完成 ' + C.raster_completed + '，重复栅格化 ' + C.raster_repeat +
     '，已取消 ' + C.raster_cancelled + '，位图缓存命中/未命中 ' + C.bitmap_hit + '/' + C.bitmap_miss +
+    '，L2 查询/命中 ' + C.l2_lookup + '/' + C.l2_hit +
     '，最大提交延迟 ' + C.max_commit_delay_ms.toFixed(1) + 'ms');
 console.log('  最大空白帧 ' + OUTPUT.maxBlank + '，当前页空白无写入者帧 ' + OUTPUT.currentBlankNoWriter +
     '，最大低清帧 ' + OUTPUT.maxLowres);

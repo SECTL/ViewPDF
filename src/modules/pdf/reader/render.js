@@ -417,6 +417,20 @@ const render_methods = {
                 page_data._dr_render_worker_active = false;
             }
 
+            // L2 位图缓存：L1 未命中时尝试解码之前无损压缩留存的副本。
+            // 命中则按与真实渲染相同的代次/可见性守卫提交并结束本次渲染；
+            // 未命中或竞态失败则继续正常栅格化（行为与没有 L2 时完全一致）。
+            // 占位请求不查：L2 只存全清位图，占位目标是 0.5x，参数不会相等。
+            // 先同步查一次再 await：没有条目时绝不能多让出一个微任务，
+            // 那会改变渲染启动的时序（实测多出 3 次重复栅格化）。
+            // 预算为 0（L2 关闭 / 未装配 L2 的局部测试）时直接跳过。
+            if (!is_placeholder && this._bitmap_l2_max_bytes > 0 &&
+                this._bitmap_l2_lookup(page_index, css_w, target_dpr) &&
+                await this._bitmap_l2_restore(
+                    page_index, page_data, css_w, target_dpr, my_seq, is_prerender)) {
+                return;
+            }
+
             // ====== 渲染线程路径：栅格化完全离开主线程 ======
             // 任何失败（未创建成功/打开失败/渲染出错）都落回下方主线程 pdf.js 路径，
             // 渲染线程是纯加速层，不承担正确性。
@@ -731,7 +745,8 @@ const render_methods = {
             // 可见页，画布一旦回收，成果就只剩这里）。
             // 所有权：cacheable 的位图在提交成功时归本函数，不缓存就必须显式释放。
             if (!page_data.is_visible || is_prerender) {
-                this._bitmap_cache_put(page_index, source, css_w, target_dpr, src_w, src_h, is_placeholder);
+                this._bitmap_cache_put(page_index, source, css_w, target_dpr, src_w, src_h, is_placeholder,
+                    page_data.is_visible === true);
             } else {
                 try { source.close?.(); } catch (_) {}
             }
@@ -1033,7 +1048,8 @@ const render_methods = {
         if (job.cacheable && job.src_w > 0 && job.src_h > 0 &&
             typeof ImageBitmap !== 'undefined' && job.source instanceof ImageBitmap) {
             this._bitmap_cache_put(job.page_index, job.source, job.css_w, job.target_dpr,
-                job.src_w, job.src_h, job.is_placeholder === true);
+                job.src_w, job.src_h, job.is_placeholder === true,
+                job.page_data?.is_visible === true);
         } else {
             try { job.source.close?.(); } catch (_) {}
         }
@@ -1178,7 +1194,8 @@ const render_methods = {
         const pd = job.page_data;
         if (job.cacheable) {
             this._bitmap_cache_put(job.page_index, job.source, job.css_w, job.target_dpr,
-                job.src_w, job.src_h, job.is_placeholder === true);
+                job.src_w, job.src_h, job.is_placeholder === true,
+                job.page_data?.is_visible === true);
         } else {
             try { job.source.close?.(); } catch (_) {}
         }

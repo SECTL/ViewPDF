@@ -219,6 +219,57 @@ const history_state = { undo_list: [], redo_list: [], on_state_change: null };
     eq('非活动可见页的真实提交仍被节流', deferred, 3);
 }
 
+/* ══════════ 4. _dr_apply_scale 的瓦片 DPR 刷新：只刷真正需要的位置 ══════════ */
+console.log('\n=== 4. _dr_apply_scale：瓦片 DPR 刷新不空转 ===');
+{
+    const r = new Reader();
+    r.dr_scale = 1;
+    r.dr_cached_inv_scale = 1;
+    r._dr_flip_target = -1;
+    r._dr_is_zooming = false;
+    r.batch_draw = null;
+    r._dr_update_move_bound = () => {};
+    r._dr_update_canvas_position = () => {};
+    r._dr_sync_transform = () => {};
+    r._update_overlay_size = () => {};
+    r._check_page_visibility = () => {};
+    r._tile_keep_distance = 2;
+    // 活动页 4；2..6 为邻近页，0/8 为远页
+    r._is_page_near_active = (i) => Math.abs(i - 4) <= r._tile_keep_distance;
+    const pages = Array.from({ length: 9 }, (_, i) => ({
+        index: i, is_visible: i === 4, tile_renderer: null,
+    }));
+    const calls = [];
+    for (const pd of pages) {
+        pd.tile_renderer = { update_visible_tile_dpr(scale) { calls.push(pd.index + '@' + scale); } };
+    }
+    r.page_manager = { pages_list: pages };
+    r._pages_with_tiles = new Set(pages.map((_, i) => i));
+
+    r._dr_apply_scale(true);   // 首次：缩放视为变化 → 邻近页 + 可见页都要刷新
+    ok('首次（缩放未知→视为变化）刷新邻近页与可见页',
+        [2, 3, 4, 5, 6].every((i) => calls.includes(i + '@1')),
+        calls.join(' '));
+    ok('首次不碰远页', !calls.some((c) => c.startsWith('0@') || c.startsWith('8@')), calls.join(' '));
+
+    calls.length = 0;
+    r._dr_apply_scale(true);   // 同一缩放：只该刷新可见页
+    eq('缩放未变时只刷新可见页', calls.join(' '), '4@1');
+
+    calls.length = 0;
+    r.dr_scale = 2;
+    r._dr_apply_scale(true);   // 缩放变化：邻近页重新纳入（滚入前就绪）
+    ok('缩放变化时邻近页重新刷新',
+        [2, 3, 4, 5, 6].every((i) => calls.includes(i + '@2')),
+        calls.join(' '));
+
+    calls.length = 0;
+    r.dr_scale = 2;
+    pages[4].is_visible = false;   // 无可见页：同一缩放下一次都不该刷
+    r._dr_apply_scale(true);
+    eq('无可见页且缩放未变时不刷新任何瓦片', calls.length, 0);
+}
+
 console.log('');
 console.log('==================== 汇总 ====================');
 console.log(`  PASS ${pass}   FAIL ${fail}`);

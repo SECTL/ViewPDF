@@ -1012,6 +1012,15 @@ const pages_render_methods = {
         if (!page_data) return;
         const was_visible = page_data.is_visible === true;
         page_data.is_visible = true;
+        // L2 准入标记：这一页真的上过屏。位图缓存里若有它的条目就标成「看过的页」，
+        // 从未上屏的预渲染页保持未标记、被驱逐时不进 L2（见 _bitmap_l2_capture）。
+        {
+            const seen_entry = this._page_bitmap_cache.get(page_index);
+            if (seen_entry) seen_entry.seen = true;
+            // L2 里的副本同样升级为高优先级：这一页刚上过屏，回翻概率高于纯预渲染页。
+            const seen_l2 = this._page_bitmap_l2?.get(page_index);
+            if (seen_l2) seen_l2.seen = true;
+        }
         // 离屏 idle 换帧：页一进入视口就让位——可见路径会从位图缓存回贴，
         // 这里只清标记；手势期更不做重分配。
         if (this._idle_canvas_swaps?.has(page_index)) {

@@ -68,8 +68,11 @@ const M = [
     {
         label: '运动期照常做位图留档（GPU 同步回读）',
         expect: 'S3 连续缩放期不留档',
-        from: `        if (this._dr_renders_paused() && this._dr_flip_anim_timer === null) return;`,
-        to: `        if (false) return;`,
+        // 带前缀注释定位到 _archive_page_bitmap（_bitmap_l2_capture 里有同条件的门控）。
+        from: `// 降密度保持窗口，那不是「正在连续滑动」。
+        if (this._dr_renders_paused() && this._dr_flip_anim_timer === null) return;`,
+        to: `// 降密度保持窗口，那不是「正在连续滑动」。
+        if (false) return;`,
     },
     {
         label: '离场不复位占位资格（回视后占位被永久跳过）',

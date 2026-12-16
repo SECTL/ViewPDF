@@ -183,6 +183,9 @@ export const RENDER_PERF_TIERS = {
         motion_dpr_max: 0.5,        // 运动期直接用占位密度
         bitmap_cache_bytes: 32 * 1024 * 1024,
         bitmap_cache_entries: 4,
+        // 二级（压缩副本）缓存：与 L1 同量纲的独立字节上限。低配必须小，
+        // 它只是「回访窗口」的补丁，不是第二份整页位图常驻。
+        bitmap_l2_bytes: 8 * 1024 * 1024,
         // 包裹常驻数三档统一 50（原先 3/6/8）：这一项控的是**空壳 DOM** 数量，
         // 不是渲染资源 —— 后者由 raster_max_dev_w / *_keep_distance / 缓存字节数
         // 决定。滑动卡顿的来源是滑到未挂载区才现场建 DOM，所以窗口要一次开到
@@ -209,6 +212,9 @@ export const RENDER_PERF_TIERS = {
         motion_dpr_max: 0.75,
         bitmap_cache_bytes: 96 * 1024 * 1024,
         bitmap_cache_entries: 8,
+        // L2：PNG 压缩副本。按 4:1 的保守压缩比，32MB ≈ L1 的 1.3 倍有效容量
+        // （文本页实际 20:1 以上，扫描页 3~5:1）；再大就接近直接加大 L1 了。
+        bitmap_l2_bytes: 48 * 1024 * 1024,
         wrapper_keep_distance: 50,    // 同 low：包裹常驻不分档
         image_keep_distance: 12,
         blob_keep_distance: 14,
@@ -228,6 +234,8 @@ export const RENDER_PERF_TIERS = {
         motion_dpr_max: 0.75,
         bitmap_cache_bytes: 128 * 1024 * 1024,
         bitmap_cache_entries: 10,
+        // 高配整页位图更大（raster_max_dev_w 2560），L2 同步放大到 48MB。
+        bitmap_l2_bytes: 48 * 1024 * 1024,
         wrapper_keep_distance: 50,    // 同 low：包裹常驻不分档
         image_keep_distance: 16,
         blob_keep_distance: 18,

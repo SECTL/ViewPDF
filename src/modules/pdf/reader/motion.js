@@ -249,12 +249,20 @@ const motion_methods = {
             return;
         }
 
-        // 仅遍历已初始化 tile 的页面（跳过无 tile 页面，200+ 页文档性能提升显著）
+        // 仅遍历已初始化 tile 的页面（跳过无 tile 页面，200+ 页文档性能提升显著）。
+        // 缩放未变时只刷新**可见页**：完全离屏页的可见瓦片集为空（
+        // _get_page_visible_rect 对空交集返回整页兜底，见那里的几何异常说明），
+        // 对它们重算 DPR 只会把整页瓦片升到目标档再等 idle 回收——纯显存与
+        // 重建开销。可见页进入视野时本就会走这里（is_visible 为真），
+        // 缩放真的变化时才扫描邻近页，让它们在滚入前就绪。
+        const scale_changed = s !== this._dr_tile_dpr_scale;
+        this._dr_tile_dpr_scale = s;
         for (const i of this._pages_with_tiles) {
             const pd = this.page_manager.pages_list[i];
-            if (pd && (pd.is_visible || this._is_page_near_active(i, this._tile_keep_distance))) {
-                pd.tile_renderer.update_visible_tile_dpr(s, false, true);
-            }
+            if (!pd) continue;
+            if (!pd.is_visible &&
+                !(scale_changed && this._is_page_near_active(i, this._tile_keep_distance))) continue;
+            pd.tile_renderer?.update_visible_tile_dpr(s, false, true);
         }
 
         // 更新 active 页面的 overlay 尺寸（getBoundingClientRect 已包含 transform 缩放）

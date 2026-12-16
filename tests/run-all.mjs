@@ -31,6 +31,7 @@ const GROUPS = {
     'render-cancel.mjs',
     'render-cancel-exec.mjs',         // page.render() 三路径取消的执行守卫（整页/缩略图/渲染线程）
     'flip-perf.mjs',
+    'bitmap-l2-cache.mjs',           // 二级位图缓存：PNG 无损往返 + 准入/淘汰/解码竞态（执行型）
     'flip-prerender-layout.mjs',
     'flip-perf-probe.mjs',           // 翻页开销基线：4 轮轨迹 + 加权总分 + 流畅性/输出等价守卫（执行型）
     'prerender-budget.mjs',           // 预渲染并发闸门：±10 后台渲染不挤占正文槽位（执行型）
@@ -142,8 +143,9 @@ const GROUPS = {
     'render-cancel-mutation.mjs',
     'render-cancel-exec-mutation.mjs', // 三路径取消守卫的变异自检（8 项）
     'flip-perf-mutation.mjs',
+    'bitmap-l2-cache-mutation.mjs',     // 二级位图缓存守卫的变异自检（17 项）
     'flip-prerender-layout-mutation.mjs',
-    'flip-perf-probe-mutation.mjs',     // 翻页探针守卫的变异自检（4 项）
+    'flip-perf-probe-mutation.mjs',     // 翻页探针守卫的变异自检（13 项）
     'prerender-budget-mutation.mjs',    // 预渲染闸门守卫的变异自检（3 项）
     'display-canvas-pool-mutation.mjs',
     'zoom-raster-probe-mutation.mjs',  // 缩放探针上限守卫的变异自检（9 项）

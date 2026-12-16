@@ -176,7 +176,7 @@ const cache_methods = {
         return e;
     },
 
-    _bitmap_cache_put(page_index, bitmap, css_w, dpr, width, height, is_placeholder = false) {
+    _bitmap_cache_put(page_index, bitmap, css_w, dpr, width, height, is_placeholder = false, seen = false) {
         if (!bitmap || !(width > 0) || !(height > 0)) return;
         const prev = this._page_bitmap_cache.get(page_index);
         // 0.5x 占位图不能顶替同页已有的全清位图：否则回翻那一页会拿到糊图。
@@ -193,7 +193,10 @@ const cache_methods = {
             bitmap, css_w, dpr, bytes, last_use: performance.now(),
             pm: this.page_manager,
             // 占位/运动期低密度位图在 LRU 中优先被驱逐，别挤掉可用的全清图。
-            placeholder: is_placeholder || dpr <= 0.5
+            placeholder: is_placeholder || dpr <= 0.5,
+            // 「用户真的看到过」：L2 只收这类页。从未上过屏的预渲染页被驱逐后
+            // 会在接近时重新预渲染，压缩副本没有消费者；而看过的页正是回翻的目标。
+            seen: seen === true,
         });
         this._bitmap_cache_bytes += bytes;
         this._bitmap_cache_evict();
@@ -205,6 +208,7 @@ const cache_methods = {
         if (now - (this._canvas_budget_last_at || 0) > 1000) {
             this._canvas_budget_last_at = now;
             this._enforce_canvas_budget();
+            this._bitmap_l2_trim_under_pressure();
         }
     },
 
@@ -278,6 +282,10 @@ const cache_methods = {
             if (!this._page_bitmap_cache.has(idx)) continue;
             const pd = this.page_manager?.pages_list?.[idx];
             if (pd?.is_visible || idx === this.active_page_index) continue;
+            // 驱逐前先留一份无损压缩副本（同步 drawImage，异步编码；
+            // _bitmap_cache_delete 随后 close 位图，所以必须在此之前）。
+            const victim = this._page_bitmap_cache.get(idx);
+            if (victim) this._bitmap_l2_capture(idx, victim);
             this._bitmap_cache_delete(idx);
         }
     },
@@ -285,6 +293,229 @@ const cache_methods = {
     _bitmap_cache_clear() {
         for (const idx of [...this._page_bitmap_cache.keys()]) {
             this._bitmap_cache_delete(idx);
+        }
+        // L2 与 L1 同生命周期：关文档、换档、旋转后旧位图（旧朝向/旧预算）
+        // 一律作废。代号自增让在途的编码结果落地时被丢弃。
+        this._bitmap_l2_clear();
+    },
+
+    // ====== 二级位图缓存（L2：无损压缩副本，独立字节预算） ======
+    //
+    // 为什么需要它：L1 的字节预算只装得下几页整页位图（1080p ≈20MB/页、
+    // 4K ≈78MB/页），一次「去 10 页再回来 10 页」的翻页 burst 就把刚看过的
+    // 页全部挤出 L1，回翻只能重新解析 + 栅格化（flip-perf-probe：47 次
+    // 栅格化里 22 次是同一页同一参数的重复）。把被驱逐页的像素**无损**编码
+    // 成 PNG 存进 L2，回访时解码回贴：解码是几十毫秒量级，重新栅格化是
+    // 数百毫秒到一秒量级，且不必再占渲染线程槽位与提交节流。
+    //
+    // 为什么是 PNG 而不是 WebP/JPEG：PNG 按定义无损；canvas 的 WebP 编码器
+    // 在 quality=1 时是否无损依赖实现（本仓库的 Node 环境无法实测确认），
+    // 而本方案的红线是「任何有损编码直接判失败」，所以只用可证明无损的格式。
+    // 画布往返本身也是精确的：进 L2 的位图全部来自不透明画布（渲染线程与
+    // 主线程临时画布都先铺白底，显示画布是 alpha:false 上下文），不透明像素的
+    // premultiply/unpremultiply 是恒等变换，PNG 的 RGBA 往返逐字节相等。
+    // tests/bitmap-l2-cache.mjs 用真实 PNG（filter 0 + zlib）对固定页位图做
+    // encode→decode 的像素哈希比对，并证明换成有损编码会当场变红。
+
+    _bitmap_l2_clear() {
+        this._bitmap_l2_epoch++;
+        this._bitmap_l2_pending.clear();
+        this._bitmap_l2_decoding.clear();
+        this._page_bitmap_l2.clear();
+        this._bitmap_l2_bytes = 0;
+    },
+
+    _bitmap_l2_delete(page_index) {
+        const e = this._page_bitmap_l2.get(page_index);
+        if (!e) return;
+        this._page_bitmap_l2.delete(page_index);
+        this._bitmap_l2_bytes -= e.bytes;
+        if (this._bitmap_l2_bytes < 0) this._bitmap_l2_bytes = 0;
+    },
+
+    /**
+     * L1 驱逐前调用：把该页像素无损编码进 L2（同步 drawImage，异步编码）。
+     *
+     * 只在「可回访」时做：页已不在挂载窗口内，解出来也永远不会再被看到，
+     * 编码纯属浪费（与 _archive_page_bitmap 的 reach 判据同一理由）。
+     * 与留档同口径：连续滑动期不做（滑行中回翻概率极低），翻页动画期间例外
+     * （动画中主线程空闲，翻回上一页是常见操作）。
+     */
+    _bitmap_l2_capture(page_index, entry) {
+        if (!(this._bitmap_l2_max_bytes > 0)) return;
+        if (!entry || entry.placeholder) return;   // 0.5x 占位不值得进 L2（回贴也只是糊图）
+        // 从未上过屏的预渲染页也收，但标记为低优先级（_bitmap_l2_evict 先淘汰它们）：
+        // 它们多半会在接近时重新预渲染，压缩副本只在「刚好要变成可见页」的瞬间
+        // 有价值；而看过的页是回翻的目标，必须优先保住。
+        const bmp = entry.bitmap;
+        if (!bmp || !(bmp.width > 0) || !(bmp.height > 0)) return;
+        if (typeof OffscreenCanvas === 'undefined' || typeof createImageBitmap !== 'function') return;
+        // 编码在途封顶：每份是一块整页 OffscreenCanvas（1080p ≈20MB、4K ≈78MB），
+        // 无上限的话一次快滑的驱逐风暴会把十几块同时压在内存里。
+        // 单页本身就超过 32MB（4K）时只允许 1 份：两份 = 156MB 的瞬时尖峰。
+        const encode_cap = (bmp.width * bmp.height * 4 > 32 * 1024 * 1024) ? 1 : 2;
+        if (this._bitmap_l2_encoding >= encode_cap) return;
+        if (this._dr_renders_paused() && this._dr_flip_anim_timer === null) return;
+        if (typeof this._in_mount_window === 'function' && !this._in_mount_window(page_index)) return;
+        // 同参数的副本已在 L2：不重复编码（离场与驱逐两个入口都可能到达这里）。
+        {
+            const have = this._page_bitmap_l2.get(page_index);
+            if (have && have.pm === this.page_manager
+                && have.css_w === entry.css_w && have.dpr === entry.dpr) return;
+        }
+        // 内存压力下不新增 L2（低内存机不得因本缓存更差）；已有条目由
+        // _bitmap_l2_trim_under_pressure 在预算检查的同一节流点回收。
+        if (this._bitmap_l2_memory_pressured()) return;
+
+        const w = bmp.width, h = bmp.height;
+        let canvas;
+        try {
+            canvas = new OffscreenCanvas(w, h);
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return;
+            // 1:1 原尺寸、无变换、无背景填充：任何缩放/留白都会让「无损」不成立。
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.drawImage(bmp, 0, 0);
+        } catch (_) {
+            return;   // 编码器不可用：按无 L2 处理
+        }
+
+        const token = {};
+        const pm = this.page_manager;
+        this._bitmap_l2_pending.set(page_index, token);
+        this._bitmap_l2_encoding++;
+        try {
+            canvas.convertToBlob({ type: 'image/png' }).then((blob) => {
+                // 令牌是唯一的代次权威：_bitmap_l2_clear() 会清空 pending，
+                // 同页新编码会覆盖令牌，迟到的旧结果两条都过不去。
+                if (this.page_manager !== pm) return;
+                if (this._bitmap_l2_pending.get(page_index) !== token) return;
+                this._bitmap_l2_pending.delete(page_index);
+                if (!blob || !(blob.size > 0)) return;
+                this._bitmap_l2_put(page_index, blob, entry.css_w, entry.dpr, w, h, pm,
+                    entry.seen === true);
+            }).catch(() => {
+                if (this._bitmap_l2_pending.get(page_index) === token) {
+                    this._bitmap_l2_pending.delete(page_index);
+                }
+            }).finally(() => { this._bitmap_l2_encoding--; });
+        } catch (_) {
+            this._bitmap_l2_pending.delete(page_index);
+            this._bitmap_l2_encoding--;
+        }
+    },
+
+    _bitmap_l2_put(page_index, blob, css_w, dpr, width, height, pm, seen = true) {
+        const bytes = blob.size || 0;
+        if (!(bytes > 0)) return;
+        // 单条就超预算：存进去只会在下一次 evict 被立刻删掉，白占一次编码。
+        if (bytes > this._bitmap_l2_max_bytes) return;
+        this._bitmap_l2_delete(page_index);
+        this._page_bitmap_l2.set(page_index, {
+            blob, css_w, dpr, width, height, bytes,
+            last_use: performance.now(), pm,
+            // 低优先级（从未上过屏）：只是「刚好要变成可见页」的兜底。
+            seen: seen === true,
+        });
+        this._bitmap_l2_bytes += bytes;
+        this._bitmap_l2_evict();
+    },
+
+    _bitmap_l2_evict() {
+        while (this._bitmap_l2_bytes > this._bitmap_l2_max_bytes && this._page_bitmap_l2.size > 0) {
+            // 两档优先级：从未上过屏的副本先淘汰（它们只是兜底），同档内 LRU。
+            // 只按 LRU 的话，一串预渲染会把真正会被回翻的页挤出去（实测 L2 命中
+            // 从 30 掉到 9）。
+            let victim = -1;
+            let victim_seen = true;
+            let oldest = Infinity;
+            for (const [k, e] of this._page_bitmap_l2) {
+                const seen = e.seen !== false;
+                if (victim < 0 || (victim_seen && !seen) ||
+                    (seen === victim_seen && e.last_use < oldest)) {
+                    victim = k;
+                    victim_seen = seen;
+                    oldest = e.last_use;
+                }
+            }
+            if (victim < 0) break;
+            this._bitmap_l2_delete(victim);
+        }
+    },
+
+    /** 精确命中：与 L1 同口径（参数完全一致、同一份文档）。刷新 LRU 顺序。 */
+    _bitmap_l2_lookup(page_index, css_w, dpr) {
+        const e = this._page_bitmap_l2.get(page_index);
+        if (!e) return null;
+        if (e.pm !== this.page_manager) return null;
+        if (e.css_w !== css_w || e.dpr !== dpr) return null;
+        e.last_use = performance.now();
+        return e;
+    },
+
+    /** 内存压力信号（与页面栅格化降级同源）：压力下 L2 整个让出。 */
+    _bitmap_l2_memory_pressured() {
+        try {
+            return window.ResolutionController?.is_memory_pressured?.() === true;
+        } catch (_) {
+            return false;
+        }
+    },
+
+    /** 节流点调用：内存压力下清空 L2（blob 可被浏览器回收，先还内存）。 */
+    _bitmap_l2_trim_under_pressure() {
+        if (!this._page_bitmap_l2.size) return;
+        if (!this._bitmap_l2_memory_pressured()) return;
+        this._bitmap_l2_clear();
+    },
+
+    /**
+     * L2 回访：解码压缩副本，并按**与原渲染相同的参数**提交。
+     *
+     * 解码是异步的，期间页面可能已隐藏、文档已换、或被更新的渲染取代，
+     * 所以结果必须过三道代号校验再上屏：
+     *  - epoch：关文档/换档/旋转会自增，旧文档的 blob 不得回贴到新文档；
+     *  - page_manager 与 page_data 身份：viewKeepAlive 的标签切换不经过 close()；
+     *  - my_seq：渲染代次，解码期间有更新的渲染启动时旧结果必须丢弃。
+     *
+     * @returns {Promise<boolean>} true = 已提交（本次渲染到此结束）；
+     *   false = 未命中/竞态失败/不可见，调用方继续正常栅格化。
+     */
+    async _bitmap_l2_restore(page_index, page_data, css_w, target_dpr, my_seq, is_prerender) {
+        const entry = this._bitmap_l2_lookup(page_index, css_w, target_dpr);
+        if (!entry) return false;
+        // 同页只解一份：解码期间同一页的第二次调用直接走正常栅格化，
+        // 不重复占用解码/内存（其结果也会被 seq 守卫丢弃）。
+        const key = css_w + '|' + target_dpr;
+        if (this._bitmap_l2_decoding.get(page_index) === key) return false;
+
+        const epoch = this._bitmap_l2_epoch;
+        const pm = this.page_manager;
+        this._bitmap_l2_decoding.set(page_index, key);
+        let bm = null;
+        try {
+            bm = await createImageBitmap(entry.blob);
+            if (epoch !== this._bitmap_l2_epoch || this.page_manager !== pm) return false;
+            if (this.page_manager.pages_list?.[page_index] !== page_data) return false;
+            if (page_data.pdf_render_seq !== my_seq) return false;
+            if (!page_data.pdf_canvas) return false;
+            if (!page_data.is_visible && !is_prerender) return false;
+            // 尺寸与条目记录不符 = 位图不是按该参数渲染的，宁可重渲也不回贴错的。
+            if (!bm || bm.width !== entry.width || bm.height !== entry.height) return false;
+            const committed = this._pdf_commit_render_result(
+                page_index, page_data, bm, bm.width, bm.height,
+                entry.css_w, entry.dpr, my_seq, is_prerender, false, false);
+            if (!committed) return false;
+            // 已上屏。条目**刻意保留**：画布内容与它相同，留着让下一次回访仍然
+            // 命中（删掉的话下一次回访要等重新留档/编码），而它的字节上限本来
+            // 就是为常驻设计的。LRU 已在 lookup 时刷新。
+            return true;
+        } catch (_) {
+            return false;
+        } finally {
+            this._bitmap_l2_decoding.delete(page_index);
+            // cacheable=false：提交路径从不接管位图所有权，用完即还。
+            if (bm) { try { bm.close?.(); } catch (_) {} }
         }
     },
 
@@ -308,6 +539,11 @@ const cache_methods = {
         // 用 _dr_renders_paused 而不是 _pdf_motion_dpr_active：后者还包含翻页后的
         // 降密度保持窗口，那不是「正在连续滑动」。
         if (this._dr_renders_paused() && this._dr_flip_anim_timer === null) return;
+        // L2 已有同参数的压缩副本时同样跳过：留档是为回访，L2 已经能提供同样的
+        // 像素；再做一次 GPU→CPU 回读只会白付一次同步开销（编码副本还在）。
+        // 预算为 0（L2 关闭 / 未装配 L2 的局部测试）时没有可跳过的副本，短路不查。
+        if (this._bitmap_l2_max_bytes > 0 &&
+            this._bitmap_l2_lookup(page_index, page_data.pdf_render_css_width, page_data.pdf_render_dpr)) return;
         const css_w = page_data.pdf_render_css_width;
         const dpr = page_data.pdf_render_dpr;
         const w = canvas.width, h = canvas.height;
@@ -335,7 +571,7 @@ const cache_methods = {
                     try { bm.close?.(); } catch (_) {}
                     return;
                 }
-                this._bitmap_cache_put(page_index, bm, css_w, dpr, w, h, dpr <= 0.5);
+                this._bitmap_cache_put(page_index, bm, css_w, dpr, w, h, dpr <= 0.5, true);
             }).catch(() => { /* 快照失败按无缓存处理 */ });
         } catch (_) { /* createImageBitmap 不可用：按无缓存处理 */ }
     },
