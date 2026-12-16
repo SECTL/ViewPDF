@@ -21,6 +21,9 @@ const GROUPS = {
     'perf-tier-apply.mjs',
     'perf-tier-scoring.mjs',
     'reader-momentum.mjs',
+    'zoom-perf-probe.mjs',           // 缩放开销基线：12 帧轨迹 + 加权总分 + 防回退上限（执行型）
+    '4k-perf-probe.mjs',             // 4K 渲染开销基线：三视口等价场景 + 加权分 + 清晰度逐项守卫（执行型）
+    'page-base-width-cache.mjs',     // 基准页宽缓存：只读一次 / 全部失效源 / 与未缓存公式等价（执行型）
     'scroll-perf.mjs',
     'near-premount.mjs',
     'high-memory-mode.mjs',
@@ -31,11 +34,14 @@ const GROUPS = {
     'flip-prerender-layout.mjs',
     'prerender-budget.mjs',           // 预渲染并发闸门：±10 后台渲染不挤占正文槽位（执行型）
     'display-canvas-pool.mjs',
+    'zoom-raster-probe.mjs',            // 缩放轨迹：栅格化/提交节流/运动期 DPR/画布池开销（执行型探针）
     'gesture-page-state-reset.mjs',  // 缩放/移动偶发白屏：离屏复位 gesture-pending 状态
     'sidebar-page-follow.mjs',
     'sidebar-thumb-render-lane.mjs',
     'sidebar-thumb-lane-res.mjs',       // 侧边栏加宽 + 缩略图独立车道 + 降分辨率（执行型）       // 页面侧边栏跟随当前页（高亮/标题/滚动）
     'sidebar-thumb-singleflight.mjs',   // 缩略图加载单飞队列：并发收 1 / 去重 / reset 作废 / 位图 close（执行型）
+    'sidebar-thumb-reuse.mjs',          // 缩略图复用正文/预渲染位图：不派发渲染 / 不 close / 外观等价（执行型）
+    'sidebar-thumb-sharpness.mjs',      // 缩略图清晰度：1:1 backing / 高质量下采样 / 复用优先 / 工作量不超基线（执行型）
     'sidebar-thumb-render-lane.mjs',  // 侧边栏缩略图与正文渲染通道隔离 + 虚拟窗口重建
     'update-release-notes.mjs',      // 更新页更新日志：标题/空态/GitHub Release 链接
     'reader-rotation.mjs',
@@ -44,6 +50,8 @@ const GROUPS = {
     'reader-multitouch-stroke.mjs',   // 多指/掌托不污染笔画与拖拽（执行型）
     'flip-hidden-release.mjs',       // 翻页动画中不提前摘画布 + 翻页留档位图（执行型）
     'reader-blank-page.mjs',         // 缩放/翻页白屏状态机：重试、留档、动画差集、缓存/画布池（执行型）
+    'zoom-blank-probe.mjs',          // 完整缩放时间线：进入页写入者、hidden 差集、占位自愈、随机序列（执行型）
+    'zoom-commit-optimize.mjs',      // 缩放期提交：画布换帧 / 离屏 idle 换帧 / 不重复回贴 / 暂停预渲染（执行型）
     'mount-gate.mjs',
     'move-cursor-icon.mjs',
     'fullscreen-button.mjs',
@@ -81,6 +89,8 @@ const GROUPS = {
     'update-resolve.mjs',
     'stroke-width-scale.mjs',
     'stroke-batch-merge.mjs',             // 跨笔画合并回归：每笔必须各走缓存 Path2D、各自上色（执行型）
+    'overlay-zoom-probe.mjs',              // 缩放轨迹下覆盖层/批注重绘成本探针（执行型，钉基线预算）
+    '4k-overlay-probe.mjs',                // 4K 视口：覆盖层/批注重绘加权成本 + 清晰度逐项守卫（执行型）
     'offscreen-pool-reuse.mjs',           // 离屏画布池真正复用（尺寸相同才命中，不重分配 backing store）
     'history-generation.mjs',             // 切源/切页时在途命令作废且不挂起调用方（执行型）
     'blackboard-stroke-shift.mjs',
@@ -91,6 +101,7 @@ const GROUPS = {
     'gesture-damper.mjs',
     'gesture-pinch.mjs',
     'pinch-momentum.mjs',             // 批注模式两指死区 + 双指惯性开关（执行型）
+    'move-zoom-momentum.mjs',         // 移动模式捏合/滚轮缩放惯性 + 速度上限（执行型）
     'gesture-drag-tap.mjs',
     'pen-tessellator.mjs',
     'history-compactor.mjs',
@@ -102,10 +113,12 @@ const GROUPS = {
   ],
   mutation: [
     'perf-tier-mutation.mjs',
+    'page-base-width-cache-mutation.mjs', // 基准页宽缓存守卫的变异自检（6 项）
     'reader-offpage-pan-mutation.mjs',
     'reader-multitouch-stroke-mutation.mjs', // 多指笔画归属守卫的变异自检（14 项）
     'flip-hidden-release-mutation.mjs',      // 翻页 hidden 回收/留档守卫的变异自检（4 项）
     'reader-blank-page-mutation.mjs',         // 白屏状态机守卫的变异自检（10 项）
+    'zoom-blank-probe-mutation.mjs',          // 缩放时间线守卫的变异自检（11 项）
     'mount-gate-mutation.mjs',
     'move-cursor-icon-mutation.mjs',
     'fullscreen-button-mutation.mjs',
@@ -113,6 +126,8 @@ const GROUPS = {
     'telemetry-mutation.mjs',
     'update-mutation.mjs',
     'stroke-width-scale-mutation.mjs',
+    'overlay-zoom-probe-mutation.mjs', // 缩放重绘守卫的变异自检（11 项）
+    '4k-overlay-probe-mutation.mjs',   // 4K 覆盖层守卫的变异自检（14 项）
     'blackboard-stroke-shift-mutation.mjs',
     'reader-confirm-mutation.mjs',
     'reader-rotation-mutation.mjs',
@@ -124,11 +139,16 @@ const GROUPS = {
     'flip-prerender-layout-mutation.mjs',
     'prerender-budget-mutation.mjs',    // 预渲染闸门守卫的变异自检（3 项）
     'display-canvas-pool-mutation.mjs',
+    'zoom-raster-probe-mutation.mjs',  // 缩放探针上限守卫的变异自检（9 项）
+    '4k-perf-probe-mutation.mjs',      // 4K 探针守卫的变异自检（清晰度/预算/泵/池，8 项）
+    'zoom-commit-optimize-mutation.mjs', // 缩放期提交优化守卫的变异自检（12 项）
     'gesture-page-state-reset-mutation.mjs',  // 白屏守卫的变异自检
     'sidebar-page-follow-mutation.mjs',       // 侧边栏跟随守卫的变异自检
     'sidebar-thumb-render-lane-mutation.mjs', // 缩略图/正文通道隔离守卫的变异自检（10 项）
     'sidebar-thumb-lane-res-mutation.mjs',    // 加宽/车道/降分辨率守卫的变异自检（12 项）
     'sidebar-thumb-singleflight-mutation.mjs', // 单飞队列守卫的变异自检（12 项）
+    'sidebar-thumb-reuse-mutation.mjs',        // 位图复用守卫的变异自检（20 项）
+    'sidebar-thumb-sharpness-mutation.mjs',    // 清晰度守卫的变异自检（13 项）
     'update-release-notes-mutation.mjs',      // 更新日志守卫的变异自检
     'oobe-skip-check-mutation.mjs',
     // 严格形式化验证：新增模块的变异测试
@@ -158,6 +178,7 @@ const GROUPS = {
     'gesture-damper-mutation.mjs',
     'gesture-pinch-mutation.mjs',
     'pinch-momentum-mutation.mjs',    // 批注死区 + 双指惯性守卫的变异自检（4 项）
+    'move-zoom-momentum-mutation.mjs', // 移动模式缩放惯性 + 速度上限守卫的变异自检（17 项）
     'gesture-drag-tap-mutation.mjs',
     'pen-tessellator-mutation.mjs',
     'history-compactor-mutation.mjs',
