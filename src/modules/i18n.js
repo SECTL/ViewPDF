@@ -84,8 +84,16 @@ const i18n = {
     format_translate(key, params = {}) {
         // 拍平后的 Map 查找与旧的逐段 split('.') 遍历等价（见 _flat_messages 的注释），
         // 但不再为每个节点分配一次 split 数组、也不重复走对象层级。
-        const value = this._flat_messages().get(key);
+        const flat = this._flat_messages();
+        const value = flat.get(key);
         if (typeof value !== 'string') {
+            // 启动期竞态：语言包还没加载（init.js 里 homeUpdateEntry.start /
+            // main_update_tabs 都早于 i18n 初始化，settings IPC + locale fetch 仍在飞），
+            // 此时任何 key 都查不到，逐条告警只是噪声。调用方本就有兜底文案，
+            // 语言加载完成后 render_page_texts 会重渲染。
+            // 注意：load_messages 自己的失败已由它内部的 console.error 报告，
+            // 这里只静默「缺键告警」，不吞加载错误。
+            if (this._loaded_locale == null && flat.size === 0) return key;
             console.warn(`Translation not found: ${key}`);
             return key;
         }

@@ -1,7 +1,8 @@
-// 变异测试：逐个破坏 locale JSON，断言 i18n-locale-invariants.mjs 变红。
+// 变异测试：逐个破坏 locale JSON / i18n.js，断言 i18n-locale-invariants.mjs 变红。
 //
-// 硬约束：只改 src/locales/*.json，绝不碰任何 .js 源文件。
-// 手法：把 locales 复制到临时目录，在副本上打补丁，harness 用 VP_LOCALES_DIR 指向副本。
+// 硬约束：**绝不改真实工作区的任何源文件**。
+// 手法：locales 与参与变异的 JS 都复制到 os.tmpdir() 的隔离目录，在副本上打补丁，
+// harness 用 VP_LOCALES_DIR / VP_APP_SRC 指向副本。
 // 每个变异后 JSON 仍必须是合法 JSON（语法坏的补丁只会让 harness 崩，不能证明守卫有效）。
 //
 // 单独跑：node tests/i18n-locale-invariants-mutation.mjs
@@ -18,16 +19,24 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'viewpdf-i18n-'));
 const TMP_LOCALES = path.join(TMP, 'locales');
 fs.cpSync(REAL_LOCALES, TMP_LOCALES, { recursive: true });
 
+// i18n.js 变异用的隔离 app 副本：只放 harness 真正会读的三个文件，
+// 不复制 pdf.min.mjs 之类的大家伙。
+const TMP_APP = path.join(TMP, 'app');
+for (const rel of ['modules/i18n.js', 'modules/settings/settings.js', 'oobe.js']) {
+  fs.mkdirSync(path.dirname(path.join(TMP_APP, rel)), { recursive: true });
+  fs.cpSync(path.join(ROOT, 'src', rel), path.join(TMP_APP, rel));
+}
+
 let pass = 0, fail = 0;
 function report(label, ok, detail) {
   if (ok) pass++; else fail++;
   console.log((ok ? 'PASS  ' : 'FAIL  ') + label + (detail ? '   ' + detail : ''));
 }
 
-function run() {
+function run(extraEnv = {}) {
   const r = spawnSync(process.execPath, [HARNESS], {
     cwd: ROOT,
-    env: { ...process.env, VP_LOCALES_DIR: TMP_LOCALES },
+    env: { ...process.env, VP_LOCALES_DIR: TMP_LOCALES, ...extraEnv },
     encoding: 'utf8',
   });
   const out = (r.stdout || '') + (r.stderr || '');
@@ -95,6 +104,51 @@ for (const [label, name, mutate, expect] of MUTATIONS) {
   }
   console.log((caught ? 'CAUGHT ' : 'MISSED ') + label +
     (newFails.length ? '\n         -> FAIL ' + newFails.slice(0, 3).join(' | ') : '\n         -> 守卫没有反应'));
+}
+
+// ── i18n.js 的 JS 变异（只在隔离副本上，真实源码只读）────────────────
+// 新守卫「未加载语言包时不告警」必须能被证明会失败，否则它只是装饰。
+const APP_MUTATIONS = [
+  {
+    label: '未加载语言包时也刷缺键告警（启动期噪声回来）',
+    file: 'modules/i18n.js',
+    from: '            if (this._loaded_locale == null && flat.size === 0) return key;\n',
+    to: '',
+    expect: /未加载语言包时不产生缺键告警/,
+  },
+  {
+    label: '加载失败时吞掉 load_messages 的 console.error',
+    file: 'modules/i18n.js',
+    from: "            console.error('Failed to load messages:', e);",
+    to: '',
+    expect: /load_messages 的失败仍被 console\.error 报告/,
+  },
+];
+
+const appBaseline = run({ VP_APP_SRC: TMP_APP });
+report('基线：VP_APP_SRC 指向隔离副本时 harness 是绿的', appBaseline.code === 0, 'exit=' + appBaseline.code);
+if (appBaseline.code !== 0) console.log(appBaseline.out);
+
+for (const m of APP_MUTATIONS) {
+  const p = path.join(TMP_APP, m.file);
+  const original = fs.readFileSync(p, 'utf8');
+  const hits = original.split(m.from).length - 1;
+  if (hits !== 1) {
+    console.log('SKIP  变异锚点出现 ' + hits + ' 次: ' + m.label);
+    skipped++;
+    uncaught.push('[SKIP] ' + m.label);
+    continue;
+  }
+  fs.writeFileSync(p, original.replace(m.from, m.to), 'utf8');
+  const after = run({ VP_APP_SRC: TMP_APP });
+  fs.writeFileSync(p, original, 'utf8'); // 立刻还原，失败也不留脏文件
+  const caught = after.code !== 0 && m.expect.test(after.out);
+  if (caught) pass++;
+  else {
+    fail++;
+    uncaught.push('[MISSED] ' + m.label);
+  }
+  console.log((caught ? 'CAUGHT ' : 'MISSED ') + m.label);
 }
 
 // 每个语言包还原后必须重新全绿（证明没有变异彼此污染）

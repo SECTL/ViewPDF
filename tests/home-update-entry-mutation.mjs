@@ -211,6 +211,38 @@ const M = [
         to: 'id="removedToggle"',
     },
     {
+        label: 'main.js 恢复 100ms 抢跑首绘',
+        expect: 'main.js 不再在 DOMContentLoaded 后用 100ms 定时器抢跑首绘',
+        file: 'src/main.js',
+        from: 'window.main_update_tabs = main_update_tabs;',
+        to: 'window.main_update_tabs = main_update_tabs;\nsetTimeout(main_update_tabs, 100);',
+    },
+    {
+        label: 'init.js 在 i18n 初始化前就调 main_update_tabs',
+        expect: 'init.js 的首次 main_update_tabs 在 i18n 初始化之后',
+        file: 'src/init.js',
+        from: `        const settings = await settings_load_config();
+        if (window.i18n) {
+            await window.i18n.init_from_settings(settings);
+        }`,
+        to: `        window.main_update_tabs();
+        const settings = await settings_load_config();
+        if (window.i18n) {
+            await window.i18n.init_from_settings(settings);
+        }`,
+    },
+    {
+        label: 'init.js 不再调首次 main_update_tabs',
+        expect: 'init.js 的首次 main_update_tabs 在 i18n 初始化之后',
+        file: 'src/init.js',
+        from: `        if (window.main_update_tabs) {
+            window.main_update_tabs();
+        }`,
+        to: `        if (window.main_update_tabs) {
+            /* no first paint */
+        }`,
+    },
+    {
         label: '某语言缺失 key',
         expect: 'fr-FR.json 含新 key',
         file: 'src/locales/fr-FR.json',

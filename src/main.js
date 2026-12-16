@@ -4503,10 +4503,8 @@ window.main_remove_recent_file = main_remove_recent_file;
 window.main_evict_background_docs = main_evict_background_docs;
 window.StrokeQuadTree = StrokeQuadTree;
 
-if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => {
-        setTimeout(main_update_tabs, 100);
-    });
-} else {
-    setTimeout(main_update_tabs, 100);
-}
+// 标签栏首绘不在这里抢跑：i18n 的语言包要等 settings IPC + locale fetch，
+// 100ms 定时器经常先到，main_update_tabs 里的 format_translate('toolbar.home')
+// 就会在语言尚未加载时告警（界面只剩兜底文案）。
+// init.js 的 main_init_all 在 await i18n.init_from_settings(settings) 之后
+// 已经调用一次 main_update_tabs；容器晚到时它自身还有有界重试（200ms × 25）。

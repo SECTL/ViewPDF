@@ -210,6 +210,18 @@ console.log('\n=== 3. 接线 ===');
     const css = strip(read('src/styles.css'));
     ok('入口有高亮样式', /#sideUpdate\s*\{[\s\S]{0,200}?color:\s*var\(--color-brand-accent/.test(css));
 
+    // 首绘不能抢在 i18n 之前：main.js 末尾曾经在 DOMContentLoaded 后
+    // setTimeout(main_update_tabs, 100)，常常早于 settings IPC + locale fetch，
+    // 于是 format_translate('toolbar.home') 在语言未加载时告警。
+    const mainRaw = strip(read('src/main.js'));
+    ok('main.js 不再在 DOMContentLoaded 后用 100ms 定时器抢跑首绘',
+        !/setTimeout\(main_update_tabs\s*,\s*100\)/.test(mainRaw));
+    const initOrder = strip(read('src/init.js'));
+    const iI18n = initOrder.indexOf('await window.i18n.init_from_settings(settings)');
+    const iTabs = initOrder.indexOf('window.main_update_tabs()');
+    ok('init.js 的首次 main_update_tabs 在 i18n 初始化之后',
+        iI18n > 0 && iTabs > iI18n);
+
     const mod = strip(read('src/modules/update/home-update-entry.js'));
     ok('调用点没有解构 result（AGENTS.md 不变量）',
         !/const\s*\{\s*result\s*\}\s*=\s*await/.test(mod));

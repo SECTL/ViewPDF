@@ -136,6 +136,7 @@ function boot({ fetchImpl = defaultFetch, invoke, savedLocale, doc } = {}) {
   const store = new Map();
   if (savedLocale !== undefined) store.set('language', savedLocale);
   const warns = [];
+  const errors = [];
   const invokeCalls = [];
   const sandbox = {
     window: { __TAURI__: invoke ? { core: { invoke: async (cmd, args) => { invokeCalls.push([cmd, args]); return invoke(cmd, args); } } } : undefined },
@@ -146,16 +147,50 @@ function boot({ fetchImpl = defaultFetch, invoke, savedLocale, doc } = {}) {
     },
     fetch: fetchImpl,
     document: doc || { querySelectorAll: () => [], documentElement: { lang: '' } },
-    console: { warn: (...a) => warns.push(a.join(' ')), error: () => {}, log: () => {} },
+    console: { warn: (...a) => warns.push(a.join(' ')), error: (...a) => errors.push(a.join(' ')), log: () => {} },
   };
   vm.runInNewContext(i18nSrc, sandbox, { filename: 'i18n.js' });
-  return { i18n: sandbox.window.i18n, sandbox, warns, invokeCalls, store };
+  return { i18n: sandbox.window.i18n, sandbox, warns, errors, invokeCalls, store };
 }
 function settle(promise, label, ms = 1500) {
   return Promise.race([
     Promise.resolve(promise).then((v) => ({ ok: true, v }), (e) => ({ ok: false, e })),
     new Promise((res) => setTimeout(() => res({ ok: false, e: new Error('timeout: ' + label) }), ms)),
   ]);
+}
+
+// 启动期竞态：init.js 里 homeUpdateEntry.start / main_update_tabs 都早于 i18n 初始化。
+// 此时语言包还没加载，任何 key 都查不到 —— 不能逐条告警（调用方有兜底文案，
+// 加载完成后 render_page_texts 会重渲染）。
+{
+  const { i18n, warns } = boot();
+  eq('未加载语言包时没有已加载 locale', i18n._loaded_locale, null);
+  eq('未加载语言包时 toolbar.home 静默回退 key', i18n.format_translate('toolbar.home'), 'toolbar.home');
+  eq('未加载语言包时 settings.updateAvailable 静默回退 key', i18n.format_translate('settings.updateAvailable'), 'settings.updateAvailable');
+  eq('未加载语言包时不产生缺键告警', warns.length, 0);
+
+  // 语言包加载成功后，真正缺失的键必须继续告警（否则真缺键就永远发现不了）。
+  const r = await settle(i18n.load_messages('de-DE'), 'load_messages(de-DE)');
+  ok('load_messages 正常结算', r.ok, r.ok ? '' : String(r.e));
+  eq('加载后记录已加载 locale', i18n._loaded_locale, 'de-DE');
+  eq('加载后存在的键正常翻译', i18n.format_translate('common.confirm'), parsed['de-DE'].common.confirm);
+  warns.length = 0;
+  eq('加载后缺失键仍回退 key', i18n.format_translate('no.such.key'), 'no.such.key');
+  ok('加载后缺失键仍告警', warns.some((w) => w.includes('no.such.key')));
+}
+
+// 语言包加载失败（连 zh-CN 回退都失败）时：加载错误仍要 console.error，
+// 但 format_translate 依旧不刷缺键告警。
+{
+  const ctx = boot({ fetchImpl: () => Promise.resolve({ ok: false }) });
+  const r = await settle(ctx.i18n.load_messages('xx-XX'), 'load_messages(all fail)');
+  ok('全部加载失败也正常结算', r.ok, r.ok ? '' : String(r.e));
+  eq('失败后没有已加载 locale', ctx.i18n._loaded_locale, null);
+  ok('load_messages 的失败仍被 console.error 报告（没被吞掉）',
+    ctx.errors.some((e) => e.includes('Failed to load messages')));
+  ctx.warns.length = 0;
+  eq('加载失败后仍静默回退 key', ctx.i18n.format_translate('toolbar.home'), 'toolbar.home');
+  eq('加载失败后不刷缺键告警', ctx.warns.length, 0);
 }
 
 {
