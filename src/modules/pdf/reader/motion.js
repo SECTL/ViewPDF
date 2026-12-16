@@ -7,7 +7,22 @@
 import { PINCH_ANNOTATE_SCALE_ARM_PX } from '../../gesture/index.js';
 import { PINCH_ANNOTATE_TOLERANCE, PINCH_ANNOTATE_DEAD_BAND_RATIO, PINCH_ANNOTATE_DEAD_BAND_MID_PX, PINCH_START_DELAY_ANNOTATE_MS } from './constants.js';
 
+/**
+ * 惯性速度上限（单位与 `_dr_gesture_vx/vy` 相同：每 16.7ms 的像素）。
+ *
+ * 60 ≈ 3600 px/s。摩擦每帧保留 0.94，几何级数下总滑行距离约
+ * `60 / (1 - 0.94) ≈ 1000px`，正好一屏 1080p 的高度：再快就会一甩跳过
+ * 一整屏，用户会丢失阅读位置。正常手速甩动（20~40）完全不受影响；
+ * 滚轮缩放按画布平移估速时单帧可达数百，全靠这道上限收敛。
+ * 钳制是矢量的（等比缩放），只压速度、不改方向。
+ */
+const DR_MOMENTUM_MAX_SPEED = 60;
+
 const motion_methods = {
+    // 惯性速度上限随方法一起安装到原型上：方法体在测试里被单独切出执行时
+    // 拿不到模块作用域常量，读实例字段才能既保持单一来源又可被测试注入。
+    _dr_momentum_max_speed: DR_MOMENTUM_MAX_SPEED,
+
     /** 按当前工具模式配置两指缩放死区：批注模式放大，移动模式恢复默认。 */
     _apply_pinch_mode() {
         const pinch = this._pinch_source;
@@ -404,8 +419,39 @@ const motion_methods = {
 
     // ====== 惯性系统 ======
 
+    /**
+     * 作废「滚轮缩放停手后起步」的待定惯性（连速度一起清）。
+     *
+     * 与 _dr_cancel_momentum 分开：那里只清定时器、保留已估好的速度，
+     * 因为定时器回调正是靠 `_dr_gesture_vx/vy` 起步的。
+     */
+    _dr_cancel_wheel_momentum() {
+        if (this._dr_wheel_momentum_timer != null) {
+            clearTimeout(this._dr_wheel_momentum_timer);
+            this._dr_wheel_momentum_timer = null;
+        }
+        this._dr_wheel_zoom_active = false;
+        this._dr_wheel_last_ts = null;
+        this._dr_wheel_pan_dx = 0;
+        this._dr_wheel_pan_dy = 0;
+        this._dr_wheel_vx = 0;
+        this._dr_wheel_vy = 0;
+    },
+
     _dr_cancel_momentum() {
         this._dr_momentum_active = false;
+        // 滚轮缩放的「停手后起步」定时器也属于未兑现的运动：起笔、新手势、
+        // 关闭文档都会走到这里，必须一并作废，否则它会在手势中途启动惯性。
+        if (this._dr_wheel_momentum_timer != null) {
+            clearTimeout(this._dr_wheel_momentum_timer);
+            this._dr_wheel_momentum_timer = null;
+        }
+        // 只重置「本轮滚轮 burst」的状态，**不动速度**：定时器回调刚把
+        // _dr_gesture_vx/vy 交给惯性，清掉它就甩不起来了。
+        this._dr_wheel_zoom_active = false;
+        this._dr_wheel_last_ts = null;
+        this._dr_wheel_pan_dx = 0;
+        this._dr_wheel_pan_dy = 0;
         if (this._dr_momentum_raf !== null) {
             cancelAnimationFrame(this._dr_momentum_raf);
             this._dr_momentum_raf = null;
@@ -446,9 +492,10 @@ const motion_methods = {
     },
 
     _dr_start_momentum() {
-        if (window.DRAW_CONFIG && !window.DRAW_CONFIG.momentumEnabled) return;
+        if (window.DRAW_CONFIG && !window.DRAW_CONFIG.momentumEnabled) return false;
         // 双指手势默认不触发惯性；仅「批注模式 + 用户显式开启
-        // pinchMomentumEnabled」时例外。移动模式双指不受影响（保持无惯性）。
+        // pinchMomentumEnabled」时例外。移动模式在 onPinchCompleted 里
+        // 结束双指标记后按两指平均速度滑行（纯缩放平均速度为 0，不甩）。
         if (this._dr_multi_touch_active) {
             const pinch_ok = this.draw_mode !== 'move' &&
                 window.DRAW_CONFIG?.pinchMomentumEnabled === true;
@@ -460,10 +507,20 @@ const motion_methods = {
             this._dr_gesture_vy = 0;
             this._dr_schedule_disable_smooth_transform();
             this._check_page_visibility();
-            return;
+            return false;
         }
         this._dr_cancel_momentum();
-        if (this._dr_momentum_raf !== null) return;
+        if (this._dr_momentum_raf !== null) return false;
+        // 矢量钳制：等比缩放保持方向，只压速度（依据见 DR_MOMENTUM_MAX_SPEED）。
+        {
+            const max_speed = this._dr_momentum_max_speed ?? Infinity;
+            const speed = Math.hypot(this._dr_gesture_vx, this._dr_gesture_vy);
+            if (speed > max_speed) {
+                const k = max_speed / speed;
+                this._dr_gesture_vx *= k;
+                this._dr_gesture_vy *= k;
+            }
+        }
         this._dr_momentum_active = true;
         // 预渲染泵必须停：它的停机条件是「距上次滚动 > 200ms」，而 _dr_last_scroll_t
         // 只由 _check_page_visibility() 推进——惯性期不再调用它（见 _dr_momentum_tick），
@@ -474,6 +531,7 @@ const motion_methods = {
         this._dr_momentum_last_ts = null;   // 首帧用参考帧长
         this._dr_momentum_vis_t = 0;
         this._dr_momentum_raf = requestAnimationFrame(() => this._dr_momentum_tick());
+        return true;
     },
 
     _dr_momentum_tick() {
@@ -487,6 +545,15 @@ const motion_methods = {
         const friction = Math.pow(0.94, dt / 16.7);
         let vx = this._dr_gesture_vx * friction;
         let vy = this._dr_gesture_vy * friction;
+        // 每帧再钳一次：边界反弹、重复启动或外部直接写速度都可能把速度
+        // 叠加放大，只在起步钳一次挡不住。
+        const max_speed = this._dr_momentum_max_speed ?? Infinity;
+        const speed = Math.hypot(vx, vy);
+        if (speed > max_speed) {
+            const k = max_speed / speed;
+            vx *= k;
+            vy *= k;
+        }
         this._dr_gesture_vx = vx;
         this._dr_gesture_vy = vy;
 
@@ -642,6 +709,24 @@ const motion_methods = {
                 const mouse_x = e.clientX - container_rect.left;
                 const mouse_y = e.clientY - container_rect.top;
 
+                // 滚轮缩放的惯性只作用于平移：纯缩放时画布位移是为了钉住锚点，
+                // 不是平移意图。这里按**锚点自身**的位移累计平移分量（锚点不动
+                // 就是 0），_dr_wheel_frame 再按 dt 归一化 + 指数平滑估速。
+                // 触控板的捏合恰好表现为「ctrl+wheel 且质心在动」，正是这个分量。
+                if (this._dr_wheel_zoom_active) {
+                    this._dr_wheel_pan_dx = (this._dr_wheel_pan_dx || 0) +
+                        (mouse_x - (this._dr_wheel_mouse_x ?? mouse_x));
+                    this._dr_wheel_pan_dy = (this._dr_wheel_pan_dy || 0) +
+                        (mouse_y - (this._dr_wheel_mouse_y ?? mouse_y));
+                } else {
+                    // 新一轮 burst：不从上一轮的锚点跨段累计（否则会凭空多出一大段位移）
+                    this._dr_wheel_pan_dx = 0;
+                    this._dr_wheel_pan_dy = 0;
+                }
+                this._dr_wheel_mouse_x = mouse_x;
+                this._dr_wheel_mouse_y = mouse_y;
+                this._dr_wheel_zoom_active = true;
+
                 this.dr_canvas_x = mouse_x - (mouse_x - this.dr_canvas_x) * ratio;
                 this.dr_canvas_y = mouse_y - (mouse_y - this.dr_canvas_y) * ratio;
                 this.dr_scale = new_s;
@@ -657,6 +742,9 @@ const motion_methods = {
         } else {
             // 普通滚轮 = 上下平移（clamp 由 rAF 中 _dr_apply_scale 处理，避免同步布局）
             e.preventDefault();
+            // 普通滚动接管：作废上一轮缩放留下的待定惯性，否则它会在
+            // 110ms 后按旧速度把画布再甩走一段。
+            this._dr_cancel_wheel_momentum();
             // 手势期渲染暂停：平移期间新页渲染与结果提交全部挂起
             this._dr_mark_render_gesture();
             const scroll_speed = 2;
@@ -678,6 +766,49 @@ const motion_methods = {
     /** wheel 的 rAF 落点：一帧只应用一次最新 scale/位移（回调本身常驻，见 _dr_handle_wheel） */
     _dr_wheel_frame() {
         this._wheel_raf_id = null;
+
+        if (this._dr_wheel_zoom_active) {
+            const now = performance.now();
+            const pan_dx = this._dr_wheel_pan_dx || 0;
+            const pan_dy = this._dr_wheel_pan_dy || 0;
+            this._dr_wheel_pan_dx = 0;
+            this._dr_wheel_pan_dy = 0;
+
+            const dt = this._dr_wheel_last_ts == null
+                ? 16.7
+                : Math.min(100, Math.max(1, now - this._dr_wheel_last_ts));
+            this._dr_wheel_last_ts = now;
+
+            // 与单指/双指同一套归一化：折算成「每 16.7ms 的位移」再指数平滑。
+            const k = 16.7 / dt;
+            const alpha = 0.5;
+            this._dr_wheel_vx = (this._dr_wheel_vx || 0) * (1 - alpha) + pan_dx * k * alpha;
+            this._dr_wheel_vy = (this._dr_wheel_vy || 0) * (1 - alpha) + pan_dy * k * alpha;
+            this._dr_gesture_vx = this._dr_wheel_vx;
+            this._dr_gesture_vy = this._dr_wheel_vy;
+            this._dr_last_move_time = now;
+
+            // 停手 110ms（一帧多一点，明显是「已经松手」而非事件抖动）后按
+            // 最后速度起步。回调里重刷时间戳：这 110ms 是刻意等待，不该被
+            // _dr_start_momentum 的「松手前已停顿 120ms」判据误杀。
+            //
+            // 先清掉上一帧排的定时器：每帧都排一个新的而不清旧的，会留下
+            // 一串孤儿定时器，取消手势后它们照样按旧速度启动惯性。
+            if (this._dr_wheel_momentum_timer != null) {
+                clearTimeout(this._dr_wheel_momentum_timer);
+            }
+            this._dr_wheel_momentum_timer = setTimeout(() => {
+                this._dr_wheel_momentum_timer = null;
+                this._dr_wheel_zoom_active = false;
+                this._dr_wheel_last_ts = null;
+                if (this.draw_mode !== 'move') return;
+                if (Math.hypot(this._dr_wheel_vx || 0, this._dr_wheel_vy || 0) <= 2) return;
+                this._dr_last_move_time = performance.now();
+                this._dr_multi_touch_active = false;
+                this._dr_start_momentum();
+            }, 110);
+        }
+
         this._dr_apply_scale();
         this._dr_schedule_disable_smooth_transform();
     },

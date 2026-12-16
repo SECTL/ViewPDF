@@ -286,7 +286,7 @@ class DocumentReaderManager {
         this._dr_last_canvas_x = 0;
         this._dr_last_canvas_y = 0;
         this._dr_last_move_time = null;     // 最后一次拖拽位移的事件时间戳（停顿检测用）
-        this._dr_multi_touch_active = false;  // 本轮手势是否用过双指（双指缩放/平移不触发惯性）
+        this._dr_multi_touch_active = false;  // 本轮手势是否用过双指（移动模式捏合结束会触发惯性；批注模式仍受 pinchMomentumEnabled 控制）
 
         // 自适应 DPR 已收归 ResolutionController（按角色分级 + 内存压力降级），
         // 本类不再持有开关状态；是否动态由 DRAW_CONFIG.dynamicDprEnabled 决定

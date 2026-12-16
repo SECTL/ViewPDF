@@ -382,6 +382,12 @@ const input_methods = {
             this.dr_is_scaling = false;
             this._dr_cancel_zoom_debounce();
 
+            // 双指手势到此结束。移动模式下紧接着的只剩单指拖拽或松手，
+            // 都属于新手势：不清掉这个标记，_dr_start_momentum 的双指守卫
+            // 会把移动模式捏合后的惯性永远挡掉。
+            // 批注模式刻意保留：_dr_start_momentum 用它判断双指惯性开关。
+            if (this.draw_mode === 'move') this._dr_multi_touch_active = false;
+
             // 没有处理过缩放 delta（误触或两指平移刚过 tolerance 但未缩放）
             // 拖拽状态未丢失，无需额外处理
             if (!this._pinchProcessedFirstDelta) {
@@ -449,11 +455,16 @@ const input_methods = {
                         }, 250);
                     }
                     this._dr_schedule_disable_smooth_transform();
-                } else if (Math.abs(this._dr_gesture_vx) > 2 || Math.abs(this._dr_gesture_vy) > 2) {
-                    this._dr_update_move_bound();
-                    this._dr_update_canvas_position();
-                    this._dr_start_momentum();
                 } else {
+                    if (Math.abs(this._dr_gesture_vx) > 2 || Math.abs(this._dr_gesture_vy) > 2) {
+                        this._dr_update_move_bound();
+                        this._dr_update_canvas_position();
+                        this._dr_start_momentum();
+                    }
+                    // 惯性无论启不启动，最终几何都必须落盘：上面
+                    // _dr_cancel_zoom_debounce() 已取消了 150ms 的批量重绘，
+                    // 早退（纯缩放 / 批注模式未开双指惯性 / 总开关关闭）不补这一步
+                    // 就停在旧比例与旧 LOD 上。
                     this._check_page_visibility();
                     this._dr_schedule_disable_smooth_transform();
                 }
