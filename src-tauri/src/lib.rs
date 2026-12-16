@@ -1535,12 +1535,36 @@ fn version_strip_tag_prefix(tag: &str) -> String {
     tag.trim().trim_start_matches(['v', 'V']).to_string()
 }
 
-/// 粗判是否预发布：`-` 之后有内容即算。够用且与 tag 后缀写法无关
-/// （本仓库用 `-Bata1`/`-Bata2`，不是标准 semver 的 `-beta.1`）。
+/// 粗判是否预发布：`-` 之后有内容即算（标准 semver / 本仓库的 `-Bata1`），
+/// 第三段数字后直接粘着字母后缀（服务端 tag 形如 `v0.7.5beta1`）也算。
+///
+/// 只按 `-` 切分时后者会被判成正式版：`current_is_prerelease` 错成 false，
+/// `resolve_update_route` 就会把 beta 构建分到 updater 快路径上。
 fn version_has_prerelease(semver: &str) -> bool {
-    match semver.split_once('-') {
-        Some((_, rest)) => !rest.is_empty(),
+    if let Some((_, rest)) = semver.split_once('-') {
+        return !rest.is_empty();
+    }
+    // 无 `-`：核心三段之后的第三段若含字母，就是 `0.7.5beta1` 这种形态。
+    match semver.split('.').nth(2) {
+        Some(patch) => patch.chars().any(|c| c.is_ascii_alphabetic()),
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod version_has_prerelease_tests {
+    use super::version_has_prerelease;
+
+    /// 两种真实 tag 写法都必须判成预发布：本地 build.rs 的 `-Bata1`
+    /// 与服务端的 `X.Y.ZbetaN`（无 `-`）。
+    #[test]
+    fn detects_both_tag_styles() {
+        assert!(version_has_prerelease("0.7.5-Bata1"));
+        assert!(version_has_prerelease("0.7.5beta1"));
+        assert!(version_has_prerelease("1.0.0-rc.1"));
+        assert!(!version_has_prerelease("0.7.5"));
+        assert!(!version_has_prerelease("0.7.5.1"));
+        assert!(!version_has_prerelease("0.7.5-"));
     }
 }
 

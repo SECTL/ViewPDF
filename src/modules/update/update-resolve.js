@@ -51,15 +51,23 @@ export function strip_tag_prefix(tag) {
  *
  * 旧 Rust 实现用 `parts[2].parse::<u32>()`，`"0-Bata2"` 直接解析失败 →
  * 整个比较返回 false → 预发布版**永远不会被提示**。
+ *
+ * ⚠️ 服务端的预发布 tag 是 `v0.7.5beta1`（**没有** `-`），而本地 build.rs 合成的是
+ * `v0.7.5-Bata1`。只认 `-` 时前者第三段 `5beta1` 过不了 `/^\d+$/` → null →
+ * `compare_versions` 返回 0 → 预发布通道永远「已是最新」。先补出分隔符再统一切分。
  */
 export function parse_version(raw) {
   const s = strip_tag_prefix(raw);
   if (!s) return null;
   // build metadata（+ 之后）不参与优先级比较
   const without_build = s.split('+')[0];
-  const dash = without_build.indexOf('-');
-  const core_part = dash >= 0 ? without_build.slice(0, dash) : without_build;
-  const pre_part = dash >= 0 ? without_build.slice(dash + 1) : '';
+  // 只认「三段纯数字核心 + 紧跟字母」这一种无分隔符形态（`0.7.5beta1`）：
+  // 不碰 `1.2.3.4` 这类多余核心段（旧行为是忽略第四段），也不会把 `1.2.3x` 之外
+  // 的东西误切。
+  const normalized = without_build.replace(/^(\d+\.\d+\.\d+)(?=[A-Za-z])/, '$1-');
+  const dash = normalized.indexOf('-');
+  const core_part = dash >= 0 ? normalized.slice(0, dash) : normalized;
+  const pre_part = dash >= 0 ? normalized.slice(dash + 1) : '';
 
   const parts = core_part.split('.');
   if (parts.length < 3) return null;
@@ -77,14 +85,31 @@ export function is_prerelease(raw) {
   return !!v && v.pre.length > 0;
 }
 
+/**
+ * 归一化单个预发布标识符：
+ *  - 大小写不敏感（`BATA1` / `Bata1` / `beta1` 视为同一个）；
+ *  - 本仓库 tag 用 `Bata`，服务端用 `beta`，两者必须等价，否则同一版本会被
+ *    判成「有新版本」而反复提示重装自己。
+ *
+ * ⚠️ 故意**不**把 `beta1` 拆成 `beta` + `1`：拆开后数字段会按数值比较，
+ * `Bata10` 就变成 > `Bata2`，与 semver「字母数字混合标识符按 ASCII 串比」的
+ * 既有口径冲突（AGENTS.md 钉住了这个 caveat）。也正因如此 `beta1` 不等价于
+ * `beta.1`：后者保留标准 semver 的数值比较，是发第 10 个预发布时的推荐写法。
+ */
+function normalize_pre_identifier(id) {
+  return String(id).toLowerCase().replace(/^bata/, 'beta');
+}
+
 /** 单个预发布标识符比较：纯数字按数值比，否则按 ASCII 串比；数字 < 非数字 */
 function compare_pre_identifier(a, b) {
-  const a_num = /^\d+$/.test(a);
-  const b_num = /^\d+$/.test(b);
-  if (a_num && b_num) return Number(a) - Number(b);
+  const na = normalize_pre_identifier(a);
+  const nb = normalize_pre_identifier(b);
+  const a_num = /^\d+$/.test(na);
+  const b_num = /^\d+$/.test(nb);
+  if (a_num && b_num) return Number(na) - Number(nb);
   if (a_num) return -1;
   if (b_num) return 1;
-  return a < b ? -1 : (a > b ? 1 : 0);
+  return na < nb ? -1 : (na > nb ? 1 : 0);
 }
 
 /** 标准 semver 优先级：核心版本 → 预发布（无预发布 > 有预发布）→ 标识符逐段比 */

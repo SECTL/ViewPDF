@@ -94,6 +94,36 @@ const BUILD_STABLE = { version: '0.3.0', tag: 'v0.3.0', semver: '0.3.0', prerele
 const BUILD_BETA1 = { version: '0.3.1', tag: 'v0.3.1-Bata1', semver: '0.3.1-Bata1', prerelease: true };
 const BUILD_OLD = { version: '0.2.5', tag: 'v0.2.5', semver: '0.2.5', prerelease: false };
 
+// ── v0.7.5beta1：真实响应形态（2026-12-15 实测 appwrite.sectl.cn）──
+// 服务端的预发布 tag **没有 `-`**：`v0.7.5beta1`；本地 build.rs 合成的却是
+// `v0.7.5-Bata1`。两者指向同一版本，解析/比较必须给出「无更新」。
+const LATEST_PRE_075 = {
+  success: true, channel: 'prerelease', prerelease_leading: true,
+  latest: { tag: 'v0.7.5beta1', prerelease: true, draft: false },
+  latest_prerelease: { tag: 'v0.7.5beta1', prerelease: true, draft: false },
+  tag: 'v0.7.5beta1',
+};
+// 同一时刻 stable 通道的真实形态：latest=v0.7.0，但 latest_prerelease 仍报 v0.7.5beta1
+const LATEST_STABLE_070 = {
+  success: true, channel: 'stable', prerelease_leading: true,
+  latest: { tag: 'v0.7.0', prerelease: false, draft: false },
+  latest_prerelease: { tag: 'v0.7.5beta1', prerelease: true, draft: false },
+  tag: 'v0.7.0',
+};
+const PKG_075_EXE = { $id: 'pkg-075-exe', project_slug: 'ViewPDF', version_tag: 'v0.7.5beta1', file_name: 'viewpdf_0.7.5beta1_x64-setup.exe', os: 'Windows', arch: 'x64', size: 6000000, enabled: true, primary_file: true };
+const DIST_075 = {
+  projects: [{ $id: '6a5a4aae002b29207e4c', slug: 'ViewPDF', latest_version: 'v0.7.0', latest_prerelease_version: 'v0.7.5beta1', version_count: 2 }],
+  versions: [
+    { project_slug: 'ViewPDF', tag: 'v0.7.5beta1', changelog: '# v0.7.5beta1 预发布说明', mirrored: true, prerelease: true },
+    { project_slug: 'ViewPDF', tag: 'v0.7.0', changelog: '# v0.7.0 正式版说明', mirrored: true, prerelease: false },
+  ],
+  packages: [PKG_075_EXE],
+};
+const BUILD_075_BETA1 = { version: '0.7.5', tag: 'v0.7.5-Bata1', semver: '0.7.5-Bata1', prerelease: true };
+// 若构建来自 CI 的 VIEWPDF_BUILD_TAG，tag 可能直接是服务端写法
+const BUILD_075_SERVER_TAG = { version: '0.7.5', tag: 'v0.7.5beta1', semver: '0.7.5beta1', prerelease: true };
+const BUILD_070 = { version: '0.7.0', tag: 'v0.7.0', semver: '0.7.0', prerelease: false };
+
 // ─────────────────────────  版本解析与比较  ─────────────────────────
 console.log('--- 项目定位常量（填错不报错，只是静默失效）---');
 // 实测（2026-10-03）：`?platformId=<平台 ID>` 返回 HTTP 200 + 三个空数组，
@@ -117,6 +147,17 @@ eq('build metadata 被剥离', parse_version('0.3.0-rc.1+abc123').pre.join('.'),
 eq('段数不足返回 null', parse_version('0.3'), null);
 eq('非数字返回 null', parse_version('0.x.0'), null);
 eq('空串返回 null', parse_version(''), null);
+// 服务端预发布 tag 没有 `-`：`v0.7.5beta1`。只认 `-` 时这里返回 null，
+// 于是 compare_versions 恒 0、预发布通道永远「已是最新」。
+const p075 = parse_version('v0.7.5beta1');
+ok('X.Y.ZbetaN（无分隔符）也能解析', !!p075);
+eq('X.Y.ZbetaN 的核心版本', p075?.core.join('.'), '0.7.5');
+eq('X.Y.ZbetaN 的预发布段', p075?.pre.join('.'), 'beta1');
+eq('X.Y.ZbetaN 带 build metadata 仍可解析', parse_version('0.7.5beta1+abc123')?.pre.join('.'), 'beta1');
+// 旧的宽松行为：四段版本只取前三段，多出来的段既不算核心也不算预发布。
+// 无分隔符补丁若去掉「紧跟字母」的前瞻，这里会把 .0909 误当预发布。
+eq('四段版本仍按前三段解析', parse_version('1.20.10.0909')?.core.join('.'), '1.20.10');
+eq('四段版本的第四段不被当成预发布', parse_version('1.20.10.0909')?.pre.length, 0);
 
 console.log('--- semver 优先级 ---');
 eq('0.2.5 < 0.3.0', compare_versions('0.2.5', '0.3.0'), -1);
@@ -139,6 +180,19 @@ eq('段数多者更高', compare_versions('0.3.0-rc.1.2', '0.3.0-rc.1'), 1);
 eq('主版本优先', compare_versions('1.0.0', '0.9.9'), 1);
 eq('解析失败视为无更新（旧实现在此静默 false）', is_newer('0.3.0', '不是版本'), false);
 
+// 服务端 `betaN` 与本地 `BataN` 必须是同一个预发布标识（大小写也不敏感），
+// 否则 beta 用户会被反复提示重装自己。
+eq('服务端 beta1 与本地 Bata1 等价（同一版本不得互相提示）',
+  compare_versions('0.7.5-Bata1', 'v0.7.5beta1'), 0);
+eq('Bata/beta 大小写不敏感', compare_versions('0.7.5-BATA1', '0.7.5beta1'), 0);
+eq('Beta 与 beta 等价', compare_versions('0.7.5-Beta1', 'v0.7.5beta1'), 0);
+// 刻意保留的分界：`beta1` 不拆成 `beta.1`，所以标准 semver 的 `beta.N`
+// 仍按数字段比较（这是第 10 个预发布的正解，不能被归一化破坏）。
+ok('beta1 与 beta.1 不是同一个标识（归一化不拆数字段）',
+  compare_versions('0.7.5-beta.1', '0.7.5beta1') !== 0);
+eq('beta.10 > beta.2（标准 semver 数值比较不被归一化破坏）',
+  compare_versions('0.7.5-beta.10', '0.7.5-beta.2'), 1);
+
 console.log('--- 预发布判定 ---');
 eq('0.3.0 非预发布', is_prerelease('0.3.0'), false);
 eq('0.3.0-Bata2 是预发布', is_prerelease('v0.3.0-Bata2'), true);
@@ -155,6 +209,14 @@ eq('0.2.5 构建看 0.3.0：有更新', is_newer('0.2.5', '0.3.0'), true);
 eq('Bata2 构建看正式版：有更新（正式版发布时间更晚）', is_newer('0.3.0-Bata2', '0.3.0'), true);
 // 反过来：预发布是更新的版本线（0.3.1-Bata1 > 0.3.0），正式通道不该把用户往回拽
 eq('0.3.1-Bata1 构建看正式版 v0.3.0：无更新（不往回拽）', is_newer('0.3.1-Bata1', '0.3.0'), false);
+// v0.7.5beta1：本地合成 tag 与服务端 tag 指向同一版本，两个方向都不得报更新
+eq('本地 Bata1 构建看服务端 v0.7.5beta1：无更新（不得 nag 自己）',
+  is_newer('0.7.5-Bata1', 'v0.7.5beta1'), false);
+eq('服务端 beta1 构建看本地 v0.7.5-Bata1：无更新（对称）',
+  is_newer('0.7.5beta1', 'v0.7.5-Bata1'), false);
+eq('0.7.4 构建看 0.7.5beta1：有更新', is_newer('0.7.4', '0.7.5beta1'), true);
+eq('Bata1 构建看服务端 beta2：有更新（不能因为等价归一就永远不提示）',
+  is_newer('0.7.5-Bata1', 'v0.7.5beta2'), true);
 
 // ─────────────────────────  选包  ─────────────────────────
 console.log('--- 选包：Windows 必须拿 .exe 而不是 .msi ---');
@@ -249,6 +311,33 @@ eq('无更新且版本不同时：说明必须取当前版本，不能拿最新�
 const STALE_PRE = { channel: 'prerelease', prerelease_leading: false, latest: LATEST_STABLE.latest, latest_prerelease: { tag: 'v0.3.0-Bata2', prerelease: true } };
 const r_stale = resolve_update(STALE_PRE, DIST, BUILD_STABLE, { platform: 'windows', arch: 'x64', channel: 'prerelease' });
 eq('预发布比正式版旧时不得提示"更新"（那是降级）', r_stale.has_update, false);
+
+console.log('--- 真实响应：预发布通道 v0.7.5beta1（服务端无 `-`，本地是 -Bata1）---');
+const r_075_beta = resolve_update(LATEST_PRE_075, DIST_075, BUILD_075_BETA1, { platform: 'windows', arch: 'x64', channel: 'prerelease' });
+eq('Bata1 构建看 v0.7.5beta1：无更新（beta 不得被提示重装自己）', r_075_beta.has_update, false);
+eq('latest_tag 原样保留服务端写法', r_075_beta.latest_tag, 'v0.7.5beta1');
+ok('latest 被标记为预发布', r_075_beta.latest_is_prerelease);
+eq('beta 构建确实被标记为预发布', r_075_beta.current_is_prerelease, true);
+
+const r_075_server = resolve_update(LATEST_PRE_075, DIST_075, BUILD_075_SERVER_TAG, { platform: 'windows', arch: 'x64', channel: 'prerelease' });
+eq('服务端同 tag 构建：无更新', r_075_server.has_update, false);
+eq('服务端同 tag 构建：展示当前版本说明', r_075_server.release_notes, '# v0.7.5beta1 预发布说明');
+
+const r_075_from_stable = resolve_update(LATEST_PRE_075, DIST_075, BUILD_070, { platform: 'windows', arch: 'x64', channel: 'prerelease' });
+eq('0.7.0 稳定版看预发布通道：有更新', r_075_from_stable.has_update, true);
+eq('0.7.0 → latest_tag 是 v0.7.5beta1', r_075_from_stable.latest_tag, 'v0.7.5beta1');
+eq('0.7.0 → 取到预发布安装包', r_075_from_stable.file_name, 'viewpdf_0.7.5beta1_x64-setup.exe');
+eq('0.7.0 → 取预发布说明', r_075_from_stable.release_notes, '# v0.7.5beta1 预发布说明');
+
+const r_075_beta_stable_ch = resolve_update(LATEST_STABLE_070, DIST_075, BUILD_075_BETA1, { platform: 'windows', arch: 'x64', channel: 'stable' });
+eq('beta 构建看正式通道 v0.7.0：无更新（不往回拽）', r_075_beta_stable_ch.has_update, false);
+eq('beta 构建看正式通道：latest_tag 是 v0.7.0', r_075_beta_stable_ch.latest_tag, 'v0.7.0');
+
+// 解析失败：宁可漏报，不可误报
+eq('latest tag 解析失败时判无更新',
+  resolve_update({ latest: { tag: 'vNext' } }, DIST_075, BUILD_070, { platform: 'windows' }).has_update, false);
+eq('当前构建解析失败时判无更新',
+  resolve_update(LATEST_PRE_075, DIST_075, { version: 'x', tag: 'vx', semver: 'x' }, { platform: 'windows', channel: 'prerelease' }).has_update, false);
 
 console.log('--- 有新版但下不了（包缺失要能被 UI 区分）---');
 const r_nopkg = resolve_update(LATEST_PRE, { ...DIST, packages: [] }, BUILD_STABLE, { platform: 'windows', arch: 'x64', channel: 'prerelease' });

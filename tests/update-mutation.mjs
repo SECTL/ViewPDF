@@ -156,6 +156,50 @@ const MUTATIONS = [
     expect: '解析带预发布',
   },
   {
+    // ── 2026-12-15：预发布通道无法检查更新 ──
+    // 服务端 tag 是 v0.7.5beta1（无 `-`），只认 `-` 时第三段 5beta1 过不了数字校验。
+    name: '无分隔符预发布不再补 `-`（服务端 v0.7.5beta1 解析成 null → 永远「已是最新」）',
+    pairs: [[
+      "const normalized = without_build.replace(/^(\\d+\\.\\d+\\.\\d+)(?=[A-Za-z])/, '$1-');",
+      'const normalized = without_build;',
+    ]],
+    expect: 'X.Y.ZbetaN',
+  },
+  {
+    name: '无分隔符补丁不再要求「紧跟字母」（1.20.10.0909 的第四段被误当预发布）',
+    pairs: [[
+      "/^(\\d+\\.\\d+\\.\\d+)(?=[A-Za-z])/",
+      '/^(\\d+\\.\\d+\\.\\d+)/',
+    ]],
+    expect: '四段版本的第四段',
+  },
+  {
+    name: 'Bata/beta 不再归一（同一版本被当成两个，beta 用户反复被提示重装自己）',
+    pairs: [[
+      "return String(id).toLowerCase().replace(/^bata/, 'beta');",
+      'return String(id);',
+    ]],
+    expect: '同一版本不得互相提示',
+  },
+  {
+    name: '预发布标识符大小写敏感（BATA1 与 beta1 不再等价）',
+    pairs: [[
+      "return String(id).toLowerCase().replace(/^bata/, 'beta');",
+      "return String(id).replace(/^bata/, 'beta');",
+    ]],
+    expect: '大小写不敏感',
+  },
+  {
+    // 尾随数字被「聪明地」按数值比较：Bata10 变成 > Bata2，正好推翻
+    // AGENTS.md 钉住的 semver caveat（字母数字标识符按 ASCII 串比）。
+    name: '预发布标识符的尾随数字被按数值比较（Bata10 变成 > Bata2，semver caveat 被推翻）',
+    pairs: [[
+      '  return na < nb ? -1 : (na > nb ? 1 : 0);',
+      "  const ra = /(\\d+)$/.exec(na);\n  const rb = /(\\d+)$/.exec(nb);\n  if (ra && rb) return Number(ra[1]) - Number(rb[1]);\n  return na < nb ? -1 : (na > nb ? 1 : 0);",
+    ]],
+    expect: 'Bata10 < Bata2',
+  },
+  {
     name: '核心版本比较被忽略',
     pairs: [[
       "    if (va.core[i] !== vb.core[i]) return va.core[i] < vb.core[i] ? -1 : 1;",
