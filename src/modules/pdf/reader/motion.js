@@ -62,9 +62,17 @@ const motion_methods = {
         //
         // 改为按「几何是否真的变了」失效：这几个取值只随容器尺寸 / 页面布局变化，
         // 与逐帧位移无关，两条变化源都有明确的代码入口（_invalidate_page_positions
-        // 与 reader resize 轻量通道），由它们置脏即可。500ms 只是给未登记路径的
-        // 兜底重读上限（2 次/秒），远低于原来的每次一读；真出现陈旧也会在半秒内
-        // 自愈，且只影响贴边钳制，不改变运动轨迹。
+        // 与 reader resize 轻量通道），由它们置脏即可。
+        //
+        // 500ms 时间兜底**保留**（2026-12 复核，不是没查）：
+        //  - 常规路径确已被上面两条失效源覆盖；
+        //  - 但 _restore_tab_view() 会整体替换 _page_positions（正是 ch 的输入）
+        //    而不置 _dr_mb_dom_dirty：视图常驻下切换标签后，缓存会一直陈旧。
+        //    兜底让它半秒内自愈，且只影响贴边钳制，不改变运动轨迹；
+        //  - reader-momentum.mjs 的「超过 500ms 兜底阈值会重读一次」已把该行为
+        //    钉成回归，删除它等于删掉一条既有守卫。
+        // 成本：每 500ms 至多一次刷新 = clientWidth/clientHeight 各一次
+        // （基准页宽本身已缓存，不再额外读 clientWidth）。
         const now = performance.now();
         if (!this._dr_mb_dom_cache || this._dr_mb_dom_dirty ||
             now - this._dr_mb_dom_time > 500) {

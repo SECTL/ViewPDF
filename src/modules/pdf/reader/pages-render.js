@@ -163,7 +163,13 @@ const pages_render_methods = {
             if (total_pages > 0 && nearest_page === -1 && attempt === 0) {
                 // 首次扫描常在 transform 写入前测量容器矩形（面板离屏期），
                 // 重读位置与容器矩形后即可命中；仍空则由下方 active 兜底接管
-                this._batch_read_page_positions();
+                //
+                // 只在位置缓存真的脏时才重读（2026-12，4K 探针）：本分支的判据
+                // 是 nearest_page === -1，而它也可能由几何瞬态（scale≠1 时二分起点
+                // 偏后）造成。此时 _batch_read_page_positions 会逐个访问全部页面
+                // （200 页文档 = 每帧 200 次），读回来的却与现有缓存完全相同，
+                // 重扫结果也仍然为空 —— 纯浪费。陈旧时才重读，行为逐项不变。
+                if (this._page_positions.stale) this._batch_read_page_positions();
                 this._ensure_container_rect();
                 visible_pages = [];
                 prerender_pages = [];
@@ -394,6 +400,11 @@ const pages_render_methods = {
 
     /** 调度预渲染任务（按距离排序，使用 requestIdleCallback 或 rAF） */
     _schedule_prerender(page_indices, active_page) {
+        // 缩放停靠中不派发整页预渲染（2026-12）：缩放期间目标尺寸每帧都在变，
+        // 此刻排出去的整页预渲染几乎必然在完成前过期（探针：9 次派发只完成
+        // 2 次，画布抖动 +26.5MB）。缩放结束的批量刷新会重新扫描并调度，
+        // 按距离排序天然先 ±2 页，不丢任何页、也不改变最终可见结果。
+        if (this._dr_is_zooming) return;
         // 队列深度：与档位的预渲染窗口同源（prerender_urgent_span：low 10 / balanced 16
         // / high 22），**不要**写死一个小常数。
         // 曾经写死 5，而预渲染窗口是 prerender_distance 屏（balanced=10 屏）——
@@ -430,9 +441,31 @@ const pages_render_methods = {
         }
     },
 
+    /**
+     * 该页的预渲染位图是否放得进预渲染字节份额。
+     * 单页超过整个份额（4K 整页 ≈78MB > 48MB）时，一张就占满预算、最多复用
+     * 一次，期望收益 ≤ 成本，还会驱逐更值钱的回访页 —— 各预渲染派发点统一据此收敛。
+     */
+    _prerender_fits_budget(page_index) {
+        const budget = this._prerender_byte_budget();
+        if (!Number.isFinite(budget)) return true;
+        const bytes = this._estimate_page_bitmap_bytes(
+            page_index, this.page_manager.pages_list[page_index], true);
+        return !(bytes > budget);
+    },
+
     /** 处理预渲染队列（使用 requestIdleCallback 避免阻塞主线程） */
     _process_prerender_queue() {
         if (this._prerender_queue.length === 0 || !this._prerender_enabled) {
+            this._is_prerendering = false;
+            return;
+        }
+        // 4K：单页位图超过整个预渲染份额（见 _prerender_fits_budget）。一张就
+        // 吃掉全部预算、复用至多一次，却会驱逐更可能被再打开的回访页 →
+        // 整段队列不再消费。1080p 单页 ≈20MB 远小于份额，此判定恒放行，
+        // 行为与旧实现逐项一致。
+        if (!this._prerender_fits_budget(this._prerender_queue[0])) {
+            this._prerender_queue = [];
             this._is_prerendering = false;
             return;
         }
@@ -456,6 +489,10 @@ const pages_render_methods = {
 
             // 使用 requestIdleCallback 在空闲时预渲染
             const prerender_fn = () => {
+                if (this._dr_is_zooming) {
+                    this._is_prerendering = false;
+                    return;
+                }
                 this._prerender_page(page_index).then(() => {
                     // 继续处理下一个
                     this._process_prerender_queue();
@@ -742,6 +779,9 @@ const pages_render_methods = {
         this._prerender_queue = [];
         this._is_prerendering = false;
         this._dr_stop_prerender_pump();
+        // 关文档：离屏 idle 换帧的标记一并作废（它不持有位图，位图归位图缓存，
+        // 关闭时由 _bitmap_cache_clear 统一释放；跨文档的旧标记只会指向已销毁的页）
+        this._idle_canvas_swaps?.clear();
         // 关文档：在途预渲染的闸门可能永远等不到释放（渲染被取消/永不 resolve），
         // 必须拒绝等待者并复位，否则下一次打开文档的预渲染全部永久排队。
         this._dr_prerender_reset();
@@ -756,6 +796,32 @@ const pages_render_methods = {
         this._dr_prerender_pump_tick();
     },
 
+    /**
+     * 紧急泵的前瞻页数：按「屏」换算，而不是直接取页数。
+     *
+     * `_prerender_urgent_span` 是**页数**（balanced 16）。在 1080p 视口下 16 页 ≈ 6.5 屏，
+     * 尚在前瞻窗口的量级内；4K 视口下 16 页 = 16 × 2.5 = 40 屏，泵会为几十屏之外的页栅格化
+     * 0.5x 占位并各占一块画布。那些页在用户到达前早已被位图缓存驱逐，而 4K 下每页
+     * 占位是 5.1Mpx 画布 + 5.1Mpx 缓存位图（1080p 的 5.4 倍）——纯浪费。
+     *
+     * 扫描窗口本来就是按屏定义的（`_prerender_distance`），泵与它同源才与分辨率
+     * 无关：同样的 10 屏在 4K 只等于 1.3 页、在 1080p 是 4 页。取 min 保留页数上限
+     * （低分辨率下屏换算可能很大，仍受档位页数约束）。
+     */
+    _dr_pump_span_pages() {
+        const span_pages = this._prerender_urgent_span || 9;
+        // 视口高取扫描缓存（容器几何变化的唯一失效入口已维护它）：泵每个 rAF
+        // 都跑，直接读 clientHeight 是每帧一次强制同步布局。
+        const cr = this._cached_container_rect;
+        const vh = cr ? (cr.bottom - cr.top) : (this._scroll_container?.clientHeight || 0);
+        const active = this.active_page_index;
+        const page_h = this._page_positions?.heights?.[active] || 0;
+        const visual_h = page_h * (this.dr_scale || 1);
+        if (!(vh > 0) || !(visual_h > 0)) return span_pages;
+        const screens = this._prerender_distance || 10;
+        return Math.max(1, Math.min(span_pages, Math.ceil(screens * vh / visual_h)));
+    },
+
     /** 停止紧急预渲染泵并清理 rAF */
     _dr_stop_prerender_pump() {
         this._dr_prerender_pumping = false;
@@ -766,8 +832,7 @@ const pages_render_methods = {
     },
 
     /** 泵单帧：在滚动方向前方窗口内挑出最近一个"未渲染且未可见"的页，低 DPR 预渲染 */
-    _dr_prerender_pump_tick() {
-        if (!this._dr_prerender_pumping || !this._prerender_enabled) {
+    _dr_prerender_pump_tick() {        if (!this._dr_prerender_pumping || !this._prerender_enabled) {
             this._dr_prerender_pumping = false;
             return;
         }
@@ -784,7 +849,7 @@ const pages_render_methods = {
         const pages = this.page_manager.pages_list;
         const dir = this._dr_scroll_dir || 1;
         const active = this.active_page_index;
-        const span = this._prerender_urgent_span || 9;
+        const span = this._dr_pump_span_pages();
         const step = dir > 0 ? 1 : -1;
         const lo = Math.min(active, active + dir * span);
         const hi = Math.max(active, active + dir * span);
@@ -825,6 +890,7 @@ const pages_render_methods = {
         }
 
         let target = -1;
+        let budget_blocked = false;
         for (let i = active + step; i >= lo && i <= hi; i += step) {
             const pd = pages[i];
             if (!pd) continue;
@@ -852,12 +918,19 @@ const pages_render_methods = {
             // （渲染完成后承诺即清空，仅凭承诺判重会每帧空转）；
             // 未发起过渲染的页纳入前瞻预渲染。
             if (can_pre && !this._prerender_already_adequate(i, pd)) {
+                // 单页超过预渲染份额（4K）：派发只会占满缓存并驱逐回访页。
+                // 记下来并在本帧停泵，避免同一个必然不达标的页被每帧重选。
+                if (!this._prerender_fits_budget(i)) { budget_blocked = true; continue; }
                 target = i;
                 break;
             }
         }
 
         if (target < 0) {
+            if (budget_blocked) {
+                this._dr_prerender_pumping = false;
+                return;
+            }
             // 当前窗口内无待渲染页：若仍在滚动，下一帧继续扫描（span 随 active 推进）；
             // 否则停止。用 rAF 续帧而非立即退出，覆盖"翻到新页后窗口前移"的情况。
             this._dr_prerender_pump_raf = requestAnimationFrame(() => {
@@ -908,6 +981,11 @@ const pages_render_methods = {
         if (!page_data) return;
         const was_visible = page_data.is_visible === true;
         page_data.is_visible = true;
+        // 离屏 idle 换帧：页一进入视口就让位——可见路径会从位图缓存回贴，
+        // 这里只清标记；手势期更不做重分配。
+        if (this._idle_canvas_swaps?.has(page_index)) {
+            this._idle_canvas_swaps.delete(page_index);
+        }
         if (this._dom_virtualize()) this._ensure_page_element(page_index);
 
         // 已可见且参数未变：下面的流程在同一参数下完全幂等（DOM 初始化、页盒对齐、

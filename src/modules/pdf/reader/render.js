@@ -107,6 +107,17 @@ const render_methods = {
      * 故必须在 hold 到期后主动补扫一次。
      */
     _dr_arm_motion_upgrade() {
+        // 缩放中不补扫（2026-12）：_dr_is_zooming 期间 _pdf_motion_dpr_active()
+        // 恒为 false（缩放中不降密度），补扫算出来的也是全量目标；而缩放结束的
+        // 批量刷新（_dr_set_zooming 的 finish）已经统一升清所有可见页。此处只在
+        // 缩放中跳过，平移/惯性路径完全不受影响。
+        if (this._dr_is_zooming) {
+            if (this._dr_motion_upgrade_timer != null) {
+                clearTimeout(this._dr_motion_upgrade_timer);
+                this._dr_motion_upgrade_timer = null;
+            }
+            return;
+        }
         if (this._dr_motion_upgrade_timer != null) clearTimeout(this._dr_motion_upgrade_timer);
         const remain = Math.max(0, this._dr_motion_dpr_until - performance.now());
         this._dr_motion_upgrade_timer = setTimeout(() => {
@@ -210,6 +221,12 @@ const render_methods = {
     async _render_pdf_page_direct(page_index, force = false, is_prerender = false, is_placeholder = false) {
         const page_data = this.page_manager.pages_list[page_index];
         if (!page_data || page_data.render_mode !== 'pdfjs') return;
+
+        // 可见页挂着离屏 idle 换帧时先清标记：下方 pending 守卫会挡住本次
+        // 渲染，而 idle 回调可能很久以后才来；标记清掉后缓存快速路径直接回贴。
+        if (page_data.is_visible && this._idle_canvas_swaps?.has(page_index)) {
+            this._idle_canvas_swaps.delete(page_index);
+        }
 
         // 实验性分层混合渲染：唯一总入口。新管线自行判定 text / mixed / raster；
         // 返回 true 时本页已上屏，下面整段旧栅格路径一行都不执行。
@@ -642,7 +659,7 @@ const render_methods = {
             this._dr_last_full_commit_at = now_ms;
         }
 
-        const canvas = page_data.pdf_canvas;
+        let canvas = page_data.pdf_canvas;
         if (!canvas) return false;
 
         // 原子交换到显示 canvas（resize + drawImage 在同一帧完成）。
@@ -659,8 +676,21 @@ const render_methods = {
         // 判定用），画布物理尺寸不参与任何判定。画布无尺寸（新页首挂）才分配。
         const _ph_stretch = is_placeholder && canvas.width > 0 && canvas.height > 0;
         if (!_ph_stretch && (canvas.width !== src_w || canvas.height !== src_h)) {
-            canvas.width = src_w;
-            canvas.height = src_h;
+            // 离屏页换帧延到 idle（2026-12）：页面不在视口里，画布不在屏幕上，
+            // 此刻做 backing-store 重分配 + 整页 drawImage 只是把纹理上传塞进
+            // 手势/恢复帧。只在结果归本函数所有（cacheable 的 ImageBitmap）时
+            // 延后：主线程 tempCanvas 是池化物件，提交一结束就归还，不能持有。
+            // 可见页绝不受影响；它一进入视口，_on_page_visible 会先同步排空。
+            if (!page_data.is_visible && is_prerender && !is_placeholder &&
+                cacheable && typeof ImageBitmap !== 'undefined' && source instanceof ImageBitmap) {
+                this._dr_defer_idle_swap({ page_index, page_data, source, src_w, src_h,
+                    css_w, target_dpr, my_seq, is_prerender, cacheable, is_placeholder });
+                return true;
+            }
+            this._dr_swap_display_canvas(page_data, src_w, src_h);
+            // 换帧后必须从页上重取：局部变量还是被换下的旧画布，
+            // 把位图画进旧画布 = 新画布永远空白（换帧等于白换）。
+            canvas = page_data.pdf_canvas || canvas;
         }
         const ctx = canvas.getContext('2d', { alpha: false });
         ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -724,10 +754,6 @@ const render_methods = {
             }
             this._pending_first_render = false;
             this._hide_reader_loading();
-            // 首屏到位：开始展示「全文加载」进度（RS 侧推送进度，见
-            // _start_full_load_progress）。此刻 pdf.js 正在把剩余 chunk 拉完。
-            const folder = this._active_folder;
-            if (folder?.reloadPath) this._start_full_load_progress(folder.reloadPath);
         }
 
         // 收敛检查：异步渲染期间缩放继续变化 → 参数已过期，
@@ -977,7 +1003,7 @@ const render_methods = {
 
     /** rAF 幂等调度一次挂起提交回贴。flush 内提交经 bypass 旗标直通节流门，
      * 不会再走挂起路径，无自递归；若 flush 运行中新手势开始，提交撞手势门
-     * 重新挂起且不重调度（paused 分支），等待 resume 兜底。 */
+     * 由 flush 自身留在快照里重试（不重新挂起），等待恢复后继续。 */
     _dr_schedule_deferred_flush() {
         if (this._dr_flush_scheduled) return;
         this._dr_flush_scheduled = true;
@@ -1047,6 +1073,27 @@ const render_methods = {
                         < this.constructor._DR_COMMIT_THROTTLE_MS) {
                     break;
                 }
+                // 手势门：**不要**把任务交给 _pdf_commit_render_result 去重新挂起。
+                // 挂起会把它放回 _deferred_commits（并返回 true），下一次 flush
+                // 又提交一遍 —— 同一任务被计两次提交（实测 4 个唯一任务 6 次）。
+                // 这里直接把剩余任务原样放回挂起表（不经过提交入口，不计一次
+                // 提交），恢复后的 flush 再回贴：任务不丢、位图不复制、语义不变。
+                if (!job.is_placeholder && job.cacheable &&
+                    typeof ImageBitmap !== 'undefined' && job.source instanceof ImageBitmap &&
+                    this._dr_renders_paused()) {
+                    for (; i < jobs.length; i++) {
+                        const rest = jobs[i];
+                        if (pm.pages_list?.[rest.page_index] !== rest.page_data) {
+                            this._dr_drop_commit_job(rest);
+                        } else if (this._deferred_commits.has(rest.page_index)) {
+                            // 已有更新的结果接手该页：旧位图按归属收进缓存
+                            this._dr_discard_commit_job(rest);
+                        } else {
+                            this._deferred_commits.set(rest.page_index, rest);
+                        }
+                    }
+                    return;
+                }
                 i++;
                 job.page_data._dr_commit_pending = false;
                 if (job.page_data.pdf_render_seq !== job.my_seq) {
@@ -1073,6 +1120,106 @@ const render_methods = {
             if (i < jobs.length) requestAnimationFrame(step);
         };
         step();
+    },
+
+    /** 交换显示画布：目标尺寸与当前画布不符时，优先从显示画布池换一块**精确
+     *  尺寸**的画布（像素 1:1、CSS 尺寸原样继承、DOM 位置不变），旧画布立即
+     *  归还池；池里没有精确尺寸才退回就地 width/height 赋值（旧行为）。
+     *
+     *  为什么值得换：canvas 尺寸赋值会丢弃整个 backing store 并重建合成器
+     *  纹理（AGENTS.md 记录的 ~200ms rAF 帧饿）。换入池中同尺寸画布后目标已
+     *  就绪，唯一的重分配发生在建池那一次。只在池**已有**精确匹配时调用
+     *  _acquire_display_canvas：池未命中就地重分配，不为一次提交新建画布
+     *  （新建同样要付两次尺寸写，却多占池预算）。 */
+    _dr_swap_display_canvas(page_data, src_w, src_h) {
+        const canvas = page_data.pdf_canvas;
+        if (!canvas) return null;
+        // 只在确实需要换尺寸时查池：调用方已按同尺寸守卫过滤，这里再判一次
+        // 是为了让「等尺寸调用」仍走下面的无条件赋值（真实浏览器给 width
+        // 赋同值同样会重置 backing store，调用方必须自己守卫）。
+        if (canvas.width !== src_w || canvas.height !== src_h) {
+            const pool = this._display_canvas_pool || [];
+            for (const c of pool) {
+                if (c.width !== src_w || c.height !== src_h) continue;
+                const fresh = this._acquire_display_canvas(src_w, src_h);
+                if (fresh) {
+                    fresh.style.width = canvas.style.width;
+                    fresh.style.height = canvas.style.height;
+                    if (canvas.parentNode) canvas.parentNode.replaceChild(fresh, canvas);
+                    else page_data.page_element?.prepend?.(fresh);
+                    page_data.pdf_canvas = fresh;
+                    this._release_display_canvas(canvas);
+                    return fresh;
+                }
+                break;
+            }
+        }
+        canvas.width = src_w;
+        canvas.height = src_h;
+        return canvas;
+    },
+
+    /** 离屏 idle 换帧：位图立即进位图缓存（所有权交给缓存），只留一条轻量标记；
+     *  idle 时若页仍不可见、位图还在缓存里，再把画布换帧补上。
+     *  可见页不受影响：它一进入视口就删掉标记，正常路径用缓存快速回贴
+     *  （零栅格化、零重分配）；手势期也不在这里换帧。
+     *  与挂起提交的区别：标记不持有位图，缓存 LRU 随时可驱逐，驱逐后只是
+     *  少一次离屏补画，可见时照常栅格化，绝不会画出已 close 的位图。 */
+    _dr_defer_idle_swap(job) {
+        const pd = job.page_data;
+        if (job.cacheable) {
+            this._bitmap_cache_put(job.page_index, job.source, job.css_w, job.target_dpr,
+                job.src_w, job.src_h, job.is_placeholder === true);
+        } else {
+            try { job.source.close?.(); } catch (_) {}
+        }
+        pd._dr_commit_pending = false;
+        if (!this._idle_canvas_swaps) this._idle_canvas_swaps = new Map();
+        this._idle_canvas_swaps.set(job.page_index, {
+            page_data: pd, css_w: job.css_w, target_dpr: job.target_dpr, my_seq: job.my_seq,
+        });
+        this._dr_schedule_idle_swap_drain();
+    },
+
+    _dr_schedule_idle_swap_drain() {
+        if (this._dr_idle_swap_scheduled) return;
+        this._dr_idle_swap_scheduled = true;
+        const run = () => {
+            this._dr_idle_swap_scheduled = false;
+            this._dr_drain_idle_swaps();
+        };
+        if (typeof window.requestIdleCallback === 'function') {
+            window.requestIdleCallback(run, { timeout: 1000 });
+        } else {
+            setTimeout(run, 0);
+        }
+    },
+
+    /** 排空离屏换帧：一次 idle 回调只补一页（与 flush 的每帧预算同一思路），
+     *  剩下的重新排 idle。页已换文档/已可见/被新渲染接管/位图已驱逐 → 丢弃标记。 */
+    _dr_drain_idle_swaps(only_page_index = -1) {
+        const map = this._idle_canvas_swaps;
+        if (!map || map.size === 0) return;
+        if (!this.is_open) { map.clear(); return; }
+        // 手势期不换帧：重分配正是手势门要避免的；留到恢复后的 idle。
+        if (this._dr_renders_paused()) return;
+        const entries = only_page_index >= 0
+            ? (map.has(only_page_index) ? [[only_page_index, map.get(only_page_index)]] : [])
+            : [...map];
+        let drawn = 0;
+        for (const [idx, marker] of entries) {
+            map.delete(idx);
+            const pd = this.page_manager?.pages_list?.[idx];
+            if (pd !== marker.page_data || pd.is_visible || !pd.pdf_canvas) continue;
+            if (pd.pdf_render_seq !== marker.my_seq) continue;
+            const entry = this._bitmap_cache_get(idx, marker.css_w, marker.target_dpr);
+            if (!entry) continue;   // 位图已被 LRU 驱逐：画布无所谓，可见时再栅格化
+            this._pdf_commit_render_result(idx, pd, entry.bitmap, entry.bitmap.width,
+                entry.bitmap.height, marker.css_w, marker.target_dpr, marker.my_seq,
+                true, false, false);
+            if (++drawn >= 1 && only_page_index < 0) break;
+        }
+        if (map.size > 0) this._dr_schedule_idle_swap_drain();
     },
 
     // ====== 渲染线程宿主（栅格化卸载到独立线程） ======

@@ -77,7 +77,18 @@ const cache_methods = {
     },
 
     /** 归还显示画布（仅无有效内容时调用）。先摘出 DOM 再入池，避免同一节点
-     *  挂在两个页面上；超字节/数量预算的画布直接丢弃交给 GC。 */
+     *  挂在两个页面上；超字节/数量预算的画布按「最小者先出」裁剪。
+     *
+     *  为什么按面积而不是按入池先后：池的价值 = 省下的一次 backing-store 重分配，
+     *  而重分配代价与像素数成正比。4K 视口下同一池里会同时出现 0.5x 占位
+     *  （1904×2695 ≈ 20MB）与整页（3808×5389 ≈ 78MB）：FIFO 裁剪会把 78MB 那块
+     *  丢掉、留下两块占位，于是下一次整页获取必然 miss（实测池命中 0/8）。
+     *  按最小者先出后，整页画布始终留在池里，占位画布在需要时再分配。
+     *
+     *  字节预算至少保留一块：4K 单块就超过档位上限（78MB > balanced 48MB），
+     *  「一块都不许留」会让池的意义整个归零。与 _dr_defer_commit 的
+     *  「字节上限至少保留 1 条」同一原则。1080p 下单块 ~20MB 远低于上限，
+     *  裁剪结果与旧行为逐项一致。 */
     _release_display_canvas(c) {
         if (!c || c.__pooled) return;
         // 默认 300×150 / 空画布没有可复用 backing store，入池只会用零字节
@@ -86,16 +97,31 @@ const cache_methods = {
         if (c.__vp_default_canvas) return;
         if (c.parentNode) c.parentNode.removeChild(c);
         const bytes = c.width * c.height * 4;
-        if (bytes > this._display_canvas_pool_max_bytes ||
-            this._display_canvas_pool.length >= this._display_canvas_pool_max_count) return;
+        const smallest = () => {
+            let mi = 0;
+            for (let i = 1; i < this._display_canvas_pool.length; i++) {
+                if (this._display_canvas_pool[i].width * this._display_canvas_pool[i].height <
+                    this._display_canvas_pool[mi].width * this._display_canvas_pool[mi].height) mi = i;
+            }
+            return mi;
+        };
+        if (this._display_canvas_pool.length >= this._display_canvas_pool_max_count) {
+            const mi = smallest();
+            const min = this._display_canvas_pool[mi];
+            if (min.width * min.height >= c.width * c.height) return;  // 新块更小：不留也罢
+            this._display_canvas_pool.splice(mi, 1);
+            this._display_canvas_pool_bytes -= min.width * min.height * 4;
+            min.__pooled = false;
+        }
         c.__pooled = true;
         this._display_canvas_pool.push(c);
         this._display_canvas_pool_bytes += bytes;
-        while (this._display_canvas_pool_bytes > this._display_canvas_pool_max_bytes &&
-               this._display_canvas_pool.length) {
-            const c0 = this._display_canvas_pool.shift();
-            this._display_canvas_pool_bytes -= c0.width * c0.height * 4;
-            c0.__pooled = false;
+        while (this._display_canvas_pool.length > 1 &&
+               this._display_canvas_pool_bytes > this._display_canvas_pool_max_bytes) {
+            const mi = smallest();
+            const victim = this._display_canvas_pool.splice(mi, 1)[0];
+            this._display_canvas_pool_bytes -= victim.width * victim.height * 4;
+            victim.__pooled = false;
         }
     },
 
@@ -126,6 +152,27 @@ const cache_methods = {
         const e = this._page_bitmap_cache.get(page_index);
         if (!e || e.pm !== this.page_manager || e.css_w !== css_w || e.dpr < min_dpr) return null;
         e.last_use = performance.now();
+        return e;
+    },
+
+    /**
+     * 只读借用：给缩略图这类**次级消费方**用——它只把位图画进自己的小画布，
+     * 不参与正文的渲染/回贴决策。
+     *
+     * 与 get/peek 的区别：
+     *  - 不要求 css_w/dpr 匹配：缩略图框最大 240px，任何密度的整页位图都够用；
+     *  - **不刷新 last_use**：侧边栏一次扫过十几页，若把它们的 LRU 顺序全部提前，
+     *    真正要被回访的正文页反而被挤出去。缩略图是顺手复用，不该改变正文缓存的
+     *    淘汰顺序。
+     *
+     * 尺寸无效（含已被 close 的位图，其 width/height 归零）一律视为未命中。
+     * 调用方只许 drawImage，**绝不能 close**：位图归 _page_bitmap_cache 所有，
+     * 随时可能被 LRU 驱逐并关闭，因此必须同步画完、不能跨 await 持有引用。
+     */
+    _bitmap_cache_borrow(page_index) {
+        const e = this._page_bitmap_cache.get(page_index);
+        if (!e || e.pm !== this.page_manager) return null;
+        if (!e.bitmap || !(e.bitmap.width > 0) || !(e.bitmap.height > 0)) return null;
         return e;
     },
 

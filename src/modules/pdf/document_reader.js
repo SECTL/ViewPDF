@@ -186,6 +186,10 @@ class DocumentReaderManager {
         this._open_watchdog_timer = null;    // 开页自愈看门狗定时器
         this._last_resize_base_w = -1;       // 上次重布局的基准页宽（未变化则跳过重量通道）
         this._last_resize_container_h = -1;  // 上次重布局的容器高（高度变化仅需轻量校正）
+        // 基准页宽（_get_page_base_width）缓存：读 clientWidth 会强制同步布局，
+        // 而它在可见页扫描里被逐页调用。唯一失效入口是 layout.js 的
+        // _invalidate_base_width_cache()，全部失效源见那里的注释。
+        this._base_width_cache = null;
         this._toolbar_band_observer = null;  // 工具栏尺寸观测（驱动侧边栏让位高度）
         this._page_rotation = 0;    // 页面旋转（0/90/180/270），随文档持久化
         this._reader_confirm_settle = null;  // 在飞的确认弹窗结算函数（防 Promise 悬挂）

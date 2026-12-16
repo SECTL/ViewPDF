@@ -7,9 +7,45 @@
 import { history_state } from '../../history.js';
 
 const layout_methods = {
+    /**
+     * 基准页宽 = 容器可见宽度 - 32。
+     *
+     * 读 clientWidth 会强制同步布局，而本方法是可见页扫描的逐页依赖
+     * （_resize_page_layout 每页一次），所以按实例缓存。
+     *
+     * 缓存生命周期：首次读取时填入，唯一的失效入口是
+     * _invalidate_base_width_cache()（全部失效源列在那里）。
+     * 缓存的是**数值**，容器对象本身只在 init() 里赋值；每次 open 都会
+     * _setup_container_resize_observer → _teardown（失效），所以换文档/
+     * 换容器不可能沿用旧值。
+     */
     _get_page_base_width() {
         if (!this._scroll_container) return 800;
-        return Math.max(200, this._scroll_container.clientWidth - 32);
+        if (this._base_width_cache !== null && this._base_width_cache !== undefined) {
+            return this._base_width_cache;
+        }
+        this._base_width_cache = Math.max(200, this._scroll_container.clientWidth - 32);
+        return this._base_width_cache;
+    },
+
+    /**
+     * 基准页宽缓存的**唯一**失效入口。
+     *
+     * 缓存值只取决于滚动容器的 clientWidth，所以全部失效源就是
+     * 「容器几何可能变了」的每一个入口：
+     *  1. _on_reader_geometry_changed()：ResizeObserver 观测 _scroll_container
+     *     的回调、以及无 ResizeObserver 环境的 window resize 回退，都汇聚到这里；
+     *  2. ResizeObserver 回调里的比较读：必须先失效再读，否则缓存把「尺寸已变」
+     *     判成「没变」，回调直接早退，失效永远传不出去（缓存自锁）；
+     *  3. _setup_container_resize_observer() / _teardown_container_resize_observer()：
+     *     观测的起止（打开/关闭文档）。关闭期间窗口 resize 无人观测，下次 open
+     *     必须重读，不能沿用上一份文档的宽度。
+     *
+     * 容器宽度没有其它变化途径：面板显隐、工具栏换行、窗口缩放都会改变容器
+     * 自身尺寸，由同一个 observer 覆盖，因此不需要时间兜底。
+     */
+    _invalidate_base_width_cache() {
+        this._base_width_cache = null;
     },
 
     _refresh_page_aspect(page_data) {
@@ -91,6 +127,10 @@ const layout_methods = {
         if (typeof ResizeObserver !== 'undefined') {
             this._container_resize_observer = new ResizeObserver(() => {
                 if (!this.is_open) return;
+                // 容器尺寸可能已变：先把基准页宽缓存作废再比较，否则这里读到
+                // 旧缓存值、与 _last_resize_base_w 相等时直接早退，失效就永远
+                // 传不出去（见 _invalidate_base_width_cache 的失效源 2）。
+                this._invalidate_base_width_cache();
                 // observe() 的首次回调报告的是当前尺寸：与上次重布局基准一致时
                 // （正常重开场景）直接跳过，避免打开流程中被插入冗余重布局；
                 // 尺寸确实变化（如关闭期间窗口被调整）则照常进入响应管线
@@ -109,6 +149,9 @@ const layout_methods = {
     },
 
     _teardown_container_resize_observer() {
+        // 观测结束即作废基准页宽缓存：关闭期间窗口 resize 无人观测，
+        // 下次 open 必须重读容器宽度（见 _invalidate_base_width_cache 的失效源 3）。
+        this._invalidate_base_width_cache();
         if (this._container_resize_observer) {
             try { this._container_resize_observer.disconnect(); } catch (_) {}
             this._container_resize_observer = null;
@@ -136,6 +179,10 @@ const layout_methods = {
     },
 
     _on_reader_geometry_changed() {
+        // 容器几何变化的统一入口：基准页宽缓存必须**同步**作废。
+        // 轻量通道的 rAF 可能晚一帧，这一帧里 _dr_update_move_bound /
+        // _resize_page_layout 仍会读到旧宽度。
+        this._invalidate_base_width_cache();
         // 轻量通道：每帧最多一次，拖拽/动画期间保持视觉正确
         if (this._resize_light_raf === null) {
             this._resize_light_raf = requestAnimationFrame(() => {
