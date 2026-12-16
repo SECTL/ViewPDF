@@ -33,6 +33,12 @@ const M = [
         from: 'this._prerender_queue_max = 24;',
         to: 'this._prerender_queue_max = 6;',
     },
+    {
+        label: '换目标时无视保留集合（连可见页/仍选中的页一起取消重派）',
+        expect: '保留集合里的页仍在队列',
+        from: 'if (!item.is_prerender ||\n                (keep_page_indices && keep_page_indices.has(item.pageNum - 1))) {',
+        to: 'if (!item.is_prerender) {',
+    },
 ];
 
 let pass = 0, fail = 0;

@@ -311,7 +311,7 @@ const layout_methods = {
      * style 是上一次应用的产物，比例更新后回读会把过期值当成目标，触发
      * "无变化"提前返回，页盒永久停留旧比例（resize 后部分页面长宽错误的根源）。
      */
-    _resize_page_layout(page_index, new_w, bulk = false) {
+    _resize_page_layout(page_index, new_w, bulk = false, skip_render = false) {
         const page_data = this.page_manager.pages_list[page_index];
         if (!page_data?.page_element) return;
 
@@ -350,8 +350,16 @@ const layout_methods = {
         }
         if (page_data.is_visible || this._is_page_near_active(page_index, this._tile_keep_distance)) {
             this._init_page_tiles(page_index);
-            if (page_data.render_mode === 'pdfjs' && page_data.is_visible) {
-                this._render_pdf_page_direct(page_index, true);
+            // skip_render：调用方（_on_page_visible）紧接着会按最新参数自行派发渲染。
+            // 这里再 force 一次时，前一次渲染的参数快照还没建立（_render_pdf_page_direct
+            // 在首个 await 之后才写 inflight），去重守卫拦不住 → 同一页同一参数两次
+            // 栅格化，先完成的那次因 seq 前移被丢弃。
+            if (page_data.render_mode === 'pdfjs' && page_data.is_visible && !skip_render) {
+                // 不 force：已有达标的成图时，force 会绕过 _render_pdf_page_direct 的
+                // 参数守卫，对同一页同一参数再栅格化一遍（先完成的那次被 seq 丢弃）。
+                // 页盒真的变了的话 css_w 随之变化，参数守卫照样会触发重渲染；
+                // 在途的旧参数渲染由提交后的收敛检查跟进接管。
+                this._render_pdf_page_direct(page_index);
             }
             this._update_overlay_size(page_index);
         }
@@ -619,6 +627,10 @@ const layout_methods = {
         const canvas_y = this.dr_canvas_y || 0;
         this._cached_container_rect = cr ? {
             top: cr.top, bottom: cr.bottom, left: cr.left, right: cr.right,
+            // client_w 惰性填充（_scroll_to_page 首次需要时才读一次）：容器宽与
+            // 边框盒可能差一个滚动条宽，不能用 right-left 近似；但也不是每个
+            // 几何消费者都要它，提前读就多一次强制布局（缩放轨迹根本不翻页）。
+            client_w: null,
             base_wrapper_top: wr?.top ?? cr.top,
             base_canvas_y: canvas_y,
             wrapperTop: wr?.top ?? cr.top

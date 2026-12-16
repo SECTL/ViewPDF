@@ -499,11 +499,20 @@ export class PdfRenderWorkerHost {
     }
 
     /** 换翻页目标时清掉旧的排队预渲染（保留正文请求），避免 ±10 窗口
-     *  跨多次翻页不断积压。在途的不动：它很快完成，且可能正是新窗口内的页。 */
-    cancel_queued_prerenders() {
+     *  跨多次翻页不断积压。在途的不动：它很快完成，且可能正是新窗口内的页。
+     *
+     *  @param {Set<number>|null} [keep_page_indices] - 仍然需要的页（页索引）。
+     *    调用方目前只传「当前可见页」：它们的写入者可能正是排队中的预渲染，
+     *    取消会让可见页变成「空白且无写入者」。其余排队项照常清掉。
+     */
+    cancel_queued_prerenders(keep_page_indices = null) {
         const keep = [];
         for (const item of this._queue) {
-            if (!item.is_prerender) { keep.push(item); continue; }
+            if (!item.is_prerender ||
+                (keep_page_indices && keep_page_indices.has(item.pageNum - 1))) {
+                keep.push(item);
+                continue;
+            }
             const p = this._pending.get(item.reqId);
             this._pending.delete(item.reqId);
             if (this._by_page.get(item.key) === item.reqId) this._by_page.delete(item.key);

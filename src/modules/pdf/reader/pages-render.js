@@ -506,8 +506,20 @@ const pages_render_methods = {
                 });
             };
 
+            if (this._idle_batch_left > 0) {
+                // 同一个 idle 回调里继续消费：旧实现每页申请一个 idle 回调
+                // （rIC + timeout 记账），队列 16 页就是 16 个回调。一次空闲里
+                // 连做几页（受下面 rIC 的 deadline 语义约束的是单页栅格化本身，
+                // 它跑在渲染线程上）不改变顺序，只减少回调开销。
+                this._idle_batch_left--;
+                prerender_fn();
+                return;
+            }
             if (window.requestIdleCallback) {
-                window.requestIdleCallback(prerender_fn, { timeout: 1000 });
+                window.requestIdleCallback(() => {
+                    this._idle_batch_left = 2;
+                    prerender_fn();
+                }, { timeout: 1000 });
             } else {
                 // 降级：使用 setTimeout
                 setTimeout(prerender_fn, 50);
@@ -652,10 +664,13 @@ const pages_render_methods = {
      * （dist <= NAV_PRERENDER_DISTANCE），翻到时无需再升清一次。 */
     _prerender_for_navigation(target_index) {
         if (!this._prerender_enabled) return;
-        // 换目标：上一批 ±10 的排队预渲染已过期，清掉避免跨翻页不断积压；
-        // 正文请求不受影响（cancel_queued_prerenders 只剔除 is_prerender 项）。
-        this._render_host?.cancel_queued_prerenders?.();
-
+        // 连点期间不预渲染：翻页是每帧一次的目标移动，预渲染每翻一次就换一批
+        // （上一批刚排队就被下一次取消），而位图缓存只装得下最近几页，成果在
+        // 到达前必然被驱逐。此时唯一真正需要的是目标页自己的渲染，它由
+        // _on_page_visible 立即派发（worker 里可见页还优先于预渲染）。
+        // 停手 260ms 后 _dr_flipping_rapidly() 归假，落点补扫与常规预渲染接管
+        // 邻域；与紧急预渲染泵连点期屏蔽是同一条理由（见 _check_page_visibility）。
+        if (this._dr_flipping_rapidly()) return;
         const pages = this.page_manager.pages_list;
         const prerender_indices = [];
 
@@ -694,6 +709,21 @@ const pages_render_methods = {
                     prerender_indices.push(idx);
                 }
             }
+        }
+
+        // 换目标：上一批 ±10 的排队预渲染已过期，清掉避免跨翻页不断积压；
+        // 正文请求不受影响（cancel_queued_prerenders 只剔除 is_prerender 项）。
+        // 例外：当前**可见**页的排队预渲染不能取消——可见页的写入者可能正是它
+        // （_on_page_visible 在已有在途承诺且参数一致时不再另派），取消后这一页
+        // 就变成「可见、空白、无写入者」，要等下一次扫描才恢复。
+        // 可见集取扫描维护的 _dr_prev_visible（动画期是并集，再按 is_visible 收敛），
+        // 不遍历全文档：翻页是热路径，O(页数) 的循环在长文档上纯属浪费。
+        {
+            const keep_visible = new Set();
+            for (const i of this._dr_prev_visible || []) {
+                if (pages[i]?.is_visible) keep_visible.add(i);
+            }
+            this._render_host?.cancel_queued_prerenders?.(keep_visible);
         }
 
         if (prerender_indices.length === 0) return;
@@ -778,6 +808,7 @@ const pages_render_methods = {
     _cancel_prerender() {
         this._prerender_queue = [];
         this._is_prerendering = false;
+        this._idle_batch_left = 0;
         this._dr_stop_prerender_pump();
         // 关文档：离屏 idle 换帧的标记一并作废（它不持有位图，位图归位图缓存，
         // 关闭时由 _bitmap_cache_clear 统一释放；跨文档的旧标记只会指向已销毁的页）
@@ -1053,7 +1084,7 @@ const pages_render_methods = {
                     !(this._pending_first_render && page_index === this.active_page_index)) {
                     this._dr_defer_tile_init(page_index);
                 } else {
-                    this._resize_page_layout(page_index, this._get_page_base_width());
+                    this._resize_page_layout(page_index, this._get_page_base_width(), false, true);
                     // 不得无条件再初始化一次：_resize_page_layout 在盒尺寸/批注
                     // 基准需要对齐时会自行 _init_page_tiles（内部还会先 destroy），
                     // 此处再无条件补一次 = 同一页同一帧被完整重建两遍。

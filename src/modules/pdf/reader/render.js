@@ -187,6 +187,11 @@ const render_methods = {
         const clamp_motion = (d) => {
             if (page_index === this._dr_flip_target) return d;
             if (page_data.pdf_render_css_width > 0 || is_prerender) return d;
+            // 翻页动画期间可见页同样豁免：程序化翻页是单帧冲量，可见页就在目标 ±1，
+            // 按运动期上限先渲 0.75x 必在两帧内被全量升清取代（两次栅格化 + 两次
+            // 画布换尺寸）。只在动画真的在进行时豁免（_dr_flip_anim_timer 非空），
+            // 滚动/惯性中的离屏页、以及没有翻页动画时的可见页照常降密度。
+            if (page_data.is_visible && this._dr_flip_anim_timer !== null) return d;
             return d > cap ? cap : d;
         };
         if (is_prerender) {
@@ -472,6 +477,10 @@ const render_methods = {
                     page_data._vp_render_path = 'worker';
                     return;
                 }
+                // 被更新的渲染接管（seq 前移）：旧结果在提交时注定被丢弃，
+                // 不得再落到主线程栅格化一遍（那是同步阻塞渲染主线程的整页工作）。
+                // 只有「渲染线程不可用/打开失败」才该回退主线程，此时 seq 未变。
+                if (page_data.pdf_render_seq !== my_seq) return;
                 // else：走下方主线程路径（worker 失败时才回退）
             }
 

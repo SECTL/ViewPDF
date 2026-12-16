@@ -833,6 +833,9 @@ const sidebar_methods = {
      */
     _schedule_sidebar_thumb_prefetch() {
         if (!this.is_open || this._sidebar_prefetch_idle !== null) return;
+        // 连点翻页期不预取：当前页每帧都在变，预取窗口随之整批作废，而缩略图
+        // 渲染还要和正文抢渲染线程。停手后落点补扫会重新武装。
+        if (this._dr_flipping_rapidly()) return;
         if (document.getElementById('drPageSidebar')) return; // 已打开：交给正常加载流程
         const run = () => {
             this._sidebar_prefetch_idle = null;

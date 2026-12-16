@@ -19,8 +19,12 @@ ok('X 居中用 (viewport_w - bounded_w) / 2',
   /this\.dr_canvas_x = \(viewport_w - bounded_w\) \/ 2/.test(SRC));
 ok('bounded_w 来自页面基准宽 × 缩放',
   /const bounded_w = this\._get_page_base_width\(\) \* s/.test(SRC));
+// viewport_w 仍必须来自容器 clientWidth（不是 window.innerWidth / wrapper 宽）。
+// 读取点现在惰性缓存在 _cached_container_rect.client_w 上：首次需要时读一次，
+// 同代几何内复用（翻页每帧都读会强制同步布局）。`(?:const )?` 同时接受
+// 直接声明与「缓存缺失时赋值」两种写法，但不放宽来源。
 ok('viewport_w 来自容器 clientWidth',
-  /const viewport_w = container\.clientWidth/.test(SRC));
+  /(?:const )?viewport_w = container\.clientWidth/.test(SRC));
 
 console.log('--- 数值验证（页面宽于/窄于视口）---');
 const centerX = (vw, baseW, s) => (vw - baseW * s) / 2;

@@ -311,6 +311,15 @@ const cache_methods = {
         const css_w = page_data.pdf_render_css_width;
         const dpr = page_data.pdf_render_dpr;
         const w = canvas.width, h = canvas.height;
+        // 缓存装不下的页不留档：位图缓存最多保留 reach 页，比 active 更远的页即使
+        // 此刻留档，下一次 put 也会把它驱逐；而 GPU→CPU 回读（createImageBitmap）
+        // 是同步的大开销，为一张注定被扔掉、回访时照常重栅格化的位图付它不值。
+        // reach 用当前页字节保守估算（与 _bitmap_cache_put 的记账同口径）。
+        {
+            const reach = Math.max(1, Math.min(this._bitmap_cache_max_entries || 1,
+                Math.floor((this._bitmap_cache_max_bytes || 0) / Math.max(1, w * h * 4))));
+            if (Math.abs(page_index - (this.active_page_index ?? page_index)) > reach) return;
+        }
         // 快照是异步的：回调里必须复查「还是同一份文档、同一页、同一代内容」。
         // 旧实现比较 pdf_render_css_width/dpr：但 _on_page_hidden 在发起快照后
         // 同步就把守卫清零了，于是每一次离场留档都被判成「页面已变」丢弃

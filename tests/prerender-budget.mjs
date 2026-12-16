@@ -93,6 +93,21 @@ console.log('\n=== 5. 换目标清理旧预渲染 ===');
     eq('在途渲染不受影响', host._inflight.size, 1);
 }
 
+/* ══════════ 6. 保留集合：仍需要的页不被取消重派 ══════════ */
+// 取消再重派 = 同一页被栅格化两次（先完成的被 seq 丢弃）。可见页的排队预渲染
+// 尤其不能取消：它可能正是该页唯一的写入者。
+console.log('\n=== 6. 换目标时保留仍需要的页 ===');
+{
+    const { host } = mkHost();
+    for (let i = 1; i <= 5; i++) host.render(i, 900, 1, true);   // 页 1 在途，页 2~5 排队
+    const queued_before = host._queue.map(it => it.pageNum);
+    eq('前置：排队 2,3,4,5', queued_before.join(','), '2,3,4,5');
+
+    host.cancel_queued_prerenders(new Set([1]));   // 页索引 1 = 页码 2
+    eq('保留集合里的页仍在队列', host._queue.map(it => it.pageNum).join(','), '2');
+    eq('保留集合外的排队预渲染全部取消', host._queue.every(it => it.is_prerender), true);
+}
+
 console.log('');
 console.log('==================== 汇总 ====================');
 console.log(`  PASS ${pass}   FAIL ${fail}`);

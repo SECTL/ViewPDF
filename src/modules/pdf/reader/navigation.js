@@ -88,12 +88,22 @@ const navigation_methods = {
         const page_top = (page_data._cached_top != null) ? page_data._cached_top : page_el.offsetTop;
         const page_h = (page_data._cached_h != null) ? page_data._cached_h : page_el.offsetHeight;
         const page_center_y = page_top + page_h / 2;
-        const viewport_center_y = container.clientHeight / 2;
+        // 容器高度取几何缓存（可见性扫描维护的同一份）：clientHeight 是强制同步
+        // 布局读，而这里每次翻页都要读一次；容器尺寸只在几何变化时变，那些入口
+        // 都会把 _cached_container_rect 置 null。缓存缺失时才现场读。
+        const cr = this._cached_container_rect;
+        const viewport_center_y = cr ? (cr.bottom - cr.top) / 2 : container.clientHeight / 2;
 
         // X 方向也居中：页面按基准宽铺满时 (viewport_w - bounded_w)/2 是正留白，
         // 缩放后页面宽于视口时是负值（中心对齐）。旧实现固定 x=0，页面比视口宽
         // 时就变成左对齐——这正是「部分 PDF 打开后偏左」的根因。
-        const viewport_w = container.clientWidth;
+        // 宽度与高度同源取几何缓存（容器尺寸只在几何变化时变，入口都会置空缓存）。
+        // client_w 惰性填充：这次读到的值随该代 rect 缓存，后续翻页零布局读。
+        let viewport_w = cr ? cr.client_w : null;
+        if (viewport_w == null) {
+            viewport_w = container.clientWidth;
+            if (cr) cr.client_w = viewport_w;
+        }
         const bounded_w = this._get_page_base_width() * s;
         this.dr_canvas_x = (viewport_w - bounded_w) / 2;
         this.dr_canvas_y = viewport_center_y - page_center_y * s;
