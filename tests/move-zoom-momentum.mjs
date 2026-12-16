@@ -205,6 +205,8 @@ function make(over = {}) {
                 invalidate_transform() { self.overlay_inv++; },
                 show() { self.overlay_show++; },
                 hide() {},
+                // 真实 OverlayManager 的 API：缩放收尾必须按最终比例重算 DPR
+                sync_dpr_now(scale) { self.overlay_sync = scale; },
             },
         },
         _dr_stop_prerender_pump() { self.pump_stops++; },
@@ -222,6 +224,14 @@ function make(over = {}) {
         _dr_mark_render_gesture() {},
         _dr_enable_smooth_transform() {},
         _dr_set_zooming() { self._dr_is_zooming = true; },
+        // 批注模式的立即收尾：完整行为（overlay DPR / 批量升清）由
+        // annotate-pinch-blank-probe.mjs 执行真实方法覆盖；这里只保留本文件
+        // 断言需要的收尾语义。
+        _dr_finish_zooming_now() {
+            self._dr_cancel_zoom_debounce();
+            self._check_page_visibility();
+            self._dr_schedule_disable_smooth_transform();
+        },
         _ensure_container_rect() {},
         _dr_flush_deferred_commits() {},
         ...over,

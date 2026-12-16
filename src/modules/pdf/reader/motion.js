@@ -289,45 +289,87 @@ const motion_methods = {
                 return;
             }
             this._zoom_complete_timer = null;
-            this._dr_is_zooming = false;
-            if (this.batch_draw) {
-                // 缩放结束后按统一控制器重算 overlay DPR 再恢复显示
-                this.batch_draw.overlay.sync_dpr_now(this.dr_scale || 1);
-                this.batch_draw.overlay.show();
-            }
-            // 缩放结束后批量重绘可见页 + 更新 tile DPR
-            this._check_page_visibility();
-            // 先回贴手势期挂起的渲染结果（此时静默窗口已过，同步回贴；
-            // 否则 _dr_commit_pending 守卫会挡住下方批量刷新）
-            this._dr_flush_deferred_commits();
-            this._render_host?.set_throttled?.(false);
-            for (const i of this._pages_with_tiles) {
-                const pd = this.page_manager.pages_list[i];
-                if (pd && (pd.is_visible || this._is_page_near_active(i, this._tile_keep_distance))) {
-                    pd.tile_renderer?.update_visible_tile_dpr(this.dr_scale, false, true);
-                }
-            }
-            // PDF 背景：按新缩放刷新可见页分辨率（非强制；守卫过滤参数未变化的页）。
-            // 派发顺序 = 活动页最先：worker 队列是 unshift 插队（后调用先派发），
-            // 因此按「距活动页由远到近」发起，让活动页最后入队、最先渲染——
-            // 频繁缩放后用户视线所在页立即升清，边缘页随后跟上
-            {
-                const pages = this.page_manager.pages_list;
-                const lo = Math.max(0, this.active_page_index - this._image_keep_distance);
-                const hi = Math.min(pages.length - 1, this.active_page_index + this._image_keep_distance);
-                const cands = [];
-                for (let i = lo; i <= hi; i++) {
-                    const pd = pages[i];
-                    if (pd?.is_visible && pd.render_mode === 'pdfjs') cands.push(i);
-                }
-                cands.sort((a, b) =>
-                    Math.abs(b - this.active_page_index) - Math.abs(a - this.active_page_index));
-                for (const i of cands) {
-                    this._render_pdf_page_direct(i);
-                }
-            }
+            this._dr_finish_zooming();
         };
         this._zoom_complete_timer = setTimeout(finish, 150);
+    },
+
+    /**
+     * 缩放收尾：恢复 overlay（按最终比例重算 DPR）、批量重扫/升清、回贴挂起提交。
+     *
+     * 由两条路径共用：
+     *   - `_dr_set_zooming` 的 150ms 延迟收尾（滚轮缩放：停手后可能还有下一格）；
+     *   - `_dr_finish_zooming_now`（捏合抬手：手势已真正结束）。
+     * 两条路径的收尾内容必须完全一致，否则「延迟收尾」与「立即收尾」会静默漂移。
+     */
+    _dr_finish_zooming() {
+        this._dr_is_zooming = false;
+        // 手势已结束：静默窗口一并清掉。延迟收尾到期时它本就已过期，
+        // 立即收尾（捏合抬手）时它可能还剩 ~120ms，留着会挡住下面的真实升清。
+        this._render_pause_until = 0;
+        if (this.batch_draw) {
+            // 缩放结束后按统一控制器重算 overlay DPR 再恢复显示
+            this.batch_draw.overlay.sync_dpr_now(this.dr_scale || 1);
+            this.batch_draw.overlay.show();
+        }
+        // 缩放结束后批量重绘可见页 + 更新 tile DPR
+        this._check_page_visibility();
+        // 先回贴手势期挂起的渲染结果（此时静默窗口已过，同步回贴；
+        // 否则 _dr_commit_pending 守卫会挡住下方批量刷新）
+        this._dr_flush_deferred_commits();
+        this._render_host?.set_throttled?.(false);
+        for (const i of this._pages_with_tiles) {
+            const pd = this.page_manager.pages_list[i];
+            if (pd && (pd.is_visible || this._is_page_near_active(i, this._tile_keep_distance))) {
+                pd.tile_renderer?.update_visible_tile_dpr(this.dr_scale, false, true);
+            }
+        }
+        // PDF 背景：按新缩放刷新可见页分辨率（非强制；守卫过滤参数未变化的页）。
+        // 派发顺序 = 活动页最先：worker 队列是 unshift 插队（后调用先派发），
+        // 因此按「距活动页由远到近」发起，让活动页最后入队、最先渲染——
+        // 频繁缩放后用户视线所在页立即升清，边缘页随后跟上
+        {
+            const pages = this.page_manager.pages_list;
+            const lo = Math.max(0, this.active_page_index - this._image_keep_distance);
+            const hi = Math.min(pages.length - 1, this.active_page_index + this._image_keep_distance);
+            const cands = [];
+            for (let i = lo; i <= hi; i++) {
+                const pd = pages[i];
+                if (pd?.is_visible && pd.render_mode === 'pdfjs') cands.push(i);
+            }
+            cands.sort((a, b) =>
+                Math.abs(b - this.active_page_index) - Math.abs(a - this.active_page_index));
+            for (const i of cands) {
+                this._render_pdf_page_direct(i);
+            }
+        }
+        // 手势已结束：will-change 也该释放（否则这个合成层提示会一直留到下一次手势）
+        this._dr_schedule_disable_smooth_transform();
+    },
+
+    /**
+     * 立即完成缩放收尾，不等 150ms。
+     *
+     * 捏合抬手是「手势真的结束」，与滚轮缩放的「停手后可能还有下一格」不同。
+     * 批注/擦除模式在捏合结束后**没有**任何拖拽/惯性分支会再次落盘几何：旧实现
+     * 只调 `_dr_cancel_zoom_debounce()` 取消 150ms 收尾，等于把唯一一次批量刷新
+     * 与补扫也取消了，只能等 120ms 的 `_dr_on_render_resume` 兜底（真机上常被
+     * 手势帧挤后），overlay DPR 则永远停在旧密度。移动模式仍有拖拽/惯性续接，
+     * 保持原来的取消语义。
+     * @returns {boolean} 是否真的结束了一轮缩放
+     */
+    _dr_finish_zooming_now() {
+        if (this._zoom_complete_timer !== null) {
+            clearTimeout(this._zoom_complete_timer);
+            this._zoom_complete_timer = null;
+        }
+        if (!this._dr_is_zooming) return false;
+        // 最后一帧的 transform rAF 可能还没落地（它正是被 33ms 限频挡掉的那一帧），
+        // 容器矩形缓存会停在上一次扫描的位移上。落点补扫必须强制重测，
+        // 与翻页动画结束 / overscroll 回弹补扫同一口径。
+        this._dr_transform_changed = true;
+        this._dr_finish_zooming();
+        return true;
     },
 
     /** 撤销、翻页等操作应强制立即重绘，取消缩放延迟 */
@@ -339,8 +381,11 @@ const motion_methods = {
         // 因缩放而隐藏的 overlay 需在此恢复，否则触控捏合（取消 150ms 定时器）
         // 后 overlay 会永久保持 hidden，导致之后书写无实时预览
         if (this._dr_is_zooming) {
-        this._dr_is_zooming = false;
+            this._dr_is_zooming = false;
             if (this.batch_draw) {
+                // 与 _dr_finish_zooming 同一口径：只 show 不重算 DPR 会让覆盖层
+                // 停在旧密度（取消路径同样刚经历过缩放，如 Ctrl+0 / 翻页强制重绘）。
+                this.batch_draw.overlay.sync_dpr_now(this.dr_scale || 1);
                 this.batch_draw.overlay.show();
             }
             // 捏合被取消（翻页/撤销等强制路径）：挂起的渲染结果与暂停窗口

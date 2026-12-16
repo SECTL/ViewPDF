@@ -795,6 +795,16 @@ for (const u of UNITS) {
 // 才有意义。prerender_scheduled 的变化不是缩放期派发（_schedule_prerender
 // 在缩放中整段返回，见 zoom-raster-probe 的 D 场景），而是补扫更新滚动状态后
 // 停稳时队列能填满 prerender_urgent_span（16）。
+//
+// timer_arm 24→29（2026-12 批注捏合白屏修复后重测，只改本项、total 不动）：
+// 收尾方法 _dr_finish_zooming 末尾新增 _dr_schedule_disable_smooth_transform()，
+// 手势结束后释放 will-change 合成层。12 帧轨迹有 3 次停顿收尾 → 3 次真实
+// setTimeout；其中前两次在下一次缩放帧被 _dr_enable_smooth_transform 清掉
+// （新手势接管 will-change 窗口，不清就会在用户还在缩放时摘掉合成层），
+// clearTimeout 与 setTimeout 同样计入 timer_arm（计数口径），故合计 +5。
+// 这不是重复排定时器：_dr_schedule_disable_smooth_transform 已有「id 非空
+// 只后移截止时间、不重建」的合并逻辑；且批注模式只剩一指按住时，
+// onPinchCompleted 的收尾分支不会执行，收尾里的这一次调度是唯一的释放点。
 const BASELINE = {
     total: 99671,
     units: {
@@ -818,7 +828,7 @@ const BASELINE = {
         move_bound_compute: 14,
         mark_interaction: 12,
         gesture_mark: 12,
-        timer_arm: 24,
+        timer_arm: 29,
         visibility_scan: 20,
     },
 };

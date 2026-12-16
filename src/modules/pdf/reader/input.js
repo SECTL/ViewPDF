@@ -380,7 +380,15 @@ const input_methods = {
         pinch.onPinchCompleted = () => {
             if (!this.is_open) return;
             this.dr_is_scaling = false;
-            this._dr_cancel_zoom_debounce();
+            if (this.draw_mode === 'move') {
+                this._dr_cancel_zoom_debounce();
+            } else {
+                // 批注/擦除模式没有后续的拖拽/惯性分支来落盘几何：捏合抬手就是
+                // 手势终点，必须立即跑完同一次收尾（overlay DPR / 补扫 / 升清）。
+                // 只取消 150ms 收尾会让可见新页停在「空白且无写入者」，直到
+                // 120ms 的恢复补扫兜底（真机上常被手势帧挤后）或下一次触摸。
+                this._dr_finish_zooming_now();
+            }
 
             // 双指手势到此结束。移动模式下紧接着的只剩单指拖拽或松手，
             // 都属于新手势：不清掉这个标记，_dr_start_momentum 的双指守卫

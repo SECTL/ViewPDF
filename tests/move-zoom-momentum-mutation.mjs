@@ -112,7 +112,7 @@ const M = [
     {
         label: '_dr_cancel_zoom_debounce 不复位 _dr_is_zooming',
         expect: '_dr_is_zooming 被 _dr_cancel_zoom_debounce 收尾',
-        from: '        if (this._dr_is_zooming) {\n        this._dr_is_zooming = false;',
+        from: '        if (this._dr_is_zooming) {\n            this._dr_is_zooming = false;',
         to: '        if (this._dr_is_zooming) {',
     },
     {
