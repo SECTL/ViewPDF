@@ -537,6 +537,12 @@ class RealtimeBatchDrawManager {
             this.overlay.ctx.stroke();
         }
 
+        // 把本帧已画内容的包围盒交给覆盖层：DPR / 视口尺寸变化时
+        // _apply_geometry 只快照这块区域，而不是 4K 下的整张覆盖层。
+        if (this._dirtyBoundsCanvas && this.overlay.note_content_bounds) {
+            this.overlay.note_content_bounds(this._dirtyBoundsCanvas);
+        }
+
         if (eraseByTile && eraseByTile.size > 0) {
             const tr = this._get_active_tile_renderer();
             if (tr) {
@@ -693,7 +699,11 @@ class RealtimeBatchDrawManager {
         }
 
         this.batch_draw_handle_flush();
-        this.overlay.sync_transform();
+
+        // 这里曾经再 sync_transform() 一次，只为随后的 clear_overlay()：
+        // 清除本身不需要变换（有缓存就按缓存反算，没有才为脏区取一次），
+        // 而 sync 会先把空闲隐藏的画布解除隐藏，紧接着又被清空隐藏 ——
+        // 一次无意义的可见性翻转 + 矩阵写入，还让重复收尾的全量清无法短路。
 
         // 这里曾经先画「收笔尾巴」（最后一小段 quadratic），再在同一同步块里
         // clear_overlay() 把整片脏区清掉 —— 尾巴从未被呈现过一帧，纯属每笔

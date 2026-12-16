@@ -30,7 +30,7 @@ let _strokePathCache = new WeakMap();
  */
 export function invalidate_stroke_path_cache() {
     _strokePathCache = new WeakMap();
-    _runPathCache = new WeakMap();
+    _runSegCache = new WeakMap();
     bump_stroke_geometry_version();
 }
 
@@ -54,20 +54,24 @@ function _get_stroke_path(stroke) {
 }
 
 /**
- * 变宽笔画的「线宽 run」Path2D 缓存。
+ * 变宽笔画的「线宽 run 分段 + 每段 Path2D」缓存。
  *
  * 变宽分支把每个点都与当前 run 的起始线宽比较（差 ≥ 0.5 就另起一段），
- * 所以 run 的边界只由点集与宽度数组决定。每段 run 的几何是纯内容坐标，
- * 与瓦片 / DPR / 缩放无关 —— 同一笔在「命中瓦片数 × 重建次数」上复用同一批
- * Path2D，而不是每块瓦片都把整笔逐点重发一遍 quadraticCurveTo。
+ * 所以 run 的边界只由点集与宽度数组决定，与瓦片 / DPR / 缩放全都无关。
+ * 此前只缓存每段 run 的 Path2D，分段本身（逐点读 storedWidths、比较线宽）
+ * 每次渲染都重跑：同一笔在「命中瓦片数 × 重建次数」上被反复扫描。
+ * 现在分段结果整体缓存，Path2D 挂在 run 条目上，一次几何只算一遍。
  *
- * 版本判据与 _strokePathCache 相同（点数组长度 + 首尾点标识），另外带
- * 共享几何代次：原地改写 points/widths 后由
- * invalidate_stroke_path_cache() 统一作废。每个笔画最多缓存
- * _RUN_CACHE_MAX_PER_STROKE 段，超出整体清空（短 run 重建很便宜）。
+ * 版本判据与 _strokePathCache 相同（点数组长度 + 首尾点标识 + 宽度数组标识），
+ * 另外带共享几何代次：原地改写 points/widths 后由
+ * invalidate_stroke_path_cache() 统一作废。
+ *
+ * run.path 每笔最多保留 _RUN_PATH_KEEP_MAX 段：分段数正常只有个位数，
+ * 上限只防病态笔画（每点都换宽）把 Path2D 对象数量顶爆；超出部分每次重建，
+ * 不影响正确性。
  */
-let _runPathCache = new WeakMap();
-const _RUN_CACHE_MAX_PER_STROKE = 8;
+let _runSegCache = new WeakMap();
+const _RUN_PATH_KEEP_MAX = 64;
 
 const _mid_x = (p) => (p.fromX + p.toX) / 2;
 const _mid_y = (p) => (p.fromY + p.toY) / 2;
@@ -88,25 +92,39 @@ function _build_run_path(pts, start, end) {
     return path;
 }
 
-function _get_run_path(stroke, start, end, width) {
-    const pts = stroke.points;
-    const sig = `${start}_${end}_${width}`;
-    let bySig = _runPathCache.get(stroke);
-    if (!bySig) {
-        bySig = new Map();
-        _runPathCache.set(stroke, bySig);
-    }
-    const cached = bySig.get(sig);
+function _segment_runs(stroke, pts, hasStoredWidths, hasVariableWidths, baseLineWidth) {
     const version = stroke_geometry_version();
+    const last = pts[pts.length - 1];
+    const cached = _runSegCache.get(stroke);
     if (cached && cached.version === version && cached.n === pts.length &&
-        cached.first === pts[0] && cached.last === pts[pts.length - 1]) {
-        return cached.path;
+        cached.first === pts[0] && cached.last === last &&
+        cached.sw === stroke.storedWidths && cached.vw === stroke.variableWidths &&
+        cached.base === baseLineWidth) {
+        return cached.runs;
     }
-    const path = _build_run_path(pts, start, end);
-    if (bySig.size >= _RUN_CACHE_MAX_PER_STROKE) bySig.clear();
-    bySig.set(sig, {
-        version, n: pts.length, first: pts[0], last: pts[pts.length - 1], path
+    const runs = [];
+    let runStart = 0;
+    let runWidth = _point_width(stroke, 0, hasStoredWidths, hasVariableWidths, baseLineWidth);
+    for (let i = 1; i < pts.length; i++) {
+        const w = _point_width(stroke, i, hasStoredWidths, hasVariableWidths, baseLineWidth);
+        if (Math.abs(w - runWidth) >= 0.5) {
+            runs.push({ start: runStart, end: i - 1, width: runWidth, path: null });
+            runStart = i;
+            runWidth = w;
+        }
+    }
+    runs.push({ start: runStart, end: pts.length - 1, width: runWidth, path: null });
+    _runSegCache.set(stroke, {
+        version, n: pts.length, first: pts[0], last,
+        sw: stroke.storedWidths, vw: stroke.variableWidths, base: baseLineWidth, runs
     });
+    return runs;
+}
+
+function _run_path(stroke, run, index) {
+    if (run.path) return run.path;
+    const path = _build_run_path(stroke.points, run.start, run.end);
+    if (index < _RUN_PATH_KEEP_MAX) run.path = path;
     return path;
 }
 
@@ -244,25 +262,14 @@ export async function renderStrokesToContext(ctx, strokes, options = {}) {
             }
 
             // 按「线宽 run」渲染：run 的切分判据与逐点版本完全一致
-            //（每个点都与 run 起始宽度比较，差 ≥ 0.5 另起一段），每段 run
-            // 的几何走 Path2D 缓存，像素结果与逐点 beginPath/quadraticCurveTo
-            // 相同（路径完全一样，只是构建方式不同）。
-            const pts = stroke.points;
-            let runStart = 0;
-            let runWidth = _point_width(stroke, 0, hasStoredWidths, hasVariableWidths, baseLineWidth);
-            const flush_run = (runEnd) => {
-                updateContextState(ctx, { lineWidth: runWidth });
-                ctx.stroke(_get_run_path(stroke, runStart, runEnd, runWidth));
-            };
-            for (let i = 1; i < pts.length; i++) {
-                const w = _point_width(stroke, i, hasStoredWidths, hasVariableWidths, baseLineWidth);
-                if (Math.abs(w - runWidth) >= 0.5) {
-                    flush_run(i - 1);
-                    runStart = i;
-                    runWidth = w;
-                }
+            //（每个点都与 run 起始宽度比较，差 ≥ 0.5 另起一段），分段结果
+            // 与每段 Path2D 都按笔画缓存，同一笔在多块瓦片/多次重建间只算一遍。
+            const runs = _segment_runs(stroke, stroke.points, hasStoredWidths, hasVariableWidths, baseLineWidth);
+            for (let r = 0; r < runs.length; r++) {
+                const run = runs[r];
+                updateContextState(ctx, { lineWidth: run.width });
+                ctx.stroke(_run_path(stroke, run, r));
             }
-            flush_run(pts.length - 1);
             continue;
         }
 

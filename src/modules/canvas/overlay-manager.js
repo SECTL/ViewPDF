@@ -49,6 +49,18 @@ class OverlayManager {
         // 由 _forcedHidden 记录）分开，缩放隐藏不会被一次 flush 提前解除。
         this._idleHidden = false;
         this._forcedHidden = false;
+
+        // 自上次清除以来已画内容的设备像素包围盒（batch-draw 每次 flush 后喂入）。
+        // null = 未知/为空。_apply_geometry 改画布尺寸时只快照这块区域：
+        // 4K 下整张覆盖层是 33~75M 像素（132~298MB），而一笔预览只有几万像素，
+        // 全画布拷贝与回写纯属把最大的一张纹理来回搬。
+        this._contentDevice = null;
+
+        // sync_transform 写下的设备空间变换（scale*dpr 与原点），
+        // 供 clear / 内容包围盒折算复用，避免每帧重读覆盖层自身矩形。
+        this._deviceScale = 0;
+        this._deviceOx = 0;
+        this._deviceOy = 0;
     }
 
     _res() {
@@ -126,6 +138,10 @@ class OverlayManager {
         this._transformScale = 0;
         this._transformX = 0;
         this._transformY = 0;
+        // 设备空间变换缓存与它同源失效
+        this._deviceScale = 0;
+        this._deviceOx = 0;
+        this._deviceOy = 0;
         // 锚点矩形与变换同源失效：下一帧 sync_transform 重新读一次。
         this._anchorOrigin = null;
         this._anchorScale = 0;
@@ -141,6 +157,10 @@ class OverlayManager {
         this.ctx = ctx || (canvas ? canvas.getContext('2d', this._contextAttributes) : null);
         this._idleHidden = false;
         this._forcedHidden = false;
+        this._contentDevice = null;
+        this._deviceScale = 0;
+        this._deviceOx = 0;
+        this._deviceOy = 0;
         if (canvas) canvas.style.visibility = '';
         this._displayW = 0;   // 先清空旧值，让 _apply_geometry 不做「同尺寸」判定
         this._displayH = 0;
@@ -193,21 +213,32 @@ class OverlayManager {
         if (!this.canvas) { this.dpr = newDpr; return false; }
 
         const sizeChanged = (w !== prevW || h !== prevH);
+        const oldPixelW = this.canvas.width;
+        const oldPixelH = this.canvas.height;
 
-        // 快照画布复用一张 scratch：几何变化是高频路径（DPR 调整、面板几何、
-        // 黑板 resize），每次新建一张与覆盖层等大的画布（DPR 可到 6）等于
-        // 每次把整张纹理再分配一遍，瞬时显存翻倍后立刻丢弃等 GC。
+        // 快照只取「已画内容」所在区域，而不是整张覆盖层：
+        // 4K 下整张是 33~75M 像素，一笔预览只有几万像素；全画布快照等于把
+        // 最大的一张纹理再分配一遍、再拷贝一遍、再回写一遍。
+        // 快照画布按区域尺寸复用同一张 scratch（_snapshotCanvas），区域不变时
+        // 连 width/height 都不写（写一次就是一次 backing store 重分配）。
         let snapshot = null;
-        // 空闲隐藏 = 上一次 clear 之后没有任何绘制（任何绘制前都会先 sync_transform，
-        // 它会解除隐藏）。此时画布必为空，快照纯属把整张覆盖层再拷一遍。
-        if (this.ctx && !this._idleHidden && this.canvas.width > 0 && this.canvas.height > 0) {
-            if (!this._snapshotCanvas) this._snapshotCanvas = document.createElement('canvas');
-            snapshot = this._snapshotCanvas;
-            if (snapshot.width !== this.canvas.width) snapshot.width = this.canvas.width;
-            if (snapshot.height !== this.canvas.height) snapshot.height = this.canvas.height;
-            const snapCtx = snapshot.getContext('2d');
-            snapCtx.clearRect(0, 0, snapshot.width, snapshot.height);
-            snapCtx.drawImage(this.canvas, 0, 0);
+        let snapRect = null;
+        if (this.ctx && !this._idleHidden && oldPixelW > 0 && oldPixelH > 0) {
+            snapRect = this._snapshot_rect(oldPixelW, oldPixelH);
+            if (snapRect) {
+                if (!this._snapshotCanvas) this._snapshotCanvas = document.createElement('canvas');
+                snapshot = this._snapshotCanvas;
+                // 只增不减：区域在一笔之内会逐帧变大，按 64px 取整后一张 scratch
+                // 通常只分配一次；写 width/height 就是一次 backing store 重分配。
+                const needW = Math.max(64, Math.ceil(snapRect.w / 64) * 64);
+                const needH = Math.max(64, Math.ceil(snapRect.h / 64) * 64);
+                if (snapshot.width < needW) snapshot.width = needW;
+                if (snapshot.height < needH) snapshot.height = needH;
+                const snapCtx = snapshot.getContext('2d');
+                snapCtx.clearRect(0, 0, snapRect.w, snapRect.h);
+                snapCtx.drawImage(this.canvas, snapRect.x, snapRect.y, snapRect.w, snapRect.h,
+                    0, 0, snapRect.w, snapRect.h);
+            }
         }
 
         this.dpr = newDpr;
@@ -223,18 +254,84 @@ class OverlayManager {
             this.ctx.save();
             this.ctx.setTransform(1, 0, 0, 1, 0, 0);
             if (sizeChanged) {
+                // 逻辑尺寸也变了：1:1 回写（同旧实现的语义）
                 this.ctx.imageSmoothingEnabled = false;
-                this.ctx.drawImage(snapshot, 0, 0);
+                this.ctx.drawImage(snapshot, 0, 0, snapRect.w, snapRect.h,
+                    snapRect.x, snapRect.y, snapRect.w, snapRect.h);
             } else {
+                // 仅 DPR 变化：等比回写，像素级无损（不降采样、不关平滑）
                 this.ctx.imageSmoothingEnabled = true;
-                this.ctx.drawImage(snapshot, 0, 0, this.canvas.width, this.canvas.height);
+                const kx = this.canvas.width / oldPixelW;
+                const ky = this.canvas.height / oldPixelH;
+                this.ctx.drawImage(snapshot, 0, 0, snapRect.w, snapRect.h,
+                    snapRect.x * kx, snapRect.y * ky, snapRect.w * kx, snapRect.h * ky);
             }
             this.ctx.restore();
             this.ctx.imageSmoothingEnabled = false;
         }
 
+        // 回写后内容在新画布上的包围盒：DPR 变化按比例放大，尺寸变化保持原位
+        if (this._contentDevice && snapRect) {
+            const kx = oldPixelW > 0 ? this.canvas.width / oldPixelW : 1;
+            const ky = oldPixelH > 0 ? this.canvas.height / oldPixelH : 1;
+            if (sizeChanged) {
+                this._contentDevice = {
+                    x0: Math.max(0, this._contentDevice.x0),
+                    y0: Math.max(0, this._contentDevice.y0),
+                    x1: Math.min(this.canvas.width, this._contentDevice.x1),
+                    y1: Math.min(this.canvas.height, this._contentDevice.y1),
+                };
+            } else {
+                this._contentDevice = {
+                    x0: this._contentDevice.x0 * kx, y0: this._contentDevice.y0 * ky,
+                    x1: this._contentDevice.x1 * kx, y1: this._contentDevice.y1 * ky,
+                };
+            }
+        }
+
         this.invalidate_transform();
         return true;
+    }
+
+    /**
+     * 快照源区域（设备像素）：已画内容包围盒 ∩ 旧画布，外放 2px 吸收抗锯齿边缘。
+     * 内容包围盒未知时退回整张画布（安全，只是贵）——未知只可能来自
+     * 「有绘制但没经 batch-draw 通知」，不能假设为空。
+     * @returns {{x:number,y:number,w:number,h:number}|null} null = 内容全在画布外
+     */
+    _snapshot_rect(oldW, oldH) {
+        const b = this._contentDevice;
+        if (!b) return { x: 0, y: 0, w: oldW, h: oldH };
+        const pad = 2;
+        const x = Math.max(0, Math.floor(b.x0) - pad);
+        const y = Math.max(0, Math.floor(b.y0) - pad);
+        const x2 = Math.min(oldW, Math.ceil(b.x1) + pad);
+        const y2 = Math.min(oldH, Math.ceil(b.y1) + pad);
+        if (!(x2 > x) || !(y2 > y)) return null;
+        return { x, y, w: x2 - x, h: y2 - y };
+    }
+
+    /**
+     * 记录「自上次清除以来已画内容」的用户空间包围盒（batch-draw 在每次 flush
+     * 之后调用）。此刻 ctx 变换刚由 sync_transform 写好，折算成设备像素后存下，
+     * 之后即使变换被作废（缩放中）也仍指向画布上那些真实像素。
+     */
+    note_content_bounds(b) {
+        if (!b || this._deviceScale <= 0) { this._contentDevice = null; return; }
+        const s = this._deviceScale;
+        const x0 = b.x * s + this._deviceOx;
+        const y0 = b.y * s + this._deviceOy;
+        const x1 = b.x2 * s + this._deviceOx;
+        const y1 = b.y2 * s + this._deviceOy;
+        const cur = this._contentDevice;
+        if (!cur) {
+            this._contentDevice = { x0, y0, x1, y1 };
+        } else {
+            if (x0 < cur.x0) cur.x0 = x0;
+            if (y0 < cur.y0) cur.y0 = y0;
+            if (x1 > cur.x1) cur.x1 = x1;
+            if (y1 > cur.y1) cur.y1 = y1;
+        }
     }
 
     /**
@@ -337,49 +434,107 @@ class OverlayManager {
         const self = this._read_self_rect();
         const ox = originX - self.left;
         const oy = originY - self.top;
+        this._deviceScale = scale * dpr;
+        this._deviceOx = ox * dpr;
+        this._deviceOy = oy * dpr;
         this.ctx.setTransform(
-            scale * dpr, 0, 0, scale * dpr,
-            ox * dpr, oy * dpr
+            this._deviceScale, 0, 0, this._deviceScale,
+            this._deviceOx, this._deviceOy
         );
     }
 
     /**
      * 清除：dirty 为 {x,y,x2,y2} 时仅局部清除（按视图变换换算到设备像素），否则全量。
+     *
+     * 清除**不改变**当前变换：clearRect 在用户空间执行，把目标设备矩形用当前
+     * 变换的逆映射回去即可。此前这里先 setTransform(identity)、清完再让整个
+     * 变换缓存失效；现在 ctx 变换与覆盖层自身矩形保持有效，只失效锚点矩形
+     * （页面可能在两次落笔之间被平移，而平移路径不一定会调 invalidate_transform，
+     * 旧实现正是靠这里顺带失效来兜底的）。下一帧仍会重读一次锚点，但不再
+     * 重设矩阵，也不再重读覆盖层自身矩形。
      */
     clear(dirty) {
         if (!this.ctx) return;
+        // 已清空并隐藏：画布必为空，再清一次（尤其是不带脏区的全量清）纯属空转。
+        // 任何绘制前都会先 sync_transform() 解除隐藏，所以这里不会漏清真实内容。
+        if (this._idleHidden) return;
+
+        const dpr = this.dpr;
+        if (this._transformScale > 0) {
+            // ctx 的当前变换就是缓存值：直接在用户空间清除，缓存保持有效，
+            // 下一帧 sync_transform 零布局读、零矩阵写。
+            // 设备原点用 sync_transform 存下的值：覆盖层自身矩形只在几何变化时
+            // 才可能变，而几何变化一律 invalidate_transform()，没必要每次清除重读。
+            const ox = this._deviceOx;
+            const oy = this._deviceOy;
+            const s = this._deviceScale;
+            if (dirty) {
+                const x = Math.floor(dirty.x * s + ox - 1);
+                const y = Math.floor(dirty.y * s + oy - 1);
+                const w = Math.ceil((dirty.x2 - dirty.x) * s + 2);
+                const h = Math.ceil((dirty.y2 - dirty.y) * s + 2);
+                const cw = this.canvas.width;
+                const ch = this.canvas.height;
+                const clampX = Math.max(0, Math.min(x, cw));
+                const clampY = Math.max(0, Math.min(y, ch));
+                const clampW = Math.max(0, Math.min(w, cw - clampX));
+                const clampH = Math.max(0, Math.min(h, ch - clampY));
+                if (clampW > 0 && clampH > 0) {
+                    // 反算回用户空间；向外放 1 个设备像素，避免小数坐标在
+                    // clearRect 边缘留下半覆盖的抗锯齿残影。
+                    this.ctx.clearRect(
+                        (clampX - 1 - ox) / s, (clampY - 1 - oy) / s,
+                        (clampW + 2) / s, (clampH + 2) / s);
+                }
+            } else {
+                this.ctx.clearRect(
+                    (-ox - 1) / s, (-oy - 1) / s,
+                    (this.canvas.width + 2) / s, (this.canvas.height + 2) / s);
+            }
+            this._contentDevice = null;      // 画布已空
+            this._hide_after_clear();
+            // 锚点矩形可能已随平移变化：下一次 sync 必须重新读取它。
+            // 只失效锚点（旧实现是整块 invalidate_transform，连 ctx 变换与
+            // 覆盖层自身矩形一起丢）。
+            this._anchorOrigin = null;
+            this._anchorScale = 0;
+            return;
+        }
+
+        // 变换缓存无效（从未同步 / 几何刚变）：按设备空间清除，
+        // 脏区用当前视图变换换算，下一帧重新对齐。
         this.ctx.setTransform(1, 0, 0, 1, 0, 0);
         if (dirty) {
-            const { scale: s, originX, originY } = this._fetch_view_transform();
-            const dpr = this.dpr;
-            // 与 sync_transform 一致：锚点坐标必须折算到覆盖层画布自身坐标系，
-            // 否则覆盖层不在视口 (0,0) 时脏区清错位，残留上一笔预览残影。
+            const t = this._fetch_view_transform();
             const self = this._read_self_rect();
-            const ox = (originX - self.left) * dpr;
-            const oy = (originY - self.top) * dpr;
-            const x = Math.floor(dirty.x * s * dpr + ox - 1);
-            const y = Math.floor(dirty.y * s * dpr + oy - 1);
-            const w = Math.ceil((dirty.x2 - dirty.x) * s * dpr + 2);
-            const h = Math.ceil((dirty.y2 - dirty.y) * s * dpr + 2);
+            const s = t.scale * dpr;
+            const ox = (t.originX - self.left) * dpr;
+            const oy = (t.originY - self.top) * dpr;
+            const x = Math.floor(dirty.x * s + ox - 1);
+            const y = Math.floor(dirty.y * s + oy - 1);
+            const w = Math.ceil((dirty.x2 - dirty.x) * s + 2);
+            const h = Math.ceil((dirty.y2 - dirty.y) * s + 2);
             const cw = this.canvas.width;
             const ch = this.canvas.height;
             const clampX = Math.max(0, Math.min(x, cw));
             const clampY = Math.max(0, Math.min(y, ch));
             const clampW = Math.max(0, Math.min(w, cw - clampX));
             const clampH = Math.max(0, Math.min(h, ch - clampY));
-            if (clampW > 0 && clampH > 0) {
-                this.ctx.clearRect(clampX, clampY, clampW, clampH);
-            }
+            if (clampW > 0 && clampH > 0) this.ctx.clearRect(clampX, clampY, clampW, clampH);
         } else {
             this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
         }
-        // 清完即为空：隐藏空图层，省掉每帧一次全视口透明合成本。
-        // 下一次绘制前的 sync_transform() 会恢复可见。
-        if (!this._forcedHidden) {
-            this._idleHidden = true;
-            this.canvas.style.visibility = 'hidden';
-        }
+        this._contentDevice = null;          // 画布已空
+        this._hide_after_clear();
         this.invalidate_transform();
+    }
+
+    /** 清空后的收尾：空闲隐藏空图层，省掉每帧一次全视口透明合成本。
+     *  缩放期的显式 hide()（_forcedHidden）不被这里提前解除。 */
+    _hide_after_clear() {
+        if (this._forcedHidden) return;
+        this._idleHidden = true;
+        this.canvas.style.visibility = 'hidden';
     }
 
     hide() { this._forcedHidden = true; if (this.canvas) this.canvas.style.visibility = 'hidden'; }
@@ -398,7 +553,12 @@ class OverlayManager {
         if (this.canvas) {
             try {
                 const ctx = this.ctx || this.canvas.getContext('2d');
-                if (ctx) ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+                if (ctx) {
+                    // clear() 现在保持调用方的变换；destroy 的整幅清除必须
+                    // 回到设备空间，否则 scale<1 时清不满整张画布。
+                    ctx.setTransform(1, 0, 0, 1, 0, 0);
+                    ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+                }
             } catch (_) {}
             this.canvas.width = 0;
             this.canvas.height = 0;
@@ -422,6 +582,10 @@ class OverlayManager {
         this._anchorScale = 0;
         this._idleHidden = false;
         this._forcedHidden = false;
+        this._contentDevice = null;
+        this._deviceScale = 0;
+        this._deviceOx = 0;
+        this._deviceOy = 0;
     }
 }
 
