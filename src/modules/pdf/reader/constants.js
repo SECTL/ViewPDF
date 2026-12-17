@@ -41,6 +41,42 @@ export function _pdf_quantize_render_dpr_floor(d) {
 }
 
 /**
+ * 帧缓冲硬上限（Chromium 的真实行为：超过它的画布不会抛异常，内容永远是黑的）。
+ * 单边 16384 设备像素、总面积 2^28。
+ *
+ * 为什么页面栅格化需要这一道：页面位图宽 = css_w × dpr，高 = 宽 ÷ 页宽高比。
+ * 8K 视口 css_w=7648 时 A4（0.707）在 dpr 1 是 7648×10823 = 82.8M px（远低于
+ * 上限），但一枚 2.2:1 的长页（aspect 0.45）在 dpr 1 就是 17,000 高 > 16384，
+ * 拿到黑画布且控制台干净。正常比例页在现有 DPR 下永远不会触发本上限，
+ * 它只兜住「极端比例 × 大视口」这种会静默黑屏的组合。
+ */
+export const PDF_FB_MAX_DIM = 16384;
+export const PDF_FB_MAX_PIXELS = 268435456; // 2^28
+
+/**
+ * 把渲染 DPR 夹到帧缓冲硬上限之内（宽、高、面积三者同时满足）。
+ * @param {number} css_w - 页面 CSS 宽
+ * @param {number} aspect - 页宽高比（w/h）
+ * @param {number} dpr - 已由阶梯/位图宽上限/运动期上限决定的目标 DPR
+ * @returns {number} 不超过硬上限的 DPR（可能低于 DPR 阶梯最低档：
+ *   阶梯是清晰度/稳定性的量化，硬上限是画布存在与否，后者优先）
+ */
+export function _pdf_hard_limit_dpr(css_w, aspect, dpr) {
+    if (!(css_w > 0) || !(dpr > 0)) return dpr;
+    const a = (aspect > 0 && isFinite(aspect)) ? aspect : 0.70710678;
+    // 设备像素宽 = css_w*dpr，高 = 宽/a
+    //   宽 ≤ MAX_DIM            → dpr ≤ MAX_DIM / css_w
+    //   高 ≤ MAX_DIM            → dpr ≤ MAX_DIM * a / css_w
+    //   宽*高 ≤ MAX_PIXELS      → dpr ≤ sqrt(MAX_PIXELS * a) / css_w
+    const cap = Math.min(
+        PDF_FB_MAX_DIM / css_w,
+        PDF_FB_MAX_DIM * a / css_w,
+        Math.sqrt(PDF_FB_MAX_PIXELS * a) / css_w);
+    // 0.999：渲染尺寸是 ceil(viewport)，恰好等于上限时一次浮点进位就会 +1 px
+    return Math.min(dpr, cap * 0.999);
+}
+
+/**
  * 单页位图的设备像素宽上限（见 _pdf_cap_render_dpr，勿删）。
  *
  * 依据：页面按 fit-width 铺满视口宽度（_get_page_base_width = 容器宽 - 32），

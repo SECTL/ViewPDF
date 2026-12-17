@@ -4,7 +4,7 @@
  * 从 document_reader.js 拆分（纯搬家，行为不变）。方法通过 install_render()
  * 安装到 DocumentReaderManager.prototype 上，this 语义与拆分前一致。
  */
-import { _pdf_quantize_render_dpr, NAV_PRERENDER_DISTANCE, MOUNT_IDLE_AFTER_MS, _pdf_raster_limit, _pdf_cap_render_dpr } from './constants.js';
+import { _pdf_quantize_render_dpr, NAV_PRERENDER_DISTANCE, MOUNT_IDLE_AFTER_MS, _pdf_raster_limit, _pdf_cap_render_dpr, _pdf_hard_limit_dpr } from './constants.js';
 
 const render_methods = {
     _create_pdf_page_layers(page_data) {
@@ -130,8 +130,9 @@ const render_methods = {
     },
 
     /** 计算某页当前期望的 PDF 渲染参数（渲染起点与完成后收敛检查共用，避免两处漂移）。
-     *  target_dpr = 阶梯量化 → 位图宽度上限夹取 → 运动期上限夹取。
-     *  三条通道都必须走，缺一条就会出现「收敛检查认为达标但实际超上限」的不一致。 */
+     *  target_dpr = 阶梯量化 → 位图宽度上限夹取 → 运动期上限夹取 → 帧缓冲硬上限夹取。
+     *  四条通道都必须走，缺一条就会出现「收敛检查认为达标但实际超上限」的不一致
+     *  （最后一条是画布能否存在，见 _pdf_apply_hard_limit）。 */
     _pdf_desired_render_params(page_index, page_data, is_prerender, is_placeholder = false) {
         const css_w = Math.round(parseFloat(page_data.page_element.style.width)) || page_data.page_element.clientWidth || 800;
         const scale = this.dr_scale || 1;
@@ -139,7 +140,7 @@ const render_methods = {
             // 滑动占位：手势期新进入视口的未加载页立即按固定 0.5x 栅格化——
             // 成本极低且提交豁免手势期挂起，滚动中就能上屏（先有内容再谈清晰）；
             // 停稳后由恢复补扫的 need_sharp force 判定接管升清（0.5x < 目标必触发）
-            return { css_w, target_dpr: 0.5 };
+            return this._pdf_apply_hard_limit(page_data, { css_w, target_dpr: 0.5 });
         }
         // 运动期上限：滑动/连点期间把「全量」压到 _DR_MOTION_DPR_MAX。
         // 占位（0.5x）比它低，不受此门影响；升清由恢复补扫的 need_sharp 驱动。
@@ -199,16 +200,16 @@ const render_methods = {
             // 翻页时目标页已经就绪、直接上屏，不用再等一次高清重渲染；
             // 只有窗口外的页才降 1x 省资源。
             const dist = Math.abs(page_index - (this.active_page_index || 0));
-            if (dist > NAV_PRERENDER_DISTANCE) return { css_w, target_dpr: 1 };
-            return {
+            if (dist > NAV_PRERENDER_DISTANCE) return this._pdf_apply_hard_limit(page_data, { css_w, target_dpr: 1 });
+            return this._pdf_apply_hard_limit(page_data, {
                 css_w,
                 target_dpr: _pdf_cap_render_dpr(
                     css_w,
                     _pdf_quantize_render_dpr(this._calculate_adaptive_dpr(scale, false, true)),
                     raster_limit)
-            };
+            });
         }
-        return {
+        return this._pdf_apply_hard_limit(page_data, {
             css_w,
             target_dpr: clamp_motion(_pdf_cap_render_dpr(
                 css_w,
@@ -220,7 +221,21 @@ const render_methods = {
                     )
                 ),
                 raster_limit))
-        };
+        });
+    },
+
+    /**
+     * 期望渲染参数的唯一出口：再夹一次帧缓冲硬上限（单边 16384 / 面积 2^28）。
+     *
+     * 前面的三条通道（阶梯量化、位图宽上限、运动期上限）都以「清晰度」为目标，
+     * 唯独没有「这块画布是否可能存在」的概念。长页（高宽比很大的页面）在 8K
+     * 视口下 dpr=1 就可能超过单边上限，Chromium 给黑画布且不抛异常。这里统一
+     * 收敛，正常比例页在现有 DPR 下 cap 远大于目标值，结果逐项不变。
+     */
+    _pdf_apply_hard_limit(page_data, want) {
+        want.target_dpr = _pdf_hard_limit_dpr(
+            want.css_w, this._get_page_aspect(page_data), want.target_dpr);
+        return want;
     },
 
     async _render_pdf_page_direct(page_index, force = false, is_prerender = false, is_placeholder = false) {

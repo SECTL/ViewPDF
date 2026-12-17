@@ -4,6 +4,21 @@
  * 从 document_reader.js 拆分（纯搬家，行为不变）。方法通过 install_cache()
  * 安装到 DocumentReaderManager.prototype 上，this 语义与拆分前一致。
  */
+/**
+ * L2 可编码源位图的原始字节上限（宽 × 高 × 4）。
+ *
+ * 为什么需要它：L2 存的是**压缩副本**，但编码前必须先把位图原样画进一块
+ * 同尺寸的 OffscreenCanvas（编码器内部峰值通常再翻一倍）。8K 视口按 fit-width
+ * 是 7648 CSS px 宽，@DPR1 一页 = 7648×10818 ≈ 316MiB：一次编码 = 316MiB 画布
+ * + 数百 MiB 编码缓冲，而整个 L2 预算只有 48MiB（balanced）——即便 PNG 压到能
+ * 放进 L2，这笔瞬时开销也远超它换来的收益，且与显示画布、L1 同时存在。
+ *
+ * 取 96MiB：4K 整页（3808×5389 ≈ 78MiB）仍可编码（文本页 PNG 可压到几 MiB，
+ * 回访收益真实存在），8K 整页被跳过。超过本上限的页不进 L2 也不报错：
+ * L2 只是回访加速层，跳过后行为与「没有 L2」完全一致。
+ */
+const BITMAP_L2_MAX_SOURCE_BYTES = 96 * 1024 * 1024;
+
 const cache_methods = {
     _release_page_image(page_index) {
         const page_data = this.page_manager.pages_list[page_index];
@@ -352,6 +367,9 @@ const cache_methods = {
         // 有价值；而看过的页是回翻的目标，必须优先保住。
         const bmp = entry.bitmap;
         if (!bmp || !(bmp.width > 0) || !(bmp.height > 0)) return;
+        // 源位图本身超过编码上限：跳过（编码还要再分配一块同尺寸画布，见常量注释）。
+        // 放在 OffscreenCanvas 创建之前：被跳过的页连编码画布都不该分配。
+        if (bmp.width * bmp.height * 4 > BITMAP_L2_MAX_SOURCE_BYTES) return;
         if (typeof OffscreenCanvas === 'undefined' || typeof createImageBitmap !== 'function') return;
         // 编码在途封顶：每份是一块整页 OffscreenCanvas（1080p ≈20MB、4K ≈78MB），
         // 无上限的话一次快滑的驱逐风暴会把十几块同时压在内存里。

@@ -18,6 +18,12 @@ const TILE_REBUILD_FRAME_BUDGET_MS = 6;
  * 第一块之后的路径构建是复用的。
  */
 const OFFSCREEN_MAX_PIXELS = 16 * 1024 * 1024;
+/**
+ * 单边硬上限（Chromium）：超过 16384 设备像素时，即使总面积没超，
+ * 画布也是黑的。面积守卫单独挡不住这种「一条细长横线跨 33+ 瓦片」的形状：
+ * 16896×4 只有 6.7 万像素，却是一张不可用的黑画布，blit 出去整笔消失。
+ */
+const CANVAS_MAX_SIDE = 16384;
 
 class TileRenderer {
     /**
@@ -1253,7 +1259,8 @@ class TileRenderer {
         // 从池中获取或创建 offscreen canvas
         const offscreen_w = Math.ceil(sw * mainDpr);
         const offscreen_h = Math.ceil(sh * mainDpr);
-        if (offscreen_w * offscreen_h > OFFSCREEN_MAX_PIXELS) {
+        if (offscreen_w > CANVAS_MAX_SIDE || offscreen_h > CANVAS_MAX_SIDE ||
+            offscreen_w * offscreen_h > OFFSCREEN_MAX_PIXELS) {
             // 面积超限：整笔预渲染省下的只是 blit，却要一张上百 MB 的临时画布
             this._render_stroke_per_tile(stroke, infos);
             return;

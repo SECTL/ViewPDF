@@ -746,6 +746,11 @@ const pages_render_methods = {
                 for (const idx of (d === 0 ? [target_index] : [target_index + dir * d, target_index - dir * d])) {
                     if (!in_window.has(idx)) continue;
                     const bytes = this._estimate_page_bitmap_bytes(idx, this.page_manager.pages_list[idx], true);
+                    // 单页就超过整个份额：派发只会被下一次 put 立刻驱逐
+                    // （8K 整页 ≈316MiB > balanced 48MiB 份额），却要付一次整页
+                    // 栅格化 + 一块整页画布 + 一次整页提交。预算判定的目的正是
+                    // 不发这种页；下面的「无条件派发」只对装得下的页有意义。
+                    if (bytes > budget) continue;
                     // 最近的一页无条件派发：预算再紧也要保证翻页有一个就绪邻页
                     if (selected.size > 0 && used + bytes > budget) { done = true; break; }
                     selected.add(idx);
@@ -1257,7 +1262,7 @@ const pages_render_methods = {
             const page_num = page_data.page_num;
             const doc_number = folder.docNumber ?? null;
 
-            const { get_pdf_page_info } = await import('./document_loader.js');
+            const { get_pdf_page_info } = await import('../document_loader.js');
             const result = await get_pdf_page_info(folder.pdfDoc, page_num, doc_number);
 
             // 更新页面数据

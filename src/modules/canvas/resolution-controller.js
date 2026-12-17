@@ -44,6 +44,14 @@ class ResolutionController {
         // （4K@200% 默认 2x 只有 8.3M 像素），故正常路径不受影响。
         this.MAX_OVERLAY_PIXELS = 1920 * 1080 * 6 * 6;
 
+        // 物理画布硬上限（Chromium）：单边 16384 设备像素、总面积 2^28。
+        // 超过时浏览器既不抛异常也不给可见提示，只得到一张黑画布（GPU 进程还可能
+        // 跟着崩）。MAX_OVERLAY_PIXELS 是产品口径的软预算，可以为了清晰度突破；
+        // 这两个是物理事实，任何清晰度理由都不能突破（8K 视口 @ DPR3 的
+        // 23040×12960 同时越过两者）。
+        this.MAX_CANVAS_SIDE = 16384;
+        this.MAX_CANVAS_AREA = 268435456;
+
         // 显示 DPR 变化监听器（跨显示器 / 系统缩放变更）
         this._dprWatcher = null;
     }
@@ -229,6 +237,10 @@ class ResolutionController {
      * 用户可见的模糊）。只有视口大到连显示密度本身都放不进预算时（CSS 面积
      * > 预算/displayDpr²，例如 8K CSS @ DPR2）才会突破预算——那种视口已经
      * 超出现有画布能力，宁可多占内存也不糊。
+     *
+     * 但物理上限（MAX_CANVAS_SIDE / MAX_CANVAS_AREA）是最后一道闸，清晰度下限
+     * 也不能越过：8K CSS @ DPR3 是 23040×12960，Chromium 只会给一张黑画布。
+     * 此时降到上限以下（8K 上是 2x）是唯一还能看见内容的选择。
      * @param {number} dpr
      * @param {{css_w?:number, css_h?:number}} opts
      * @returns {number}
@@ -236,12 +248,33 @@ class ResolutionController {
     _clamp_overlay_pixels(dpr, opts = {}) {
         const w = Number(opts.css_w), h = Number(opts.css_h);
         if (!(w > 0) || !(h > 0)) return dpr;
-        const maxDpr = Math.sqrt(this.MAX_OVERLAY_PIXELS / (w * h));
-        if (!(maxDpr < dpr)) return dpr;
         const step = this.dpr_step();
-        const stepped = Math.floor((maxDpr + 1e-6) / step) * step;
-        const sharp_floor = Math.min(dpr, this.display_dpr());
-        return Math.max(0.5, sharp_floor, Number(stepped.toFixed(3)));
+        let out = dpr;
+
+        // 1) 软预算 MAX_OVERLAY_PIXELS：清晰度下限（不压到显示 DPR 以下）允许顶回它。
+        const maxDpr = Math.sqrt(this.MAX_OVERLAY_PIXELS / (w * h));
+        if (maxDpr < out) {
+            const stepped = Math.floor((maxDpr + 1e-6) / step) * step;
+            const sharp_floor = Math.min(out, this.display_dpr());
+            out = Math.max(0.5, sharp_floor, Number(stepped.toFixed(3)));
+        }
+
+        // 2) 物理上限（单边 / 面积）：清晰度下限**不能**顶回它。越过时 Chromium
+        //    给的是黑画布而不是异常，所以宁可降分辨率（用户至少还能看见内容）。
+        //    canvas.width = ceil(css × dpr)，故用 (上限-1)/css 保证取整后仍不越界。
+        const hardMax = Math.min(
+            (this.MAX_CANVAS_SIDE - 1) / w,
+            (this.MAX_CANVAS_SIDE - 1) / h,
+            Math.sqrt(this.MAX_CANVAS_AREA / (w * h))
+        );
+        if (hardMax < out) {
+            const stepped = Math.floor((hardMax + 1e-6) / step) * step;
+            out = stepped > 0
+                ? Number(stepped.toFixed(3))
+                : Number((Math.floor(hardMax * 100) / 100).toFixed(3));
+            if (!(out > 0)) out = 0.01;
+        }
+        return out;
     }
 
     /**
