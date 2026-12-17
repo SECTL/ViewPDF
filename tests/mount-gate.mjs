@@ -204,7 +204,10 @@ const run = () => {
     ok('_dom_virtualize 按页数判定', /pages_list\?\.length \|\| 0\) > DOM_VIRTUALIZE_MIN_PAGES/.test(SRC));
     ok('包裹窗口 50', /this\._wrapper_keep_distance = 50/.test(SRC));
     ok('末尾全部挂载窗口 3', /MOUNT_TAIL_KEEP_PAGES = 3/.test(SRC));
-    ok('三档 wrapper_keep_distance 统一 50', (SRC.match(/wrapper_keep_distance: 50/g) || []).length === 3);
+    // 只在档位表内计数：EXTREME_LOW_SPEC 是独立覆盖层，同样带 wrapper_keep_distance: 50，
+    // 全文件计数会变成 4。三档仍然是「统一 50」这条不变式本身。
+    const tierBlock = /const RENDER_PERF_TIERS = \{[\s\S]*?\n\};/.exec(SRC)?.[0] || '';
+    ok('三档 wrapper_keep_distance 统一 50', (tierBlock.match(/wrapper_keep_distance: 50/g) || []).length === 3);
   }
 
   console.log('\n==== ' + pass + ' passed, ' + fail + ' failed ====');

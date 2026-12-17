@@ -321,6 +321,8 @@
     "legacyCleanupRegistryOnly": "restes de registre uniquement, suppression directe",
     "highMemoryMode": "Mode mémoire élevée",
     "highMemoryModeHint": "À activer sur les machines disposant de beaucoup de RAM : agrandit les fenêtres de préchargement et de cache pour un défilement plus fluide, au prix d’une consommation mémoire accrue",
+    "extremeLowSpecMode": "Mode très basse configuration",
+    "extremeLowSpecModeHint": "Priorité mémoire : réduit le cache de bitmaps, le préchargement et la résolution des miniatures, et désactive le cache L2 ; prioritaire sur le mode mémoire élevée",
     "systemFontDetectTitle": "Polices spéciales détectées",
     "systemFontDetectBody": "Ce document contient des polices non intégrées. Certains caractères (comme les notes de musique) peuvent s’afficher comme des carrés. Activer la police système de secours ? Le rendu sera plus lent.",
     "systemFontDetectEnable": "Activer",

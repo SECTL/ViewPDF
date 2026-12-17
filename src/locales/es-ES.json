@@ -321,6 +321,8 @@
     "legacyCleanupRegistryOnly": "solo restos del registro, se eliminara directamente",
     "highMemoryMode": "Modo de alta memoria",
     "highMemoryModeHint": "Actívalo en equipos con mucha memoria: amplía las ventanas de precarga y caché para un desplazamiento más fluido, a costa de mayor consumo de memoria",
+    "extremeLowSpecMode": "Modo de configuración muy baja",
+    "extremeLowSpecModeHint": "Prioriza la memoria: reduce la caché de mapas de bits, la precarga y la resolución de miniaturas, y desactiva la caché L2; tiene prioridad sobre el modo de alta memoria",
     "systemFontDetectTitle": "Fuentes especiales detectadas",
     "systemFontDetectBody": "Este documento contiene fuentes no incrustadas. Algunos caracteres (como las notas musicales) pueden mostrarse como cuadrados. ¿Activar las fuentes del sistema? El renderizado será más lento.",
     "systemFontDetectEnable": "Activar",

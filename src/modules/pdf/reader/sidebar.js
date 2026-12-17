@@ -364,10 +364,14 @@ const sidebar_methods = {
      * 高清档：至少「显示设备像素 1:1」，且不低于原来的 2x 超采样
      * （倍率区间与像素预算见 SIDEBAR_THUMB_HD_* 注释）。显示 DPR 只从
      * ResolutionController 取，本文件不自行读 devicePixelRatio。
+     * 极低配置模式（_extreme_low_spec）下恒 1x：高清档整体无效，即使设置里开着。
      *
      * 设置改动重启后生效（缓存里是本次会话的旧位图）。
      */
     _sidebar_thumb_dpr() {
+        // 极低配置模式：缩略图高清档强制无效（恒 1x）。缩略图不是阅读对象，
+        // 高清档是数倍像素；在这种机器上内存与栅格化都该省。
+        if (this._extreme_low_spec === true) return 1;
         if (window.DRAW_CONFIG?.sidebarThumbHighRes === true) {
             const rc = window.ResolutionController;
             const display = rc && typeof rc.display_dpr === 'function' ? rc.display_dpr() : 1;

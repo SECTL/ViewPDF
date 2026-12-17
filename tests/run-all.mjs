@@ -20,6 +20,7 @@ const GROUPS = {
     'dpr-harness.mjs',
     'perf-tier-apply.mjs',
     'perf-tier-scoring.mjs',
+    'extreme-low-spec.mjs',          // 极低配置模式：零回归 / 覆盖层 / L2=0 / 接线（执行型）
     'reader-momentum.mjs',
     'zoom-perf-probe.mjs',           // 缩放开销基线：12 帧轨迹 + 加权总分 + 防回退上限（执行型）
     '4k-perf-probe.mjs',             // 4K 渲染开销基线：三视口等价场景 + 加权分 + 清晰度逐项守卫（执行型）
@@ -119,6 +120,7 @@ const GROUPS = {
   ],
   mutation: [
     'perf-tier-mutation.mjs',
+    'extreme-low-spec-mutation.mjs',   // 极低配置守卫的变异自检（16 项）
     'page-base-width-cache-mutation.mjs', // 基准页宽缓存守卫的变异自检（6 项）
     'reader-offpage-pan-mutation.mjs',
     'reader-multitouch-stroke-mutation.mjs', // 多指笔画归属守卫的变异自检（14 项）

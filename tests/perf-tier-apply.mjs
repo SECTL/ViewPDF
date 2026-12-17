@@ -12,14 +12,19 @@ const T = new Function(tableSrc[0] + ' return RENDER_PERF_TIERS;')();
 const NAMES = /const RENDER_PERF_TIER_NAMES\s*=\s*\[([^\]]+)\]/.exec(src);
 const NAMES_ARR = new Function('return [' + NAMES[1] + ']')();
 
+// --- 抠出极低配置覆盖层（独立参数对象，不是第四个档位） ---
+const exSrc = /const EXTREME_LOW_SPEC\s*=\s*\{[\s\S]*?\n\};/.exec(src);
+if (!exSrc) { console.error('FAIL  未找到 EXTREME_LOW_SPEC'); process.exit(1); }
+const E = new Function(exSrc[0] + ' return EXTREME_LOW_SPEC;')();
+
 // --- 抠出方法体，转成可调用函数 ---
 const m = /apply_perf_tier\s*\([^)]*\)\s*\{([\s\S]*?)\n    \}/.exec(src);
 if (!m) { console.error('FAIL  未找到 apply_perf_tier'); process.exit(1); }
 // 方法体现在还引用 highMemory 形参和两个预挂载常量（高内存模式），一并注入
 const apply = new Function('RENDER_PERF_TIERS', 'RENDER_PERF_TIER_NAMES',
-  'PREMOUNT_NEAR_PAGES', 'HIGH_MEMORY_PRELOAD_MULT',
-  'return function (tier, highMemory = false) {' + m[1] + '\n};')(
-  T, NAMES_ARR, 5, 3);
+  'PREMOUNT_NEAR_PAGES', 'HIGH_MEMORY_PRELOAD_MULT', 'EXTREME_LOW_SPEC',
+  'return function (tier, highMemory = false, extremeLow = false) {' + m[1] + '\n};')(
+  T, NAMES_ARR, 5, 3, E);
 
 let pass = 0, fail = 0;
 const eq = (label, got, want) => {
@@ -27,6 +32,7 @@ const eq = (label, got, want) => {
   if (ok) pass++; else fail++;
   console.log((ok ? 'PASS  ' : 'FAIL  ') + label + '   got=' + String(got) + ' want=' + String(want));
 };
+const ok = (label, got) => eq(label, !!got, true);
 
 // 实例字段名与参数名并不一一同名（历史包袱：_RENDER_MAX ← render_max 等），
 // 这里给出权威映射，断言「每个参数确实写到了它该去的字段」。
@@ -36,6 +42,7 @@ const FIELD = {
   motion_dpr_max: '_DR_MOTION_DPR_MAX',
   bitmap_cache_bytes: '_bitmap_cache_max_bytes',
   bitmap_cache_entries: '_bitmap_cache_max_entries',
+  bitmap_l2_bytes: '_bitmap_l2_max_bytes',
   wrapper_keep_distance: '_wrapper_keep_distance',
   image_keep_distance: '_image_keep_distance',
   blob_keep_distance: '_blob_keep_distance',
@@ -138,6 +145,86 @@ for (const bad of ['ultra', '', null, undefined, 'LOW', 0, {}]) {
   const keys = Object.keys(FIELD).filter((k) => k !== 'motion_dpr_max');
   const bad = keys.filter((k) => !(T.low[k] <= T.balanced[k] && T.balanced[k] <= T.high[k]));
   eq('成本参数三档单调不增', bad.join(','), '');
+}
+
+// --- 8. 极低配置覆盖层：开关打开时逐参数覆盖，且全部 ≤ low ---
+// 它不是第四个档位（NAMES 仍只有三档），而是叠在任意档位之上的独立覆盖。
+eq('极低配置不是档位（RENDER_PERF_TIER_NAMES 仍是三档）',
+  NAMES_ARR.join(','), 'low,balanced,high');
+for (const tier of NAMES_ARR) {
+  const r = mkReader(true, 3);
+  apply.call(r, tier, false, true);
+  const wrong = Object.entries(FIELD)
+    .filter(([k, f]) => r[f] !== E[k]).map(([k, f]) => k + '→' + f + '=' + r[f]);
+  eq(tier + ' + 极低配置：全部 ' + Object.keys(FIELD).length + ' 个参数覆盖到实例字段', wrong.join(','), '');
+  eq(tier + ' + 极低配置：_extreme_low_spec 打开', r._extreme_low_spec, true);
+  eq(tier + ' + 极低配置：_high_memory_mode 恒关', r._high_memory_mode, false);
+  const over = Object.keys(FIELD).filter((k) => !(E[k] <= T.low[k]));
+  eq(tier + ' + 极低配置：每个参数 ≤ low 档', over.join(','), '');
+}
+{
+  const r = mkReader(true, 3);
+  apply.call(r, 'low', true, true);   // 高内存模式同时打开
+  eq('极低 + 高内存：高内存被忽略（_high_memory_mode=false）', r._high_memory_mode, false);
+  eq('极低 + 高内存：预加载不放大（mul=1）', r._image_keep_distance, E.image_keep_distance);
+  eq('极低 + 高内存：位图缓存不放大', r._bitmap_cache_max_bytes, E.bitmap_cache_bytes);
+}
+
+// --- 9. 开关关闭 = 零回归：三档 × 全部字段与档位原值逐项相等 ---
+for (const tier of NAMES_ARR) {
+  const r = mkReader(true, 3);
+  apply.call(r, tier, false, false);
+  eq(tier + ' 开关关闭：_extreme_low_spec 为 false', r._extreme_low_spec, false);
+  eq(tier + ' 开关关闭：_high_memory_mode 为 false', r._high_memory_mode, false);
+  const wrong = Object.entries(FIELD)
+    .filter(([k, f]) => r[f] !== T[tier][k]).map(([k, f]) => k + '→' + f + '=' + r[f]);
+  eq(tier + ' 开关关闭：全部字段等于档位原值（零回归）', wrong.join(','), '');
+  eq(tier + ' 开关关闭：预挂载页数等于常量', r._premount_near_pages, 5);
+}
+{
+  const r = mkReader(true, 3);
+  apply.call(r, 'low', true, false);   // 旧的高内存路径必须原样保留
+  eq('开关关闭：高内存模式仍按 3 倍放大（旧行为不变）',
+    r._image_keep_distance, T.low.image_keep_distance * 3);
+  eq('开关关闭：高内存模式字段照常打开', r._high_memory_mode, true);
+}
+
+// --- 10. L2 预算为 0：编码路径一次都不进 ---
+{
+  const capM = /_bitmap_l2_capture\s*\([^)]*\)\s*\{([\s\S]*?)\n    \}/.exec(src);
+  if (!capM) { fail++; console.log('FAIL  未找到 _bitmap_l2_capture'); }
+  let canvasCtor = 0;
+  class OffscreenCanvasMock {
+    constructor() { canvasCtor++; }
+    getContext() { return null; }
+  }
+  const capture = new Function('OffscreenCanvas', 'createImageBitmap',
+    'return ({' + capM[0] + '})._bitmap_l2_capture;')(OffscreenCanvasMock, () => Promise.resolve());
+  const r = {
+    _bitmap_l2_max_bytes: 0,
+    _page_bitmap_l2: new Map(),
+    _dr_renders_paused: () => false,
+    _dr_flip_anim_timer: null,
+    _in_mount_window: () => true,
+    _bitmap_l2_memory_pressured: () => false,
+    _bitmap_l2_encoding: 0,
+  };
+  capture.call(r, 0, { bitmap: { width: 8, height: 8 }, css_w: 100, dpr: 1, placeholder: false, seen: true });
+  eq('L2 预算为 0：编码路径零调用（不建编码画布）', canvasCtor, 0);
+  // 回访：预算守卫在解码之前短路（源码顺序守卫；执行侧由空 L2 证明不会解码）
+  ok('L2 回访调用被预算守卫短路（0 时不进入解码）',
+    /if \(!is_placeholder && this\._bitmap_l2_max_bytes > 0 &&[\s\S]{0,300}?await this\._bitmap_l2_restore\(/.test(src));
+  let decodeCalls = 0;
+  const resM = /async\s+_bitmap_l2_restore\s*\([^)]*\)\s*\{([\s\S]*?)\n    \}/.exec(src);
+  const restore = new Function('createImageBitmap',
+    'return ({' + resM[0] + '})._bitmap_l2_restore;')(() => { decodeCalls++; return Promise.resolve(null); });
+  const r2 = {
+    _bitmap_l2_max_bytes: 0,
+    _bitmap_l2_lookup: () => null,   // 预算 0 时 L2 已清空且不再写入，等价于空 Map
+    _bitmap_l2_decoding: new Map(),
+  };
+  const hit = await restore.call(r2, 0, {}, 100, 1, 0, false);
+  eq('L2 预算为 0：回访不解码、直接返回 false', decodeCalls + '/' + hit, '0/false');
 }
 
 console.log('');

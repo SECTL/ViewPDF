@@ -611,6 +611,12 @@ async function initSettings() {
                     highMemoryModeToggle.checked = settings.highMemoryMode === true;
                 }
 
+                // 极低配置模式：默认关闭，只有显式开启才回显为开
+                const extremeLowSpecModeToggle = document.getElementById('extremeLowSpecModeToggle');
+                if (extremeLowSpecModeToggle) {
+                    extremeLowSpecModeToggle.checked = settings.extremeLowSpecMode === true;
+                }
+
                 const macosTitleBarToggle = document.getElementById('macosTitleBarToggle');
                 if (macosTitleBarToggle) {
                     macosTitleBarToggle.checked = settings.macosTitleBar !== false;
@@ -2271,6 +2277,14 @@ async function initSettings() {
     if (highMemoryModeToggle) {
         highMemoryModeToggle.addEventListener('change', async () => {
             await settings_save_all_local({ highMemoryMode: highMemoryModeToggle.checked });
+        });
+    }
+
+    // 极低配置模式：同上，settings-changed 重放 apply_perf_tier（与高内存模式互斥）
+    const extremeLowSpecModeToggle = document.getElementById('extremeLowSpecModeToggle');
+    if (extremeLowSpecModeToggle) {
+        extremeLowSpecModeToggle.addEventListener('change', async () => {
+            await settings_save_all_local({ extremeLowSpecMode: extremeLowSpecModeToggle.checked });
         });
     }
 

@@ -1947,7 +1947,11 @@ fn config_fetch_default() -> serde_json::Value {
         "experimentalTextLayer": false,
         // 高内存模式：内存充裕的电脑主动开启，拉大预加载/预挂载与缓存窗口。
         // 放进 defaults 才能吃到 config_validate_and_merge 的 bool 类型校验。
-        "highMemoryMode": false
+        "highMemoryMode": false,
+        // 极低配置模式：内存很少 / CPU 很慢的旧电脑。与高内存模式互斥（极低优先），
+        // 强制关闭 L2 位图缓存、缩略图高清与实验性纯文字直排。
+        // 放进 defaults 才能吃到 bool 类型校验。
+        "extremeLowSpecMode": false
     })
 }
 

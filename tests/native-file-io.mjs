@@ -404,10 +404,13 @@ ok('系统字体相关的提示只记一次（不刷屏，也不埋掉真回退�
         && /this\._prerender_queue = sorted;/.test(drSrc));
     ok('不再有写死的 slice(0, 5) 预渲染队列',
         !/this\._prerender_queue = sorted\.slice\(0, 5\)/.test(drSrc));
-    // 执行型：三档各自的深度都必须 > 5，否则等于没改
+    // 执行型：三档各自的深度都必须 > 5，否则等于没改。
+    // 只在档位表内取值：EXTREME_LOW_SPEC 是独立覆盖层（3 是刻意的更省配置），
+    // 不属于这条「三档都不许退回小常数」的不变式。
     {
         const re = /prerender_urgent_span:\s*(\d+)/g;
-        const vals = [...new Set([...read_reader_source()
+        const tierBlock = /const RENDER_PERF_TIERS = \{[\s\S]*?\n\};/.exec(drSrc)?.[0] || '';
+        const vals = [...new Set([...tierBlock
             .matchAll(re)].map(m => +m[1]))];
         ok(`三档 prerender_urgent_span 都 > 5（${vals.join('/')}）`,
             vals.length >= 3 && vals.every(v => v > 5));

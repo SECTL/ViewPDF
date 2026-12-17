@@ -40,15 +40,15 @@ ok('切换落盘到同一键',
 
 console.log('--- 启动回放与设置变更 ---');
 ok('init.js 把 highMemoryMode 传给 apply_perf_tier',
-  /apply_perf_tier\?\.\(\s*window\.__renderPerfTier,\s*window\.__highMemoryMode\s*\)/.test(INIT));
+  /apply_perf_tier\?\.\(\s*window\.__renderPerfTier,\s*window\.__highMemoryMode,\s*window\.__extremeLowSpecMode\s*\)/.test(INIT));
 ok('init.js 同步全局镜像',
   /window\.__highMemoryMode = settings\.highMemoryMode === true/.test(INIT));
 ok('main.js 设置变更用镜像重放档位',
-  /apply_perf_tier\?\.\(\s*window\.__renderPerfTier,\s*window\.__highMemoryMode === true\s*\)/.test(MAIN));
+  /apply_perf_tier\?\.\(\s*window\.__renderPerfTier,\s*window\.__highMemoryMode === true,\s*window\.__extremeLowSpecMode === true\s*\)/.test(MAIN));
 
 console.log('--- apply_perf_tier 放大逻辑 ---');
 ok('第二形参 highMemory 默认 false',
-  /apply_perf_tier\(tier, highMemory = false\)/.test(DR));
+  /apply_perf_tier\(tier, highMemory = false, extremeLow = false\)/.test(DR));
 ok('放大倍数常量定义',
   /const HIGH_MEMORY_PRELOAD_MULT = 3;/.test(DR));
 ok('预加载字段按倍数放大',

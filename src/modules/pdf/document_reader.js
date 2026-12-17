@@ -96,6 +96,10 @@ class DocumentReaderManager {
         this._tile_keep_distance = 5;
         // 高内存模式状态与近邻预挂载页数（由 apply_perf_tier 按模式设置）
         this._high_memory_mode = false;
+        // 极低配置模式（settings.extremeLowSpecMode）：由 apply_perf_tier 写入。
+        // 独立的覆盖层，不是第四个档位；其它模块（侧边栏缩略图倍率、
+        // 实验性纯文字直排）只读这一个开关。
+        this._extreme_low_spec = false;
         this._premount_near_pages = PREMOUNT_NEAR_PAGES;
         this._image_keep_distance = 5;
         this._blob_keep_distance = 6;
@@ -435,7 +439,9 @@ class DocumentReaderManager {
         // typeof 守卫：测试 harness 用 eval 抽取类体时不提供该 import。
         if (typeof create_hybrid_pipeline === 'function') {
         this._hybrid = create_hybrid_pipeline({
-            enabled: () => window.__experimentalTextLayer === true,
+            // 极低配置：实验性纯文字直排是纯加成路径，在内存极少的机器上不启用
+            // （开关值仍是用户的设置，只在消费点让路，不改写全局）。
+            enabled: () => window.__experimentalTextLayer === true && this._extreme_low_spec !== true,
             paused: () => this._dr_renders_paused(),
             modules: () => import('./pdf.min.mjs').then(pdf => ({
                 OPS: pdf.OPS, TextLayer: pdf.TextLayer,

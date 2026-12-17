@@ -4,7 +4,7 @@
  * 从 document_reader.js 拆分（纯搬家，行为不变）。方法通过 install_perf()
  * 安装到 DocumentReaderManager.prototype 上，this 语义与拆分前一致。
  */
-import { PREMOUNT_NEAR_PAGES, HIGH_MEMORY_PRELOAD_MULT, RENDER_PERF_TIERS, RENDER_PERF_TIER_NAMES } from './constants.js';
+import { PREMOUNT_NEAR_PAGES, HIGH_MEMORY_PRELOAD_MULT, RENDER_PERF_TIERS, RENDER_PERF_TIER_NAMES, EXTREME_LOW_SPEC } from './constants.js';
 
 const perf_methods = {
     // ====== 页面导航 ======
@@ -21,13 +21,20 @@ const perf_methods = {
      * @param {boolean} highMemory - 高内存模式：放大预加载/预挂载窗口与位图缓存预算。
      *   仅内存充裕的电脑主动开启；不改档位表本身（保持 low≤balanced≤high 单调性），
      *   只在写入实例字段时按倍数放大。
+     * @param {boolean} extremeLow - 极低配置模式（settings.extremeLowSpecMode）：
+     *   在档位字段之上用 EXTREME_LOW_SPEC 整体覆盖，并强制关闭 L2。
+     *   与高内存模式互斥，极低优先（mul 视为 1）。
      * @returns {string} 实际生效的档位
      */
-    apply_perf_tier(tier, highMemory = false) {
+    apply_perf_tier(tier, highMemory = false, extremeLow = false) {
         const name = RENDER_PERF_TIER_NAMES.includes(tier) ? tier : 'balanced';
         const p = RENDER_PERF_TIERS[name];
         this.render_perf_tier = name;
-        this._high_memory_mode = highMemory === true;
+        // 极低配置是独立的覆盖层，不是第四个档位（档位表仍是三档）。
+        // 与高内存模式互斥且极低优先：高内存会把预加载/缓存预算放大 3 倍，
+        // 在可用内存很少的机器上正是最不该做的事。
+        this._extreme_low_spec = extremeLow === true;
+        this._high_memory_mode = this._extreme_low_spec ? false : highMemory === true;
         const mul = this._high_memory_mode ? HIGH_MEMORY_PRELOAD_MULT : 1;
 
         this._raster_max_dev_w = p.raster_max_dev_w;
@@ -53,14 +60,43 @@ const perf_methods = {
         this._display_canvas_pool_max_count = p.display_canvas_pool_count;
         this._canvas_budget_bytes = p.canvas_budget_bytes * mul;
         this._sidebar_thumbnail_cache_max = p.sidebar_thumbnail_cache_max;
+
+        // 极低配置覆盖层：开关关闭时整段不执行，上面写入的全部字段保持档位原值
+        // （零回归由 tests/extreme-low-spec.mjs 逐字段对比证明）。
+        if (this._extreme_low_spec) {
+            const e = EXTREME_LOW_SPEC;
+            this._raster_max_dev_w = e.raster_max_dev_w;
+            this._zoom_headroom = e.zoom_headroom;
+            this._DR_MOTION_DPR_MAX = e.motion_dpr_max;
+            this._wrapper_keep_distance = e.wrapper_keep_distance;
+            this._image_keep_distance = e.image_keep_distance;
+            this._blob_keep_distance = e.blob_keep_distance;
+            this._prerender_distance = e.prerender_distance;
+            this._prerender_urgent_span = e.prerender_urgent_span;
+            this._bitmap_cache_max_bytes = e.bitmap_cache_bytes;
+            this._bitmap_cache_max_entries = e.bitmap_cache_entries;
+            // L2 预算 0：编码路径在 _bitmap_l2_capture 首行短路，解码调用点
+            // 由 render.js 的预算守卫短路。PNG 编解码本身就是 CPU 成本，
+            // 这类机器内存第一。
+            this._bitmap_l2_max_bytes = e.bitmap_l2_bytes;
+            this._RENDER_MAX = e.render_max;
+            this._canvas_pool_max = e.canvas_pool_max;
+            this._display_canvas_pool_max_bytes = e.display_canvas_pool_bytes;
+            this._display_canvas_pool_max_count = e.display_canvas_pool_count;
+            this._canvas_budget_bytes = e.canvas_budget_bytes;
+            this._sidebar_thumbnail_cache_max = e.sidebar_thumbnail_cache_max;
+        }
+
         // 渲染线程并发与手势期限流同口径（set_throttled 的 on 分支写 1）
         if (this._render_host) this._render_host.set_throttled?.(false);
 
         // 预算/窗口变了，旧的缓存条目与已挂载页不再合规：清缓存 + 立刻驱逐超窗页，
         // 否则降档后常驻纹理仍按旧窗口留着，降档等于没生效。
         this._bitmap_cache_clear();
-        if (this._canvas_pool.length > p.canvas_pool_max) {
-            this._canvas_pool.length = p.canvas_pool_max;
+        if (this._canvas_pool.length > this._canvas_pool_max) {
+            // 用实例字段而不是 p.canvas_pool_max：极低配置会在上面覆盖上限，
+            // 裁剪必须按**实际生效**的上限（开关关闭时两者相等，行为不变）。
+            this._canvas_pool.length = this._canvas_pool_max;
         }
         // 显示画布池超编（降档）时立即裁掉：与位图缓存同理，留着等于降档没生效。
         while (this._display_canvas_pool.length > this._display_canvas_pool_max_count) {
@@ -83,7 +119,10 @@ const perf_methods = {
         }
         console.log('[DocumentReader] 渲染档位 → ' + name +
             (this._high_memory_mode ? ' [高内存模式]' : '') +
-            ' (位图上限 ' + p.raster_max_dev_w + 'px, 缓存 ' +
+            (this._extreme_low_spec
+                ? ' [极低配置·内存优先' + (highMemory === true ? '，已忽略高内存模式' : '') + ']'
+                : '') +
+            ' (位图上限 ' + this._raster_max_dev_w + 'px, 缓存 ' +
             Math.round(this._bitmap_cache_max_bytes / 1048576) + 'MB)');
         return name;
     },

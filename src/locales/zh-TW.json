@@ -187,6 +187,8 @@
     "legacyCleanupRegistryOnly": "僅登錄檔殘留，將直接刪除",
     "highMemoryMode": "高記憶體模式",
     "highMemoryModeHint": "記憶體充裕時開啟：擴大預載入與快取視窗，滑動更流暢但佔用更多記憶體",
+    "extremeLowSpecMode": "極低配置模式",
+    "extremeLowSpecModeHint": "記憶體優先：壓縮點陣圖快取、預載入與縮圖解析度，關閉二級快取；與高記憶體模式互斥（本模式優先）",
     "systemFontDetectTitle": "偵測到特殊字體",
     "systemFontDetectBody": "該文件含有未內嵌的字體，部分字元（如音符）可能顯示為方框。是否啟用系統字體補全？啟用後算繪會變慢。",
     "systemFontDetectEnable": "啟用補全",

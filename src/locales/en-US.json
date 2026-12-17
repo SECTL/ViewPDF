@@ -187,6 +187,8 @@
     "legacyCleanupRegistryOnly": "registry only, will be deleted directly",
     "highMemoryMode": "High memory mode",
     "highMemoryModeHint": "Enable on machines with plenty of RAM: enlarges preload and cache windows for smoother scrolling at the cost of more memory",
+    "extremeLowSpecMode": "Extreme low-spec mode",
+    "extremeLowSpecModeHint": "Memory-first: shrinks the bitmap cache, preload and thumbnail resolution and disables the L2 cache; overrides high memory mode when both are on",
     "systemFontDetectTitle": "Special fonts detected",
     "systemFontDetectBody": "This document contains fonts that are not embedded. Some characters (such as musical notes) may appear as boxes. Enable system font fallback? Rendering will be slower.",
     "systemFontDetectEnable": "Enable fallback",

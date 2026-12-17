@@ -252,6 +252,41 @@ export const RENDER_PERF_TIERS = {
 };
 export const RENDER_PERF_TIER_NAMES = ['low', 'balanced', 'high'];
 
+/**
+ * ===== 极低配置模式（settings.extremeLowSpecMode）=====
+ *
+ * 独立的覆盖层，**不是第四个档位**：RENDER_PERF_TIERS 仍是三档
+ * （low / balanced / high），RENDER_PERF_TIER_NAMES 也不含它。开关打开时由
+ * apply_perf_tier 在档位字段之上整体覆盖；关闭时这段覆盖不执行，字段、缓存与
+ * 行为与改动前逐项一致。
+ *
+ * 定位「内存优先」：这是唯一会主动**关闭**功能的配置（L2 压缩缓存、侧边栏
+ * 缩略图高清、实验性纯文字直排），且与高内存模式互斥（极低优先，mul 视为 1）。
+ * 所有成本参数 ≤ low 档；静止清晰度不降（_pdf_cap_render_dpr 的「不低于 1:1」
+ * 下限仍在），只压运动期、预渲染与缓存。
+ */
+export const EXTREME_LOW_SPEC = {
+    raster_max_dev_w: 768,     // 仅影响放大上限；1x 由 1:1 下限兜住
+    zoom_headroom: 1,
+    motion_dpr_max: 0.4,
+    bitmap_cache_bytes: 16 * 1024 * 1024,
+    bitmap_cache_entries: 2,
+    // 关闭 L2：PNG 编解码本身吃 CPU，且这类机器内存第一。
+    // 编码路径在 _bitmap_l2_capture 首行短路；解码调用点在 render.js 由预算守卫短路。
+    bitmap_l2_bytes: 0,
+    wrapper_keep_distance: 50, // 空壳窗口不分档（见 RENDER_PERF_TIERS 注释）
+    image_keep_distance: 4,
+    blob_keep_distance: 6,
+    prerender_distance: 2,
+    prerender_urgent_span: 3,
+    render_max: 1,
+    canvas_pool_max: 1,
+    display_canvas_pool_bytes: 8 * 1024 * 1024,
+    display_canvas_pool_count: 1,
+    canvas_budget_bytes: 48 * 1024 * 1024,
+    sidebar_thumbnail_cache_max: 6,
+};
+
 /** 计算某一缩放级别下的位图宽上限（纯函数，便于单测） */
 export function _pdf_raster_limit(base_dev_w, scale, headroom) {
     const base = (base_dev_w > 0) ? base_dev_w : PDF_RASTER_MAX_DEV_W_DEFAULT;

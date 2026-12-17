@@ -1496,12 +1496,18 @@ function main_setup_pdf_file_open() {
         if (settings.highMemoryMode !== undefined) {
             window.__highMemoryMode = settings.highMemoryMode === true;
         }
+        if (settings.extremeLowSpecMode !== undefined) {
+            // 与高内存模式互斥（极低优先）：apply_perf_tier 内部裁决，这里只留镜像。
+            window.__extremeLowSpecMode = settings.extremeLowSpecMode === true;
+        }
         if (settings.renderPerfTier !== undefined) {
             window.__renderPerfTier = settings.renderPerfTier;
         }
-        if (settings.highMemoryMode !== undefined || settings.renderPerfTier !== undefined) {
+        if (settings.highMemoryMode !== undefined || settings.renderPerfTier !== undefined
+            || settings.extremeLowSpecMode !== undefined) {
             window.documentReaderManager?.apply_perf_tier?.(
-                window.__renderPerfTier, window.__highMemoryMode === true);
+                window.__renderPerfTier, window.__highMemoryMode === true,
+                window.__extremeLowSpecMode === true);
         }
 
         // 复杂文字兼容模式：开关本身只影响「新打开的文档」，因为 pdf.js 的

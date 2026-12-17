@@ -159,6 +159,8 @@ async function settings_load_config() {
             // 若这里用 if 过滤，档位缺失时高内存模式也会被一起跳过。
             window.__renderPerfTier = settings.renderPerfTier;
             window.__highMemoryMode = settings.highMemoryMode === true;
+            // 极低配置模式：与高内存模式互斥（极低优先），由 apply_perf_tier 裁决。
+            window.__extremeLowSpecMode = settings.extremeLowSpecMode === true;
             // 实验性纯文字直排：默认关闭，只影响本次启动后打开的文档。
             window.__experimentalTextLayer = settings.experimentalTextLayer === true;
             // 应用内快捷更新开关：默认开启，只有显式 false 才回退到完整安装包路径。
@@ -172,7 +174,7 @@ async function settings_load_config() {
             // 主页更新入口：默认关闭，只有开启后才静默检查
             window.homeUpdateEntry?.start(settings);
             window.documentReaderManager?.apply_perf_tier?.(
-                window.__renderPerfTier, window.__highMemoryMode);
+                window.__renderPerfTier, window.__highMemoryMode, window.__extremeLowSpecMode);
 
             console.log('[init] 配置加载完成 (档位=' +
                 (settings.renderPerfTier || 'balanced(默认，未落盘)') + ')');

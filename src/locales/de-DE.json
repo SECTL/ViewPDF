@@ -321,6 +321,8 @@
     "legacyCleanupRegistryOnly": "nur Registrierungseintrag, wird direkt geloescht",
     "highMemoryMode": "Hoher-Speicher-Modus",
     "highMemoryModeHint": "Auf Rechnern mit viel RAM aktivieren: vergrößert Vorlade- und Cache-Fenster für flüssigeres Scrollen, bei höherem Speicherverbrauch",
+    "extremeLowSpecMode": "Extremer Niedrigkonfigurationsmodus",
+    "extremeLowSpecModeHint": "Speicher zuerst: verkleinert Bitmap-Cache, Vorladen und Miniaturansichten und deaktiviert den L2-Cache; hat Vorrang vor dem Hoher-Speicher-Modus",
     "systemFontDetectTitle": "Spezielle Schriftarten erkannt",
     "systemFontDetectBody": "Dieses Dokument enthält nicht eingebettete Schriftarten. Einige Zeichen (z. B. Noten) werden möglicherweise als Kästchen angezeigt. Systemschriftart-Ersatz aktivieren? Das Rendern wird langsamer.",
     "systemFontDetectEnable": "Ersatz aktivieren",

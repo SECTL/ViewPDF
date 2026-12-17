@@ -144,7 +144,7 @@ const MUTATIONS = [
     /阅读器关闭时不触发可见性重扫|阅读器打开时按新 keep 窗口/],
   ['apply_perf_tier 不裁剪超编的 canvas 池',
     F.reader,
-    (t) => rep(t, 'if (this._canvas_pool.length > p.canvas_pool_max) {\n            this._canvas_pool.length = p.canvas_pool_max;\n        }', ''),
+    (t) => rep(t, 'if (this._canvas_pool.length > this._canvas_pool_max) {\n            // 用实例字段而不是 p.canvas_pool_max：极低配置会在上面覆盖上限，\n            // 裁剪必须按**实际生效**的上限（开关关闭时两者相等，行为不变）。\n            this._canvas_pool.length = this._canvas_pool_max;\n        }', ''),
     /canvas 池被裁到 low 档上限/],
   ['apply_perf_tier 不解除渲染线程手势限流',
     F.reader,
