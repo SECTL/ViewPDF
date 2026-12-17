@@ -46,6 +46,8 @@ const MUTATIONS = [
       [`            if (!enabled) {
                 result = null; set_phase('idle'); filePath = null; progress = 0;
                 checkStarted = false;
+                // 关掉之后在途检查的结论一律作废，也不再有「等它结束再重查」的待办。
+                checkPending = false;
                 if (timer !== null) { clear_timer(timer); timer = null; }
                 emit();
                 return;
@@ -53,6 +55,8 @@ const MUTATIONS = [
         `            if (!enabled) {
                 result = null; set_phase('idle'); filePath = null; progress = 0;
                 checkStarted = false;
+                // 关掉之后在途检查的结论一律作废，也不再有「等它结束再重查」的待办。
+                checkPending = false;
                 if (timer !== null) { clear_timer(timer); timer = null; }
                 emit();
             }`],
@@ -148,6 +152,7 @@ const MUTATIONS = [
     from: `            if (!enabled) {
                 result = null; set_phase('idle'); filePath = null;
                 checkStarted = false;
+                checkPending = false;
                 if (timer !== null) { clear_timer(timer); timer = null; }
                 emit();
                 return;

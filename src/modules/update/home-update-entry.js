@@ -64,6 +64,9 @@ export function create_home_update_controller(deps = {}) {
             const run = deps.check || checkForUpdate;
             // 调用点必须写 `const result = await ...`（AGENTS.md 的不变量）
             const result = await run({ channel });
+            // 检查途中被关掉：这份结论不能再点亮入口（关掉时已清过一次状态，
+            // 在途结果把它重新置真会让「已关闭」与「有更新」同时成立）。
+            if (!enabled) return;
             hasUpdate = should_show_entry(result);
         } catch (_) {
             hasUpdate = false; // 检查失败静默，不弹横幅

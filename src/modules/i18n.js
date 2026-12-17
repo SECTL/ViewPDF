@@ -38,6 +38,13 @@ const i18n = {
             this.current_locale = saved_locale;
         }
         await this.load_messages(this.current_locale);
+        // 启动期 <html lang> 还是 index.html 里的静态默认值（zh-CN）。语言包加载
+        // 完成后必须同步成实际生效的语言，否则读屏、断行、拼写检查一直按错误
+        // 的语言判断（update_locale 会写，但启动路径此前从不写）。
+        // 只写真正加载成功的 locale：连 zh-CN 都加载失败时不要声称用户请求的语言已生效。
+        if (typeof document !== 'undefined' && document.documentElement && this._loaded_locale) {
+            document.documentElement.lang = this._loaded_locale;
+        }
         this.render_page_texts();
         return this;
     },

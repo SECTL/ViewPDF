@@ -87,9 +87,9 @@ export function clear_version_override() {
   return had;
 }
 
-/** 当前覆盖，未设置时为 null */
+/** 当前覆盖的副本，未设置时为 null（返回副本：调用方改它不能污染已存的覆盖） */
 export function get_version_override() {
-  return _override;
+  return _override ? { ..._override } : null;
 }
 
 /** 覆盖变化时通知订阅者（设置面板用它就地刷新，不必重开面板） */

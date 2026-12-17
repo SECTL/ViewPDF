@@ -190,6 +190,7 @@ const DRAW_CONFIG = {
     penSizePresets: [2, 5, 10, 15, 21],
     eraserSize: TOOL_SIZE_SPEC.eraser.default,
     eraserSizePresets: [5, 15, 25, 38, 50],
+    frameRateMode: 'high',
     // 拖拽平移松手后的惯性滑动（阅读器/小黑板 move 模式；主画布无拖拽平移不涉及）
     momentumEnabled: true,
     // 批注模式下两指缩放松手后的惯性滑动（默认关；移动模式双指始终无惯性）
@@ -2484,16 +2485,22 @@ function main_refresh_tool_size_ui(kind) {
  */
 async function main_save_settings_patch(patch) {
     if (!window.__TAURI__) return false;
+    const { invoke } = window.__TAURI__.core;
     try {
-        const { invoke } = window.__TAURI__.core;
-        const { emit } = window.__TAURI__.event;
         await invoke('settings_save_all', { settings: patch });
-        await emit('settings-changed', patch);
-        return true;
     } catch (error) {
         console.error('保存设置失败:', error);
         return false;
     }
+    // 广播失败不等于保存失败：配置已经落盘，若在这里返回 false，调用方会
+    // 提示「保存失败」并拒绝更新内存快照，UI 反而与磁盘不一致。
+    try {
+        const { emit } = window.__TAURI__.event;
+        await emit('settings-changed', patch);
+    } catch (error) {
+        console.error('广播设置变更失败:', error);
+    }
+    return true;
 }
 
 function main_persist_tool_size(key, size) {

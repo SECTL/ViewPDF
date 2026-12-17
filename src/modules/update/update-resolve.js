@@ -72,12 +72,28 @@ export function parse_version(raw) {
   const parts = core_part.split('.');
   if (parts.length < 3) return null;
   const nums = [];
+  // 原始十进制串一并保留：Number 只有 2^53 的精度，超长数字段会被舍入成同一个
+  // 值（两个不同的 tag 比成相等 = 永远「已是最新」）。比较时先看 Number，相等
+  // 再用原始串定序。
+  const raws = [];
   for (let i = 0; i < 3; i++) {
     if (!/^\d+$/.test(parts[i])) return null;
     nums.push(Number(parts[i]));
+    raws.push(parts[i]);
   }
   const pre = pre_part ? pre_part.split('.') : [];
-  return { core: nums, pre };
+  return { core: nums, core_raw: raws, pre };
+}
+
+/**
+ * 纯数字串按数值比较，不经过 Number。
+ * 先去前导零归一，再比长度、后比字典序（长度相等时字典序即数值序）。
+ */
+function compare_numeric_strings(a, b) {
+  const na = String(a).replace(/^0+(?=\d)/, '');
+  const nb = String(b).replace(/^0+(?=\d)/, '');
+  if (na.length !== nb.length) return na.length < nb.length ? -1 : 1;
+  return na < nb ? -1 : (na > nb ? 1 : 0);
 }
 
 export function is_prerelease(raw) {
@@ -106,7 +122,8 @@ function compare_pre_identifier(a, b) {
   const nb = normalize_pre_identifier(b);
   const a_num = /^\d+$/.test(na);
   const b_num = /^\d+$/.test(nb);
-  if (a_num && b_num) return Number(na) - Number(nb);
+  // 数字段用字符串比较：Number 会在大数上丢精度（见 compare_numeric_strings）
+  if (a_num && b_num) return compare_numeric_strings(na, nb);
   if (a_num) return -1;
   if (b_num) return 1;
   return na < nb ? -1 : (na > nb ? 1 : 0);
@@ -119,7 +136,10 @@ export function compare_versions(a, b) {
   // 任一侧解析不出来：无法判断，视为「无更新」。宁可漏提示也不要误报。
   if (!va || !vb) return 0;
   for (let i = 0; i < 3; i++) {
+    // Number 相等只说明「可能相等」：再比原始十进制串，超长数字段才不会误判相等。
     if (va.core[i] !== vb.core[i]) return va.core[i] < vb.core[i] ? -1 : 1;
+    const c = compare_numeric_strings(va.core_raw[i], vb.core_raw[i]);
+    if (c !== 0) return c;
   }
   if (va.pre.length === 0 && vb.pre.length === 0) return 0;
   // 1.0.0 > 1.0.0-rc1：正式版高于同核心版本的预发布
@@ -346,8 +366,11 @@ export const CHANNEL_PROBE_ERROR = 'error';
  */
 export function probe_channel(status, body) {
   if (status >= 200 && status < 300) {
-    // 2xx 但没有 latest：响应形状不对，当故障处理（当成「无版本」同样是在撒谎）
-    return body?.latest ? CHANNEL_PROBE_OK : CHANNEL_PROBE_ERROR;
+    // 有 latest 还不够：没有任何可用 tag 时什么都定位不到，继续往下走
+    // resolve_update 只会得出 has_update=false，UI 就把它显示成「已是最新」。
+    // 响应形状不对必须当故障（与「2xx 但没有 latest」同一口径）。
+    const tag = body?.latest?.tag || body?.tag;
+    return (typeof tag === 'string' && tag.trim()) ? CHANNEL_PROBE_OK : CHANNEL_PROBE_ERROR;
   }
   if (status === 404 && body?.error === 'not_found' && typeof body?.channel === 'string') {
     return CHANNEL_PROBE_EMPTY;

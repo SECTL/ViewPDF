@@ -1637,6 +1637,9 @@ async function initSettings() {
                 frameRateModeGroup.dataset.active = mode;
                 buttons.forEach(b => b.classList.toggle('sp-active', b === btn));
                 await settings_save_all_local({ frameRateMode: mode });
+                // 同步到 DRAW_CONFIG：阅读器 / 黑板各自新建 batch_draw 时读它，
+                // 只更新现有的 batchDrawManager 的话，之后打开的文档仍是旧模式。
+                if (window.DRAW_CONFIG) window.DRAW_CONFIG.frameRateMode = mode;
                 if (window.batchDrawManager) {
                     window.batchDrawManager.batch_draw_update_frame_rate(mode);
                 }
@@ -2631,7 +2634,18 @@ async function initSettings() {
             });
             selected.textContent = opt.textContent;
             window.settings_close_select?.(sel);
-            await settings_save_all_local({ updateChannel: channel });
+            const saved = await settings_save_all_local({ updateChannel: channel });
+            if (!saved) {
+                // 没落盘就不能让界面停在未保存的通道上：回显回已保存值，
+                // 也不按这个通道重查（否则本次会话的结论与下次启动不一致）。
+                settings_show_dialog(
+                    window.i18n?.format_translate('settings.saveFailed') || '保存失败',
+                    window.i18n?.format_translate('settings.saveFailedRetry') || '保存设置失败，请重试',
+                    'error'
+                );
+                _setup_update_channel();
+                return;
+            }
             // 通道变了，之前的结论作废，重新检查
             _updateChecked = false;
             _updateResult = null;
@@ -2701,7 +2715,10 @@ async function initSettings() {
         } catch (err) {
             if (seq !== _checkSeq) return;
             console.warn('Update check failed:', err);
-            _updateChecked = true;
+            // 失败不是「已得出结论」：不能缓存它。缓存后重新进入更新页只会
+            // 再显示同一条错误横幅，而页面上没有任何重试入口，用户只能切通道
+            // 或重启应用。保持 false，下次进入（或切通道）就会真的重查。
+            _updateChecked = false;
             _updateResult = null;
             _upd.status.replaceChildren();
             _upd.banner.className = 'sp-update-banner banner-error';
@@ -2729,17 +2746,40 @@ async function initSettings() {
     const CHANGELOG_ELEMENTS_UPPER = CHANGELOG_ELEMENTS.map(t => t.toUpperCase());
     const CHANGELOG_ATTRS = ['href', 'title', 'class'];
 
+    /**
+     * href 值的协议白名单（本地兜底与原生 Sanitizer 两条路径共用）。
+     * 先去掉控制字符（java\nscript: 这类绕过），再走正向白名单。
+     */
+    function settings_safe_update_href(value) {
+        const v = String(value).replace(/[\u0000-\u001f\u007f]/g, '').trim();
+        return /^(?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)/i.test(v);
+    }
+
+    /**
+     * 原生 Sanitizer 路径的补刀：它只按标签/属性名过滤，不看属性值。
+     * href 的协议与 class 的取值必须和本地兜底同一口径，否则同一份更新日志
+     * 在支持 Sanitizer 的 WebView 上会留下可点击的 `javascript:` 链接、
+     * 以及远端任意指定的 class。
+     */
+    function settings_scrub_sanitized_html(root) {
+        if (!root || typeof root.querySelectorAll !== 'function') return;
+        root.querySelectorAll('a[href]').forEach(a => {
+            if (!settings_safe_update_href(a.getAttribute('href'))) a.removeAttribute('href');
+        });
+        root.querySelectorAll('[class]').forEach(el => {
+            // 只保留渲染器自己用到的类名，不照单全收远端 class
+            const keep = String(el.getAttribute('class') || '').split(/\s+/).filter(c => c === 'changelog-empty');
+            if (keep.length) el.setAttribute('class', keep.join(' '));
+            else el.removeAttribute('class');
+        });
+    }
+
     function settings_sanitize_fragment(input) {
         const raw = typeof input === 'string' ? input : '';
         const doc = new DOMParser().parseFromString(raw, 'text/html');
         const allowed = new Set(CHANGELOG_ELEMENTS_UPPER);
         const frag = document.createDocumentFragment();
 
-        function safeUrl(value) {
-            // 先去掉控制字符（java\nscript: 这类绕过），再走正向白名单。
-            const v = String(value).replace(/[\u0000-\u001f\u007f]/g, '').trim();
-            return /^(?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)/i.test(v);
-        }
         function copy(from, to) {
             for (const node of Array.from(from.childNodes)) {
                 if (node.nodeType === 3) {
@@ -2756,7 +2796,7 @@ async function initSettings() {
                         const name = attr.name.toLowerCase();
                         if (!CHANGELOG_ATTRS.includes(name)) continue; // on*, src, style 全丢
                         if (name === 'href') {
-                            if (safeUrl(attr.value)) el.setAttribute('href', attr.value);
+                            if (settings_safe_update_href(attr.value)) el.setAttribute('href', attr.value);
                         } else if (name === 'class') {
                             // 只保留渲染器自己用到的类名，不照单全收远端 class
                             const keep = attr.value.split(/\s+/).filter(c => c === 'changelog-empty');
@@ -2786,6 +2826,7 @@ async function initSettings() {
                 targetEl.setHTML(raw, {
                     sanitizer: new Sanitizer({ elements: CHANGELOG_ELEMENTS, attributes: CHANGELOG_ATTRS })
                 });
+                settings_scrub_sanitized_html(targetEl);
                 return;
             } catch (_) { /* 当前 WebView 未实现或配置不兼容，继续兜底 */ }
         }
@@ -2805,12 +2846,15 @@ async function initSettings() {
     // 若脚本未加载则退化为纯文本转义，避免 ReferenceError 导致整次检查失败。
     // 输出仍是 HTML 字符串，但最终由 sanitize_html() 净化后才落 DOM。
     function _render_changelog(md) {
+        // 远端 changelog 是任意 JSON：非字符串会让下面的纯文本兜底也抛
+        // TypeError，于是一次成功的检查被上层 catch 成「检查更新失败」。
+        const text = typeof md === 'string' ? md : (md == null ? '' : String(md));
         try {
             if (typeof renderMarkdownSimple === 'function') {
-                return renderMarkdownSimple(md);
+                return renderMarkdownSimple(text);
             }
         } catch (_) { /* 落到下面的纯文本兜底 */ }
-        const esc = (md || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const esc = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
         return esc ? '<p>' + esc + '</p>' : '<p class="changelog-empty">暂无更新说明</p>';
     }
 

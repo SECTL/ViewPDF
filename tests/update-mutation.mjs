@@ -194,15 +194,15 @@ const MUTATIONS = [
     // AGENTS.md 钉住的 semver caveat（字母数字标识符按 ASCII 串比）。
     name: '预发布标识符的尾随数字被按数值比较（Bata10 变成 > Bata2，semver caveat 被推翻）',
     pairs: [[
-      '  return na < nb ? -1 : (na > nb ? 1 : 0);',
-      "  const ra = /(\\d+)$/.exec(na);\n  const rb = /(\\d+)$/.exec(nb);\n  if (ra && rb) return Number(ra[1]) - Number(rb[1]);\n  return na < nb ? -1 : (na > nb ? 1 : 0);",
+      '  if (a_num) return -1;\n  if (b_num) return 1;\n  return na < nb ? -1 : (na > nb ? 1 : 0);',
+      "  if (a_num) return -1;\n  if (b_num) return 1;\n  const ra = /(\\d+)$/.exec(na);\n  const rb = /(\\d+)$/.exec(nb);\n  if (ra && rb) return Number(ra[1]) - Number(rb[1]);\n  return na < nb ? -1 : (na > nb ? 1 : 0);",
     ]],
     expect: 'Bata10 < Bata2',
   },
   {
     name: '核心版本比较被忽略',
     pairs: [[
-      "    if (va.core[i] !== vb.core[i]) return va.core[i] < vb.core[i] ? -1 : 1;",
+      "    if (va.core[i] !== vb.core[i]) return va.core[i] < vb.core[i] ? -1 : 1;\n    const c = compare_numeric_strings(va.core_raw[i], vb.core_raw[i]);\n    if (c !== 0) return c;",
       "    if (false) return 0;",
     ]],
     expect: '0.2.5 < 0.3.0',
@@ -304,8 +304,11 @@ const MUTATIONS = [
     expect: '有 channel 但 error',
   },
   {
-    name: '2xx 但形状不对（无 latest）被当成 ok（又回到「谎报已是最新」）',
-    pairs: [['    return body?.latest ? CHANNEL_PROBE_OK : CHANNEL_PROBE_ERROR;', '    return CHANNEL_PROBE_OK;']],
+    name: '2xx 但形状不对（无 latest/tag）被当成 ok（又回到「谎报已是最新」）',
+    pairs: [[
+      '    const tag = body?.latest?.tag || body?.tag;\n    return (typeof tag === \'string\' && tag.trim()) ? CHANNEL_PROBE_OK : CHANNEL_PROBE_ERROR;',
+      '    return CHANNEL_PROBE_OK;',
+    ]],
     expect: '200 但无 latest',
   },
   {

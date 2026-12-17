@@ -142,7 +142,12 @@ export function create_auto_update_controller(deps = {}) {
             // 调用点必须写 `const result = await ...`（AGENTS.md 不变量：
             // checkForUpdate 返回结果本体，没有 { result } 包装）
             const r = await run_check({ channel });
-            result = r;
+            // 检查途中用户关掉了自动更新：结论作废。既不能发布给入口，更不能
+            // 据此启动静默下载（否则关掉开关后仍会下完一个包并进入就绪态）。
+            if (!enabled) return;
+            // 通道在检查途中变了：这份结论属于旧通道，整体作废（不发布、不下载）。
+            // 发布它会让入口先亮起旧通道的「有可用更新」，而重查马上又会改掉。
+            result = checkPending ? null : r;
             error = '';
             checkedOnce = true;
             if (!checkPending && wasReady && readyPath && (r.latest_version || '') === readyVersion) {
@@ -260,6 +265,8 @@ export function create_auto_update_controller(deps = {}) {
             if (!enabled) {
                 result = null; set_phase('idle'); filePath = null; progress = 0;
                 checkStarted = false;
+                // 关掉之后在途检查的结论一律作废，也不再有「等它结束再重查」的待办。
+                checkPending = false;
                 if (timer !== null) { clear_timer(timer); timer = null; }
                 emit();
                 return;
@@ -279,6 +286,7 @@ export function create_auto_update_controller(deps = {}) {
             if (!enabled) {
                 result = null; set_phase('idle'); filePath = null;
                 checkStarted = false;
+                checkPending = false;
                 if (timer !== null) { clear_timer(timer); timer = null; }
                 emit();
                 return;

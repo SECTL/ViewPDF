@@ -130,6 +130,14 @@ async function settings_load_config() {
                 window.DRAW_CONFIG.penEffectMode = settings.penEffectMode;
             }
 
+            // 帧率模式：batch_draw 的默认值是 high，设置保存后必须在这里回放，
+            // 否则重启即丢 —— 阅读器 layout 与黑板 drawing engine 都读
+            // DRAW_CONFIG.frameRateMode，而此前**没有任何地方写过它**，
+            // 于是「帧率模式」是个只落盘、永不生效的开关。
+            if (['low', 'adaptive', 'high'].includes(settings.frameRateMode)) {
+                window.DRAW_CONFIG.frameRateMode = settings.frameRateMode;
+            }
+
             // 工具粗细（画笔 / 橡皮）：与 DPR 同理，这是首帧前唯一一次回放机会。
             // 取值范围/默认值只在 main.js 的 TOOL_SIZE_SPEC 里定义，这里不重复写 5/15；
             // 配置里没有这两个键时 DRAW_CONFIG 保留 TOOL_SIZE_SPEC 的默认值。
