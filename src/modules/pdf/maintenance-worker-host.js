@@ -34,7 +34,9 @@ export class MaintenanceWorkerHost {
         if (this._worker) return this._worker;
         if (this._failed) return null;
         try {
-            this._worker = new Worker('modules/pdf/maintenance-worker.js', { type: 'module' });
+            // new URL(..., import.meta.url)：worker 地址相对本模块解析，而不是相对
+            // 页面 URL（字符串路径只有在页面位于站点根时才正确）。
+            this._worker = new Worker(new URL('./maintenance-worker.js', import.meta.url), { type: 'module' });
             this._worker.onmessage = (e) => this._on_message(e.data);
             this._worker.onerror = (e) => {
                 this._on_worker_down('worker error: ' + (e?.message || 'unknown'));

@@ -67,7 +67,10 @@ export class PdfRenderWorkerHost {
 
     _ensure_worker() {
         if (this._worker) return this._worker;
-        this._worker = new Worker('modules/pdf/render-worker.js', { type: 'module' });
+        // new URL(..., import.meta.url)：worker 地址相对本模块解析，而不是相对
+        // 页面 URL。字符串路径只在页面位于站点根时才正确，一旦入口变了（子路径/
+        // 内嵌页面）就会 404 成 HTML，worker 静默失败、整条渲染线程回退主线程。
+        this._worker = new Worker(new URL('./render-worker.js', import.meta.url), { type: 'module' });
         this._worker.onmessage = (e) => this._on_message(e.data);
         this._worker.onerror = (e) => {
             this._on_worker_down('worker error: ' + (e?.message || 'unknown'));

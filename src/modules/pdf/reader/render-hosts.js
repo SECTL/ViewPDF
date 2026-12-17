@@ -14,7 +14,7 @@ const render_hosts_methods = {
             return this._render_host.available ? this._render_host : null;
         }
         if (!this._render_host_loading) {
-            this._render_host_loading = import('./render-worker-host.js')
+            this._render_host_loading = import('../render-worker-host.js')
                 .then(m => {
                     this._render_host = new m.PdfRenderWorkerHost();
                     return this._render_host.available ? this._render_host : null;
@@ -38,7 +38,7 @@ const render_hosts_methods = {
             return this._maint_host.available ? this._maint_host : null;
         }
         if (!this._maint_host_loading) {
-            this._maint_host_loading = import('./maintenance-worker-host.js')
+            this._maint_host_loading = import('../maintenance-worker-host.js')
                 .then(m => {
                     this._maint_host = new m.MaintenanceWorkerHost();
                     return this._maint_host.available ? this._maint_host : null;
@@ -179,7 +179,7 @@ const render_hosts_methods = {
                 }
             } else {
                 try {
-                    const { get_pdf_page_info } = await import('./document_loader.js');
+                    const { get_pdf_page_info } = await import('../document_loader.js');
                     results = await Promise.all(
                         Array.from({ length: end - s }, (_, k) => get_pdf_page_info(pdfDoc, s + k + 1, folder.docNumber))
                     );
