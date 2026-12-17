@@ -267,12 +267,25 @@ class TileRenderer {
         return this._build_base_cache_entry(info, img, dpr, loadId);
     }
 
-    _clear_base_caches() {
-        for (const entry of this._baseCaches.values()) {
-            entry.canvas = null;
-            entry.ctx = null;
+    /**
+     * 丢弃一块底图缓存并**显式释放**它的 backing store。
+     * 只丢引用的话，整块瓦片尺寸的画布要等 GC 才归还显存；resize 会成批丢，
+     * 一次窗口变化就能积压出几十上百 MB。与 _release_snapshot 同口径。
+     */
+    _drop_base_cache(key) {
+        const entry = this._baseCaches.get(key);
+        if (!entry) return;
+        if (entry.canvas) {
+            entry.canvas.width = 0;
+            entry.canvas.height = 0;
         }
-        this._baseCaches.clear();
+        entry.canvas = null;
+        entry.ctx = null;
+        this._baseCaches.delete(key);
+    }
+
+    _clear_base_caches() {
+        for (const key of [...this._baseCaches.keys()]) this._drop_base_cache(key);
     }
 
     invalidate_base_cache() {
@@ -846,7 +859,7 @@ class TileRenderer {
                     old.ctx.imageSmoothingEnabled = false;
                     old.ctx.lineCap = 'round';
                     old.ctx.lineJoin = 'round';
-                    this._baseCaches.delete(key);
+                    this._drop_base_cache(key);
                     this.dirty.add(key);
                     this.tileInfos.push(old);
                     this._tileMap.set(key, old);
@@ -875,7 +888,7 @@ class TileRenderer {
             if (info.canvas && info.canvas.parentNode) {
                 info.canvas.parentNode.removeChild(info.canvas);
             }
-            this._baseCaches.delete(key);
+            this._drop_base_cache(key);
             this.dirty.delete(key);
         }
 
@@ -1094,14 +1107,30 @@ class TileRenderer {
         this._cancel_dpr_settle();
         this._cancel_idle_shrink();
         for (const info of this.tileInfos) {
-            if (info.canvas && info.canvas.parentNode) {
-                info.canvas.parentNode.removeChild(info.canvas);
+            if (info.canvas) {
+                if (info.canvas.parentNode) {
+                    info.canvas.parentNode.removeChild(info.canvas);
+                }
+                // 与两个池同口径：摘掉 DOM 只是一半，backing store 必须显式归还，
+                // 否则整页网格的显存要等 GC 才释放（多标签/大文档下就是纹理堆积）。
+                info.canvas.width = 0;
+                info.canvas.height = 0;
             }
             info.canvas = null;
             info.ctx = null;
         }
         this._clear_base_caches();
+        if (this._diag_probe) {
+            this._diag_probe.width = 0;
+            this._diag_probe.height = 0;
+            this._diag_probe = null;
+        }
         this._baseCacheLoadId = 0;
+        // 四叉树与笔画索引持有整份笔画的引用：销毁后必须放掉。
+        // 否则同一实例 init_tiles() 复用时，add_stroke 会插进旧树并"同步版本号"，
+        // 下一次重建直接命中旧树 —— 清空画布后旧笔画在新内容里复活。
+        this._quadtree = null;
+        this._builtStrokeVersion = -1;
         this._strokeIndex = null;
         this._strokeIndexVersion = -1;
         this.dirty.clear();
@@ -1161,7 +1190,19 @@ class TileRenderer {
                 this._strokeIndexVersion = -1;
             }
         }
-        const halfWidth = Math.max(stroke.lineWidth || 5, stroke.eraserSize || 5) / 2;
+        // 命中瓦片的 padding 必须是**实际渲染宽度**的一半，而不是 stroke.lineWidth。
+        // 逐段真正落笔的宽度在 storedWidths / variableWidths 里（压力可到
+        // lineWidth × 1.1，笔锋还会另改），只用基础线宽会让跨越瓦片边界的粗笔
+        // 漏掉相邻块：单块路径没有 clip，越界部分直接画进错误的瓦片再被画布
+        // 边界裁掉，表现为笔迹在瓦片接缝处被切掉一条。
+        let maxWidth = Math.max(stroke.lineWidth || 5, stroke.eraserSize || 5);
+        for (const widths of [stroke.storedWidths, stroke.variableWidths]) {
+            if (!widths) continue;
+            for (let i = 0; i < widths.length; i++) {
+                if (widths[i] > maxWidth) maxWidth = widths[i];
+            }
+        }
+        const halfWidth = maxWidth / 2;
         const infos = this.infos_for_segment(
             stroke.bounds.minX, stroke.bounds.minY,
             stroke.bounds.maxX, stroke.bounds.maxY,

@@ -518,6 +518,27 @@ console.log('\n=== 7. 关闭开关（在途构建） ===');
     ok('关闭开关后无 hybrid 状态', !pd.__hybrid && pd.__hybrid_pending == null);
 }
 
+{
+    // 开关关闭但无人再调用 render：在途构建自己必须放弃提交
+    // （alive() 里的 enabled 检查是这条路径的唯一守卫）。
+    reset_world();
+    const pd = make_page_data();
+    let started;
+    const startedP = new Promise(r => { started = r; });
+    let openGate;
+    const gate = new Promise(r => { openGate = r; });
+    const stream = () => make_text_stream(make_items(10), { onPull: started, pullGate: gate }).stream;
+    const { deps } = make_deps(make_page({ stream_factory: stream }));
+    const pipe = create_hybrid_pipeline(deps);
+    const p = pipe.render(0, pd);
+    await startedP;
+    deps.enabled = () => false;
+    openGate();
+    await p;
+    eq('关闭开关且无人再 render：在途构建不得提交', find_containers(pd.page_element).length, 0);
+    ok('关闭开关且无人再 render：无 hybrid 状态', !pd.__hybrid && pd.__hybrid_pending == null);
+}
+
 /* ══════════ 8. 密集页：建 span 之前中止 ══════════ */
 console.log('\n=== 8. 密集页上限 ===');
 {

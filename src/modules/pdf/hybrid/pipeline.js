@@ -209,9 +209,12 @@ class HybridPagePipeline {
         }
     }
 
-    /** 关闭开关：拆掉选择层。管线不写任何渲染守卫，无需清零。 */
+    /** 关闭开关：拆掉选择层（含在途构建）。管线不写任何渲染守卫，无需清零。 */
     _yield(page_data) {
-        if (!page_data?.__hybrid) return;
+        // 在途构建也必须回收：卡在文本流读取 / layer.render 上时，只等它下一次
+        // alive() 检查就是无限期常驻一个最多 4000 span 的容器（release 的注释
+        // 已说明这一点，但这里此前只看了 __hybrid）。
+        if (!page_data?.__hybrid && !page_data?.__hybrid_pending) return;
         this.release(page_data);
     }
 

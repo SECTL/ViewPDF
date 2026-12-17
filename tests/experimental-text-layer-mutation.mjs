@@ -75,8 +75,8 @@ const M = [
         label: '关闭开关不拆层',
         expect: '关闭开关后拆除选择层',
         file: P,
-        from: '    _yield(page_data) {\n        if (!page_data?.__hybrid) return;\n        this.release(page_data);\n    }',
-        to: '    _yield(page_data) { /* keep layer */ }',
+        from: '        if (!page_data?.__hybrid && !page_data?.__hybrid_pending) return;\n        this.release(page_data);',
+        to: '        if (!page_data?.__hybrid && !page_data?.__hybrid_pending) return;',
     },
     {
         label: 'release 不拆层',

@@ -70,7 +70,7 @@ const M = [
     },
     {
         label: 'alive 不检查开关（关闭后在途仍提交）',
-        expect: '关闭开关后在途构建不得提交',
+        expect: '关闭开关且无人再 render',
         from: '            const alive = () => page_data.__hybrid_pending === token &&\n                d.enabled() && d.is_open() && d.page_element(page_data) === el;',
         to: '            const alive = () => page_data.__hybrid_pending === token &&\n                d.is_open() && d.page_element(page_data) === el;',
     },
