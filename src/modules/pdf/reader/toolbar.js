@@ -316,14 +316,7 @@ const toolbar_methods = {
 
         this.draw_mode = mode;
         this._apply_pinch_mode();
-
-        const move = this._el_move_btn || document.getElementById('drBtnMove');
-        const comment = this._el_comment_btn || document.getElementById('drBtnComment');
-        const eraser = this._el_eraser_btn || document.getElementById('drBtnEraser');
-
-        if (move) move.classList.toggle('active', mode === 'move');
-        if (comment) comment.classList.toggle('active', mode === 'comment');
-        if (eraser) eraser.classList.toggle('active', mode === 'eraser');
+        this._sync_draw_mode_buttons(mode);
 
         // 无原生滚动条，touch-action 仅用于控制双指手势由 touch handler 接管
         if (this._scroll_container) {
@@ -333,6 +326,24 @@ const toolbar_methods = {
         if (mode !== 'eraser') {
             this._hide_eraser_hint();
         }
+    },
+
+    /**
+     * 把 draw_mode 的选中态同步到三枚工具按钮。
+     *
+     * 单独成一个方法是因为它有两个入口：用户切模式（_set_draw_mode）与
+     * 视图常驻切标签（_restore_tab_view 直接恢复 draw_mode，不经过
+     * _set_draw_mode）。漏掉后者时按钮高亮停在另一个标签的模式上，
+     * 而点击「已高亮」的按钮走的是「打开笔面板」而不是切换模式。
+     */
+    _sync_draw_mode_buttons(mode = this.draw_mode) {
+        const move = this._el_move_btn || document.getElementById('drBtnMove');
+        const comment = this._el_comment_btn || document.getElementById('drBtnComment');
+        const eraser = this._el_eraser_btn || document.getElementById('drBtnEraser');
+
+        if (move) move.classList.toggle('active', mode === 'move');
+        if (comment) comment.classList.toggle('active', mode === 'comment');
+        if (eraser) eraser.classList.toggle('active', mode === 'eraser');
     },
 
     // ====== 橡皮擦提示 ======

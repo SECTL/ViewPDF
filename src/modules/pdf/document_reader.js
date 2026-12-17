@@ -907,6 +907,11 @@ class DocumentReaderManager {
 
     // 切断 this.* 对已捕获视图的引用，使后续 close() 不会销毁保活视图
     _sever_active_refs() {
+        // 手势/运动状态是阅读器级共享的，不属于任何一个保活视图：切走时就地
+        // 作废。不做的话惯性 rAF / 翻页动画 / 滚轮 rAF 会继续在新标签的
+        // wrapper 上写 transform（表现为切过去后新标签自己滑走），延后的
+        // idle 收尾还会在恢复后重新钳制位置。pinch 源保留，恢复后继续用。
+        this._dr_abort_gesture();
         this.page_manager = new DocumentReaderPageManager();
         this._zoom_wrapper = null;
         this.is_open = false;
@@ -938,6 +943,12 @@ class DocumentReaderManager {
         this._page_positions = view.pagePositions;
         this.saved_history_state = view.savedHistoryState;
         this.draw_mode = view.drawMode;
+        // draw_mode 是直接恢复的（不经过 _set_draw_mode），pinch 死区与工具按钮
+        // 高亮必须跟着重配：否则会沿用上一个标签的模式（批注的 220ms 启动延迟 /
+        // 40px 启动距离会让 move 模式捏合像「没反应」；按钮高亮错位时点击
+        // 「已高亮」的按钮走的是打开笔面板而不是切换模式）。
+        this._apply_pinch_mode();
+        this._sync_draw_mode_buttons();
         // 旋转是**每文档**状态：留在单个实例字段上会在多标签切换时串味
         // （A 文档转 90° → 切到 B 文档也变 90°）。必须随 tab view 存取。
         // ?? 0 兼容捕获旋转功能之前就已存在的旧 view 快照。
@@ -976,6 +987,16 @@ class DocumentReaderManager {
         if (!folder.pdfDoc && window.main_ensure_folder_doc) {
             const ok = await window.main_ensure_folder_doc(folder);
             if (!ok) return;
+        }
+        // 笔画进行中切标签：先把这一笔提交给**当前**文档（此刻 page_manager
+        // 仍是旧标签的）。否则手指抬起时 inputUp 会用已恢复的新标签
+        // page_manager 收笔，笔迹被写进另一个文档，undo 记录也进新标签的历史。
+        if (this.is_drawing) {
+            this.is_drawing = false;
+            this._strokeFingerId = null;
+            this.draw_canvas_rect = null;
+            await this._submit_stroke();
+            this.batch_draw?.batch_draw_delete_all?.();
         }
         if (this.is_open) {
             this._capture_tab_view(this._active_folder);
@@ -1233,6 +1254,10 @@ class DocumentReaderManager {
 
         // 清理 gesture 模块
         this._teardown_gesture();
+        // 手势态/运动定时器一并作废：惯性 idle 收尾、排队中的 transform rAF、
+        // 翻页动画与双指标记都没有 is_open 门控，留着会在下一次打开的文档上
+        // 继续写 transform 或钳制位置（详见 _dr_abort_gesture 注释）。
+        this._dr_abort_gesture();
 
         if (this._wheel_raf_id !== null) {
             cancelAnimationFrame(this._wheel_raf_id);

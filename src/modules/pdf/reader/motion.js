@@ -481,6 +481,59 @@ const motion_methods = {
     // ====== 惯性系统 ======
 
     /**
+     * 作废一切未兑现的手势/运动状态：惯性 rAF、延后的惯性 idle 收尾、
+     * 翻页动画定时器、滚轮/transform 的排队 rAF，以及逐指归属与模式标志。
+     *
+     * 这些状态是**阅读器级共享**的，不属于任何一个保活视图或文档。
+     * 三个调用点都是「当前视图不再接收输入」的文档级操作：
+     *   - close()：关闭文档；
+     *   - _sever_active_refs()：视图常驻切标签（不经过 close）；
+     *   - set_page_rotation()：旋转会重建全部页与瓦片。
+     * 不作废的后果是具体的：惯性 rAF 和 doFinal 的 idle 回调没有 is_open 门控，
+     * 会在新标签的 wrapper 上继续写 transform（新标签自己滑走），或在恢复后
+     * 重新钳制位置；翻页动画的 duration 会把新手势拖成橡皮糖。
+     *
+     * 刻意**不**取消在途 pinch：PinchZoomSourceV2 的手指集合仍是真的，
+     * 强行 cancelPinch 会在切换中途同步回调 onPinchCompleted（续拖拽/惯性/
+     * 补扫），副作用比收益大。这里只复位消费者侧标志，pinch 在手指集合变化时
+     * 自会重新起手（_startPinch 从当时的位置重算锚点）。
+     */
+    _dr_abort_gesture() {
+        this.dr_is_scaling = false;
+        this.dr_is_dragging = false;
+        this._dragFingerId = null;
+        this._strokeFingerId = null;
+        this._ignoredFingerIds.clear();
+        this._dr_multi_touch_active = false;
+        this._pinchProcessedFirstDelta = false;
+        this._dr_is_overscrolling = false;
+        this.is_drawing = false;
+        this._dr_gesture_vx = 0;
+        this._dr_gesture_vy = 0;
+
+        this._dr_cancel_momentum();
+        // 与 _dr_cancel_momentum 的区别：那里必须保留 _dr_wheel_vx/vy（其定时器
+        // 回调正是靠它们起步），这里定时器已被取消，残值只会污染新文档的第一轮
+        // 滚轮惯性估速，直接清掉。
+        this._dr_wheel_vx = 0;
+        this._dr_wheel_vy = 0;
+        if (this._dr_momentum_final_id !== null) {
+            if (window.cancelIdleCallback) window.cancelIdleCallback(this._dr_momentum_final_id);
+            this._dr_momentum_final_id = null;
+        }
+        this._dr_flip_animate_cancel();
+        if (this._dr_transform_raf_id !== null) {
+            cancelAnimationFrame(this._dr_transform_raf_id);
+            this._dr_transform_raf_id = null;
+        }
+        this._dr_pending_transform = null;
+        if (this._wheel_raf_id !== null) {
+            cancelAnimationFrame(this._wheel_raf_id);
+            this._wheel_raf_id = null;
+        }
+    },
+
+    /**
      * 作废「滚轮缩放停手后起步」的待定惯性（连速度一起清）。
      *
      * 与 _dr_cancel_momentum 分开：那里只清定时器、保留已估好的速度，

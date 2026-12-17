@@ -12,6 +12,10 @@ const input_methods = {
 
     _setup_events() {
         if (!this._scroll_container) return;
+        // 已绑定就复用：视图常驻切标签、或 open 被中途关闭后重开，都会在
+        // 不经过 close() 的情况下再次走到这里。重复创建会让每个事件被两份
+        // handler 处理（pinch 增量应用两次），旧输入源也再没人 detach。
+        if (this._input_source) return;
 
         const input = new InputSource(this._scroll_container);
         this._input_source = input;
@@ -176,6 +180,9 @@ const input_methods = {
                 this.is_drawing = false;
                 this._strokeFingerId = null;
                 this.draw_canvas_rect = null;
+                // 越界自动提交也是本次擦除的终点：不收起提示圆圈，它会一直停在
+                // 离屏的最后位置，直到下一帧输入或抬指。
+                if (this.draw_mode === 'eraser') this._hide_eraser_hint();
                 await this._submit_stroke();
                 return;
             }
@@ -523,6 +530,11 @@ const input_methods = {
     },
 
     _setup_keyboard_events() {
+        // 先摘旧的：不经过 close() 的再次 open（视图常驻切标签）会重复注册，
+        // 每多一份监听，Esc/翻页/缩放快捷键就多执行一次。
+        if (this._bound_handle_keydown) {
+            document.removeEventListener('keydown', this._bound_handle_keydown);
+        }
         this._bound_handle_keydown = (e) => this._handle_keydown(e);
         document.addEventListener('keydown', this._bound_handle_keydown);
     },
@@ -738,34 +750,40 @@ const input_methods = {
     },
 
     async _submit_stroke() {
-        if (this.current_stroke && this.current_stroke.points.length > 0) {
+        // 先取走再置空：本方法会被并发调用（同一帧里 inputUp 与 close /
+        // pinch 起手都可能在等 history）。共享字段若留到 await 之后才清，
+        // 第二份调用会把同一笔再压一条 undo 记录（DrawCommand.execute 的
+        // includes 守卫只防重复入数组，不防重复入栈），并读到已被置空的字段。
+        const stroke = this.current_stroke;
+        this.current_stroke = null;
+        if (stroke && stroke.points.length > 0) {
             if (this.batch_draw) {
                 this.batch_draw.batch_draw_handle_flush();
                 const penMode = window.get_pen_effect_mode ? window.get_pen_effect_mode() : 'off';
                 if (penMode === 'limited' && this.batch_draw._storedWidths.length > 0) {
-                    const baseW = this.current_stroke.lineWidth || 5;
-                    this.batch_draw._apply_speed_taper(this.batch_draw._storedWidths, this.current_stroke.points, baseW);
+                    const baseW = stroke.lineWidth || 5;
+                    this.batch_draw._apply_speed_taper(this.batch_draw._storedWidths, stroke.points, baseW);
                 }
                 const stored_widths = this.batch_draw._storedWidths;
                 if (stored_widths &&
-                    stored_widths.length === this.current_stroke.points.length) {
+                    stored_widths.length === stroke.points.length) {
                     // 不复制：batch_draw_handle_end() 会把 _storedWidths 整体换成
                     // 新数组（不是原地清空），旧数组自此只属于这一笔。
                     // 小黑板 drawing-engine.js 早已按同一约定直接接管引用。
-                    this.current_stroke.storedWidths = stored_widths;
+                    stroke.storedWidths = stored_widths;
                 }
             }
 
             const page = this.page_manager.get_current_page();
             if (page) {
-                const hw = Math.max(this.current_stroke.lineWidth || 5, this.current_stroke.eraserSize || 5) / 2;
-                const raw = this.current_stroke.bounds;
+                const hw = Math.max(stroke.lineWidth || 5, stroke.eraserSize || 5) / 2;
+                const raw = stroke.bounds;
                 const stroke_bounds = raw ? {
                     minX: raw.minX - hw, minY: raw.minY - hw,
                     maxX: raw.maxX + hw, maxY: raw.maxY + hw
                 } : null;
                 const cmd = new DrawCommand({
-                    stroke: this.current_stroke,
+                    stroke: stroke,
                     strokeHistoryRef: page.stroke_history,
                     redrawFn: () => this._render_all_strokes(stroke_bounds)
                 });
@@ -776,7 +794,7 @@ const input_methods = {
                 this._trim_undo_stack();
                 this._dr_diag('submit', {
                     page: this.active_page_index + 1,
-                    type: this.current_stroke.type,
+                    type: stroke.type,
                     hist: page.stroke_history.length,
                     tr: !!page.tile_renderer
                 });
@@ -786,7 +804,7 @@ const input_methods = {
                     tr._strokeHistoryRef = page.stroke_history;
                     const orig_scale = window.state?.scale;
                     if (window.state) window.state.scale = this.dr_scale;
-                    tr.add_stroke(this.current_stroke);
+                    tr.add_stroke(stroke);
                     if (window.state) window.state.scale = orig_scale;
                     this._dr_diag('probe-submit', {
                         page: this.active_page_index + 1,
@@ -799,14 +817,13 @@ const input_methods = {
                         page.tile_renderer._strokeHistoryRef = page.stroke_history;
                         const orig_scale = window.state?.scale;
                         if (window.state) window.state.scale = this.dr_scale;
-                        page.tile_renderer.add_stroke(this.current_stroke);
+                        page.tile_renderer.add_stroke(stroke);
                         if (window.state) window.state.scale = orig_scale;
                     }
                 }
             }
         }
 
-        this.current_stroke = null;
         if (this.batch_draw) {
             await this.batch_draw.batch_draw_handle_end();
             this.batch_draw.batch_draw_delete_all();

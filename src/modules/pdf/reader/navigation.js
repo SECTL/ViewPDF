@@ -252,6 +252,9 @@ const navigation_methods = {
             if (!ok) return prev;     // 取消：角度、批注、画面全部原样
         }
 
+        // 旋转会重建全部页盒/瓦片，进行中的手势必须先就地作废：惯性 rAF 会在
+        // 重建之后继续写 transform，pinch 的锚点也是旧布局下的值。
+        this._dr_abort_gesture();
         this._page_rotation = next;
         // 90/270 让宽高互换，180 只是原地转 —— 比例是否要取倒数由这个奇偶决定。
         // 先就地翻 aspect 让页盒立刻重排（否则要等逐页渲染完成才纠正，

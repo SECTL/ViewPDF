@@ -44,8 +44,10 @@ const M = [
   {
     label: '起笔前不取消延后的 idle 收尾（收尾落在笔画进行中）',
     expect: '真的调用了 cancelIdleCallback',
-    from: '            if (window.cancelIdleCallback) window.cancelIdleCallback(this._dr_momentum_final_id);',
-    to: '            /* 忘了取消 idle 收尾 */',
+    // 锚点带上后面的钳制注释：同一段取消逻辑在 _dr_abort_gesture 里也有一份，
+    // 只锚一行会变成「出现 2 次」而拒绝变异。
+    from: '            if (window.cancelIdleCallback) window.cancelIdleCallback(this._dr_momentum_final_id);\n            this._dr_momentum_final_id = null;\n            // 收尾中的位置钳制现在就做',
+    to: '            /* 忘了取消 idle 收尾 */\n            this._dr_momentum_final_id = null;\n            // 收尾中的位置钳制现在就做',
   },
   {
     label: '起笔前不失效覆盖层变换（预览仍按旧锚点折算）',
