@@ -1315,6 +1315,10 @@ const pages_render_methods = {
     _idle_preload_pages(center_page) {
         const folder = this._get_active_folder();
         if (!folder?.pdfDoc?.getPage) return;
+        // 文档代次：idle 回调可能在 viewKeepAlive 切标签之后才执行（切换不经过
+        // close，也不取消本回调）。旧 pdfDoc 的 PDFPage 绝不能写进新文档的
+        // _pdf_page_cache（按页索引命中 → 把另一份文档的内容画到这一页）。
+        const pm = this.page_manager;
 
         // 预载窗口与 _pdf_page_cache 上限对齐（2r+1 必须显著小于上限）：
         // 旧实现半径 10（21 页）> 缓存上限 12，预载自己会把自己装载的页
@@ -1325,6 +1329,8 @@ const pages_render_methods = {
         const preload_fn = () => {
             const total = this.page_manager?.pages_list?.length || 0;
             if (total === 0 || !this.is_open) return;
+            // 文档已换（切标签/重开）：本回调排的是旧文档的号，直接作废。
+            if (this.page_manager !== pm) return;
 
             // 活动滚动期让路：与可见性扫描/紧急预渲染泵抢主线程得不偿失，
             // 推迟到滚动静止后的空闲窗口（最多让路 3 次，长滚动下不至永不执行）
@@ -1361,7 +1367,7 @@ const pages_render_methods = {
                         if (!pd) return;
                         try {
                             const pdf_page = await folder.pdfDoc.getPage(pd.page_num);
-                            if (this.is_open) {
+                            if (this.is_open && this.page_manager === pm) {
                                 this._pdf_page_cache.set(idx, pdf_page);
                                 this._pdf_page_cache_evict();
                             } else {

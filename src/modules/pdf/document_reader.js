@@ -406,6 +406,9 @@ class DocumentReaderManager {
         this._render_resume_timer = null;
         // 手势期挂起的渲染提交（page_index -> job）：多兆像素换帧不落在手势帧内
         this._deferred_commits = new Map();
+        // flush 快照持有中的位图字节：挂起表被搬进局部数组回贴期间，新任务仍会
+        // 入表，两处合计才是真实持有量（见 _dr_deferred_commit_bytes）。
+        this._dr_flush_held_bytes = 0;
         // 节流门挂起提交的自动回贴调度（rAF 幂等）；手势期挂起不调度，
         // 交给 _dr_on_render_resume 统一回贴（见 _dr_defer_commit 注释）
         this._dr_flush_scheduled = false;

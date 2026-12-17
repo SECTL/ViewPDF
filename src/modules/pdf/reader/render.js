@@ -966,13 +966,51 @@ const render_methods = {
         return true;
     },
 
-    /** 挂起提交队列当前持有的位图字节数（条目 ≤ 8，逐条求和足够便宜） */
+    /** 单个挂起任务持有的位图字节数（与位图缓存的记账口径一致：w×h×4） */
+    _dr_job_bytes(job) {
+        return Math.max(0, (job?.src_w | 0) * (job?.src_h | 0) * 4);
+    },
+
+    /**
+     * 挂起提交当前持有的位图总字节数 = 挂起表 + 正在回贴的快照。
+     *
+     * 快照必须计入：_dr_flush_deferred_commits 会把整表搬进局部数组再逐帧回贴，
+     * 期间新完成的渲染仍会经 _dr_defer_commit 进表。只统计表的话同一批位图在
+     * 「快照 + 表」里各存一份，8K 整页（≈316MiB）叠加起来可达数 GiB。
+     * _dr_flush_held_bytes 用加减维护而非赋值：rAF 续批未跑完时
+     * _dr_on_render_resume 可能再起一次 flush，两次快照会同时存在；减到 0 为止。
+     */
     _dr_deferred_commit_bytes() {
-        let bytes = 0;
+        let bytes = this._dr_flush_held_bytes || 0;
         for (const job of this._deferred_commits.values()) {
-            bytes += Math.max(0, (job.src_w | 0) * (job.src_h | 0) * 4);
+            bytes += this._dr_job_bytes(job);
         }
         return bytes;
+    },
+
+    /** 挂起提交的字节上限：位图缓存预算的 1/4，至少 16MB（见 _dr_defer_commit） */
+    _dr_deferred_cap_bytes() {
+        return Math.max(16 * 1024 * 1024, (this._bitmap_cache_max_bytes || 0) / 4);
+    },
+
+    /**
+     * 把挂起表裁回上限（条数 8 + 字节）。上限语义的唯一实现：入表后与
+     * flush 的「手势期放回」两处都必须调用它。
+     *
+     * 手势期放回尤其需要：flush 期间表被清空、快照在局部数组里，新任务按
+     * 旧上限（只看表）可以再填满一份；放回时两份合流，若无本函数总持有量
+     * 就是上限的两倍。被丢的任务走取消路径（位图按归属收进位图缓存，不白做）。
+     */
+    _dr_enforce_deferred_cap() {
+        const max_bytes = this._dr_deferred_cap_bytes();
+        while (this._deferred_commits.size > 8 ||
+               (this._dr_deferred_commit_bytes() > max_bytes && this._deferred_commits.size > 1)) {
+            const victim = this._dr_pick_deferred_victim();
+            if (victim == null) break;
+            // 走取消路径而不是 discard+delete：它带文档归属校验，
+            // 跨文档的残留任务只释放、不写进当前文档的位图缓存。
+            this._dr_cancel_page_deferred_commit(victim);
+        }
     },
 
     /** 超限时挑选要丢弃的挂起任务：先预渲染、再离活动页最远、同分取最旧（插入序） */
@@ -992,7 +1030,11 @@ const render_methods = {
     _dr_defer_commit(job) {
         const prev = this._deferred_commits.get(job.page_index);
         if (prev) {
-            this._dr_discard_commit_job(prev);
+            // 归属校验（与 _dr_cancel_page_deferred_commit 同口径）：同页旧任务把
+            // 位图按归属收进 L1；跨文档残留（切标签不经过 close）只能释放，绝不
+            // 能带着新文档的 pm 写进 L1，否则回贴出来就是另一份文档的内容。
+            if (prev.page_data === job.page_data) this._dr_discard_commit_job(prev);
+            else this._dr_drop_commit_job(prev);
         }
         this._deferred_commits.set(job.page_index, job);
         // 上限保护：条数 8 + 字节（位图缓存预算的 1/4）双重封顶。
@@ -1007,15 +1049,7 @@ const render_methods = {
         // 立刻丢掉，随后该页必然再栅格化一次（两次渲染只换来一次可见结果）。
         // 丢弃并不省内存：位图只是被移入位图缓存（_dr_discard_commit_job）。
         // 保留 1 条的代价上界 = 上限 + 单张最大位图，且只在「一张就超限」时发生。
-        const max_bytes = Math.max(16 * 1024 * 1024, (this._bitmap_cache_max_bytes || 0) / 4);
-        while (this._deferred_commits.size > 8 ||
-               (this._dr_deferred_commit_bytes() > max_bytes && this._deferred_commits.size > 1)) {
-            const victim = this._dr_pick_deferred_victim();
-            if (victim == null) break;
-            // 走取消路径而不是 discard+delete：它带文档归属校验，
-            // 跨文档的残留任务只释放、不写进当前文档的位图缓存。
-            this._dr_cancel_page_deferred_commit(victim);
-        }
+        this._dr_enforce_deferred_cap();
         // 非手势期挂起（=48ms 节流门路径）：必须自动调度回贴。停稳补扫触发的
         // 升清渲染完成时，resume 的 flush 早已跑过（快照不含这些新 job），flush
         // 循环的 rAF 续批也只覆盖自己的快照——不自动调度的话位图滞留本表，
@@ -1073,13 +1107,22 @@ const render_methods = {
         if (this._deferred_commits.size === 0) return;
         const jobs = [...this._deferred_commits.values()];
         this._deferred_commits.clear();
+        // 快照持有的字节计入挂起总账（见 _dr_deferred_commit_bytes）：回贴跨帧
+        // 期间新任务仍会入表，两处加起来才是真实持有量。
+        for (const job of jobs) {
+            this._dr_flush_held_bytes = (this._dr_flush_held_bytes || 0) + this._dr_job_bytes(job);
+        }
         // 快照所属文档：rAF 续批跨帧运行，期间 close()/换文档都已发生时
         // 局部 jobs 数组不会被 close 清掉，必须在这里按代次丢弃。
         const pm = this.page_manager;
         let i = 0;
         const step = () => {
             if (!this.is_open || this.page_manager !== pm) {
-                for (; i < jobs.length; i++) this._dr_drop_commit_job(jobs[i]);
+                for (; i < jobs.length; i++) {
+                    this._dr_flush_held_bytes = Math.max(0,
+                        (this._dr_flush_held_bytes || 0) - this._dr_job_bytes(jobs[i]));
+                    this._dr_drop_commit_job(jobs[i]);
+                }
                 return;
             }
             const budget_end = performance.now() + 6;
@@ -1108,6 +1151,8 @@ const render_methods = {
                     this._dr_renders_paused()) {
                     for (; i < jobs.length; i++) {
                         const rest = jobs[i];
+                        this._dr_flush_held_bytes = Math.max(0,
+                            (this._dr_flush_held_bytes || 0) - this._dr_job_bytes(rest));
                         if (pm.pages_list?.[rest.page_index] !== rest.page_data) {
                             this._dr_drop_commit_job(rest);
                         } else if (this._deferred_commits.has(rest.page_index)) {
@@ -1117,9 +1162,14 @@ const render_methods = {
                             this._deferred_commits.set(rest.page_index, rest);
                         }
                     }
+                    // 放回后重新封顶：期间新入表的任务与快照合流，只看表的话
+                    // 总持有量会是上限的两倍（见 _dr_enforce_deferred_cap）。
+                    this._dr_enforce_deferred_cap();
                     return;
                 }
                 i++;
+                this._dr_flush_held_bytes = Math.max(0,
+                    (this._dr_flush_held_bytes || 0) - this._dr_job_bytes(job));
                 job.page_data._dr_commit_pending = false;
                 if (job.page_data.pdf_render_seq !== job.my_seq) {
                     // 已被更新的渲染接管：位图按归属释放，不得回贴

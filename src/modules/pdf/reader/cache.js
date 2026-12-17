@@ -284,8 +284,11 @@ const cache_methods = {
             if (pd?.is_visible || idx === this.active_page_index) continue;
             // 驱逐前先留一份无损压缩副本（同步 drawImage，异步编码；
             // _bitmap_cache_delete 随后 close 位图，所以必须在此之前）。
+            // 归属校验：viewKeepAlive 切标签不经过 close()，L1 是实例级、按页索引的，
+            // 表里可能还留着**上一份文档**的条目。它的位图绝不能按当前文档的代次
+            // 编码进 L2 —— 回贴时 pm 校验会通过，把另一份文档的内容画到这一页。
             const victim = this._page_bitmap_cache.get(idx);
-            if (victim) this._bitmap_l2_capture(idx, victim);
+            if (victim && victim.pm === this.page_manager) this._bitmap_l2_capture(idx, victim);
             this._bitmap_cache_delete(idx);
         }
     },
