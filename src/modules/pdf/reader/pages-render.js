@@ -1213,6 +1213,13 @@ const pages_render_methods = {
             page_data.pdf_canvas = null;
             page_data.pdf_render_css_width = 0;
         }
+        // 页内换帧残留的其它画布：离场是最后一个「页元素还挂着」的时刻，
+        // 在这里一并归还（4K 单块 20~78MB，只丢引用要等 GC）。
+        for (const child of page_data.page_element?.children || []) {
+            if (child.tagName !== 'CANVAS' || child === canvas) continue;
+            child.width = 0;
+            child.height = 0;
+        }
 
         // 手势期逐页状态复位（缩放/移动偶发白屏）：占位图与挂起提交都只在
         // 「页面当前可见」这一前提下才有意义——离开视口的占位结果会被 commit

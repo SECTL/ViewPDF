@@ -358,6 +358,10 @@ console.log('\n=== 3b. 编码在途封顶 ===');
     await flush();
 
     const r2 = makeReader(pages);
+    // 编码源上限 = min(96MiB 固定上限, L2 自己的字节预算)：这里考察的是
+    // **编码在途份数**的封顶，所以给一个装得下整页的 L2 预算（默认 8MiB 下
+    // 33.6MiB 的页会被源上限正确跳过，那是另一条判据、由本节末尾的断言覆盖）。
+    r2._bitmap_l2_max_bytes = 128 * 1024 * 1024;
     r2._bitmap_l2_capture(1, huge(1));
     r2._bitmap_l2_capture(2, huge(2));
     eq('单页超过 32MB 时只允许 1 份在途（避免双份整页画布）', CODEC.encodeQueue.length, 1);

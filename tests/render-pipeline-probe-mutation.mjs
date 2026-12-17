@@ -62,8 +62,10 @@ const M = [
     {
         label: '池满时不做「最小者先出」',
         file: 'src/modules/pdf/reader/cache.js',
-        from: '            if (min.width * min.height >= c.width * c.height) return;  // 新块更小：不留也罢',
-        to: '            if (false) return;',
+        // 源码在「新块更小」分支里补了显式 backing-store 归还，锚点随之更新：
+        // 变异仍是把该分支整体短路，让池无条件淘汰最小块。
+        from: '            if (min.width * min.height >= c.width * c.height) {',
+        to: '            if (false) {',
         expect: '1.8',
     },
     {

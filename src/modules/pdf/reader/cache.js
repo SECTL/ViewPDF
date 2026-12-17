@@ -19,6 +19,21 @@
  */
 const BITMAP_L2_MAX_SOURCE_BYTES = 96 * 1024 * 1024;
 
+/**
+ * 显示画布冷备缓冲的上限（字节 + 条数）。
+ *
+ * 为什么需要它：热池按档位预算裁剪（4K 下整页就超过预算），被裁掉的画布若当场
+ * `width/height = 0`，下一轮同尺寸取用只能重新分配 —— 真机每次重分配 ≈ 200ms rAF
+ * 帧饿。翻页 burst 一次会释放十几块同尺寸画布，全部丢弃等于把池的意义抹平。
+ * 冷备至多留一块「即将被再次取用」的画布：命中时零重分配，超出上限时才显式归还。
+ *
+ * 取 128MiB：1080p 整页 ~20MiB → 能吸收一次 burst 的多数画布；4K 整页
+ * 78MiB → 只留一块（与热池「至少保留一块整页」同一原则）；8K 整页 316MiB
+ * 单块就超上限 → 一块都不留（冷备不是第二份常驻，绝不为它翻倍）。
+ */
+const DISPLAY_CANVAS_SPILL_BYTES = 128 * 1024 * 1024;
+const DISPLAY_CANVAS_SPILL_MAX_COUNT = 8;
+
 const cache_methods = {
     _release_page_image(page_index) {
         const page_data = this.page_manager.pages_list[page_index];
@@ -84,11 +99,54 @@ const cache_methods = {
                 return c;
             }
         }
+        // 冷备：热池预算装不下的画布还没有被归还，同尺寸取用优先复用它
+        //（4K 一页就超过热池预算，"淘汰即归零"会让每次离场都真丢一块整页画布）。
+        for (let i = 0; i < (this._display_canvas_spill || []).length; i++) {
+            const s = this._display_canvas_spill[i];
+            if (s.width !== w || s.height !== h) continue;
+            this._display_canvas_spill.splice(i, 1);
+            s.__pooled = false;
+            s.className = 'doc-reader-pdf-canvas';
+            s.style.background = '';
+            return s;
+        }
         const c = document.createElement('canvas');
         c.className = 'doc-reader-pdf-canvas';
         c.width = w;
         c.height = h;
         return c;
+    },
+
+    /**
+     * 冷备：被热池预算挤出的画布不立即归还 backing store，先留作下一轮同尺寸
+     * 取用的候选；超过字节/条数上限时才显式归还最旧的一块。
+     *
+     * 冷备不是第二份常驻缓存：上限 128MiB（4K 整页 78MiB 只留一块，8K 整页
+     * 316MiB 一块都不留）。它只负责「刚离场、马上又要用」的那一小段窗口，
+     * 让显式归还不落在热路径上。
+     */
+    _spill_display_canvas(c) {
+        if (!c || c.__pooled === true) return;
+        if (!(c.width && c.height)) return;
+        if (!this._display_canvas_spill) this._display_canvas_spill = [];
+        const bytes = c.width * c.height * 4;
+        // 单块就超上限：不留（4K 留一块；8K 一块都不留）。
+        if (bytes > DISPLAY_CANVAS_SPILL_BYTES) {
+            c.width = 0;
+            c.height = 0;
+            return;
+        }
+        let total = 0;
+        for (const s of this._display_canvas_spill) total += s.width * s.height * 4;
+        while (this._display_canvas_spill.length > 0 &&
+               (total + bytes > DISPLAY_CANVAS_SPILL_BYTES ||
+                this._display_canvas_spill.length >= DISPLAY_CANVAS_SPILL_MAX_COUNT)) {
+            const old = this._display_canvas_spill.shift();
+            total -= old.width * old.height * 4;
+            old.width = 0;
+            old.height = 0;
+        }
+        this._display_canvas_spill.push(c);
     },
 
     /** 归还显示画布（仅无有效内容时调用）。先摘出 DOM 再入池，避免同一节点
@@ -109,7 +167,17 @@ const cache_methods = {
         // 默认 300×150 / 空画布没有可复用 backing store，入池只会用零字节
         // 占满数量上限、把真正有用的全尺寸画布挤出去
         if (!(c.width > 0) || !(c.height > 0)) return;
-        if (c.__vp_default_canvas) return;
+        if (c.__vp_default_canvas) {
+            // 名义上的「默认 300×150 画布」不入池（零复用价值，还会占满数量上限）。
+            // 但它可能已被按真实位图尺寸使用过（尺寸被就地重赋），此时它的
+            // backing store 是整页量级，必须显式归还：只丢引用就要等 GC，
+            // 4K 一次快滑就能堆出十几块整页画布。
+            if (c.width * c.height > 300 * 150) {
+                c.width = 0;
+                c.height = 0;
+            }
+            return;
+        }
         if (c.parentNode) c.parentNode.removeChild(c);
         const bytes = c.width * c.height * 4;
         const smallest = () => {
@@ -123,10 +191,18 @@ const cache_methods = {
         if (this._display_canvas_pool.length >= this._display_canvas_pool_max_count) {
             const mi = smallest();
             const min = this._display_canvas_pool[mi];
-            if (min.width * min.height >= c.width * c.height) return;  // 新块更小：不留也罢
+            if (min.width * min.height >= c.width * c.height) {
+                // 新块更小：不留也罢。但必须显式归还它的 backing store：
+                // 调用方已不再持有这块画布，只丢引用就要等 GC 才释放显存。
+                c.width = 0;
+                c.height = 0;
+                return;
+            }
             this._display_canvas_pool.splice(mi, 1);
             this._display_canvas_pool_bytes -= min.width * min.height * 4;
             min.__pooled = false;
+            // 被数量上限挤出的画布进冷备（不在热路径上归还 backing store）。
+            this._spill_display_canvas(min);
         }
         c.__pooled = true;
         this._display_canvas_pool.push(c);
@@ -137,6 +213,10 @@ const cache_methods = {
             const victim = this._display_canvas_pool.splice(mi, 1)[0];
             this._display_canvas_pool_bytes -= victim.width * victim.height * 4;
             victim.__pooled = false;
+            // 从池里淘汰 ≠ 立即释放：先进冷备，下一轮同尺寸取用可零重分配复用；
+            // 冷备再被挤出时才显式归还 backing store。不这样做的话，4K 下每次
+            // 离场都要等 GC 才归还整页显存，快滑几十页就能堆到上 GB。
+            this._spill_display_canvas(victim);
         }
     },
 
@@ -339,6 +419,7 @@ const cache_methods = {
         this._bitmap_l2_epoch++;
         this._bitmap_l2_pending.clear();
         this._bitmap_l2_decoding.clear();
+        this._bitmap_l2_decoding_bytes.clear();
         this._page_bitmap_l2.clear();
         this._bitmap_l2_bytes = 0;
     },
@@ -368,8 +449,15 @@ const cache_methods = {
         const bmp = entry.bitmap;
         if (!bmp || !(bmp.width > 0) || !(bmp.height > 0)) return;
         // 源位图本身超过编码上限：跳过（编码还要再分配一块同尺寸画布，见常量注释）。
+        // 上限还必须与 L2 自己的字节预算取小：4K 视口整页 78.3MiB 小于固定的
+        // 96MiB，却远大于 balanced 的 48MiB 预算——编码它等于为一份永远装不进
+        // L2 的副本付「整页编码画布 + 同步 drawImage + 全页 PNG 压缩」。
+        // 预算为 0（L2 关闭）时没有可比较的预算，只按固定上限；关闭本身由上一行负责。
         // 放在 OffscreenCanvas 创建之前：被跳过的页连编码画布都不该分配。
-        if (bmp.width * bmp.height * 4 > BITMAP_L2_MAX_SOURCE_BYTES) return;
+        const sourceCap = this._bitmap_l2_max_bytes > 0
+            ? Math.min(BITMAP_L2_MAX_SOURCE_BYTES, this._bitmap_l2_max_bytes)
+            : BITMAP_L2_MAX_SOURCE_BYTES;
+        if (bmp.width * bmp.height * 4 > sourceCap) return;
         if (typeof OffscreenCanvas === 'undefined' || typeof createImageBitmap !== 'function') return;
         // 编码在途封顶：每份是一块整页 OffscreenCanvas（1080p ≈20MB、4K ≈78MB），
         // 无上限的话一次快滑的驱逐风暴会把十几块同时压在内存里。
@@ -509,10 +597,22 @@ const cache_methods = {
         // 不重复占用解码/内存（其结果也会被 seq 守卫丢弃）。
         const key = css_w + '|' + target_dpr;
         if (this._bitmap_l2_decoding.get(page_index) === key) return false;
+        // 解码在途字节上限：解码出的是一整页位图（4K ≈78MiB），多页同时解码就是
+        // 数份整页位图常驻。上限取 max(单页, L2 预算)：预算装不下一页时仍允许解
+        // 一份（否则 4K 下 L2 完全失效），装得下多页时按 L2 预算摊
+        // （1080p 48MiB / 20MiB → 2 份）。与编码在途封顶同一口径。
+        const decodedBytes = Math.max(0, (entry.width | 0) * (entry.height | 0) * 4);
+        if (decodedBytes > 0) {
+            let decodingBytes = 0;
+            for (const b of this._bitmap_l2_decoding_bytes.values()) decodingBytes += b;
+            const capBytes = Math.max(decodedBytes, this._bitmap_l2_max_bytes || 0);
+            if (decodingBytes + decodedBytes > capBytes) return false;
+        }
 
         const epoch = this._bitmap_l2_epoch;
         const pm = this.page_manager;
         this._bitmap_l2_decoding.set(page_index, key);
+        this._bitmap_l2_decoding_bytes.set(page_index, decodedBytes);
         let bm = null;
         try {
             bm = await createImageBitmap(entry.blob);
@@ -535,6 +635,7 @@ const cache_methods = {
             return false;
         } finally {
             this._bitmap_l2_decoding.delete(page_index);
+            this._bitmap_l2_decoding_bytes.delete(page_index);
             // cacheable=false：提交路径从不接管位图所有权，用完即还。
             if (bm) { try { bm.close?.(); } catch (_) {} }
         }
@@ -628,6 +729,17 @@ const cache_methods = {
 
         // 归还池而非把 width/height 置 0（那本身是一次重分配，翻回还要再分配回来）
         if (canvas) this._release_display_canvas(canvas);
+        // 页里可能还挂着换帧残留的旧画布（pdf_canvas 只指向最新一块）。虚拟化
+        // 紧接着 replaceChildren 会把它们整体摘出 DOM，只丢引用就要等 GC 才归还
+        // 显存：4K 单块整页/占位画布 20~78MB。只收回直接子节点（批注瓦片在独立
+        // 容器里，由 _destroy_page_tiles 负责）。
+        if (page_data.page_element?.children) {
+            for (const child of page_data.page_element.children) {
+                if (child === canvas || child.tagName !== 'CANVAS') continue;
+                child.width = 0;
+                child.height = 0;
+            }
+        }
         page_data.pdf_canvas = null;
         page_data.pdf_render_css_width = 0;
         // 关键：必须清空渲染守卫 promise，否则页面被虚拟化卸载后重建时，

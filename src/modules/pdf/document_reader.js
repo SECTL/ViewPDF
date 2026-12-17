@@ -434,6 +434,9 @@ class DocumentReaderManager {
         // 按尺寸取用已分配的画布。字节+数量双封顶，避免常驻上 GB 纹理。
         this._display_canvas_pool = [];
         this._display_canvas_pool_bytes = 0;
+        // 冷备：热池淘汰但尚未归还 backing store 的画布（见 cache.js
+        // _spill_display_canvas）。字节/条数各有硬上限，关文档时整体归还。
+        this._display_canvas_spill = [];
         this._display_canvas_pool_max_bytes = 48 * 1024 * 1024;
         this._display_canvas_pool_max_count = 4;
 
@@ -512,6 +515,7 @@ class DocumentReaderManager {
         this._bitmap_l2_epoch = 0;             // 清空代号：关文档/换档时作废在途编解码
         this._bitmap_l2_pending = new Map();   // page_index -> 在途编码的令牌（最新者胜）
         this._bitmap_l2_decoding = new Map();  // page_index -> 在途解码的 key（同页只解一份）
+        this._bitmap_l2_decoding_bytes = new Map(); // page_index -> 在途解码位图字节（解码并发封顶）
         this._bitmap_l2_encoding = 0;          // 在途编码数（每份含一块整页画布，必须封顶）
 
         // 文档级 cleanup 去抖定时器
@@ -1362,6 +1366,17 @@ class DocumentReaderManager {
         this._destroy_lazy_loading();
         this._destroy_all_tiles();
         this._pages_with_tiles.clear();
+        // 页上仍挂着的画布（可见页显示画布、换帧后未摘除的旧帧、页内其它 canvas）：
+        // page_manager.destroy() 只归还 pdf_canvas，其余 canvas 会随页元素一起
+        // 交给 GC。4K 单页整幅位图 78MB，多标签常驻下不能等 GC 才释放。
+        for (const pd of this.page_manager?.pages_list || []) {
+            const page_el = pd?.page_element;
+            if (!page_el?.querySelectorAll) continue;
+            for (const c of page_el.querySelectorAll('canvas')) {
+                c.width = 0;
+                c.height = 0;
+            }
+        }
         this.page_manager.destroy();
 
         // 清理 batch_draw 与覆盖层（像素释放与 DOM 摘除均由 OverlayManager.destroy 负责）
@@ -1431,6 +1446,12 @@ class DocumentReaderManager {
         });
         this._display_canvas_pool = [];
         this._display_canvas_pool_bytes = 0;
+        // 冷备同样整体归还（它只是「还没释放」的池外延）
+        for (const c of this._display_canvas_spill || []) {
+            c.width = 0;
+            c.height = 0;
+        }
+        this._display_canvas_spill = [];
 
         // 释放缓存的 PDFPage 对象
         for (const pdf_page of this._pdf_page_cache.values()) {

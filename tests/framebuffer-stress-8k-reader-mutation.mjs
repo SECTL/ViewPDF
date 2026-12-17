@@ -42,7 +42,8 @@ const M = [
     {
         label: 'L2 编码不再按源位图大小跳过（8K 整页也编码）',
         file: 'src/modules/pdf/reader/cache.js',
-        from: 'if (bmp.width * bmp.height * 4 > BITMAP_L2_MAX_SOURCE_BYTES) return;',
+        // 源上限现为 min(96MiB, L2 预算)，锚点随源码更新；变异仍整体短路该判据。
+        from: 'if (bmp.width * bmp.height * 4 > sourceCap) return;',
         to: 'if (false) return;',
         expect: 'E2 8K 整页不建编码画布',
     },

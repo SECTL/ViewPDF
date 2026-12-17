@@ -1,0 +1,143 @@
+/**
+ * scroll-stress-4k-framebuffer-mutation.mjs
+ *
+ * 证明 scroll-stress-4k-framebuffer.mjs 的每条守卫都能失败。
+ *
+ * 做法与仓库其它变异探针一致：把探针需要的源码**复制**到 os.tmpdir() 的隔离目录，
+ * 变异、运行、还原全部发生在副本里；仓库源码自始至终只读（AGENTS.md：变异泄漏
+ * 在真源码上排查代价极高）。
+ *
+ * 用法：node tests/scroll-stress-4k-framebuffer-mutation.mjs
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+const HARNESS = 'tests/scroll-stress-4k-framebuffer.mjs';
+const ROOT = process.cwd();
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scroll4k-mut-'));
+
+// 只复制探针真正读取的文件（都是仓库当前内容）。
+const COPY = [
+    'src/modules/pdf/reader',
+    'src/modules/pdf/document_reader.js',
+    'src/modules/canvas/resolution-controller.js',
+    'src/modules/canvas/tile-renderer.js',
+    'tests/_reader-source.mjs',
+    HARNESS,
+];
+for (const rel of COPY) {
+    const from = path.join(ROOT, rel);
+    const to = path.join(tmpDir, rel);
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.cpSync(from, to, { recursive: true });
+}
+
+const read = (rel) => fs.readFileSync(path.join(tmpDir, rel), 'utf8');
+const write = (rel, text) => fs.writeFileSync(path.join(tmpDir, rel), text, 'utf8');
+
+const M = [
+    {
+        label: '显示画布池字节淘汰不进冷备也不归还（只丢引用）',
+        file: 'src/modules/pdf/reader/cache.js',
+        from: '            this._spill_display_canvas(victim);',
+        to: '',
+        expect: '峰值不随页数无界增长[liveCanvas]',
+    },
+    {
+        label: '显示画布池数量上限淘汰不进冷备',
+        file: 'src/modules/pdf/reader/cache.js',
+        from: '            this._spill_display_canvas(min);',
+        to: '',
+        expect: '数量上限淘汰的画布进入冷备',
+    },
+    {
+        label: '显示画布池字节记账漏记',
+        file: 'src/modules/pdf/reader/cache.js',
+        from: '        this._display_canvas_pool_bytes += bytes;',
+        to: '        this._display_canvas_pool_bytes += 0;',
+        expect: '显示池字节记账 == 池内容',
+    },
+    {
+        label: '临时画布池不受字节预算约束',
+        file: 'src/modules/pdf/reader/cache.js',
+        from: '        if (bytes > 0 && this._canvas_pool.length < this._canvas_pool_max\n            && pooled + bytes <= max_bytes) {',
+        to: '        if (bytes > 0) {',
+        expect: '临时画布池 ≤ 档位字节预算',
+    },
+    {
+        label: 'L2 编码源上限与 L2 预算脱钩（4K 整页照样编码）',
+        file: 'src/modules/pdf/reader/cache.js',
+        from: '        const sourceCap = this._bitmap_l2_max_bytes > 0\n'
+            + '            ? Math.min(BITMAP_L2_MAX_SOURCE_BYTES, this._bitmap_l2_max_bytes)\n'
+            + '            : BITMAP_L2_MAX_SOURCE_BYTES;',
+        to: '        const sourceCap = BITMAP_L2_MAX_SOURCE_BYTES;',
+        expect: '4K 整页超过 L2 预算：不建编码画布',
+    },
+    {
+        label: '解码并发不按字节封顶（多页整页位图同时解码）',
+        file: 'src/modules/pdf/reader/cache.js',
+        from: 'if (decodingBytes + decodedBytes > capBytes) return false;',
+        to: 'if (false) return false;',
+        expect: '解码位图峰值不超过 max(一页, L2 预算)',
+    },
+    {
+        label: '运动期不暂停 L2 编码（滑行中持续 encode）',
+        file: 'src/modules/pdf/reader/cache.js',
+        from: '        if (this._bitmap_l2_encoding >= encode_cap) return;\n        if (this._dr_renders_paused() && this._dr_flip_anim_timer === null) return;',
+        to: '        if (this._bitmap_l2_encoding >= encode_cap) return;',
+        expect: '运动期不发起 L2 编码（不分配编码画布）',
+    },
+    {
+        label: 'L2 解码位图又写进 L1（双份常驻）',
+        file: 'src/modules/pdf/reader/cache.js',
+        from: 'entry.css_w, entry.dpr, my_seq, is_prerender, false, false);',
+        to: 'entry.css_w, entry.dpr, my_seq, is_prerender, true, false);',
+        expect: '解码出来的位图不会再被写进 L1',
+    },
+    {
+        label: 'L2 解码位图用完不释放',
+        file: 'src/modules/pdf/reader/cache.js',
+        from: '            if (bm) { try { bm.close?.(); } catch (_) {} }',
+        to: '',
+        expect: '停稳后没有遗留的解码位图',
+    },
+    {
+        label: 'L2 不按字节预算淘汰',
+        file: 'src/modules/pdf/reader/cache.js',
+        from: '        while (this._bitmap_l2_bytes > this._bitmap_l2_max_bytes && this._page_bitmap_l2.size > 0) {',
+        to: '        while (false) {',
+        expect: 'L2 ≤ 预算',
+    },
+    {
+        label: '挂起提交总账不把 flush 快照算进去',
+        file: 'src/modules/pdf/reader/render.js',
+        from: 'let bytes = this._dr_flush_held_bytes || 0;',
+        to: 'let bytes = 0;',
+        expect: '快照计入总账',
+    },
+];
+
+let pass = 0, fail = 0;
+for (const m of M) {
+    const orig = read(m.file);
+    const hits = orig.split(m.from).length - 1;
+    if (hits !== 1) { fail++; console.log('FAIL  [' + m.label + '] 锚点出现 ' + hits + ' 次'); continue; }
+    const mutated = orig.replace(m.from, m.to);
+    if (mutated === orig) { fail++; console.log('FAIL  [' + m.label + '] 空操作'); continue; }
+    write(m.file, mutated);
+    let out = '';
+    try {
+        out = execFileSync(process.execPath, [HARNESS], { cwd: tmpDir, encoding: 'utf8', timeout: 300000 });
+    } catch (e) {
+        out = (e.stdout || '') + (e.stderr || '');
+    }
+    const caught = out.split('\n').some((l) => l.includes('FAIL') && l.includes(m.expect));
+    if (caught) { pass++; console.log('PASS  ' + m.label); }
+    else { fail++; console.log('FAIL  [' + m.label + '] 没抓到（预期 ' + m.expect + '）'); }
+    write(m.file, orig);
+}
+fs.rmSync(tmpDir, { recursive: true, force: true });
+console.log('\n==== ' + pass + ' passed, ' + fail + ' failed ====');
+if (fail) process.exitCode = 1;
