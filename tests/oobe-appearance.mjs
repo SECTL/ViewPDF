@@ -198,8 +198,12 @@ console.log('\n=== 3. setupAppearance wires both groups (real listeners) ===');
 console.log('\n=== 4. Rust defaults cross-check ===');
 {
   const libRs = strip(fs.readFileSync(path.join(APP_ROOT, 'src-tauri', 'src', 'lib.rs'), 'utf8'));
-  ok('Rust defaults themeMode: light', /"themeMode"\s*:\s*"light"/.test(libRs));
-  ok('Rust defaults themeAccent: blue', /"themeAccent"\s*:\s*"blue"/.test(libRs));
+  // 只看 config_fetch_default 的函数体：Rust 单测里也写着 "themeMode": "light"
+  // 之类的字面量，整份源码匹配会被测试代码顶住（默认值被翻成 dark 也不变红）。
+  const defaultsBody = /fn config_fetch_default\(\)[\s\S]*?\n\}/.exec(libRs)?.[0] || '';
+  ok('locates config_fetch_default in lib.rs', defaultsBody.length > 0);
+  ok('Rust defaults themeMode: light', /"themeMode"\s*:\s*"light"/.test(defaultsBody));
+  ok('Rust defaults themeAccent: blue', /"themeAccent"\s*:\s*"blue"/.test(defaultsBody));
   const state = makeState();
   eq('OOBE state matches the Rust themeMode default', state.themeMode, 'light');
   eq('OOBE state matches the Rust themeAccent default', state.themeAccent, 'blue');

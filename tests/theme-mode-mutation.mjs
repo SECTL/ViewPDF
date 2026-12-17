@@ -262,15 +262,16 @@ const MUTATIONS = [
     label: 'legacy theme key is no longer migrated (upgraders lose their mode)',
     expect: 'legacy theme key migrated to themeMode',
     file: FILES.lib,
-    from: `                m.remove("theme");`,
+    // 迁移逻辑已抽进 config_migrate_legacy_keys（缩进随之变浅）。
+    from: `        m.remove("theme");`,
     to: ``,
   },
   {
     label: 'legacy migration always picks light (dark users downgrade silently)',
     expect: 'legacy theme key migrated to themeMode',
     file: FILES.lib,
-    from: `                        if old.contains("dark") { "dark" } else { "light" }`,
-    to: `                        "light"`,
+    from: `                if old.contains("dark") { "dark" } else { "light" }`,
+    to: `                "light"`,
   },
   {
     label: 'a locale loses settings.appearance',

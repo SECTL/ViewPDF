@@ -154,13 +154,20 @@ for (const tier of NAMES_ARR) {
 {
   const capM = /_bitmap_l2_capture\s*\([^)]*\)\s*\{([\s\S]*?)\n    \}/.exec(SRC);
   ok('定位到 _bitmap_l2_capture', !!capM);
+  // _bitmap_l2_capture 依赖模块级常量 BITMAP_L2_MAX_SOURCE_BYTES（源位图过大时跳过编码）。
+  // 不把它注入提取出来的函数作用域，去掉 L2 预算守卫的变异会在这里抛 ReferenceError
+  // ——崩溃不是守卫变红，变异自检只会报 MISSED。按源码真值注入后，「L2=0 仍建编码画布」
+  // 才会表现为 canvasCtor 断言失败。
+  const srcMaxM = /const BITMAP_L2_MAX_SOURCE_BYTES = ([^;]+);/.exec(SRC);
+  ok('定位到 BITMAP_L2_MAX_SOURCE_BYTES', !!srcMaxM);
+  const srcMax = srcMaxM ? new Function('return ' + srcMaxM[1])() : 0;
   let canvasCtor = 0;
   class OffscreenCanvasMock {
     constructor() { canvasCtor++; }
     getContext() { return null; }
   }
-  const capture = new Function('OffscreenCanvas', 'createImageBitmap',
-    'return ({' + capM[0] + '})._bitmap_l2_capture;')(OffscreenCanvasMock, () => Promise.resolve());
+  const capture = new Function('OffscreenCanvas', 'createImageBitmap', 'BITMAP_L2_MAX_SOURCE_BYTES',
+    'return ({' + capM[0] + '})._bitmap_l2_capture;')(OffscreenCanvasMock, () => Promise.resolve(), srcMax);
   capture.call({
     _bitmap_l2_max_bytes: 0, _page_bitmap_l2: new Map(),
     _dr_renders_paused: () => false, _dr_flip_anim_timer: null,

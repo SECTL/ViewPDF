@@ -331,11 +331,15 @@ console.log('\n=== 5. wiring ===');
   ok('dead btnToggleTheme listener removed', !strip(read('src/init.js')).includes('btnToggleTheme'));
 
   const libRs = strip(read('src-tauri/src/lib.rs'));
-  ok('Rust defaults themeMode: light', /"themeMode"\s*:\s*"light"/.test(libRs));
-  ok('Rust defaults themeAccent: blue', /"themeAccent"\s*:\s*"blue"/.test(libRs));
-  ok('Rust defaults themeAccentCustom', /"themeAccentCustom"\s*:\s*"#3b82f6"/.test(libRs));
-  ok('Rust defaults toolbarPosition: right-bottom', /"toolbarPosition"\s*:\s*"right-bottom"/.test(libRs));
-  ok('old theme key removed from defaults', !/"theme"\s*:/.test(libRs));
+  // 只看 config_fetch_default 的函数体：Rust 单测里也有 "themeMode": "light"
+  // 之类的字面量，整份源码匹配会被测试代码顶住（默认值被翻成 dark 也不变红）。
+  const defaultsBody = /fn config_fetch_default\(\)[\s\S]*?\n\}/.exec(libRs)?.[0] || '';
+  ok('locates config_fetch_default in lib.rs', defaultsBody.length > 0);
+  ok('Rust defaults themeMode: light', /"themeMode"\s*:\s*"light"/.test(defaultsBody));
+  ok('Rust defaults themeAccent: blue', /"themeAccent"\s*:\s*"blue"/.test(defaultsBody));
+  ok('Rust defaults themeAccentCustom', /"themeAccentCustom"\s*:\s*"#3b82f6"/.test(defaultsBody));
+  ok('Rust defaults toolbarPosition: right-bottom', /"toolbarPosition"\s*:\s*"right-bottom"/.test(defaultsBody));
+  ok('old theme key removed from defaults', !/"theme"\s*:/.test(defaultsBody));
   ok('legacy theme key migrated to themeMode (simplify/dark)',
     /old\.contains\("dark"\)/.test(libRs) && /m\.remove\("theme"\)/.test(libRs));
   ok('user-theme commands removed from the invoke handler',

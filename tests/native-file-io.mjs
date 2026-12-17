@@ -35,9 +35,12 @@ ok('缓存 key 含路径，且有容量上限',
     /static FILE_HASH_CACHE[\s\S]*?LruCache<std::path::PathBuf, FileHashEntry>/.test(LIB)
     && /struct LruCache<K, V>[\s\S]*?HashMap<K, V>/.test(LIB)
     && /FILE_HASH_CACHE_MAX: usize = 128/.test(LIB));
+// 只看 allowed_doc_path 里真正生效的 deny 数组：Rust 单测自己也会出现 ".ssh"
+// 字面量，整份源码 contains 检查会被测试代码顶住（删掉数组项也不变红）。
+const denyList = LIB.match(/let denied = \[([^\]]*)\]/)?.[1] || '';
 ok('自定义 command 自带路径校验（canonicalize + deny 列表）',
     /fn allowed_doc_path/.test(LIB) && /canonicalize/.test(LIB)
-    && /ebwebview/.test(LIB) && /\.ssh/.test(LIB) && /\.gnupg/.test(LIB));
+    && ['ebwebview', '.ssh', '.aws', '.gnupg'].every(d => denyList.includes('"' + d + '"')));
 const handlerBlock = LIB.match(/generate_handler!\[([\s\S]*?)\]/)?.[1] || '';
 ok('原生读取 / 哈希 / 转换 / 流服务命令已注册到 generate_handler',
     ['file_read_with_hash', 'file_hash_take', 'office_convert_docx_to_pdf_path',
@@ -60,7 +63,12 @@ ok('流服务校验 token 且只服务登记的那一份文件',
 // 连接复用：pdf.js 全量加载一份 138MB 文档约 65 个 Range 请求，原先每请求
 // 一次 TCP 握手/挥手 + 一个新线程；keep-alive 后同一连接循环服务。
 ok('流服务支持 Keep-Alive（连接复用，不再每 Range 请求建连）',
-    /Connection: keep-alive/.test(STREAM) && /fn want_keep_alive/.test(STREAM)
+    // 锚在 keep_alive 分支里的响应头：Rust 单测里也有一句
+    // Connection: keep-alive 的请求串，整份源码 includes 会被它顶住。
+    /headers\.push_str\(if keep_alive \{\s*"Connection: keep-alive/.test(STREAM)
+    && /\} else \{\s*"Connection: close/.test(STREAM)
+    && /fn want_keep_alive/.test(STREAM)
+    && /if !keep_alive \|\| served >= KEEPALIVE_MAX_REQUESTS \{/.test(STREAM)
     && /KEEPALIVE_MAX_REQUESTS/.test(STREAM));
 // 全局单监听端口：多文档共享一个 listener，端口/线程数与文档数解耦。
 ok('流服务是全局单监听端口（不再每文件一个 listener）',

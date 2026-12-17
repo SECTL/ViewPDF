@@ -24,6 +24,8 @@ const GROUPS = {
     'reader-momentum.mjs',
     'zoom-perf-probe.mjs',           // 缩放开销基线：12 帧轨迹 + 加权总分 + 防回退上限（执行型）
     '4k-perf-probe.mjs',             // 4K 渲染开销基线：三视口等价场景 + 加权分 + 清晰度逐项守卫（执行型）
+    'framebuffer-stress-8k.mjs',     // 8K 帧缓冲极限：真实画布上限 + 1000 笔 + 多图叠加（执行型）
+    'framebuffer-stress-8k-reader.mjs', // 8K 帧缓冲极限：三档 DPR × 1000 笔 × 多图页 × 缩放/翻页/惯性 + 模块图（执行型）
     'page-base-width-cache.mjs',     // 基准页宽缓存：只读一次 / 全部失效源 / 与未缓存公式等价（执行型）
     'scroll-perf.mjs',
     'near-premount.mjs',
@@ -33,6 +35,7 @@ const GROUPS = {
     'render-cancel-exec.mjs',         // page.render() 三路径取消的执行守卫（整页/缩略图/渲染线程）
     'flip-perf.mjs',
     'bitmap-l2-cache.mjs',           // 二级位图缓存：PNG 无损往返 + 准入/淘汰/解码竞态（执行型）
+    'render-pipeline-probe.mjs',     // 渲染管线深探：画布池/位图所有权/L1-L2/提交/预渲染/布局/worker/跨文档残留（执行型）
     'flip-prerender-layout.mjs',
     'flip-perf-probe.mjs',           // 翻页开销基线：4 轮轨迹 + 加权总分 + 流畅性/输出等价守卫（执行型）
     'prerender-budget.mjs',           // 预渲染并发闸门：±10 后台渲染不挤占正文槽位（执行型）
@@ -52,6 +55,7 @@ const GROUPS = {
     'reader-confirm.mjs',
     'reader-offpage-pan.mjs',
     'reader-multitouch-stroke.mjs',   // 多指/掌托不污染笔画与拖拽（执行型）
+    'reader-lifecycle-probe.mjs',     // 生命周期×手势：输入幂等/关闭复位/切标签作废/并发提交（执行型）
     'flip-hidden-release.mjs',       // 翻页动画中不提前摘画布 + 翻页留档位图（执行型）
     'reader-blank-page.mjs',         // 缩放/翻页白屏状态机：重试、留档、动画差集、缓存/画布池（执行型）
     'zoom-blank-probe.mjs',          // 完整缩放时间线：进入页写入者、hidden 差集、占位自愈、随机序列（执行型）
@@ -71,6 +75,7 @@ const GROUPS = {
     'open-stress.mjs',               // 打开链路压力：200 次开关 / 200 并发来源 / 兜底幂等 / 失败注入
     'file-open-dedup.mjs',           // 打开前路径去重：不能把 loading 占位当「已打开」（点开即回主页）
     'worker-source-bytes.mjs',       // 渲染 Worker 直传原始字节（省两次全量拷贝）
+    'worker-module-graph.mjs',       // worker 入口链模块图：说明符真实存在（区分大小写）/ new URL(import.meta.url)（执行型）
     'experimental-text-layer.mjs',   // 实验性分层混合渲染：管线/隔离/设置接线的执行守卫
     'hybrid-text-overflow.mjs',      // 透明文字层：并发合并 / 同步回收 / 几何上限 / 异常隔离 / 字节预算
     'home-update-entry.mjs',         // 主页更新入口：默认关闭/显示条件/跳转接线
@@ -94,10 +99,12 @@ const GROUPS = {
     'page-center-x.mjs',
     'developer-mode-toggle.mjs',
     'update-resolve.mjs',
+    'settings-update-i18n-probe.mjs', // 设置/配置回放/更新检查/i18n 深度探针（执行型，191 条）
     'stroke-width-scale.mjs',
     'stroke-batch-merge.mjs',             // 跨笔画合并回归：每笔必须各走缓存 Path2D、各自上色（执行型）
     'overlay-zoom-probe.mjs',              // 缩放轨迹下覆盖层/批注重绘成本探针（执行型，钉基线预算）
     '4k-overlay-probe.mjs',                // 4K 视口：覆盖层/批注重绘加权成本 + 清晰度逐项守卫（执行型）
+    'canvas-hybrid-probe.mjs',             // 画布/覆盖层/笔迹/文字层/分辨率：执行型语义深探（像素等价/几何映射/池记账/缓存失效/生命周期）
     'offscreen-pool-reuse.mjs',           // 离屏画布池真正复用（尺寸相同才命中，不重分配 backing store）
     'history-generation.mjs',             // 切源/切页时在途命令作废且不挂起调用方（执行型）
     'blackboard-stroke-shift.mjs',
@@ -125,6 +132,7 @@ const GROUPS = {
     'page-base-width-cache-mutation.mjs', // 基准页宽缓存守卫的变异自检（6 项）
     'reader-offpage-pan-mutation.mjs',
     'reader-multitouch-stroke-mutation.mjs', // 多指笔画归属守卫的变异自检（14 项）
+    'reader-lifecycle-probe-mutation.mjs', // 生命周期守卫的变异自检（13 项）
     'flip-hidden-release-mutation.mjs',      // 翻页 hidden 回收/留档守卫的变异自检（4 项）
     'reader-blank-page-mutation.mjs',         // 白屏状态机守卫的变异自检（10 项）
     'zoom-blank-probe-mutation.mjs',          // 缩放时间线守卫的变异自检（11 项）
@@ -135,9 +143,11 @@ const GROUPS = {
     'oobe-titlebar-mutation.mjs',
     'telemetry-mutation.mjs',
     'update-mutation.mjs',
+    'settings-update-i18n-probe-mutation.mjs', // 上述探针的变异自检（16 项）
     'stroke-width-scale-mutation.mjs',
     'overlay-zoom-probe-mutation.mjs', // 缩放重绘守卫的变异自检（11 项）
     '4k-overlay-probe-mutation.mjs',   // 4K 覆盖层守卫的变异自检（14 项）
+    'canvas-hybrid-probe-mutation.mjs', // 画布/文字层深探守卫的变异自检（44 条守卫逐条可失败）
     'blackboard-stroke-shift-mutation.mjs',
     'reader-confirm-mutation.mjs',
     'reader-rotation-mutation.mjs',
@@ -147,6 +157,7 @@ const GROUPS = {
     'render-cancel-exec-mutation.mjs', // 三路径取消守卫的变异自检（8 项）
     'flip-perf-mutation.mjs',
     'bitmap-l2-cache-mutation.mjs',     // 二级位图缓存守卫的变异自检（17 项）
+    'render-pipeline-probe-mutation.mjs', // 渲染管线探针守卫的变异自检（40 项）
     'flip-prerender-layout-mutation.mjs',
     'flip-perf-probe-mutation.mjs',     // 翻页探针守卫的变异自检（13 项）
     'prerender-budget-mutation.mjs',    // 预渲染闸门守卫的变异自检（3 项）
@@ -171,6 +182,7 @@ const GROUPS = {
     'pdf-open-source-lifetime-mutation.mjs', // PDF 打开链路守卫的变异自检（3 项）
     'open-stress-mutation.mjs',      // 打开链路压力守卫的变异自检（6 项）
     'worker-source-bytes-mutation.mjs', // Worker 直传守卫的变异自检（13 项）
+    'worker-module-graph-mutation.mjs', // worker 模块图守卫的变异自检（19 项）
     'pdfjs-assets-mutation.mjs',     // 资源完整性守卫的变异自检（13 项）
     'experimental-text-layer-mutation.mjs', // 分层渲染守卫的变异自检（35 项）
     'hybrid-text-overflow-mutation.mjs',    // 文字层有界/隔离守卫的变异自检（10 项）
@@ -186,6 +198,8 @@ const GROUPS = {
     'toolbar-position-mutation.mjs', // 工具栏位置守卫的变异自检
     'toolbar-square-with-text-mutation.mjs', // 正方形按钮守卫的变异自检（23 项）
     'auto-update-mutation.mjs',      // 自动更新守卫的变异自检（20 项）
+    'framebuffer-stress-8k-mutation.mjs', // 8K 帧缓冲守卫的变异自检（15 项）
+    'framebuffer-stress-8k-reader-mutation.mjs', // 8K 帧缓冲守卫的变异自检（L2 源上限/挂起快照/预渲染预算/硬上限/模块图，7 项）
     'oobe-appearance-mutation.mjs',  // OOBE 外观步守卫的变异自检（15 项）
     'updater-install-mutation.mjs',  // 应用内更新守卫的变异自检（38 项）
     'inapp-update-toggle-mutation.mjs', // 更新开关守卫的变异自检（9 项）
