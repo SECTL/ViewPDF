@@ -295,6 +295,91 @@ fn allowed_doc_path(path: &str) -> Result<std::path::PathBuf, String> {
     Ok(canonical)
 }
 
+#[cfg(test)]
+mod allowed_doc_path_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "vp-path-{}-{}-{}",
+            tag,
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// 正常文件放行（返回规范化路径）；目录与不存在的路径拒绝。
+    #[test]
+    fn accepts_regular_files_only() {
+        let dir = temp_dir("regular");
+        let file = dir.join("a.pdf");
+        std::fs::write(&file, b"x").unwrap();
+
+        let got = allowed_doc_path(file.to_str().unwrap()).unwrap();
+        assert_eq!(got, std::fs::canonicalize(&file).unwrap());
+        assert!(allowed_doc_path(dir.to_str().unwrap()).is_err(), "目录必须拒绝");
+        assert!(allowed_doc_path(dir.join("missing.pdf").to_str().unwrap()).is_err(), "不存在的路径必须拒绝");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 受保护目录的检查必须落在**规范化之后**的每个路径组件上：
+    /// `..`、大小写、Win32 会忽略的尾部点号都不能绕开。
+    #[test]
+    fn rejects_sensitive_directories_in_any_case_or_position() {
+        let dir = temp_dir("deny");
+        let ssh = dir.join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        let secret = ssh.join("id_rsa");
+        std::fs::write(&secret, b"k").unwrap();
+
+        assert!(allowed_doc_path(secret.to_str().unwrap()).is_err(), "直接路径");
+        assert!(
+            allowed_doc_path(ssh.join("..").join(".ssh").join("id_rsa").to_str().unwrap()).is_err(),
+            "`..` 不能绕开"
+        );
+        assert!(
+            allowed_doc_path(dir.join(".SSH").join("id_rsa").to_str().unwrap()).is_err(),
+            "大小写变体不能绕开"
+        );
+        assert!(
+            allowed_doc_path(dir.join(".ssh.").join("id_rsa").to_str().unwrap()).is_err(),
+            "Win32 忽略尾部点号，`.ssh.` 实际就是 `.ssh`"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 目录联接（junction）指向受保护目录时也必须拒绝：canonicalize 会解析联接点。
+    #[cfg(windows)]
+    #[test]
+    fn rejects_junction_into_sensitive_directory() {
+        let dir = temp_dir("junction");
+        let secret_dir = dir.join(".ssh");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::write(secret_dir.join("id_rsa"), b"k").unwrap();
+
+        let link = dir.join("innocent");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&secret_dir)
+            .status();
+        if !matches!(status, Ok(s) if s.success()) {
+            // 某些环境禁止创建联接点：跳过而不是误报
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+
+        assert!(
+            allowed_doc_path(link.join("id_rsa").to_str().unwrap()).is_err(),
+            "经联接点进入受保护目录必须被拒绝"
+        );
+        let _ = std::fs::remove_dir(&link); // 只删联接点本身
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// 登记一份文件到本地 loopback HTTP 服务，返回 pdf.js 可用 `getDocument({url})` 的地址。
 ///
 /// 阶段 B 的核心：字节不再作为一次 IPC 载荷搬进 WebView（192MB 实测 5.1s），
@@ -1586,10 +1671,6 @@ const UPDATE_ALLOWED_HOSTS: [&str; 4] = [
     "github.com",
 ];
 
-/// `gh-proxy.com` 是前缀式镜像：真实目标在路径里，需单独拆出来校验，
-/// 否则 `https://gh-proxy.com/任意域名/` 会变成万能跳板。
-const UPDATE_MIRROR_PREFIX: &str = "https://gh-proxy.com/";
-
 fn url_validate_update_source(url: &str) -> Result<(), String> {
     let parsed = url::Url::parse(url).map_err(|e| format!("Invalid URL: {}", e))?;
     if parsed.scheme() != "https" {
@@ -1598,9 +1679,18 @@ fn url_validate_update_source(url: &str) -> Result<(), String> {
 
     let host = parsed.host_str().unwrap_or("");
 
-    // 镜像前缀：剥掉前缀后按真实域名再判一次
-    if let Some(original) = url.strip_prefix(UPDATE_MIRROR_PREFIX) {
-        let inner = url::Url::parse(original).map_err(|e| format!("Invalid mirror URL: {}", e))?;
+    // 镜像：真实目标在 path 里，必须拆出来按同样的规则再判一次。
+    // 用解析后的 host 判断，而不是原始字符串前缀：`https://GH-PROXY.com/...`
+    // 的 host 已被解析器归一成小写 gh-proxy.com，字符串前缀却匹配不上，
+    // 内层目标就会被整个跳过 —— 镜像变成万能跳板。
+    if host == "gh-proxy.com" {
+        let target = parsed.path().trim_start_matches('/');
+        let inner = url::Url::parse(target)
+            .map_err(|e| format!("Invalid mirror URL: {}", e))?;
+        // 外层是 TLS 不能替明文的内层跳转背书
+        if inner.scheme() != "https" {
+            return Err(format!("Update mirror target must be https: {}", inner.scheme()));
+        }
         let inner_host = inner.host_str().unwrap_or("");
         if !UPDATE_ALLOWED_HOSTS.contains(&inner_host) {
             return Err(format!("Update mirror target not allowed: {}", inner_host));
@@ -1628,6 +1718,70 @@ fn sanitize_file_name(raw: &str) -> Result<String, String> {
         return Err(format!("Invalid file name: {}", raw));
     }
     Ok(base.to_string())
+}
+
+#[cfg(test)]
+mod update_source_tests {
+    use super::*;
+
+    /// 下载产物随后会被执行，所以白名单就是信任边界：只有明确可信的
+    /// https 主机放行，镜像的真实目标也要单独校验。
+    #[test]
+    fn update_source_whitelist_accepts_only_trusted_https() {
+        // 正常候选链
+        assert!(url_validate_update_source("https://appwrite.sectl.cn/api/x").is_ok());
+        assert!(url_validate_update_source("https://stk.sectl.cn/x.exe").is_ok());
+        assert!(url_validate_update_source("https://github.com/SECTL/ViewPDF/x.exe").is_ok());
+        assert!(url_validate_update_source(
+            "https://gh-proxy.com/https://github.com/SECTL/ViewPDF/x.exe"
+        ).is_ok());
+
+        // 只允许 https
+        assert!(url_validate_update_source("http://github.com/x").is_err());
+        // 主机必须在名单里
+        assert!(url_validate_update_source("https://evil.com/x").is_err());
+        // userinfo 不能冒充主机
+        assert!(url_validate_update_source("https://github.com@evil.com/x").is_err());
+        // 不是 URL
+        assert!(url_validate_update_source("not a url").is_err());
+    }
+
+    /// gh-proxy 是前缀式镜像：真实目标在路径里。内层目标必须同样受限，
+    /// 否则它就是万能跳板。大小写变体不能绕过这条（host 解析后是小写，
+    /// 而字符串前缀比较区分大小写）。
+    #[test]
+    fn update_mirror_cannot_forward_to_untrusted_target() {
+        assert!(url_validate_update_source("https://gh-proxy.com/https://evil.com/x").is_err());
+        assert!(url_validate_update_source("https://GH-PROXY.com/https://evil.com/x").is_err());
+        // 内层也必须是 https：外层 TLS 不能替明文的内层跳转背书
+        assert!(url_validate_update_source("https://gh-proxy.com/http://github.com/x").is_err());
+        // 前缀相似但不是镜像主机
+        assert!(url_validate_update_source("https://gh-proxy.com.evil.com/https://github.com/x").is_err());
+    }
+
+    /// 文件名只允许单一名字，绝不能靠 `..` 或盘符写到目标目录之外。
+    #[test]
+    fn file_name_sanitizer_rejects_traversal() {
+        assert_eq!(sanitize_file_name("a/b/c.exe").unwrap(), "c.exe");
+        assert_eq!(sanitize_file_name("..\\..\\x.exe").unwrap(), "x.exe");
+        assert_eq!(sanitize_file_name("C:\\dir\\x.exe").unwrap(), "x.exe");
+        for bad in ["", ".", "..", "a/..", "a/.", "C:evil.exe", "x\0y"] {
+            assert!(sanitize_file_name(bad).is_err(), "{:?} 必须拒绝", bad);
+        }
+    }
+
+    /// MD5 会被拼进缓存文件名：只接受 32 位十六进制，大小写归一。
+    #[test]
+    fn hex_md5_validator_normalizes_and_rejects_junk() {
+        let good = "0123456789abcdef0123456789ABCDEF";
+        assert_eq!(validate_hex_md5(good).unwrap(), good.to_ascii_lowercase());
+        assert_eq!(validate_hex_md5("  0123456789abcdef0123456789abcdef  ").unwrap(),
+            "0123456789abcdef0123456789abcdef");
+        assert!(validate_hex_md5("../../x").is_err());
+        assert!(validate_hex_md5(&"g".repeat(32)).is_err());
+        assert!(validate_hex_md5(&"a".repeat(31)).is_err());
+        assert!(validate_hex_md5(&"a".repeat(33)).is_err());
+    }
 }
 
 /// 遥测出口域名白名单：POST 走自建 Appwrite，GET 走 freeipapi 查 IP 归属地。
@@ -2062,71 +2216,64 @@ struct SettingsResult {
 #[tauri::command]
 async fn settings_fetch_all(app: tauri::AppHandle) -> Result<SettingsResult, String> {
     let paths = AppPaths::new(&app)?;
-    let config_path = &paths.config_path;
-    
+
     // 确保配置目录存在（首次启动或异常删除后防御）
     if !paths.config_dir.exists() {
         if let Err(e) = std::fs::create_dir_all(&paths.config_dir) {
             log::warn!("创建配置目录失败: {}", e);
         }
     }
-    
+
+    // 与 settings_save_all / cache_validate_auto_clear 共用一把锁：本命令不只是读，
+    // 它还会把迁移/恢复结果写回 config.json。不持锁时一次并发保存会被读到的旧
+    // 快照整体覆盖（静默丢设置）。
+    let _config_guard = config_lock();
+    let (settings, recovered) = config_load_and_merge(&paths.config_path)?;
+    Ok(SettingsResult { settings, recovered })
+}
+
+/// 读取 config.json，迁移旧键、与默认值校验合并，必要时写回。
+///
+/// 调用方必须已持有 `config_lock()`：本函数会「读 → 改 → 写」config.json。
+fn config_load_and_merge(
+    config_path: &std::path::Path,
+) -> Result<(serde_json::Value, Vec<String>), String> {
     let default_config = config_fetch_default();
-    
+
     if !config_path.exists() {
         log::info!("配置文件不存在，使用默认配置");
-        return Ok(SettingsResult { settings: default_config, recovered: Vec::new() });
+        return Ok((default_config, Vec::new()));
     }
-    
+
     let config_content = match std::fs::read_to_string(config_path) {
         Ok(c) => c,
         Err(e) => {
             log::warn!("读取配置文件失败: {}，使用默认配置", e);
             config_backup_corrupted(config_path);
-            return Ok(SettingsResult { settings: default_config, recovered: Vec::new() });
+            return Ok((default_config, Vec::new()));
         }
     };
-    
+
     let existing_config = match serde_json::from_str::<serde_json::Value>(&config_content) {
         Ok(v) => v,
         Err(e) => {
             log::warn!("解析配置文件失败: {}，使用默认配置", e);
             config_backup_corrupted(config_path);
-            return Ok(SettingsResult { settings: default_config, recovered: Vec::new() });
+            return Ok((default_config, Vec::new()));
         }
     };
-    
+
+    let existing_config = config_migrate_legacy_keys(existing_config);
     let mut recovered: Vec<String> = Vec::new();
-    // 2026-12 主题重构：旧键 theme（主题包名）迁移为 themeMode。
-    // simplify=浅色、dark=深色；其余值（用户自建主题包已随功能一起删除）回落 light。
-    let existing_config = if let Some(obj) = existing_config.as_object() {
-        if let Some(old) = obj.get("theme").and_then(|v| v.as_str()) {
-            let mut migrated = existing_config.clone();
-            if let Some(m) = migrated.as_object_mut() {
-                if !m.contains_key("themeMode") {
-                    m.insert("themeMode".into(), serde_json::json!(
-                        if old.contains("dark") { "dark" } else { "light" }
-                    ));
-                    log::info!("配置迁移: theme={} → themeMode", old);
-                }
-                m.remove("theme");
-            }
-            migrated
-        } else {
-            existing_config
-        }
-    } else {
-        existing_config
-    };
     let merged_config = config_validate_and_merge(&existing_config, &default_config, &mut recovered);
-    
+
     if merged_config != existing_config {
         let merged_str = serde_json::to_string_pretty(&merged_config)
             .map_err(|e| format!("序列化配置失败: {}", e))?;
         std::fs::write(config_path, merged_str)
             .map_err(|e| format!("保存配置失败: {}", e))?;
     }
-    
+
     if !recovered.is_empty() {
         let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
         let backup_name = format!("config.json.before_recovery_{}", timestamp);
@@ -2138,8 +2285,195 @@ async fn settings_fetch_all(app: tauri::AppHandle) -> Result<SettingsResult, Str
             log::warn!("配置路径无父目录，跳过备份: {:?}", config_path);
         }
     }
-    
-    Ok(SettingsResult { settings: merged_config, recovered })
+
+    Ok((merged_config, recovered))
+}
+
+/// 2026-12 主题重构：旧键 theme（主题包名）迁移为 themeMode。
+/// simplify=浅色、dark=深色；其余值（用户自建主题包已随功能一起删除）回落 light。
+fn config_migrate_legacy_keys(mut existing_config: serde_json::Value) -> serde_json::Value {
+    let old = existing_config
+        .get("theme")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let Some(old) = old else { return existing_config; };
+    if let Some(m) = existing_config.as_object_mut() {
+        if !m.contains_key("themeMode") {
+            m.insert("themeMode".into(), serde_json::json!(
+                if old.contains("dark") { "dark" } else { "light" }
+            ));
+            log::info!("配置迁移: theme={} → themeMode", old);
+        }
+        m.remove("theme");
+    }
+    existing_config
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    /// 每个测试一个独立临时目录，避免并行测试互相看到对方的备份文件。
+    fn temp_config(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "vp-config-{}-{}-{}",
+            tag,
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        (dir, path)
+    }
+
+    fn backup_count(dir: &std::path::Path, prefix: &str) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+            .count()
+    }
+
+    fn on_disk(path: &std::path::Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// 旧版配置对象。用下标赋值而不是 JSON 字面量：`tests/theme-mode.mjs` 有一条
+    /// 「defaults 里不再有 theme 键」的文本守卫（`"theme"\s*:`），字面量会误触发。
+    fn legacy_theme_config(theme: &str) -> serde_json::Value {
+        let mut v = serde_json::json!({ "language": "en-US" });
+        v["theme"] = serde_json::json!(theme);
+        v
+    }
+
+    #[test]
+    fn missing_config_returns_defaults_without_creating_file() {
+        let (dir, path) = temp_config("missing");
+        let (cfg, recovered) = config_load_and_merge(&path).unwrap();
+        assert_eq!(cfg, config_fetch_default());
+        assert!(recovered.is_empty());
+        assert!(!path.exists(), "只读路径不应凭空创建配置文件");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 损坏 JSON 不能让配置永久不可用：备份坏文件，本次用默认值。
+    #[test]
+    fn corrupt_json_is_backed_up_and_defaults_returned() {
+        let (dir, path) = temp_config("corrupt");
+        std::fs::write(&path, "{ this is not json").unwrap();
+        let (cfg, recovered) = config_load_and_merge(&path).unwrap();
+        assert_eq!(cfg, config_fetch_default());
+        assert!(recovered.is_empty());
+        assert_eq!(backup_count(&dir, "config.json.corrupted_"), 1, "损坏文件必须先备份");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// theme → themeMode 只迁移一次：第二次读取既不再写盘，也不再产生备份。
+    #[test]
+    fn legacy_theme_key_migrates_once_and_is_idempotent() {
+        let (dir, path) = temp_config("theme");
+        std::fs::write(&path, serde_json::to_string(&legacy_theme_config("dark")).unwrap()).unwrap();
+
+        let (cfg, recovered) = config_load_and_merge(&path).unwrap();
+        assert_eq!(cfg["themeMode"], serde_json::json!("dark"));
+        assert!(cfg.get("theme").is_none(), "旧键必须删除");
+        assert_eq!(cfg["language"], serde_json::json!("en-US"), "其它键不受影响");
+        assert!(recovered.is_empty());
+
+        let disk = on_disk(&path);
+        assert_eq!(disk["themeMode"], serde_json::json!("dark"));
+        assert!(disk.get("theme").is_none(), "迁移结果要落盘");
+
+        let before = std::fs::read_to_string(&path).unwrap();
+        let (cfg2, _) = config_load_and_merge(&path).unwrap();
+        assert_eq!(cfg2, cfg);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "迁移必须幂等（不重复写盘）");
+        assert_eq!(backup_count(&dir, "config.json.before_recovery_"), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 与 themeMode 同时存在时以 themeMode 为准，旧键仍然删除。
+    #[test]
+    fn legacy_theme_does_not_override_existing_theme_mode() {
+        let (dir, path) = temp_config("theme-both");
+        let mut v = serde_json::json!({ "themeMode": "light" });
+        v["theme"] = serde_json::json!("dark");
+        std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
+        let (cfg, _) = config_load_and_merge(&path).unwrap();
+        assert_eq!(cfg["themeMode"], serde_json::json!("light"));
+        assert!(cfg.get("theme").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 类型错误：坏字段回默认值并备份，好字段原样保留，恢复结果写回磁盘。
+    #[test]
+    fn wrong_type_recovers_to_default_and_is_backed_up() {
+        let (dir, path) = temp_config("type");
+        std::fs::write(&path, r#"{"dprLimit":"huge","language":"en-US"}"#).unwrap();
+
+        let (cfg, recovered) = config_load_and_merge(&path).unwrap();
+        assert_eq!(cfg["dprLimit"], serde_json::json!(2), "类型错误必须回默认值");
+        assert_eq!(cfg["language"], serde_json::json!("en-US"), "好字段必须保留");
+        assert_eq!(recovered, vec!["dprLimit".to_string()]);
+        assert_eq!(backup_count(&dir, "config.json.before_recovery_"), 1);
+        assert_eq!(on_disk(&path)["dprLimit"], serde_json::json!(2), "恢复结果要写回");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 类型对但数值越界同样要恢复（config_sanitize_value 的职责）。
+    #[test]
+    fn out_of_range_number_recovers_to_default() {
+        let (dir, path) = temp_config("range");
+        std::fs::write(&path, r#"{"dprLimit":999}"#).unwrap();
+        let (cfg, recovered) = config_load_and_merge(&path).unwrap();
+        assert_eq!(cfg["dprLimit"], serde_json::json!(2));
+        assert_eq!(recovered, vec!["dprLimit".to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 未知键必须原样保留（前向兼容：旧版本不能吃掉新版本写的键）。
+    /// 默认值为 null 的字段是可空字段，任何形状都接受。
+    #[test]
+    fn unknown_keys_survive_and_null_default_accepts_any_shape() {
+        let (dir, path) = temp_config("unknown");
+        std::fs::write(
+            &path,
+            r#"{"myFutureKey":{"nested":[1,2,3]},"lastOpenDoc":{"path":"x.pdf","page":7}}"#,
+        )
+        .unwrap();
+        let (cfg, recovered) = config_load_and_merge(&path).unwrap();
+        assert_eq!(cfg["myFutureKey"], serde_json::json!({"nested":[1,2,3]}), "未知键必须原样保留");
+        assert_eq!(cfg["lastOpenDoc"]["page"], serde_json::json!(7), "默认 null 的字段接受任意形状");
+        assert!(recovered.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 完整合法的配置不应被重写（否则每次启动都改 mtime，还会与并发保存抢锁）。
+    #[test]
+    fn complete_valid_config_is_not_rewritten() {
+        let (dir, path) = temp_config("stable");
+        let defaults = config_fetch_default();
+        std::fs::write(&path, serde_json::to_string_pretty(&defaults).unwrap()).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        let (cfg, recovered) = config_load_and_merge(&path).unwrap();
+        assert_eq!(cfg, defaults);
+        assert!(recovered.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "没有变化就不该写盘");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 根不是对象（数组/字符串/null）→ 整份回默认值，不能 panic。
+    #[test]
+    fn non_object_root_falls_back_to_defaults() {
+        for raw in ["[1,2,3]", "\"hello\"", "null", "42"] {
+            let (dir, path) = temp_config("root");
+            std::fs::write(&path, raw).unwrap();
+            let (cfg, _) = config_load_and_merge(&path).unwrap();
+            assert_eq!(cfg, config_fetch_default(), "root={}", raw);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 /// 将传入的 settings 合并到默认配置中（无类型校验，用于文件损坏的紧急恢复）

@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
@@ -47,6 +47,10 @@ struct FileEntry {
     /// 已推送出去的字节数（所有连接累加）。`disableAutoFetch:false` 时 pdf.js
     /// 会把整份文档按 chunk 拉完，这个计数器就是「全量加载进度」的真值。
     sent: Arc<AtomicU64>,
+    /// 持有这份登记的 PdfStreamServer 句柄数（start 复用同一登记时累加）。
+    /// 不能用 Arc::strong_count 代替：连接线程也会克隆 Arc<FileEntry> 来服务请求，
+    /// 那会把「最后一个句柄已 Drop」误判成「还有人在用」，登记永远摘不掉。
+    handles: AtomicUsize,
 }
 
 /// token → 文件记录。
@@ -117,7 +121,9 @@ pub struct PdfStreamServer {
     pub url: String,
     /// 文件总长（登记那一刻的 size），进度查询用
     pub total: u64,
-    sent: Arc<AtomicU64>,
+    /// 共享的登记项。同一路径可以被多个句柄同时持有（start 复用已有登记），
+    /// Drop 靠它的引用计数判断自己是不是最后一个。
+    entry: Arc<FileEntry>,
     token: String,
     path: PathBuf,
 }
@@ -130,15 +136,22 @@ impl PdfStreamServer {
         let port = ensure_listener()?;
         let path = path.to_path_buf();
 
-        // 同路径复用已有登记（与旧实现的语义一致：一个文件一个服务）
+        // 同路径复用已有登记（与旧实现的语义一致：一个文件一个服务）。
+        // 句柄计数在 tokens 锁内加一：与 Drop 的「减到 0 才摘除」互斥。
         let existing = by_path().lock().ok().and_then(|m| m.get(&path).cloned());
         if let Some(token) = existing {
-            let entry = tokens().lock().ok().and_then(|m| m.get(&token).cloned());
+            let entry = match tokens().lock() {
+                Ok(m) => m.get(&token).cloned().map(|e| {
+                    e.handles.fetch_add(1, Ordering::AcqRel);
+                    e
+                }),
+                Err(_) => None,
+            };
             if let Some(entry) = entry {
                 return Ok(Self {
                     url: format!("http://127.0.0.1:{}/{}/document.pdf", port, token),
                     total: entry.size,
-                    sent: Arc::clone(&entry.sent),
+                    entry,
                     token,
                     path,
                 });
@@ -146,14 +159,18 @@ impl PdfStreamServer {
         }
 
         let token = uuid::Uuid::new_v4().to_string();
-        let sent = Arc::new(AtomicU64::new(0));
-        let entry = Arc::new(FileEntry { path: path.clone(), size, sent: Arc::clone(&sent) });
-        tokens().lock().map_err(|e| e.to_string())?.insert(token.clone(), entry);
+        let entry = Arc::new(FileEntry {
+            path: path.clone(),
+            size,
+            sent: Arc::new(AtomicU64::new(0)),
+            handles: AtomicUsize::new(1),
+        });
+        tokens().lock().map_err(|e| e.to_string())?.insert(token.clone(), Arc::clone(&entry));
         by_path().lock().map_err(|e| e.to_string())?.insert(path.clone(), token.clone());
         Ok(Self {
             url: format!("http://127.0.0.1:{}/{}/document.pdf", port, token),
             total: size,
-            sent,
+            entry,
             token,
             path,
         })
@@ -162,12 +179,21 @@ impl PdfStreamServer {
     pub fn url(&self) -> &str { &self.url }
 
     /// 已推送字节数（跨连接累加）——「全量加载进度」的真值
-    pub fn sent(&self) -> u64 { self.sent.load(Ordering::Relaxed) }
+    pub fn sent(&self) -> u64 { self.entry.sent.load(Ordering::Relaxed) }
 }
 
 impl Drop for PdfStreamServer {
     fn drop(&mut self) {
-        if let Ok(mut m) = tokens().lock() { m.remove(&self.token); }
+        // 只在**最后一个**句柄消失时摘除登记。同一路径的多个句柄共享 token，
+        // 先 Drop 的那个无条件 remove 会把还活着的 URL 打死（多标签打开同一文件）。
+        let mut guard = tokens().lock().unwrap_or_else(|e| e.into_inner());
+        // 计数在锁内递减：并发 start 的加一要么已完成（这里看到 > 1），要么被
+        // 这把锁挡住、之后发现 token 已摘除而新建登记。
+        if self.entry.handles.fetch_sub(1, Ordering::AcqRel) > 1 {
+            return;
+        }
+        guard.remove(&self.token);
+        drop(guard);
         if let Ok(mut m) = by_path().lock() {
             // 只删除仍指向自己的映射：并发重开同路径时新登记不能被旧句柄的 Drop 抹掉
             if m.get(&self.path).map(|t| t == &self.token).unwrap_or(false) {
@@ -178,14 +204,24 @@ impl Drop for PdfStreamServer {
 }
 
 /// 读一个完整请求头（到 \r\n\r\n 为止）。连接被关闭时返回空串。
-fn read_request(stream: &mut TcpStream) -> std::io::Result<String> {
-    let mut buf = Vec::with_capacity(2048);
+///
+/// `pending` 保存「已从 socket 读出、但属于后续请求」的字节。Keep-Alive 连接上
+/// 客户端可能把下一个请求紧跟着上一个发出，一次 read 就会把两个请求一起读进来；
+/// 早先每次调用都新建缓冲，多出来的部分被直接丢弃，第二个请求永远不会被响应
+/// （连接空等到读超时）。
+fn read_request(stream: &mut TcpStream, pending: &mut Vec<u8>) -> std::io::Result<String> {
+    let mut buf = std::mem::take(pending);
     let mut tmp = [0u8; 2048];
-    while buf.len() < MAX_HEADER_BYTES {
+    loop {
+        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let rest = buf.split_off(at + 4);
+            *pending = rest;
+            return Ok(String::from_utf8_lossy(&buf).into_owned());
+        }
+        if buf.len() >= MAX_HEADER_BYTES { break; }
         let n = stream.read(&mut tmp)?;
         if n == 0 { break; }
         buf.extend_from_slice(&tmp[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") { break; }
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
@@ -221,11 +257,17 @@ fn parse_range(value: &str, size: u64) -> Option<(u64, u64)> {
     let v = value.trim();
     let spec = v.strip_prefix("bytes=").or_else(|| v.strip_prefix("Bytes="))?;
     if spec.contains(',') { return None; } // 多段范围不处理：pdf.js 只发单段
-    let mut it = spec.splitn(2, '-');
-    let a: u64 = it.next()?.parse().ok()?;
-    let b: Option<u64> = it.next().and_then(|s| if s.is_empty() { None } else { s.parse().ok() });
+    // 必须有 '-'：`bytes=5` 不是范围。早先把它当开区间 `bytes=5-`，畸形头被静默满足。
+    let (a_str, b_str) = spec.split_once('-')?;
+    let a: u64 = a_str.parse().ok()?; // 空起点 = 后缀区间 `bytes=-500`，不支持
     if a >= size { return None; }
-    let end = b.unwrap_or(size - 1).min(size - 1);
+    // 末尾省略 = 到文件尾；末尾**畸形**（bytes=0-abc）必须返回 None，
+    // 不能当成开区间把整份文件当成分片发出去。
+    let end = if b_str.is_empty() {
+        size - 1
+    } else {
+        b_str.parse::<u64>().ok()?.min(size - 1)
+    };
     if end < a { return None; }
     Some((a, end))
 }
@@ -240,8 +282,10 @@ fn handle_client(mut stream: TcpStream) -> std::io::Result<()> {
     // 同一连接复用的文件句柄（见 send_file_range）。按连接持有而不是全局共享：
     // 全局一把锁会让同一文档的并发 Range 请求互相串行。
     let mut cached_file: Option<(PathBuf, std::fs::File)> = None;
+    // 同一连接上已经读过、属于后续请求的字节（见 read_request）。
+    let mut pending: Vec<u8> = Vec::new();
     loop {
-        let req = read_request(&mut stream)?;
+        let req = read_request(&mut stream, &mut pending)?;
         if req.is_empty() { break; } // 客户端关闭 / 读超时前 EOF
         let keep_alive = want_keep_alive(&req);
         let first = req.lines().next().unwrap_or("");
@@ -315,7 +359,7 @@ fn handle_client(mut stream: TcpStream) -> std::io::Result<()> {
                 return Ok(());
             }
         };
-        let len = end - start + 1;
+        let len = if size == 0 { 0 } else { end - start + 1 };
         // 每个 Range 记一条 debug：排查「pdf.js 一直空转 / 首屏卡住」时能看出它到底在取哪些字节。
         // debug 级在正常运行不写盘；排查时把日志级别调到 Debug 即可。
         log::debug!("[pdf-stream] {} bytes={}-{} len={} status={}", path.display(), start, end, len, status);
@@ -368,6 +412,22 @@ fn send_file_range(stream: &mut TcpStream, path: &Path, start: u64, len: u64,
         }
     };
 
+    // 登记之后文件被截断/替换：Content-Length 已经发出去了，继续写只会短一截，
+    // 客户端却还在等剩余字节（keep-alive 下更糟：下一个响应会被当成上一个 body
+    // 的尾巴）。返回错误让 handle_client 关闭连接，客户端立刻看到截断。
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+    if start.checked_add(len).map(|end| end > file_len).unwrap_or(true) {
+        log::warn!(
+            "[pdf-stream] 文件长度不足 {}: 需要 {}+{}，实际 {}",
+            path.display(), start, len, file_len
+        );
+        *cached_file = Some((path.to_path_buf(), file));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "file shrank while serving",
+        ));
+    }
+
     let result = (|| -> std::io::Result<()> {
         file.seek(SeekFrom::Start(start)).map_err(|e| {
             log::error!("[pdf-stream] seek {} 到 {} 失败: {}", path.display(), start, e);
@@ -395,9 +455,10 @@ fn send_file_range(stream: &mut TcpStream, path: &Path, start: u64, len: u64,
             }
         }
         if off < len {
-            if file.seek(SeekFrom::Start(start + off)).is_err() {
-                return Ok(());
-            }
+            file.seek(SeekFrom::Start(start + off)).map_err(|e| {
+                log::error!("[pdf-stream] seek {} 到 {} 失败: {}", path.display(), start + off, e);
+                e
+            })?;
             copy_buffered(stream, &mut file, len - off, sent)?;
         }
         Ok(())
@@ -426,7 +487,15 @@ fn copy_buffered(stream: &mut TcpStream, file: &mut std::fs::File, mut left: u64
     while left > 0 {
         let want = buf.len().min(left as usize);
         let n = file.read(&mut buf[..want])?;
-        if n == 0 { break; }
+        if n == 0 {
+            // 文件在发送途中被截断：body 会比声明的 Content-Length 短。
+            // 返回错误让 handle_client 关闭连接——继续 keep-alive 会让客户端
+            // 空等剩余字节，并把下一个响应当成上一个 body 的尾巴。
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "file truncated during send",
+            ));
+        }
         stream.write_all(&buf[..n]).map_err(|e| {
             // 客户端取消读取（pdf.js cancel / 用户翻页）会导致 broken pipe，属预期，记 debug
             log::debug!("[pdf-stream] 写出中断: {}", e);
@@ -620,6 +689,127 @@ mod tests {
         std::fs::remove_file(p2).unwrap();
     }
 
+    /// 空文件必须回 `Content-Length: 0`。
+    ///
+    /// 回归：`end` 用 `size.saturating_sub(1)`，空文件时被钳成 0，
+    /// `len = end - start + 1` 于是等于 1 —— 声明一个字节却一个都不发，
+    /// 客户端会一直等到连接关闭（或报长度不符）。
+    #[test]
+    fn empty_file_reports_zero_content_length() {
+        let path = sample_file(0);
+        let srv = PdfStreamServer::start(&path).unwrap();
+        let token = url_token(srv.url()).to_string();
+
+        let (status, resp) = request(srv.url(), &token, None, false);
+        assert!(status.contains("200"), "{}", status);
+        let head_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&resp[..head_end]).to_string();
+        assert!(head.contains("Content-Length: 0"), "空文件的 Content-Length 必须是 0: {}", head);
+        assert_eq!(body(&resp).len(), 0);
+
+        // 空文件上的任何 Range 都无法满足 → 416（不能回一个假的 200/206）
+        let (st, _) = request(srv.url(), &token, Some("bytes=0-"), false);
+        assert!(st.contains("416"), "{}", st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// 同一路径的多个句柄共享一条登记：先 Drop 的那个不能把还活着的 URL 摘掉。
+    ///
+    /// 回归：`Drop` 无条件 `tokens.remove(token)`。多标签/多次 start 同一文件时，
+    /// 关掉其中一个句柄会让另一个仍被 pdf.js 使用的 URL 立刻 404（白屏）。
+    #[test]
+    fn dropping_one_handle_keeps_the_shared_registration_alive() {
+        let path = sample_file(8 * 1024);
+        let a = PdfStreamServer::start(&path).unwrap();
+        let b = PdfStreamServer::start(&path).unwrap();
+        assert_eq!(url_token(a.url()), url_token(b.url()), "同路径应复用同一 token");
+
+        let url = b.url().to_string();
+        let token = url_token(b.url()).to_string();
+        drop(a);
+        let (status, resp) = request(&url, &token, Some("bytes=0-99"), false);
+        assert!(status.contains("206"), "先关掉的句柄把共享登记摘掉了: {}", status);
+        assert_eq!(body(&resp).len(), 100);
+
+        // 最后一个句柄 Drop 后登记才真正消失
+        drop(b);
+        let (status, _) = request(&url, &token, None, false);
+        assert!(status.contains("404"), "最后一个句柄关闭后应 404: {}", status);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Keep-Alive 连接上「下一个请求已经随上一个请求一起到达」时不能被丢掉。
+    ///
+    /// 回归：`read_request` 每次读取都新建缓冲，一次 read 里读到的第二个请求
+    /// 被直接丢弃 → 客户端等到读超时（30s）也拿不到第二个响应。
+    #[test]
+    fn pipelined_requests_on_one_connection_are_both_served() {
+        let path = sample_file(8 * 1024);
+        let srv = PdfStreamServer::start(&path).unwrap();
+        let token = url_token(srv.url()).to_string();
+        let mut s = TcpStream::connect(hostport(srv.url())).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+
+        let req = |range: &str| format!(
+            "GET /{}/document.pdf HTTP/1.1\r\nHost: x\r\nRange: bytes={}\r\n\r\n",
+            token, range
+        );
+        // 一次写入两个完整请求：服务端一次 read 就会把它们一起读进来
+        s.write_all(format!("{}{}", req("0-9"), req("10-19")).as_bytes()).unwrap();
+
+        let (h1, b1) = read_response(&mut s);
+        let (h2, b2) = read_response(&mut s);
+        assert!(h1.contains("206"), "{}", h1);
+        assert!(h2.contains("206"), "第二个请求被吞掉了: {}", h2);
+        assert_eq!(b1, (0..10).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        assert_eq!(b2, (10..20).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// 文件在登记后被截断：服务端必须关闭连接，不能让客户端空等 Content-Length。
+    ///
+    /// 回归：`send_file_range` 读到 EOF 就 `break` 并返回 Ok，keep-alive 连接继续
+    /// 等下一个请求；客户端却在等响应头里声明的剩余字节，直到超时。
+    /// 更糟的是下一个响应会被当成上一个 body 的尾巴。
+    #[test]
+    fn shrunk_file_closes_connection_instead_of_hanging() {
+        let path = sample_file(64 * 1024);
+        let srv = PdfStreamServer::start(&path).unwrap();
+        let token = url_token(srv.url()).to_string();
+        // 登记之后截断：entry.size 仍是 64KB
+        std::fs::write(&path, [0u8; 1024]).unwrap();
+
+        let mut s = TcpStream::connect(hostport(srv.url())).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        // 不带 Connection: close，服务端默认 keep-alive
+        let req = format!("GET /{}/document.pdf HTTP/1.1\r\nHost: x\r\n\r\n", token);
+        s.write_all(req.as_bytes()).unwrap();
+
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            s.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head).to_string();
+        assert!(head.contains("200 OK"), "{}", head);
+        assert!(head.contains(&format!("Content-Length: {}", 64 * 1024)), "{}", head);
+
+        let mut buf = [0u8; 8192];
+        let mut got = 0usize;
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) => panic!(
+                    "文件截断后服务端没有关闭连接（客户端会一直等剩余字节）: {}", e
+                ),
+            }
+        }
+        assert!(got <= 1024, "不能凭空造字节: {}", got);
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// 从 `http://127.0.0.1:<port>/<token>/document.pdf` 里取 token
     fn url_token(url: &str) -> &str {
         url.split('/').nth(3).unwrap_or("")
@@ -689,6 +879,12 @@ mod tests {
         assert_eq!(parse_range("bytes=abc-def", 1000), None);              // 非法
         assert_eq!(parse_range("items=0-1", 1000), None);                  // 错误单位
         assert_eq!(parse_range("bytes=18446744073709551616-", 1000), None);// u64 溢出
+        // 末尾畸形不能被当成「开区间」：bytes=0-abc 是畸形，不是 bytes=0-
+        assert_eq!(parse_range("bytes=0-abc", 1000), None);
+        // 没有 '-' 的不是范围（曾按 bytes=5- 处理，把畸形头当合法）
+        assert_eq!(parse_range("bytes=5", 1000), None);
+        // 后缀区间 bytes=-500 不支持（与 survives_malformed_ranges 的 416 口径一致）
+        assert_eq!(parse_range("bytes=-500", 1000), None);
     }
 
     #[test]
@@ -696,6 +892,17 @@ mod tests {
         let req = "GET /x HTTP/1.1\r\nHost: a\r\nRaNge: bytes=10-19\r\n\r\n";
         assert_eq!(header_value(req, "Range"), Some("bytes=10-19".into()));
         assert_eq!(header_value(req, "Content-Length"), None);
+    }
+
+    /// Keep-Alive 策略：HTTP/1.1 默认复用，HTTP/1.0 默认关闭；
+    /// `Connection: close` 永远优先（即使同时写了 keep-alive）。
+    #[test]
+    fn keep_alive_policy_follows_http_version_and_connection_header() {
+        assert!(want_keep_alive("GET / HTTP/1.1\r\nHost: x\r\n\r\n"));
+        assert!(!want_keep_alive("GET / HTTP/1.1\r\nConnection: close\r\n\r\n"));
+        assert!(want_keep_alive("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n"));
+        assert!(!want_keep_alive("GET / HTTP/1.0\r\n\r\n"));
+        assert!(!want_keep_alive("GET / HTTP/1.1\r\nConnection: keep-alive, close\r\n\r\n"));
     }
 
     #[test]
