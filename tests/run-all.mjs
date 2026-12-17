@@ -72,6 +72,7 @@ const GROUPS = {
     'file-open-dedup.mjs',           // 打开前路径去重：不能把 loading 占位当「已打开」（点开即回主页）
     'worker-source-bytes.mjs',       // 渲染 Worker 直传原始字节（省两次全量拷贝）
     'experimental-text-layer.mjs',   // 实验性分层混合渲染：管线/隔离/设置接线的执行守卫
+    'hybrid-text-overflow.mjs',      // 透明文字层：并发合并 / 同步回收 / 几何上限 / 异常隔离 / 字节预算
     'home-update-entry.mjs',         // 主页更新入口：默认关闭/显示条件/跳转接线
     'theme-mode.mjs',                // 外观重构：深浅/强调色/工具栏位置 + 旧 theme 键迁移
     'toolbar-position.mjs',          // 阅读器工具栏三位置：侧边栏让位实跑 + CSS/接线
@@ -172,6 +173,7 @@ const GROUPS = {
     'worker-source-bytes-mutation.mjs', // Worker 直传守卫的变异自检（13 项）
     'pdfjs-assets-mutation.mjs',     // 资源完整性守卫的变异自检（13 项）
     'experimental-text-layer-mutation.mjs', // 分层渲染守卫的变异自检（35 项）
+    'hybrid-text-overflow-mutation.mjs',    // 文字层有界/隔离守卫的变异自检（10 项）
     'home-update-entry-mutation.mjs', // 主页更新入口守卫的变异自检（19 项）
     'pdf-view-features-mutation.mjs', // 新增 PDF 三个模块守卫的变异自检（12 项）
     'file-properties-mutation.mjs',  // 文件属性入口守卫的变异自检（12 项）
