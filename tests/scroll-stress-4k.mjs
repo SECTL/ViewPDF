@@ -587,6 +587,9 @@ async function run_scene() {
         pd.is_tiles_initialized = true;
         pd.tile_renderer = {
             tileInfos: [{ dpr: 1, canvas: make_canvas(env) }],
+            // 保守上界：整页面积计费（旧的全网格常驻模型）。真实 TileRenderer 的
+            // 懒分配只占命中笔迹的块，实测见 scroll-stress-4k-framebuffer / -memory
+            // （4K 页 78.3MiB → 1.0MiB）。这里保持上界，宁可高估也不低估。
             estimate_bytes() { return BASE_W * BASE_H * 4; },
             update_visible_tile_dpr(scale) {
                 env.count('tile_dpr_update');

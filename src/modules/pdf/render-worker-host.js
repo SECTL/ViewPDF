@@ -39,6 +39,12 @@ export class PdfRenderWorkerHost {
         this._inflight = new Map();     // reqId -> {resolve, reject, pageNum}（已派发给 worker）
         this._by_page = new Map();      // 合流 key -> reqId（默认 pageNum；独立消费方带前缀），取消按页定位
         this._max_inflight = 2;         // 在途渲染上限：与主线程路径 _RENDER_MAX 口径一致
+        // 在途位图的字节上限（0 = 只按条数，旧行为）。条数上限完全不懂位图多大：
+        // 1080p 一页 ≈20MB、4K fit-width 一页 ≈78MB，两条在途就从 40MB 变成 156MB，
+        // 且与显示画布、L1、挂起提交同时存在。由阅读器按位图缓存预算注入
+        // （set_inflight_byte_cap），至少放行一条，避免单页超上限时永不派发。
+        this._max_inflight_bytes = 0;
+        this._inflight_bytes = 0;
         this._prerender_queue_max = 24; // 容纳 ±10 窗口的 20 页预渲染（换目标时由
                                         // cancel_queued_prerenders 清掉旧项，不靠上限丢弃）；
                                         // 并发仍受 _prerender_max_inflight=1 闸门限制
@@ -63,6 +69,20 @@ export class PdfRenderWorkerHost {
     _is_thumb_lane(opts) {
         if (opts?.lane === 'thumb') return true;
         return typeof opts?.coalesce_key === 'string' && opts.coalesce_key.startsWith('thumb');
+    }
+
+    /**
+     * 设置在途位图字节上限（0 = 不限制）。阅读器在每次派发前按当前档位的位图
+     * 缓存预算注入：4K 整页超过预算时正文栅格化自动串行（一次只保留一份在途
+     * 位图），1080p 一页远小于预算时行为与只按条数完全一致。
+     */
+    set_inflight_byte_cap(bytes) {
+        const v = Number(bytes);
+        const next = (Number.isFinite(v) && v > 0) ? v : 0;
+        if (this._max_inflight_bytes === next) return;
+        this._max_inflight_bytes = next;
+        // 上限变化可能让此前被字节闸门挡住的请求重新可派发（放宽时）。
+        if (this._worker) this._drain();
     }
 
     _ensure_worker() {
@@ -95,6 +115,7 @@ export class PdfRenderWorkerHost {
                 const p = this._inflight.get(msg.req);
                 if (p) {
                     this._inflight.delete(msg.req);
+                    this._release_inflight_bytes(p);
                     if (this._by_page.get(p.key) === msg.req) this._by_page.delete(p.key);
                     p.resolve({ bitmap: msg.bitmap, width: msg.width, height: msg.height, pageW: msg.pageW, pageH: msg.pageH });
                 } else {
@@ -110,6 +131,7 @@ export class PdfRenderWorkerHost {
                 const p = this._inflight.get(msg.req);
                 if (p) {
                     this._inflight.delete(msg.req);
+                    this._release_inflight_bytes(p);
                     if (this._by_page.get(p.key) === msg.req) this._by_page.delete(p.key);
                     const err = msg.cancelled
                         ? _cancelled_error()
@@ -164,12 +186,20 @@ export class PdfRenderWorkerHost {
         this._pending.clear();
         for (const p of this._inflight.values()) p.reject(err);
         this._inflight.clear();
+        // 在途表已清空：字节账本一并归零（否则一次 worker 崩溃就永久卡住字节闸门）
+        this._inflight_bytes = 0;
         for (const p of this._measure_pending.values()) p.reject(err);
         this._measure_pending.clear();
         this._measure_queue.length = 0;
         this._queue.length = 0;
         this._thumb_queue.length = 0;
         this._by_page.clear();
+    }
+
+    /** 释放一条在途请求占用的字节额度（render-done / render-error 唯一出口） */
+    _release_inflight_bytes(p) {
+        const bytes = Math.max(0, p?.bytes | 0);
+        if (bytes) this._inflight_bytes = Math.max(0, this._inflight_bytes - bytes);
     }
 
     /**
@@ -314,7 +344,10 @@ export class PdfRenderWorkerHost {
             : (is_thumb ? `thumb:${pageNum}` : pageNum);
         const promise = new Promise((resolve, reject) => {
             const reqId = ++this._req_id;
-            const item = { reqId, pageNum, cssW, dpr, is_prerender, rotation, key };
+            // est_bytes：调用方对本次位图字节的估计（w×h×4）。只用于在途字节闸门，
+            // 缺省 0 = 不参与（与旧行为一致）。
+            const est_bytes = Math.max(0, Number(opts?.est_bytes) | 0);
+            const item = { reqId, pageNum, cssW, dpr, is_prerender, rotation, key, est_bytes };
 
             // 按页合流：同页旧请求立即作废（队列中直接出队；在途中向 worker 发 cancel）。
             // 调用方（document_reader）的 seq 守卫本就会丢弃过期结果，提前取消把
@@ -436,6 +469,15 @@ export class PdfRenderWorkerHost {
         while (this._inflight.size < this._max_inflight && this._queue.length > 0) {
             const item = this._queue[0];
             if (item.is_prerender && prerender_inflight >= this._prerender_max_inflight) break;
+            // 字节闸门：已有在途位图时，不再叠加一份会超过上限的请求。
+            // 条数上限（2）对位图大小一无所知，4K 两条在途 = 156MB 常驻。
+            // 「至少放行一条」：单页本身就超上限时也不能永远不派发。
+            // 这里只是让出派发，不抢占在途任务：在途位图完成（或取消）后本
+            // 请求由下一次 _drain 继续派发，语义与 _max_inflight 满时一致。
+            if (this._max_inflight_bytes > 0 && this._inflight.size > 0 &&
+                this._inflight_bytes + (item.est_bytes || 0) > this._max_inflight_bytes) {
+                break;
+            }
             this._queue.shift();
             if (item.is_prerender) prerender_inflight++;
             this._dispatch(item);
@@ -467,6 +509,9 @@ export class PdfRenderWorkerHost {
         const p = this._pending.get(item.reqId);
         if (!p) return false; // 已被取消
         this._pending.delete(item.reqId);
+        // 位图字节随请求进入在途账本；render-done / render-error 统一释放
+        p.bytes = item.est_bytes || 0;
+        this._inflight_bytes += p.bytes;
         this._inflight.set(item.reqId, p);
         try {
             this._worker.postMessage({
@@ -479,6 +524,7 @@ export class PdfRenderWorkerHost {
             });
         } catch (e) {
             this._inflight.delete(item.reqId);
+            this._release_inflight_bytes(p);
             p.reject(e);
         }
         return true;

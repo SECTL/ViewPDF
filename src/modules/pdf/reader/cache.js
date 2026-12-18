@@ -443,6 +443,10 @@ const cache_methods = {
     _bitmap_l2_capture(page_index, entry) {
         if (!(this._bitmap_l2_max_bytes > 0)) return;
         if (!entry || entry.placeholder) return;   // 0.5x 占位不值得进 L2（回贴也只是糊图）
+        // 亚 1x 的运动位图同样不进：L2 的消费者是「停稳后回访」，而停稳后的目标
+        // DPR 恒 ≥ 1（dprMin 默认 1），0.75x 的副本按参数根本匹配不上。4K 下
+        // 0.75x 整页仍有 44MiB，编码一次就是一块半个 L2 预算的瞬时画布。
+        if (!(entry.dpr >= 1)) return;
         // 从未上过屏的预渲染页也收，但标记为低优先级（_bitmap_l2_evict 先淘汰它们）：
         // 它们多半会在接近时重新预渲染，压缩副本只在「刚好要变成可见页」的瞬间
         // 有价值；而看过的页是回翻的目标，必须优先保住。

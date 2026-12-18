@@ -117,6 +117,27 @@ const M = [
         to: 'let bytes = 0;',
         expect: '快照计入总账',
     },
+    {
+        label: '亚 1x 位图也进 L2（4K 下白编码半页）',
+        file: 'src/modules/pdf/reader/cache.js',
+        from: '        if (!(entry.dpr >= 1)) return;',
+        to: '        if (false) return;',
+        expect: '亚 1x 位图不进 L2',
+    },
+    {
+        label: '空瓦片也分配画布（4K 整网格 78.3MiB 常驻）',
+        file: 'src/modules/canvas/tile-renderer.js',
+        from: '        if (!hasContent) {',
+        to: '        if (false) {',
+        expect: '瓦片层峰值 ≤ 一页的 1/20',
+    },
+    {
+        label: '显示画布池按先进先出淘汰（整页画布被占位挤掉）',
+        file: 'src/modules/pdf/reader/cache.js',
+        from: '            for (let i = 1; i < this._display_canvas_pool.length; i++) {',
+        to: '            for (let i = 1; i < 0; i++) {',
+        expect: '0.5x 占位释放后整页画布仍在池里',
+    },
 ];
 
 let pass = 0, fail = 0;

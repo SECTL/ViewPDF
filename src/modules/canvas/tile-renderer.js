@@ -83,6 +83,10 @@ class TileRenderer {
         this._canvasW = options?.canvasW || null;
         this._canvasH = options?.canvasH || null;
         this._skipBaseCache = options?.skipBaseCache || false;
+        // 懒分配画布（阅读器的透明批注层显式开启，见 _ensure_tile_canvas）：
+        // 空块不申请 backing store。主画布路径不开——那里有整页底图，每块都有内容，
+        // 懒分配没有收益，还会改变既有 DOM 结构。
+        this._lazyAlloc = options?.lazyCanvasAlloc === true;
         // 宿主可按 localStorage.drDiag=1 打开诊断总闸（影响 diag_content_ratio 的
         // GPU 回读）；默认关，保证生产路径不做回读。
         if (options && options.diagEnabled !== undefined) {
@@ -94,6 +98,9 @@ class TileRenderer {
         this._gridCols = 0;
         this._gridRows = 0;
         this._tileMap = new Map();
+        // 瓦片容器：懒分配画布（_ensure_tile_canvas）要把新画布挂进 DOM。
+        // init_tiles / resize_grid 都会刷新它（两者都持有真实容器）。
+        this._wrapper = null;
     }
 
     _get_stroke_history() {
@@ -429,10 +436,43 @@ class TileRenderer {
         return { canvas, ctx };
     }
 
+    /**
+     * 懒分配：只有**真正需要承载内容**的瓦片才申请 backing store。
+     *
+     * 为什么必须懒：网格是按整页内容尺寸铺满的，4K 页（3808×5389 CSS）是
+     * 8×11 = 88 块 × 512×512×4 = 每页 78.3MiB，而一页往往只有几笔批注。
+     * 全网格常驻 × 瓦片保留窗口（±5 页）就是数百 MiB 的纯空画布，正是
+     * 4K 快滑黑屏（GPU 进程内存耗尽）的大头。空块没有任何像素，不分配
+     * 与分配后永远全透明在显示上逐像素等价。
+     *
+     * 调用点：重建（确有命中笔迹/底图时）、落笔（命中块）、擦除渲染。
+     * `_recreate_tile` 对没有画布的块只改 dpr，不借此分配。
+     * @returns {object} 同一个 info（方便链式使用）
+     */
+    _ensure_tile_canvas(info, dpr) {
+        if (info.canvas && info.ctx) {
+            if (dpr > 0 && info.dpr !== dpr) this._recreate_tile(info, dpr, false);
+            return info;
+        }
+        const target = (dpr > 0) ? dpr : (info.dpr || 1);
+        const { canvas, ctx } = this._create_tile_canvas(info, target);
+        if (this._wrapper?.appendChild) this._wrapper.appendChild(canvas);
+        info.canvas = canvas;
+        info.ctx = ctx;
+        info.dpr = target;
+        return info;
+    }
+
     _recreate_tile(info, newDpr, keepSnapshot = true) {
         const canvas = info.canvas;
         const ctx = info.ctx;
-        if (!canvas || !ctx) return;
+        // 懒分配：空块没有画布，只需记住目标 dpr；下一次真有内容时按它分配。
+        // 绝不能在这里为了「升级 DPR」而给空块申请整块画布，也不必标脏
+        // （没有画布就没有残留像素；真有内容时 add_stroke/重建会直接处理）。
+        if (!canvas || !ctx) {
+            info.dpr = newDpr;
+            return;
+        }
 
         // 快照作占位，防止 rebuild 未覆盖时 tile 以空白状态滞留。
         // 原子重建（recreate 后同帧立即 rebuild）时跳过：那一次 drawImage
@@ -793,6 +833,7 @@ class TileRenderer {
         // 一旦为 true，DPR 调度、dirty 补帧泵、idle 显存回收会全部静默失效，
         // 表现为「重建之后瓦片再也不升分辨率」。
         this._destroyed = false;
+        this._wrapper = wrapper || this._wrapper;
         const scale = initialScale || (window.state ? (window.state.scale || 1) : 1);
         this._lastScale = scale;
         const existing = wrapper.querySelectorAll('.canvas-tile');
@@ -818,6 +859,7 @@ class TileRenderer {
      * @returns {{added:number, removed:number, kept:number}} 网格变化统计
      */
     resize_grid(wrapper) {
+        if (wrapper) this._wrapper = wrapper;
         const cw = this._get_canvas_w();
         const ch = this._get_canvas_h();
         const cols = Math.max(1, Math.ceil(cw / TILE_SIZE));
@@ -855,16 +897,19 @@ class TileRenderer {
                     // 像素尺寸随之重分配（内容作废），底图缓存一并作废
                     const dpr = old.dpr;
                     old.rect = rect;
-                    old.canvas.width = Math.ceil(rect.width * dpr);
-                    old.canvas.height = Math.ceil(rect.height * dpr);
-                    old.canvas.style.width = rect.width + 'px';
-                    old.canvas.style.height = rect.height + 'px';
-                    old.canvas.style.left = rect.x + 'px';
-                    old.canvas.style.top = rect.y + 'px';
-                    // 画布重分配会重置绘图状态，与 _create_tile_canvas/_recreate_tile 保持一致
-                    old.ctx.imageSmoothingEnabled = false;
-                    old.ctx.lineCap = 'round';
-                    old.ctx.lineJoin = 'round';
+                    // 懒分配：没有画布的块只更新矩形与 dpr 意图，不在这里凭空分配
+                    if (old.canvas) {
+                        old.canvas.width = Math.ceil(rect.width * dpr);
+                        old.canvas.height = Math.ceil(rect.height * dpr);
+                        old.canvas.style.width = rect.width + 'px';
+                        old.canvas.style.height = rect.height + 'px';
+                        old.canvas.style.left = rect.x + 'px';
+                        old.canvas.style.top = rect.y + 'px';
+                        // 画布重分配会重置绘图状态，与 _create_tile_canvas/_recreate_tile 保持一致
+                        old.ctx.imageSmoothingEnabled = false;
+                        old.ctx.lineCap = 'round';
+                        old.ctx.lineJoin = 'round';
+                    }
                     this._drop_base_cache(key);
                     this.dirty.add(key);
                     this.tileInfos.push(old);
@@ -872,7 +917,22 @@ class TileRenderer {
                     changed++;
                     continue;
                 }
-                // 新增块：先按 1x 分配；仅可见集升到目标档
+                // 新增块：先按 1x 记意图；仅可见集抬高目标档。
+                // 懒分配（阅读器批注层）：**不分配画布**，4K 页整网格 88 块 × 1MiB，
+                // 而实际有内容的通常只有几块，真正需要时由 _ensure_tile_canvas 补建。
+                // 主画布路径保持原行为（整网格分配，那里每块都有底图内容）。
+                if (this._lazyAlloc) {
+                    // 可见块只记目标 dpr 意图（不分配）；其余块保持 1x，滚入时再补。
+                    const info = {
+                        col: c, row: r, key, rect, canvas: null, ctx: null,
+                        dpr: visibleKeys.has(key) ? Math.max(allocDpr, targetDpr) : allocDpr,
+                    };
+                    this.dirty.add(key);
+                    this.tileInfos.push(info);
+                    this._tileMap.set(key, info);
+                    added++;
+                    continue;
+                }
                 const info = { col: c, row: r, key, dpr: allocDpr, rect };
                 const { canvas, ctx } = this._create_tile_canvas(info, allocDpr);
                 if (wrapper) wrapper.appendChild(canvas);
@@ -908,7 +968,9 @@ class TileRenderer {
     for_each_visible(fn) {
         const keys = this.get_visible_keys();
         for (const info of this.tileInfos) {
-            if (keys.has(info.key)) {
+            // 懒分配：没有画布的块不回调。调用方拿 info.ctx 直接绘制，
+            // 空块既无内容也无 ctx，跳过与「画在永远透明的画布上」等价。
+            if (info.canvas && keys.has(info.key)) {
                 fn(info);
             }
         }
@@ -916,6 +978,7 @@ class TileRenderer {
 
     for_each(fn) {
         for (const info of this.tileInfos) {
+            if (!info.canvas) continue;
             fn(info);
         }
     }
@@ -962,7 +1025,7 @@ class TileRenderer {
         return this._tileMap.get(this.tile_key(col, row));
     }
 
-    infos_for_segment(x1, y1, x2, y2, padding = 0) {
+    infos_for_segment(x1, y1, x2, y2, padding = 0, includeEmpty = false) {
         const { w, h } = this.get_tile_dimensions();
         const minX = Math.min(x1, x2) - padding;
         const maxX = Math.max(x1, x2) + padding;
@@ -977,31 +1040,22 @@ class TileRenderer {
         for (let r = sr; r <= er; r++) {
             for (let c = sc; c <= ec; c++) {
                 const info = this._tileMap.get(this.tile_key(c, r));
-                if (info) result.push(info);
+                // 懒分配：默认只返回**已有画布**的块。没有画布的块一定没有内容，
+                // 对「按命中块回读/擦除/预览」的调用方是安全的空操作；需要向空块
+                // 落笔的调用方（add_stroke）显式传 includeEmpty=true 再自行补建。
+                if (info && (includeEmpty || info.canvas)) result.push(info);
             }
         }
         return result;
     }
 
     rebuild_tile(info) {
-        const ctx = info.ctx;
         const rect = info.rect;
         const dpr = info.dpr;
-        ctx.save();
-        ctx.setTransform(dpr, 0, 0, dpr, -rect.x * dpr, -rect.y * dpr);
-        ctx.clearRect(rect.x, rect.y, rect.width, rect.height);
 
         // 底图缓存与瓦片同 dpr（见 _update_base_cache）；源矩形必须取缓存
         // 自身的像素尺寸，否则 dpr 缓存只被取走左上角 1x 的一块
         const cacheEntry = this._ensure_base_cache(info, dpr);
-        if (cacheEntry) {
-            const cacheCanvas = cacheEntry.canvas;
-            ctx.drawImage(
-                cacheCanvas,
-                0, 0, cacheCanvas.width, cacheCanvas.height,
-                rect.x, rect.y, rect.width, rect.height
-            );
-        }
 
         const strokes = this._get_stroke_history();
         let relevant = null;
@@ -1030,6 +1084,44 @@ class TileRenderer {
                     relevant.push(s);
                 }
             }
+        }
+        const hasContent = !!cacheEntry || (relevant && relevant.length > 0);
+
+        // 懒分配核心：既没有底图也没有命中笔迹的块不该拥有画布。
+        // 已有画布（内容被撤销/擦除后变空）仍要清一次，否则残留旧像素。
+        if (!hasContent) {
+            if (!info.canvas) {
+                this.dirty.delete(info.key);
+                return;
+            }
+            const ctx0 = info.ctx;
+            ctx0.save();
+            ctx0.setTransform(dpr, 0, 0, dpr, -rect.x * dpr, -rect.y * dpr);
+            ctx0.clearRect(rect.x, rect.y, rect.width, rect.height);
+            ctx0.restore();
+            this.dirty.delete(info.key);
+            return;
+        }
+
+        this._ensure_tile_canvas(info);
+        const ctx = info.ctx;
+
+        ctx.save();
+        ctx.setTransform(dpr, 0, 0, dpr, -rect.x * dpr, -rect.y * dpr);
+        ctx.clearRect(rect.x, rect.y, rect.width, rect.height);
+
+        if (cacheEntry) {
+            const cacheCanvas = cacheEntry.canvas;
+            ctx.drawImage(
+                cacheCanvas,
+                0, 0, cacheCanvas.width, cacheCanvas.height,
+                rect.x, rect.y, rect.width, rect.height
+            );
+        }
+
+        // 与重建前的嵌套结构一致：先判「本页有笔迹」，再判「本块命中」。
+        // strokes 为空时 relevant 为 null，外层守卫同时保护内层的 .length。
+        if (strokes.length > 0) {
             if (relevant.length > 0) {
                 ctx.save();
                 ctx.beginPath();
@@ -1157,6 +1249,7 @@ class TileRenderer {
      */
     _render_stroke_per_tile(stroke, infos) {
         for (const info of infos) {
+            this._ensure_tile_canvas(info);
             const ctx = info.ctx;
             const rect = info.rect;
             const dpr = info.dpr;
@@ -1209,16 +1302,17 @@ class TileRenderer {
             }
         }
         const halfWidth = maxWidth / 2;
+        // includeEmpty=true：落笔必须能写进还没有画布的空白块（懒分配由这里补建）。
         const infos = this.infos_for_segment(
             stroke.bounds.minX, stroke.bounds.minY,
             stroke.bounds.maxX, stroke.bounds.maxY,
-            halfWidth
+            halfWidth, true
         );
         if (infos.length === 0) return;
 
         /* 单 tile —— 直接渲染，无需 offscreen 中间层 */
         if (infos.length === 1) {
-            const info = infos[0];
+            const info = this._ensure_tile_canvas(infos[0]);
             const ctx = info.ctx;
             const rect = info.rect;
             const dpr = info.dpr;
@@ -1295,7 +1389,6 @@ class TileRenderer {
         // 直接遍历命中列表：tileInfos 全表遍历 + uniqueKeys 过滤是同一集合的
         // 两倍开销（大网格上每笔都扫一遍全部瓦片）。
         for (const info of infos) {
-            const ctx = info.ctx;
             const rect = info.rect;
             const clipX = Math.max(rect.x, sx);
             const clipY = Math.max(rect.y, sy);
@@ -1304,6 +1397,8 @@ class TileRenderer {
             const clipW = Math.ceil(clipR - clipX);
             const clipH = Math.ceil(clipB - clipY);
             if (clipW <= 0 || clipH <= 0) continue;
+            this._ensure_tile_canvas(info);
+            const ctx = info.ctx;
 
             ctx.save();
             ctx.setTransform(mainDpr, 0, 0, mainDpr, -rect.x * mainDpr, -rect.y * mainDpr);

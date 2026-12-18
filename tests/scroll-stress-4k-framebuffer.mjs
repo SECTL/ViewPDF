@@ -14,6 +14,12 @@
  *   - 无随滚动页数增长的无界项：滑过 60 页后的峰值相对 10 页只允许再涨一页；
  *   - 停稳后各结构回到预算内；关闭后全部归零。
  *
+ * 4K 专项（2026-12-18 内存结构轮）：
+ *   - 批注瓦片懒分配：4K 页整网格 78.3MiB，实际只占命中笔迹的块（≤ 一页的 1/20）；
+ *   - 多图页渲染的存活画布增量 ≤ 显示画布 + 临时画布 + 一页瓦片；
+ *   - 显示画布池在 4K 下的尺寸桶命中与「最小者先出」（整页不被占位挤掉）；
+ *   - 亚 1x 位图不进 L2（停稳后的目标 DPR 恒 ≥ 1，副本永远匹配不上）。
+ *
  * 只 mock 沙箱外的东西：pdf.js 页对象（每页 50 个图片 XObject）、渲染线程宿主
  * （按参数返回精确尺寸位图）、假时钟、假 DOM 测量。L2 的编解码是真实的「压缩副本」
  * 语义：blob 只记录压缩后字节数，解码产出整页位图并计入存活位图账本。
@@ -417,11 +423,16 @@ function make_world(env, opts = {}) {
         main_render_strokes_to_context: () => {},
         main_reset_context_state: () => {},
         // 四叉树只做「持有笔画」的容器：本探针不测命中判定，只测内存结构。
+        // 但 query 必须按矩形过滤（与真实 StrokeQuadTree 同语义）：无条件返回全部
+        // 笔画会让每一块瓦片都被判成「有内容」，懒分配的收益被探针自己吃掉。
         StrokeQuadTree: class {
             constructor(b) { this.boundary = b; this.items = []; }
             build(items) { this.items = [...(items || [])]; }
             insert(s) { this.items.push(s); }
-            query() { return new Set(this.items); }
+            query(r) {
+                return new Set(this.items.filter((s) => s.bounds.minX <= r.x + r.width && s.bounds.maxX >= r.x
+                    && s.bounds.minY <= r.y + r.height && s.bounds.maxY >= r.y));
+            }
             clear() { this.items = []; }
         },
     };
@@ -832,6 +843,15 @@ async function main() {
         huge.close();
         await env.advance(20);
         eq('4K 整页超过 L2 预算：不建编码画布', env.offscreens, offBeforeHuge);
+        // 亚 1x 的运动位图：停稳后的目标 DPR 恒 ≥ 1，副本永远匹配不上，不该编码。
+        const sub = new ImageBitmapMock(env, 512, 512, 'seed');
+        const offBeforeSub = env.offscreens;
+        r._bitmap_l2_capture(near + 3, {
+            bitmap: sub, css_w: BASE_W, dpr: 0.75, placeholder: false, seen: true,
+        });
+        sub.close();
+        await env.advance(20);
+        eq('亚 1x 位图不进 L2（回访参数必然不匹配）', env.offscreens, offBeforeSub);
     }
     const peakAt60 = {
         total: meter.peakTotal,
@@ -876,12 +896,15 @@ async function main() {
     // ── 主线程 pdf.js 路径：多图页渲染 + 临时画布池（必须在 L2 回访之前：
     //    L2 命中会直接回贴，主线程栅格化路径就整段不执行） ─────────────
     let mainThreadRenders = 0;
+    let multiImageCanvasPeakDelta = 0;
     {
         // 隔离：停稳后 L1 驱逐已把部分页编码进 L2，回访会直接解码回贴而绕过
         // 主线程路径。这里按「换档/重开」的既有语义清空 L2，只为主线程路径
         // 取证；后面的 L2 回访段会重新放入副本。
         r._bitmap_l2_clear();
         const rendersBefore = env.pageRenders;
+        const liveBefore = env.liveCanvasBytes;
+        let liveMax = liveBefore;
         w.host.available = false;
         for (let k = 0; k < 3; k++) {
             r.dr_canvas_y -= BASE_H;
@@ -890,6 +913,7 @@ async function main() {
             r._dr_sync_transform(true);       // 冲量：不续期手势窗口，主线程渲染不被挂起
             r._check_page_visibility();
             await env.advance(400);
+            liveMax = Math.max(liveMax, env.liveCanvasBytes);
             if (process.env.K4_DEBUG) {
                 const pd = w.pages[r.active_page_index];
                 console.log(`  [主线程 ${k}] active=${r.active_page_index} paused=${r._dr_renders_paused()} ` +
@@ -900,6 +924,7 @@ async function main() {
         }
         w.host.available = true;
         mainThreadRenders = env.pageRenders - rendersBefore;
+        multiImageCanvasPeakDelta = liveMax - liveBefore;
     }
     // 清晰度守卫只看真实渲染路径的提交；后面的定点段用人工小位图，不在其列。
     const sharpCommits = w.commits.slice();
@@ -1129,9 +1154,13 @@ async function main() {
     // 3b. 峰值钉死：60 页滑动中各结构的绝对上限（= 当前实测值，任何上浮都是回归）。
     // 这些数字是同一探针在同一场景下的可复现值；有意改小（优化）时必须显式改基线
     // 并说明原因，改大则直接判失败。
+    //
+    // 2026-12-18（4K 内存结构轮）：瓦片层懒分配 + 渲染线程在途字节上限之后，
+    // 实测 total 353.3 → 276.1 MiB、瓦片层 78.3 → 1.0 MiB、存活画布 276.2 → 199.0 MiB。
+    // 下面的数字是修复后的实测值，瓦片层这一条同时由下方「≤ 一页的 1/20」正面断言。
     const PEAK_BASELINE = {
-        total: 370501696, liveBitmap: 83149056, liveCanvas: 289661216,
-        l1: 82100480, l2: 0, pool: 82085248, deferred: 0, tiles: 82085248, spill: 41050240,
+        total: 289465024, liveBitmap: 83149056, liveCanvas: 208624544,
+        l1: 82100480, l2: 0, pool: 82085248, deferred: 0, tiles: 1048576, spill: 41050240,
     };
     for (const k of Object.keys(PEAK_BASELINE)) {
         ok(`峰值钉死[${k}]：不超过基线`, peakAt60[k] <= PEAK_BASELINE[k],
@@ -1139,6 +1168,11 @@ async function main() {
     }
     ok('峰值确实非零（守卫不是空转）', peakAt60.total > pageBytes * 2,
         MiB(peakAt60.total) + ' MiB');
+    // 瓦片层：4K 页整网格是 78.3MiB（8×11 块），懒分配后只剩命中笔迹的块。
+    // 这一条是正面的，不只靠基线：回到整网格分配会直接越过它。
+    ok('瓦片层峰值 ≤ 一页的 1/20（懒分配：空块不占 backing store）',
+        peakAt60.tiles <= pageBytes / 20,
+        `${MiB(peakAt60.tiles)} MiB > ${MiB(pageBytes / 20)} MiB`);
 
     // 3c. 可见输出不变：提交位图的 (css_w × dpr) 与尺寸集合逐项相等。
     // 任何内存修复都不得以降低分辨率为代价。
@@ -1200,10 +1234,47 @@ async function main() {
     ok('主线程 pdf.js 路径确实渲染了多图页（每页 50 个图片 XObject）',
         mainThreadRenders >= 3 && env.imageDraws >= IMAGES_PER_PAGE * 3,
         `renders=${mainThreadRenders} imageDraws=${env.imageDraws}`);
+    // 多图页的峰值不随「图数」叠加：50 个图片 XObject 全部画进同一块临时画布，
+    // 整页路径同时持有的画布只有显示画布 + 临时画布（+ 一页瓦片）。
+    ok('多图页渲染的存活画布增量 ≤ 显示画布 + 临时画布 + 一页瓦片',
+        multiImageCanvasPeakDelta <= pageBytes * 2 + pageBytes / 20,
+        MiB(multiImageCanvasPeakDelta) + ' MiB');
     {
         const tempBytes = r._canvas_pool.reduce((n, c) => n + c.width * c.height * 4, 0);
         ok('临时画布池 ≤ 档位字节预算（4K 整页超预算即归还）',
             tempBytes <= r._display_canvas_pool_max_bytes, MiB(tempBytes) + ' MiB');
+    }
+
+    // 5b. 显示画布池的尺寸桶在 4K 下的命中率：整页画布必须留得住
+    {
+        const savedPool = r._display_canvas_pool;
+        const savedBytes = r._display_canvas_pool_bytes;
+        r._display_canvas_pool = [];
+        r._display_canvas_pool_bytes = 0;
+        const full = make_canvas(env);
+        full.width = fullW;
+        full.height = fullH;
+        r._release_display_canvas(full);
+        eq('4K 整页释放后仍在热池（字节预算至少保留一块）', r._display_canvas_pool.length, 1);
+        const got = r._acquire_display_canvas(fullW, fullH);
+        ok('同尺寸取用命中热池（零重分配）', got === full && got.width === fullW,
+            `got=${got?.width}x${got?.height}`);
+        // 再放回整页，然后释放一块 0.5x 占位：按最小者先出，占位被淘汰、整页留下。
+        r._release_display_canvas(got);
+        const half = make_canvas(env);
+        half.width = Math.ceil(fullW / 2);
+        half.height = Math.ceil(fullH / 2);
+        r._release_display_canvas(half);
+        ok('0.5x 占位释放后整页画布仍在池里（按最小者先出）',
+            r._display_canvas_pool.includes(full) && !r._display_canvas_pool.includes(half),
+            'pool=' + r._display_canvas_pool.map((c) => `${c.width}x${c.height}`).join(','));
+        const got2 = r._acquire_display_canvas(fullW, fullH);
+        ok('再次取整页仍命中（4K 下池不是空转）', got2 === full);
+        // 还原：本段自建画布全部归还
+        for (const c of [full, half]) { c.width = 0; c.height = 0; }
+        for (const c of r._display_canvas_pool) { c.width = 0; c.height = 0; }
+        r._display_canvas_pool = savedPool;
+        r._display_canvas_pool_bytes = savedBytes;
     }
 
     // 6. 定点：池的数量上限路径把画布交给冷备（不丢引用、也不在热路径归还）

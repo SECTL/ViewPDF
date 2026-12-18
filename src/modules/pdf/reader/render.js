@@ -466,11 +466,21 @@ const render_methods = {
                     if (opened && page_data.pdf_render_seq === my_seq) {
                         page_data._dr_render_worker_active = true;
                         try {
+                            // 在途位图字节闸门：条数上限（2）不懂位图多大，4K 一页
+                            // ≈78MB，两条在途就是 156MB 常驻。上限取位图缓存预算
+                            // （档位值），1080p 一页远小于它，行为与只按条数一致；
+                            // 4K 自动串行成一次一份。
+                            worker_host.set_inflight_byte_cap?.(this._bitmap_cache_max_bytes || 0);
+                            const est_w = Math.ceil(css_w * target_dpr);
+                            const est_h = est_w > 0
+                                ? Math.ceil(est_w / (this._get_page_aspect(page_data) || 0.70710678))
+                                : 0;
                             const res = await worker_host.render(
                                 // 占位按可见页优先级派发（unshift 队首 + 不可被预渲染抢占）：
                                 // 它服务的是用户正看着的页面，不能排在预渲染后面
                                 page_data.page_num, css_w, target_dpr, is_prerender && !is_placeholder,
-                                this._page_rotation);
+                                this._page_rotation,
+                                { est_bytes: est_w * est_h * 4 });
                             page_data._dr_render_worker_active = false;
                             // 渲染期间又被更新的渲染接管 → 丢弃结果（含位图）
                             if (page_data.pdf_render_seq !== my_seq) {

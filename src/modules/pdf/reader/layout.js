@@ -510,6 +510,10 @@ const layout_methods = {
             strokeHistoryRef: page_data.stroke_history,
             getVisibleRect: () => this._get_page_visible_rect(page_index),
             skipBaseCache: true,
+            // 阅读器的批注层是透明覆盖层：4K 页整网格 88 块 × 1MiB = 78.3MiB，
+            // 而一页往往只有几笔批注。空块不申请 backing store（懒分配），
+            // 有内容的块照常按 DPR 栅格化，显示结果逐像素不变。
+            lazyCanvasAlloc: true,
             // 关键：关掉 diag_content_ratio 的 GPU 回读（默认已是关，这里显式
             // 传入以表明意图）。不传则由 TileRenderer.diag_enabled 决定。
             diagEnabled: this._diag_verbose
