@@ -110,6 +110,10 @@ class DocumentReaderManager {
         // 「下一页」的预渲染被门控挡下，翻页后出现短暂空白。
         // 代价是各输入源漏一处就少一处续期，但漏的方向是「提前放行」而非「误挡」。
         this._dr_mount_block_until = 0;
+        // 批注画布懒加载：连续运动期被闸门挂起（保持未初始化、不落 deferred 标记）
+        // 的页。收尾扫描只遍历这个集合（通常为空）把它们解析掉，而不是每帧遍历
+        // 全部可见页；离场时移除，回视由 _on_page_visible 重新登记。
+        this._dr_annotation_pending = new Set();
         this._layout_gap = 16;              // 页面间垂直间距（与 CSS .dr-zoom-wrapper gap 同步，构建时实测）
         this._layout_pad = 16;              // 滚动容器内边距（与 CSS padding 同步，构建时实测）
         this._prerender_distance = 5;           // 预渲染距离：静止/对称时前后各 N 屏
@@ -919,6 +923,9 @@ class DocumentReaderManager {
         // wrapper 上写 transform（表现为切过去后新标签自己滑走），延后的
         // idle 收尾还会在恢复后重新钳制位置。pinch 源保留，恢复后继续用。
         this._dr_abort_gesture();
+        // 懒加载挂起集合是按当前 page_manager 的页索引登记的：切标签即作废
+        // （与 close 同一理由，_dr_prev_visible 由下一次扫描重建）
+        this._dr_annotation_pending.clear();
         this.page_manager = new DocumentReaderPageManager();
         this._zoom_wrapper = null;
         this.is_open = false;
@@ -1315,6 +1322,8 @@ class DocumentReaderManager {
         this._cancel_prerender();
         // 可见性差集状态作废：换文档后旧页码不得参与下一份文档的 hidden 判定
         this._dr_prev_visible = null;
+        // 懒加载挂起集合同样按文档作废（旧页码在新文档里毫无意义）
+        this._dr_annotation_pending.clear();
 
         // 渲染线程：关闭文档（丢弃渲染线程侧字节副本与在途请求，worker 保留复用）
         this._render_host?.close_document();

@@ -88,6 +88,12 @@ const pages_render_methods = {
         }
         const total_pages = this.page_manager.pages_list.length;
 
+        // 运动结束的收尾解析：空笔迹页在运动期被懒加载闸门挂起（不落 deferred
+        // 标记，只登记在 _dr_annotation_pending），这里立刻解析。只在全量扫描里
+        // 做（visible_only 是运动中的补扫），闸门内部还会再判一次运动状态，
+        // 翻页动画/惯性未收尾时自然跳过、由各自的收尾扫描接上。
+        if (!this._dr_scan_visible_only) this._dr_settle_annotation_layers();
+
         let visible_pages = [];
         let prerender_pages = [];
         // 本帧可见集：hidden 改为差集式触发（见扫描循环后的说明），
@@ -331,6 +337,38 @@ const pages_render_methods = {
                     active_folder.pdfDoc.cleanup()?.catch?.(() => {});
                 } catch (_) {}
             }, 3000);
+        }
+    },
+
+    /**
+     * 运动结束的收尾解析（批注画布懒加载的另一半）。
+     *
+     * 运动期空笔迹页被闸门留在「未初始化」状态（不落 deferred 标记，只登记在
+     * _dr_annotation_pending），必须在这里立刻解析，否则要等下一次用户交互。边界：
+     *  - 只处理挂起集合里的页：不可见页在离场时已移除，绝不在这里加载；
+     *  - 有笔迹的页不在这里同步初始化（那会绕过错峰队列，多页同帧重建 = 可感
+     *    卡顿），它们在 _dr_tile_init_queue 里，由 _dr_on_render_resume 的排空接管；
+     *  - 打开期预渲染锁未解除时不做（几何为 0，此刻建瓦片只会得到错位内容）。
+     *
+     * 幂等：解析过的页 is_tiles_initialized 为真，下一次扫描直接跳过。
+     */
+    _dr_settle_annotation_layers() {
+        if (this._open_prerender_locked) return;
+        if (this._dr_annotation_motion_active()) return;
+        const pending = this._dr_annotation_pending;
+        if (!pending || pending.size === 0) return;
+        const pages = this.page_manager?.pages_list;
+        if (!pages) return;
+        // 先拷贝再遍历：解析成功会从集合里删除条目
+        for (const i of [...pending]) {
+            const pd = pages[i];
+            if (!pd || !pd.is_visible) { pending.delete(i); continue; }
+            if (pd.is_tiles_initialized) { pending.delete(i); continue; }
+            // 有笔迹页：错峰队列负责（见方法头注释）
+            if ((pd.stroke_history?.length || 0) > 0) { pending.delete(i); continue; }
+            // 空页只需要图层最终态：不建画布、不申请 backing store。
+            // 缓存未就绪时保留登记，下一次扫描重试。
+            if (this._dr_resolve_empty_annotation(pd)) pending.delete(i);
         }
     },
 
@@ -1094,7 +1132,13 @@ const pages_render_methods = {
                 // 那条门控一撤，快速连点就变成「每点一次在输入事件里同步栅格化
                 // 该页全部笔迹」——实测每页 120 笔时是 2×120 笔的 rebuild_all，
                 // 直接落在按键到下一帧之间（用户感知：快速翻页明显卡一下）。
-                if ((this._dr_renders_paused() || this._dr_flipping_rapidly() || this._dr_tile_init_draining) &&
+                // 批注画布懒加载（2026-12）：连续运动期空笔迹页保持未初始化，既不建
+                // 画布也不落 deferred 标记。若在这里调 _dr_defer_tile_init，标记会把
+                // 运动结束的收尾扫描永久挡在门外（要等下一次用户交互才恢复）。
+                // 登记到挂起集合，收尾扫描（_dr_settle_annotation_layers）会立即解析它。
+                if (!this._dr_annotation_canvas_allowed(page_data)) {
+                    this._dr_annotation_pending.add(page_index);
+                } else if ((this._dr_renders_paused() || this._dr_flipping_rapidly() || this._dr_tile_init_draining) &&
                     !(this._pending_first_render && page_index === this.active_page_index)) {
                     this._dr_defer_tile_init(page_index);
                 } else {
@@ -1194,6 +1238,8 @@ const pages_render_methods = {
         const page_data = this.page_manager.pages_list[page_index];
         if (!page_data) return;
         page_data.is_visible = false;
+        // 懒加载挂起集合只装可见页：离场即移除，回视时由 _on_page_visible 重新登记
+        this._dr_annotation_pending?.delete(page_index);
 
         // 实验性文字选择层：离屏即拆，防止滚动过的页把成千 span 留在 DOM 里
         this._hybrid?.on_hidden(page_data);

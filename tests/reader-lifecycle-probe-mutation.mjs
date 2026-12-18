@@ -110,8 +110,14 @@ const MUTATIONS = [
     label: '切标签（保活视图）不作废运动状态',
     expect: '惯性 rAF 已取消',
     from: `        this._dr_abort_gesture();
+        // 懒加载挂起集合是按当前 page_manager 的页索引登记的：切标签即作废
+        // （与 close 同一理由，_dr_prev_visible 由下一次扫描重建）
+        this._dr_annotation_pending.clear();
         this.page_manager = new DocumentReaderPageManager();`,
-    to: `        this.page_manager = new DocumentReaderPageManager();`,
+    to: `        // 懒加载挂起集合是按当前 page_manager 的页索引登记的：切标签即作废
+        // （与 close 同一理由，_dr_prev_visible 由下一次扫描重建）
+        this._dr_annotation_pending.clear();
+        this.page_manager = new DocumentReaderPageManager();`,
   },
   {
     label: '旋转前不作废手势',

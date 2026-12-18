@@ -182,6 +182,40 @@ const motion_methods = {
         return true;
     },
 
+    /**
+     * 连续运动期判定：批注画布懒加载的唯一判据。
+     *
+     * 三个来源必须同时覆盖：
+     *  - _dr_renders_paused()：拖拽/滚轮/捏合每帧续期的 120ms 静默窗口 + 缩放中；
+     *  - _dr_momentum_active：惯性滑行（每帧只写 transform，可见性扫描间隔 ~33ms，
+     *    静默窗口可能恰好过期，单看它会漏判）；
+     *  - _dr_flip_anim_timer：翻页动画（360ms CSS 插值，期间没有手势帧续期窗口）。
+     *
+     * 不要用「最近一次输入时刻」：程序化翻页/跳页是冲量（impulse=true，见
+     * _dr_sync_transform），不续期这些窗口，会被误判成仍在滑动。
+     */
+    _dr_annotation_motion_active() {
+        return this._dr_renders_paused() ||
+            this._dr_momentum_active === true ||
+            this._dr_flip_anim_timer !== null;
+    },
+
+    /**
+     * 批注画布懒加载闸门：连续运动期只允许**有笔迹**的页建批注画布。
+     *
+     * 空笔迹页没有可画的内容，运动期建整网格 canvas + backing store 纯属浪费；
+     * 运动结束的收尾扫描（_dr_settle_annotation_layers）会立刻把它们解析掉。
+     * 两道豁免：
+     *  - 有笔迹：行为与懒加载前完全一致（运动期也照常加载/绘制）；
+     *  - _tiles_force：用户正在该页落笔（_ensure_page_tiles），起笔必须立刻有画布。
+     */
+    _dr_annotation_canvas_allowed(page_data) {
+        if (!page_data) return false;
+        if (page_data._tiles_force) return true;
+        if ((page_data.stroke_history?.length || 0) > 0) return true;
+        return !this._dr_annotation_motion_active();
+    },
+
     /** rAF 节流版 sync_transform：合并多帧调用，每帧最多一次 DOM 写入 */
     _dr_sync_transform_schedule(x, y, scale) {
         // 同一显示帧内的多次调用只会消费最后一个值：复用同一个对象，

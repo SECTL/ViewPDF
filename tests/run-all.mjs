@@ -64,6 +64,7 @@ const GROUPS = {
     'annotate-pinch-blank-probe.mjs', // 批注捏合真实输入链：40px 启动距离、松手收尾、overlay DPR、离场回收（执行型）
     'zoom-commit-optimize.mjs',      // 缩放期提交：画布换帧 / 离屏 idle 换帧 / 不重复回贴 / 暂停预渲染（执行型）
     'mount-gate.mjs',
+    'annotation-canvas-lazy.mjs',     // 批注画布懒加载：运动期零画布 / 收尾立即解析 / 笔迹不丢 / 输出等价（执行型）
     'move-cursor-icon.mjs',
     'fullscreen-button.mjs',
     'oobe-titlebar.mjs',
@@ -140,6 +141,7 @@ const GROUPS = {
     'zoom-blank-probe-mutation.mjs',          // 缩放时间线守卫的变异自检（11 项）
     'annotate-pinch-blank-probe-mutation.mjs', // 批注捏合收尾守卫的变异自检（13 项）
     'mount-gate-mutation.mjs',
+    'annotation-canvas-lazy-mutation.mjs', // 批注画布懒加载守卫的变异自检（18 项）
     'move-cursor-icon-mutation.mjs',
     'fullscreen-button-mutation.mjs',
     'oobe-titlebar-mutation.mjs',

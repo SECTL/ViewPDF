@@ -447,9 +447,34 @@ const layout_methods = {
         page_data._tiles_force = false;
     },
 
+    /**
+     * 空笔迹页的批注图层最终态：不建画布、不申请 backing store，只落 deferred
+     * 标记（首次落笔时由 _ensure_page_tiles 真正初始化）。
+     *
+     * 单独成方法是因为它有两个入口：_init_page_tiles（静止期可见页）与
+     * _dr_settle_annotation_layers（运动结束的收尾扫描）。收尾扫描刻意不走
+     * _init_page_tiles 的完整路径：那会对每一页重跑布局对齐/瓦片判定/覆盖层刷新，
+     * 而空页的结论永远是这一个标记。
+     *
+     * @returns {boolean} 是否已解析；缓存未就绪时 false，下一次扫描重试。
+     */
+    _dr_resolve_empty_annotation(page_data) {
+        if (!page_data || !Array.isArray(page_data.stroke_history)) return false;
+        if (!this._cache_ready) return false;
+        page_data.is_tiles_initialized = true;
+        page_data._tiles_deferred = true;
+        return true;
+    },
+
     _init_page_tiles(page_index) {
         const page_data = this.page_manager.pages_list[page_index];
         if (!page_data || page_data.is_tiles_initialized) return;
+
+        // 批注画布懒加载（2026-12）：连续运动期（拖拽/滚动/惯性/翻页动画）空笔迹页
+        // 不建批注画布、不申请 backing store。这里**不落** is_tiles_initialized /
+        // _tiles_deferred 标记：运动结束的收尾扫描（_dr_settle_annotation_layers）
+        // 必须还能重新进入本方法。有笔迹页与显式 force 不受影响，见闸门注释。
+        if (!this._dr_annotation_canvas_allowed(page_data)) return;
 
         // 无批注时延迟创建 tile（节省 GPU 显存和 DOM 节点），首次落笔时真正初始化。
         // 但缓存尚未恢复时禁止该判定：二次打开时可见性检查可能早于缓存 IPC 完成，
@@ -457,9 +482,7 @@ const layout_methods = {
         // 后续所有初始化入口（_on_page_visible/inputDown 门控）都会被
         // is_tiles_initialized=true 挡住，已恢复的批注将永远不可见（只能靠落笔解锁）
         if (page_data.stroke_history.length === 0 && !page_data._tiles_force) {
-            if (!this._cache_ready) return;
-            page_data.is_tiles_initialized = true;
-            page_data._tiles_deferred = true;
+            this._dr_resolve_empty_annotation(page_data);
             return;
         }
 

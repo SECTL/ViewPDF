@@ -48,16 +48,24 @@ const M = [
     },
     // ===== 同一页同一参数只栅格化一次 =====
     {
+        // 懒加载把空页的 deferred 标记从运动期挪到收尾扫描后，这条变异先撞上
+        // 逐项基线（bitmap_get +1），不再触发重复栅格化守卫；下一条变异直击该守卫。
         label: '_on_page_visible 重新让 _resize_page_layout 抢先派发渲染',
-        expect: '没有同一目标的重复栅格化',
+        expect: '没有单项比基线更高',
         from: '                    this._resize_page_layout(page_index, this._get_page_base_width(), false, true);',
         to: '                    this._resize_page_layout(page_index, this._get_page_base_width());',
     },
     {
-        label: '_resize_page_layout 的渲染改回 force（绕过参数守卫）',
+        label: '_resize_page_layout 无视 skip_render 抢先派发渲染',
+        expect: '没有单项比基线更高',
+        from: 'if (page_data.render_mode === \'pdfjs\' && page_data.is_visible && !skip_render) {',
+        to: 'if (page_data.render_mode === \'pdfjs\' && page_data.is_visible) {',
+    },
+    {
+        label: '同一页同一目标连续派发两次渲染',
         expect: '没有同一目标的重复栅格化',
-        from: '                // 在途的旧参数渲染由提交后的收敛检查跟进接管。\n                this._render_pdf_page_direct(page_index);',
-        to: '                // 在途的旧参数渲染由提交后的收敛检查跟进接管。\n                this._render_pdf_page_direct(page_index, true);',
+        from: '            this._render_pdf_page_direct(page_index, need_sharp);',
+        to: '            this._render_pdf_page_direct(page_index, need_sharp);\n            this._render_pdf_page_direct(page_index, need_sharp);',
     },
     // 「被 seq 接管的旧渲染仍落到主线程栅格化」这条变异已移除：
     // L2 引入后那条回退路径的代价会被压缩副本命中吸收，探针不再能区分
