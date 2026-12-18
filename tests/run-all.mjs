@@ -28,6 +28,8 @@ const GROUPS = {
     'framebuffer-stress-8k-reader.mjs', // 8K 帧缓冲极限：三档 DPR × 1000 笔 × 多图页 × 缩放/翻页/惯性 + 模块图（执行型）
     'scroll-stress-4k.mjs',          // 4K 快滑 60 页 + 24 页连跳：L2 编码画布峰值 ≤ L2 预算、瓦片 DPR 只刷可见页、挂起提交 ≤ 8（执行型）
     'scroll-stress-4k-framebuffer.mjs', // 4K 快滑 60 页：帧缓冲/画布/位图/L2/池/挂起峰值有界 + 无无界增长（执行型）
+    'scroll-stress-4k-memory.mjs',      // 4K 内存结构：覆盖层像素预算 / 瓦片懒分配 / 在途位图字节上限（执行型）
+    'scroll-stress-4k-real-doc.mjs',    // 真实文档剖面驱动的 4K 快滑：物理上限/各结构峰值上限/无无界增长/可见 DPR 不变（执行型）
     'page-base-width-cache.mjs',     // 基准页宽缓存：只读一次 / 全部失效源 / 与未缓存公式等价（执行型）
     'scroll-perf.mjs',
     'near-premount.mjs',
@@ -204,7 +206,8 @@ const GROUPS = {
     'auto-update-mutation.mjs',      // 自动更新守卫的变异自检（20 项）
     'framebuffer-stress-8k-mutation.mjs', // 8K 帧缓冲守卫的变异自检（15 项）
     'framebuffer-stress-8k-reader-mutation.mjs', // 8K 帧缓冲守卫的变异自检（L2 源上限/挂起快照/预渲染预算/硬上限/模块图，7 项）
-    'scroll-stress-4k-framebuffer-mutation.mjs', // 4K 快滑守卫的变异自检（11 项）
+    'scroll-stress-4k-framebuffer-mutation.mjs', // 4K 快滑守卫的变异自检（14 项）
+    'scroll-stress-4k-memory-mutation.mjs', // 4K 内存结构探针的变异自检（9 项）
     'oobe-appearance-mutation.mjs',  // OOBE 外观步守卫的变异自检（15 项）
     'updater-install-mutation.mjs',  // 应用内更新守卫的变异自检（38 项）
     'inapp-update-toggle-mutation.mjs', // 更新开关守卫的变异自检（9 项）
