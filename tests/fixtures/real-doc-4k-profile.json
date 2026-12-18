@@ -1,0 +1,217 @@
+{
+  "schema": 1,
+  "source": "real user document, profiled in Node with the vendored pdf.js",
+  "pdfjs_version": "6.5.438",
+  "document": {
+    "pages": 908,
+    "size_bytes": 110252585,
+    "size_mib": 105.15,
+    "encrypted": false
+  },
+  "viewport": {
+    "unit": "pt @ scale 1 (pdf.js getViewport)",
+    "width": {
+      "min": 595.3,
+      "median": 595.35,
+      "max": 595.35
+    },
+    "height": {
+      "min": 841.9,
+      "median": 841.95,
+      "max": 841.95
+    },
+    "aspect": {
+      "min": 0.70709,
+      "median": 0.70711,
+      "max": 0.70711,
+      "p05": 0.70709,
+      "p95": 0.70711
+    },
+    "rotations": {
+      "0": 908
+    },
+    "distinct_sizes": 1
+  },
+  "sampled_pages": [
+    {
+      "page": 1,
+      "viewport": [595.35, 841.95],
+      "rotation": 0,
+      "text_items": 1,
+      "text_ops": 1,
+      "glyphs": 1,
+      "image_ops": 1,
+      "image_unique": 1,
+      "paths": 5,
+      "total_ops": 31,
+      "image_sizes": [{ "w": 480, "h": 682, "src": "xobject" }],
+      "image_sizes_truncated": false,
+      "image_unique_px": 327360,
+      "image_drawn_px": 327360
+    },
+    {
+      "page": 339,
+      "viewport": [595.35, 841.95],
+      "rotation": 0,
+      "text_items": 144,
+      "text_ops": 514,
+      "glyphs": 514,
+      "image_ops": 1,
+      "image_unique": 1,
+      "paths": 54,
+      "total_ops": 4321,
+      "image_sizes": [{ "w": 531, "h": 574, "src": "args" }],
+      "image_sizes_truncated": false,
+      "image_unique_px": 304794,
+      "image_drawn_px": 304794
+    },
+    {
+      "page": 406,
+      "viewport": [595.35, 841.95],
+      "rotation": 0,
+      "text_items": 233,
+      "text_ops": 1037,
+      "glyphs": 1037,
+      "image_ops": 1,
+      "image_unique": 1,
+      "paths": 11,
+      "total_ops": 8367,
+      "image_sizes": [{ "w": 164, "h": 167, "src": "xobject" }],
+      "image_sizes_truncated": false,
+      "image_unique_px": 27388,
+      "image_drawn_px": 27388
+    },
+    {
+      "page": 454,
+      "viewport": [595.35, 841.95],
+      "rotation": 0,
+      "text_items": 128,
+      "text_ops": 701,
+      "glyphs": 701,
+      "image_ops": 1,
+      "image_unique": 1,
+      "paths": 62,
+      "total_ops": 5833,
+      "image_sizes": [{ "w": 1535, "h": 770, "src": "xobject" }],
+      "image_sizes_truncated": false,
+      "image_unique_px": 1181950,
+      "image_drawn_px": 1181950
+    },
+    {
+      "page": 540,
+      "viewport": [595.35, 841.95],
+      "rotation": 0,
+      "text_items": 63,
+      "text_ops": 883,
+      "glyphs": 883,
+      "image_ops": 2,
+      "image_unique": 2,
+      "paths": 11,
+      "total_ops": 7137,
+      "image_sizes": [
+        { "w": 295, "h": 188, "src": "xobject" },
+        { "w": 428, "h": 201, "src": "xobject" }
+      ],
+      "image_sizes_truncated": false,
+      "image_unique_px": 141488,
+      "image_drawn_px": 141488
+    },
+    {
+      "page": 738,
+      "viewport": [595.3, 841.9],
+      "rotation": 0,
+      "text_items": 55,
+      "text_ops": 451,
+      "glyphs": 451,
+      "image_ops": 0,
+      "image_unique": 0,
+      "paths": 5,
+      "total_ops": 3636,
+      "image_sizes": [],
+      "image_sizes_truncated": false,
+      "image_unique_px": 0,
+      "image_drawn_px": 0
+    },
+    {
+      "page": 767,
+      "viewport": [595.3, 841.9],
+      "rotation": 0,
+      "text_items": 141,
+      "text_ops": 873,
+      "glyphs": 873,
+      "image_ops": 0,
+      "image_unique": 0,
+      "paths": 45,
+      "total_ops": 7142,
+      "image_sizes": [],
+      "image_sizes_truncated": false,
+      "image_unique_px": 0,
+      "image_drawn_px": 0
+    },
+    {
+      "page": 908,
+      "viewport": [595.3, 841.9],
+      "rotation": 0,
+      "text_items": 117,
+      "text_ops": 424,
+      "glyphs": 424,
+      "image_ops": 3,
+      "image_unique": 3,
+      "paths": 11,
+      "total_ops": 3465,
+      "image_sizes": [
+        { "w": 421, "h": 447, "src": "xobject" },
+        { "w": 646, "h": 260, "src": "xobject" },
+        { "w": 605, "h": 293, "src": "xobject" }
+      ],
+      "image_sizes_truncated": false,
+      "image_unique_px": 533412,
+      "image_drawn_px": 533412
+    }
+  ],
+  "classification": {
+    "text_items_median": 122.5,
+    "image_area_ratio_median": 0.445,
+    "is_scanned": false,
+    "verdict": "text (vector text dominant)"
+  },
+  "bitmap_4k": {
+    "viewport_css_w": 3840,
+    "page_css_w": 3808,
+    "aspect_used_for_max": 0.70709,
+    "uncapped": {
+      "dpr1": { "w": 3808, "h": 5386, "bytes": 82039552 },
+      "dpr1.5": { "w": 5712, "h": 8079, "bytes": 184588992 },
+      "dpr2": { "w": 7616, "h": 10771, "bytes": 328127744 }
+    },
+    "tiers": {
+      "low": {
+        "raster_max_dev_w": 1024,
+        "raster_limit": 1024,
+        "rows": {
+          "dpr1": { "requested": 1, "effective_dpr": 1, "w": 3808, "h": 5386, "bytes": 82039552 },
+          "dpr1.5": { "requested": 1.5, "effective_dpr": 1, "w": 3808, "h": 5386, "bytes": 82039552 },
+          "dpr2": { "requested": 2, "effective_dpr": 1, "w": 3808, "h": 5386, "bytes": 82039552 }
+        }
+      },
+      "balanced": {
+        "raster_max_dev_w": 2048,
+        "raster_limit": 2048,
+        "rows": {
+          "dpr1": { "requested": 1, "effective_dpr": 1, "w": 3808, "h": 5386, "bytes": 82039552 },
+          "dpr1.5": { "requested": 1.5, "effective_dpr": 1, "w": 3808, "h": 5386, "bytes": 82039552 },
+          "dpr2": { "requested": 2, "effective_dpr": 1, "w": 3808, "h": 5386, "bytes": 82039552 }
+        }
+      },
+      "high": {
+        "raster_max_dev_w": 2560,
+        "raster_limit": 2560,
+        "rows": {
+          "dpr1": { "requested": 1, "effective_dpr": 1, "w": 3808, "h": 5386, "bytes": 82039552 },
+          "dpr1.5": { "requested": 1.5, "effective_dpr": 1, "w": 3808, "h": 5386, "bytes": 82039552 },
+          "dpr2": { "requested": 2, "effective_dpr": 1, "w": 3808, "h": 5386, "bytes": 82039552 }
+        }
+      }
+    }
+  }
+}
