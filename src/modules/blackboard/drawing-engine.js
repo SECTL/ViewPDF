@@ -234,9 +234,15 @@ export class DrawingEngine {
     async _submit_stroke() {
         if (this.current_stroke && this.current_stroke.points.length > 0) {
             if (this.batch_draw) {
+                // 停顿必须在 flush 之前量（见 batch_draw_apply_real_feel_tail）
+                const tail_pause = performance.now() - (this.batch_draw._last_point_time || 0);
                 this.batch_draw.batch_draw_handle_flush();
+                // 真实笔感：收笔包络必须赶在下面接管 _storedWidths 之前
+                this.batch_draw.batch_draw_apply_real_feel_tail?.(tail_pause);
                 const penMode = window.get_pen_effect_mode ? window.get_pen_effect_mode() : 'off';
-                if (penMode === 'limited' && this.batch_draw._storedWidths.length > 0) {
+                // 真实笔感开启时不再叠 limited 模式的尾部重算（双重收缩）
+                if (penMode === 'limited' && !this.batch_draw._realFeelState
+                    && this.batch_draw._storedWidths.length > 0) {
                     const baseW = this.current_stroke.lineWidth || 5;
                     this.batch_draw._apply_speed_taper(this.batch_draw._storedWidths, this.current_stroke.points, baseW);
                 }
@@ -247,6 +253,9 @@ export class DrawingEngine {
                     // （不是原地清空），此后不会再被写入，直接接管即可；
                     // 再复制一份只会让同一组宽度长期驻留两份内存。
                     this.current_stroke.storedWidths = stored_widths;
+                } else if (window.DRAW_CONFIG?.penRealFeelEnabled && stored_widths?.length) {
+                    console.warn('[真实笔感] storedWidths 与 points 长度不一致，成品回退压力宽度',
+                        stored_widths.length, this.current_stroke.points.length);
                 }
             }
 
@@ -415,7 +424,8 @@ export class DrawingEngine {
                     this.last_x, this.last_y,
                     x, y,
                     this.cached_draw_color,
-                    this.cached_draw_line_width
+                    this.cached_draw_line_width,
+                    e.pressure || 0.5
                 );
             }
             this.last_x = x;
@@ -473,7 +483,8 @@ export class DrawingEngine {
                     this.last_x, this.last_y,
                     x, y,
                     this.cached_draw_color,
-                    this.cached_draw_line_width
+                    this.cached_draw_line_width,
+                    0.5
                 );
             }
             this.last_x = x;
@@ -498,7 +509,8 @@ export class DrawingEngine {
                     this.last_x, this.last_y,
                     x, y,
                     this.cached_draw_color,
-                    this.cached_draw_line_width
+                    this.cached_draw_line_width,
+                    pressure
                 );
             }
             this.last_x = x;

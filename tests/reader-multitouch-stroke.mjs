@@ -192,10 +192,12 @@ const run = async () => {
     eq('50ms 时第二指不被忽略（留给 pinch）', s._ignoredFingerIds.has(2), false);
     eq('  笔画仍在进行', s.is_drawing, true);
 
+    // 快速移动会补点：一次 move 可能是多段，只断言「有没有增加」。
     await run1('early', moveEv(s, { x: 360, y: 460 }, 1));
-    eq('笔主 move 产生一个点', s.points.length, 1);
+    ok('笔主 move 产生点', s.points.length > 0);
+    const nEarly = s.points.length;
     await run1('early', moveEv(s, { x: 700, y: 800 }, 2));
-    eq('第二指 move 不产生点（旧代码会连出细线）', s.points.length, 1);
+    eq('第二指 move 不产生点（旧代码会连出细线）', s.points.length, nEarly);
     await run1('early', upEv(s, 2));
     eq('第二指抬起不结束笔画', s.is_drawing, true);
     eq('  也不提交', s.counts.submit, 0);
@@ -217,7 +219,7 @@ const run = async () => {
     await run1('late', moveEv(s, { x: 700, y: 800 }, 2));
     eq('被忽略的 move 不产生点', s.points.length, 0);
     await run1('late', moveEv(s, { x: 360, y: 460 }, 1));
-    eq('笔主继续产生点', s.points.length, 1);
+    ok('笔主继续产生点', s.points.length > 0);
     await run1('late', upEv(s, 2));
     eq('被忽略的手指抬起：从集合移除', s._ignoredFingerIds.has(2), false);
     eq('  笔画仍在进行', s.is_drawing, true);
@@ -244,7 +246,7 @@ const run = async () => {
     await run1('reblock', moveEv(s, { x: 700, y: 800 }, 2));
     eq('  旧掌托 move 不进新笔画', s.points.length, 0);
     await run1('reblock', moveEv(s, { x: 460, y: 560 }, 3));
-    eq('  新笔主 move 正常', s.points.length, 1);
+    ok('  新笔主 move 正常', s.points.length > 0);
     await run1('reblock', upEv(s, 3));
     eq('  新笔主抬起收笔', s.counts.submit, 2);
   }
