@@ -44,10 +44,12 @@ const M = [
     {
         label: '内容判定忽略密度（0.5x 占位被当成达标）',
         expect: '0.5x 占位必须继续升清',
-        from: `            const has_content = !!page_data.pdf_canvas &&
+        from: `            const has_content = (!!page_data.pdf_canvas || page_data._dr_bmp_active === true) &&
+                page_data._dr_canvas_painted !== false &&
                 page_data.pdf_render_css_width > 0 &&
                 (page_data.pdf_render_dpr || 0) >= want.target_dpr - 0.001;`,
-        to: `            const has_content = !!page_data.pdf_canvas &&
+        to: `            const has_content = (!!page_data.pdf_canvas || page_data._dr_bmp_active === true) &&
+                page_data._dr_canvas_painted !== false &&
                 page_data.pdf_render_css_width > 0;`,
     },
     {

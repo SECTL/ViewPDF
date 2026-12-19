@@ -732,7 +732,8 @@ const pages_render_methods = {
                 });
             };
 
-            if (this._idle_batch_left > 0) {
+            if (this._idle_batch_left > 0 &&
+                performance.now() < (this._idle_batch_until || 0)) {
                 // 同一个 idle 回调里继续消费：旧实现每页申请一个 idle 回调
                 // （rIC + timeout 记账），队列 16 页就是 16 个回调。一次空闲里
                 // 连做几页（受下面 rIC 的 deadline 语义约束的是单页栅格化本身，
@@ -742,7 +743,15 @@ const pages_render_methods = {
                 return;
             }
             if (window.requestIdleCallback) {
-                window.requestIdleCallback(() => {
+                window.requestIdleCallback((deadline) => {
+                    // 用 deadline 而不是固定「连做 3 页」：单页成本随分辨率与
+                    // 文档复杂度变化，固定 2 在 8K 下会把三块整页提交拼成一个
+                    // 数秒回调（LoAF 实测 1.7~4.8s），在轻文档上又做得太少。
+                    // 留 4ms 收尾余量，剩余时间才继续批处理。
+                    const remain = deadline && typeof deadline.timeRemaining === 'function'
+                        ? Math.max(0, deadline.timeRemaining() - 4)
+                        : 16;   // 没有 deadline 的旧环境：按一帧预算保守处理
+                    this._idle_batch_until = performance.now() + remain;
                     this._idle_batch_left = 2;
                     prerender_fn();
                 }, { timeout: 1000 });
@@ -1040,6 +1049,11 @@ const pages_render_methods = {
         this._prerender_queue = [];
         this._is_prerendering = false;
         this._idle_batch_left = 0;
+        this._idle_batch_until = 0;
+        if (this._dr_blank_sweep_timer) {
+            clearTimeout(this._dr_blank_sweep_timer);
+            this._dr_blank_sweep_timer = null;
+        }
         this._dr_stop_prerender_pump();
         // 关文档：离屏 idle 换帧的标记一并作废（它不持有位图，位图归位图缓存，
         // 关闭时由 _bitmap_cache_clear 统一释放；跨文档的旧标记只会指向已销毁的页）
@@ -1243,6 +1257,11 @@ const pages_render_methods = {
         if (!page_data) return;
         const was_visible = page_data.is_visible === true;
         page_data.is_visible = true;
+        // 缩放风暴中延迟释放的画布：页回来了，撤销释放
+        if (page_data._canvas_release_timer) {
+            clearTimeout(page_data._canvas_release_timer);
+            page_data._canvas_release_timer = null;
+        }
         // L2 准入标记：这一页真的上过屏。位图缓存里若有它的条目就标成「看过的页」，
         // 从未上屏的预渲染页保持未标记、被驱逐时不进 L2（见 _bitmap_l2_capture）。
         {
@@ -1271,7 +1290,11 @@ const pages_render_methods = {
         if (page_data.render_mode === 'pdfjs') {
             const want = this._pdf_desired_render_params(page_index, page_data, false);
             const key = this._page_vis_key(page_index, page_data, want);
-            const has_content = !!page_data.pdf_canvas &&
+            // 成图可能在 2D 画布，也可能在零拷贝位图画布上（后者会把 2D 画布让出）。
+            // 画布必须「画过内容」才算就绪：只判「画布存在」会把白屏（有尺寸
+            // 无内容）当成已完成，早退后只能靠缩放改 key 才恢复。
+            const has_content = (!!page_data.pdf_canvas || page_data._dr_bmp_active === true) &&
+                page_data._dr_canvas_painted !== false &&
                 page_data.pdf_render_css_width > 0 &&
                 (page_data.pdf_render_dpr || 0) >= want.target_dpr - 0.001;
             if (was_visible && key !== null && page_data._vis_key === key &&
@@ -1422,6 +1445,53 @@ const pages_render_methods = {
         }
     },
 
+    /**
+     * 缩放收尾的完整性补扫。
+     *
+     * 缩放期间渲染被统一挂起；收尾批量刷新一旦漏掉某一页（或它的在途承诺 /
+     * 挂起提交丢失），这页就停在白屏，直到下一次缩放改变 vis_key。
+     * 这里在收尾后补两轮：可见页若既无成图也无写入者，强制重渲染一次。
+     * 有承诺 / 挂起提交的页视为有写入者，不碰（避免取消正常在途渲染）。
+     */
+    _dr_arm_blank_sweep() {
+        if (this._dr_blank_sweep_timer) clearTimeout(this._dr_blank_sweep_timer);
+        let round = 0;
+        const tick = () => {
+            this._dr_blank_sweep_timer = null;
+            if (!this.is_open) return;
+            let again = false;
+            const pages = this.page_manager?.pages_list || [];
+            for (const pd of pages) {
+                if (!pd?.is_visible || pd.render_mode !== 'pdfjs') continue;
+                if (this._dr_page_has_display_content(pd)) continue;
+                if (pd.pdf_render_promise || this._dr_has_pending_commit(pd.index)) {
+                    again = true;   // 写入者在途：下一轮再看它是否落地
+                    continue;
+                }
+                this._dr_diag('blank-sweep', { page: pd.index + 1 });
+                // 现场快照：这类白屏难以稳定复现，下一次出现时这条日志就是证据。
+                console.warn('[reader] 空白页补扫：强制重渲', {
+                    page: pd.index + 1,
+                    scale: this.dr_scale,
+                    canvas: pd.pdf_canvas ? { w: pd.pdf_canvas.width, h: pd.pdf_canvas.height } : null,
+                    painted: pd._dr_canvas_painted,
+                    bmp: pd._dr_bmp_canvas ? {
+                        active: pd._dr_bmp_active,
+                        attached: pd._dr_bmp_canvas.parentNode === pd.page_element,
+                        w: pd._dr_bmp_canvas.width,
+                        h: pd._dr_bmp_canvas.height,
+                    } : null,
+                    canvasX: this.dr_canvas_x,
+                    canvasY: this.dr_canvas_y,
+                });
+                this._render_pdf_page_direct(pd.index, true);
+                again = true;
+            }
+            if (again && ++round < 2) this._dr_blank_sweep_timer = setTimeout(tick, 200);
+        };
+        this._dr_blank_sweep_timer = setTimeout(tick, 200);
+    },
+
     _on_page_hidden(page_index) {
         const page_data = this.page_manager.pages_list[page_index];
         if (!page_data) return;
@@ -1439,20 +1509,38 @@ const pages_render_methods = {
         // 若页面在下面 800ms 清理窗口内重新可见，_on_page_visible 会取消定时器，
         // 下次渲染重新从池取画布即可。
         const canvas = page_data.pdf_canvas;
-        if (canvas) {
+        const release_canvas = () => {
+            if (!canvas || page_data.pdf_canvas !== canvas) return;   // 已被别的路径处理
             // 必须在还池之前留档：还池后画布可能被复用/清空，且 pdf_canvas 置 null
             // 会让 _virtualize_page → _release_pdf_page_render 里的留档完全失效。
             this._archive_page_bitmap(page_index);
             this._release_display_canvas(canvas);
+            this._dr_clear_display_bitmap(page_data);
             page_data.pdf_canvas = null;
+            page_data._dr_canvas_painted = false;
             page_data.pdf_render_css_width = 0;
-        }
-        // 页内换帧残留的其它画布：离场是最后一个「页元素还挂着」的时刻，
-        // 在这里一并归还（4K 单块 20~78MB，只丢引用要等 GC）。
-        for (const child of page_data.page_element?.children || []) {
-            if (child.tagName !== 'CANVAS' || child === canvas) continue;
-            child.width = 0;
-            child.height = 0;
+            // 页内换帧残留的其它画布：离场是最后一个「页元素还挂着」的时刻，
+            // 在这里一并归还（4K 单块 20~78MB，只丢引用要等 GC）。
+            for (const child of page_data.page_element?.children || []) {
+                if (child.tagName !== 'CANVAS' || child === canvas) continue;
+                child.width = 0;
+                child.height = 0;
+            }
+        };
+        if (canvas) {
+            // 缩放风暴中刚离场的页很可能马上回来：延迟 400ms 再释放，期间若重新
+            // 可见由 _on_page_visible 撤销。否则「释放 → 重新取画布 → 重贴位图」
+            // 之间会露出黑底（反复缩放时的闪黑）。
+            const in_zoom_burst = performance.now() - (this._dr_last_zoom_finish_at || 0) < 600;
+            if (in_zoom_burst) {
+                if (page_data._canvas_release_timer) clearTimeout(page_data._canvas_release_timer);
+                page_data._canvas_release_timer = setTimeout(() => {
+                    page_data._canvas_release_timer = null;
+                    release_canvas();
+                }, 400);
+            } else {
+                release_canvas();
+            }
         }
 
         // 手势期逐页状态复位（缩放/移动偶发白屏）：占位图与挂起提交都只在

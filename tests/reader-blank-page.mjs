@@ -51,8 +51,8 @@ class ProbeBitmap {
 }
 let createImageBitmapImpl = async () => new ProbeBitmap();
 
-function makeCanvas() {
-    let w = 0, h = 0;
+function makeCanvas(w0 = 800, h0 = 1132) {
+    let w = w0, h = h0;
     return {
         className: '', style: {}, parentNode: null, __pooled: false,
         get width() { return w; }, set width(v) { w = v; },
