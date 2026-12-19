@@ -105,11 +105,14 @@ const GROUPS = {
     'recent-time-group.mjs',
     'page-center-x.mjs',
     'developer-mode-toggle.mjs',
-    'dev-high-pressure.mjs',        // 开发者高压模式：设备像素 ×2、CSS 几何零变化、预算/回放/9 locale（执行型）
+    'dev-high-pressure.mjs',        // 开发者高压模式：设备像素 ×4（8K）、CSS 几何零变化、预算/回放/9 locale（执行型）
+    'loaf-ric-attribution.mjs',     // 压力模式下 idle 回调超 100ms 的调用栈归因（执行型）
+    'bitmap-display-transfer.mjs',  // 零拷贝显示：位图交给 bitmaprenderer / 让出 2D 画布 / 不支持回退（执行型）
     'update-resolve.mjs',
     'settings-update-i18n-probe.mjs', // 设置/配置回放/更新检查/i18n 深度探针（执行型，191 条）
     'stroke-width-scale.mjs',
     'stroke-batch-merge.mjs',             // 跨笔画合并回归：每笔必须各走缓存 Path2D、各自上色（执行型）
+    'pen-feel.mjs',                       // 真实笔感：压力/速度/首尾包络 + 与旧钢笔效果隔离（执行型）
     'overlay-zoom-probe.mjs',              // 缩放轨迹下覆盖层/批注重绘成本探针（执行型，钉基线预算）
     '4k-overlay-probe.mjs',                // 4K 视口：覆盖层/批注重绘加权成本 + 清晰度逐项守卫（执行型）
     'canvas-hybrid-probe.mjs',             // 画布/覆盖层/笔迹/文字层/分辨率：执行型语义深探（像素等价/几何映射/池记账/缓存失效/生命周期）
@@ -183,6 +186,8 @@ const GROUPS = {
     'sidebar-thumb-lane-res-mutation.mjs',    // 加宽/车道/降分辨率守卫的变异自检（12 项）
     'sidebar-thumb-singleflight-mutation.mjs', // 单飞队列守卫的变异自检（12 项）
     'sidebar-thumb-reuse-mutation.mjs',        // 位图复用守卫的变异自检（20 项）
+    'bitmap-display-transfer-mutation.mjs',    // 零拷贝显示守卫的变异自检（4 项）
+    'pen-feel-mutation.mjs',                   // 真实笔感守卫的变异自检（5 项）
     'sidebar-thumb-sharpness-mutation.mjs',    // 清晰度守卫的变异自检（13 项）
     'sidebar-thumb-perf-probe-mutation.mjs',   // 高清/二级缓存守卫的变异自检（15 项）
     'update-release-notes-mutation.mjs',      // 更新日志守卫的变异自检
