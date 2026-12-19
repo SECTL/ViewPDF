@@ -134,7 +134,7 @@ function makeReader({ pages = 1, url = makeURL(), real_render = false } = {}) {
     r._bitmap_cache_borrow = methodFromSource('_bitmap_cache_borrow', ['page_index']).bind(r);
     r._sidebar_paint_cached_bitmap = methodFromSource('_sidebar_paint_cached_bitmap',
         ['page_index', 'thumb_el'],
-        { SIDEBAR_THUMB_MAX_W: 240, SIDEBAR_ITEM_DEFAULT_ASPECT: 0.707, URL: url }).bind(r);
+        { SIDEBAR_THUMB_MAX_W: 240, SIDEBAR_ITEM_DEFAULT_ASPECT: 0.707, SIDEBAR_THUMB_REUSE_MAX_AREA_RATIO: 64, URL: url }).bind(r);
     r._sidebar_apply_page_bitmap_thumb = methodFromSource('_sidebar_apply_page_bitmap_thumb',
         ['page_index', 'thumb_el'], { URL: url }).bind(r);
     r._load_page_sidebar_thumbnail = methodFromSource('_load_page_sidebar_thumbnail',
@@ -246,6 +246,14 @@ console.log('\n=== 4. 回退路径 ===');
     await r5._load_page_sidebar_thumbnail(0, c5);
     ok('编码失败（toBlob 空）回退渲染',
         r5.renderCalls.length === 1 && r5._sidebar_thumbnail_cache.size === 0);
+
+    // 源位图远大于目标：高质量下采样的 mipmap 成本 ∝ 源像素，已超过重渲染成本
+    const r6 = makeReader();
+    put(r6, 0, makeBitmap(8000, 10000));
+    const c6 = makeCanvas({ clientWidth: 180 });
+    await r6._load_page_sidebar_thumbnail(0, c6);
+    ok('源位图远大于目标时放弃复用（回退渲染）',
+        r6.renderCalls.length === 1 && drawCalls(c6).length === 0);
 }
 
 /* ══════════ 5. 等价性：复用路径 vs 渲染路径 ══════════ */

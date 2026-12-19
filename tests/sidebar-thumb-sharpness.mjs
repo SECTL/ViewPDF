@@ -191,7 +191,7 @@ function makeReader({ pages = 1, aspect = 0.7, url = makeURL(), real_render = fa
     r._bitmap_cache_borrow = methodFromSource('_bitmap_cache_borrow', ['page_index']).bind(r);
     r._sidebar_paint_cached_bitmap = methodFromSource('_sidebar_paint_cached_bitmap',
         ['page_index', 'thumb_el'],
-        { SIDEBAR_THUMB_MAX_W: CAP, SIDEBAR_ITEM_DEFAULT_ASPECT: DEFAULT_ASPECT, URL: url }).bind(r);
+        { SIDEBAR_THUMB_MAX_W: CAP, SIDEBAR_ITEM_DEFAULT_ASPECT: DEFAULT_ASPECT, SIDEBAR_THUMB_REUSE_MAX_AREA_RATIO: 64, URL: url }).bind(r);
     r._sidebar_apply_page_bitmap_thumb = methodFromSource('_sidebar_apply_page_bitmap_thumb',
         ['page_index', 'thumb_el'], { URL: url }).bind(r);
     r._load_page_sidebar_thumbnail = methodFromSource('_load_page_sidebar_thumbnail',

@@ -145,6 +145,16 @@ export const SIDEBAR_ITEM_GAP = 6;                       // 与 .dr-page-sidebar
 export const SIDEBAR_ITEM_MIN_H = 96;                    // 极宽页面（长横幅）不至于缩成一条线
 export const SIDEBAR_ITEM_MAX_H = 720;                   // 极高页面（长卷轴）不至于一格吃掉整个侧边栏
 export const SIDEBAR_ITEM_DEFAULT_ASPECT = 0.70710678;   // 尺寸未知时按 A4 竖版兜底
+/**
+ * 缩略图复用正文位图的面积上限（源面积 / 目标面积）。
+ *
+ * 复用走的是 imageSmoothingQuality='high' 的高质量下采样：mipmap 成本 ∝
+ * **源**像素，而目标画布固定只有十几万像素，直接矢量渲染的成本与源分辨率无关。
+ * 8 倍线性（64 倍面积）以内复用是净赚，再大就该放弃复用去重渲染。
+ * 量级参考：1080p 整页 ≈45 倍、1600px 测试位图 ≈33 倍（保持复用）；
+ * 4K ≈188 倍、8K ≈855 倍（放弃复用，否则一次 idle 回调就是数秒）。
+ */
+export const SIDEBAR_THUMB_REUSE_MAX_AREA_RATIO = 64;
 
 /**
  * 翻页预加载窗口：当前页前后各 N 页预先按全量 DPR 栅格化，翻页时直接上屏，
@@ -287,6 +297,19 @@ export const RENDER_PERF_TIERS = {
     },
 };
 export const RENDER_PERF_TIER_NAMES = ['low', 'balanced', 'high'];
+
+/**
+ * 聚合纹理预算硬上限（字节）。
+ *
+ * L1 位图、L2 压缩副本、显示画布池、批注瓦片各自有上限，但**总和**没有：
+ * 高内存模式 ×3、高压模式 ×4 叠加后可达数 GB 的常驻纹理/共享内存，
+ * 低端核显会被系统杀掉 GPU 进程（整窗黑掉）。超过本上限时按比例缩放四项，
+ * 保持相对权重不变。
+ *
+ * 1GB 的依据：v0.5.0 的同类预算合计约 0.2GB 且无黑屏；4K 整页位图 ~78MB，
+ * 1GB 仍能容纳多页缓存 + 瓦片，不至于把缓存打到失去意义。
+ */
+export const TEXTURE_BUDGET_CAP_BYTES = 1024 * 1024 * 1024;
 
 /**
  * ===== 极低配置模式（settings.extremeLowSpecMode）=====
