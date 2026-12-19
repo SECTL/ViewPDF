@@ -130,6 +130,15 @@ async function settings_load_config() {
                 window.DRAW_CONFIG.penEffectMode = settings.penEffectMode;
             }
 
+            // 真实笔感：与钢笔效果同一类问题（默认关、只有设置面板打开时才回写），
+            // 不在首帧前回放就会「每次重启都要重开一次才生效」。
+            window.DRAW_CONFIG.penRealFeelEnabled = settings.penRealFeelEnabled === true;
+
+            // 惯性三项同理：设置页打开时才写 DRAW_CONFIG，重启后要重新拨一次。
+            window.DRAW_CONFIG.momentumEnabled = settings.momentumEnabled !== false;
+            window.DRAW_CONFIG.pinchMomentumEnabled = settings.pinchMomentumEnabled === true;
+            window.DRAW_CONFIG.momentumLevel = settings.momentumLevel || 'normal';
+
             // 帧率模式：batch_draw 的默认值是 high，设置保存后必须在这里回放，
             // 否则重启即丢 —— 阅读器 layout 与黑板 drawing engine 都读
             // DRAW_CONFIG.frameRateMode，而此前**没有任何地方写过它**，
@@ -169,6 +178,10 @@ async function settings_load_config() {
             window.__highMemoryMode = settings.highMemoryMode === true;
             // 极低配置模式：与高内存模式互斥（极低优先），由 apply_perf_tier 裁决。
             window.__extremeLowSpecMode = settings.extremeLowSpecMode === true;
+            // 聚合纹理预算上限（MB）：L1/L2/显示池/瓦片四项总和的天花板。
+            // 缺省 1024 与 Rust 默认值一致；非法值回落到常量。
+            window.__gpuTextureBudgetMB = Number(settings.gpuTextureBudgetMB) > 0
+                ? Number(settings.gpuTextureBudgetMB) : 1024;
             // 实验性纯文字直排：默认关闭，只影响本次启动后打开的文档。
             window.__experimentalTextLayer = settings.experimentalTextLayer === true;
             // 应用内快捷更新开关：默认开启，只有显式 false 才回退到完整安装包路径。

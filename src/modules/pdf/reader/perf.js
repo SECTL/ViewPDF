@@ -4,7 +4,7 @@
  * 从 document_reader.js 拆分（纯搬家，行为不变）。方法通过 install_perf()
  * 安装到 DocumentReaderManager.prototype 上，this 语义与拆分前一致。
  */
-import { PREMOUNT_NEAR_PAGES, HIGH_MEMORY_PRELOAD_MULT, RENDER_PERF_TIERS, RENDER_PERF_TIER_NAMES, EXTREME_LOW_SPEC } from './constants.js';
+import { PREMOUNT_NEAR_PAGES, HIGH_MEMORY_PRELOAD_MULT, RENDER_PERF_TIERS, RENDER_PERF_TIER_NAMES, EXTREME_LOW_SPEC, TEXTURE_BUDGET_CAP_BYTES } from './constants.js';
 
 const perf_methods = {
     // ====== 页面导航 ======
@@ -57,9 +57,12 @@ const perf_methods = {
         this._premount_near_pages = PREMOUNT_NEAR_PAGES * mul;
         this._bitmap_cache_max_bytes = p.bitmap_cache_bytes * mul;
         this._bitmap_cache_max_entries = p.bitmap_cache_entries * mul;
-        // L2 与 L1 同受档位/高内存模式约束：预算在缓存被清空之前写入，
-        // 清空之后 L2 才按新上限重新积累。
         this._bitmap_l2_max_bytes = p.bitmap_l2_bytes * mul;
+        // L2（压缩位图副本）是 v0.5.0 之后新增的缓存：只在高内存模式下启用。
+        // 它不是 L1 的替代，关掉后回访只是少一次「解码 PNG 免栅格化」的机会，
+        // 由普通重渲染兜底；预算 0 时编码在 _bitmap_l2_capture 首行短路，
+        // 随后的 _bitmap_cache_clear() 会把已有条目清掉。
+        if (!this._high_memory_mode) this._bitmap_l2_max_bytes = 0;
         this._RENDER_MAX = p.render_max;
         this._canvas_pool_max = p.canvas_pool_max;
         // 显示画布池与瓦片像素预算：此前写死在构造函数，切档不生效
@@ -107,6 +110,24 @@ const perf_methods = {
             this._canvas_budget_bytes *= pf;
         }
 
+        // 聚合纹理预算硬上限：四项各自有上限，总和没有 —— 高内存 ×3 与高压 ×4
+        // 叠加后可达数 GB 常驻纹理/共享内存，低端核显会被系统杀掉 GPU 进程
+        // （整窗黑掉）。超过上限时按比例缩放，保持四者的相对权重。
+        // 上限来自设置 gpuTextureBudgetMB（缺省 TEXTURE_BUDGET_CAP_BYTES）。
+        {
+            const fields = ['_bitmap_cache_max_bytes', '_bitmap_l2_max_bytes',
+                '_display_canvas_pool_max_bytes', '_canvas_budget_bytes'];
+            let sum = 0;
+            for (const f of fields) sum += this[f] || 0;
+            const cap_mb = (typeof window !== 'undefined') ? Number(window.__gpuTextureBudgetMB) : NaN;
+            const cap = (Number.isFinite(cap_mb) && cap_mb > 0)
+                ? cap_mb * 1024 * 1024 : TEXTURE_BUDGET_CAP_BYTES;
+            if (sum > cap) {
+                const k = cap / sum;
+                for (const f of fields) this[f] = Math.floor((this[f] || 0) * k);
+            }
+        }
+
         // 渲染线程并发与手势期限流同口径（set_throttled 的 on 分支写 1）
         if (this._render_host) this._render_host.set_throttled?.(false);
 
@@ -144,6 +165,28 @@ const perf_methods = {
                 : '') +
             ' (位图上限 ' + this._raster_max_dev_w + 'px, 缓存 ' +
             Math.round(this._bitmap_cache_max_bytes / 1048576) + 'MB)');
+        // 压力测试生效摘要：只在该模式开启时输出，正常使用零噪音。数值全部取自
+        // 本次实际写入的实例字段（不是档位表原值），记录的就是真正生效的预算；
+        // 覆盖层 DPR 由控制器按当前视口夹取，和实际画布同源。
+        if (pf > 1) {
+            const mb = (v) => Math.round((v || 0) / 1048576) + 'MB';
+            let overlay = '';
+            try {
+                const vw = window.innerWidth | 0;
+                const vh = window.innerHeight | 0;
+                if (_pressure_rc && typeof _pressure_rc.calc_overlay_dpr === 'function' && vw > 0 && vh > 0) {
+                    overlay = ' · 覆盖层 ' + _pressure_rc.calc_overlay_dpr(1, { css_w: vw, css_h: vh }) + 'x';
+                }
+            } catch (_) {}
+            console.info('[压力测试] 设备像素系数 ×' + pf +
+                ' · 位图上限 ' + this._raster_max_dev_w + 'px' +
+                ' · 运动 DPR 上限 ' + this._DR_MOTION_DPR_MAX +
+                ' · 放大余量 ' + this._zoom_headroom +
+                ' · L1 ' + mb(this._bitmap_cache_max_bytes) +
+                ' · L2 ' + mb(this._bitmap_l2_max_bytes) +
+                ' · 显示池 ' + mb(this._display_canvas_pool_max_bytes) +
+                ' · 瓦片 ' + mb(this._canvas_budget_bytes) + overlay);
+        }
         return name;
     },
 };

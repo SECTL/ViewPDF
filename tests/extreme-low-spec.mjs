@@ -67,10 +67,12 @@ eq('L2 预算为 0（关闭压缩副本缓存）', E.bitmap_l2_bytes, 0);
 console.log('\n=== 1. apply_perf_tier：零回归 / 覆盖 ══════════');
 const applyM = /apply_perf_tier\s*\([^)]*\)\s*\{([\s\S]*?)\n    \}/.exec(SRC);
 if (!applyM) { console.error('FAIL  未找到 apply_perf_tier'); process.exit(1); }
+const TEXTURE_CAP = new Function('return ' +
+  /const TEXTURE_BUDGET_CAP_BYTES = ([^;]+);/.exec(SRC)[1] + ';')();
 const apply = new Function('RENDER_PERF_TIERS', 'RENDER_PERF_TIER_NAMES',
-  'PREMOUNT_NEAR_PAGES', 'HIGH_MEMORY_PRELOAD_MULT', 'EXTREME_LOW_SPEC',
+  'PREMOUNT_NEAR_PAGES', 'HIGH_MEMORY_PRELOAD_MULT', 'EXTREME_LOW_SPEC', 'TEXTURE_BUDGET_CAP_BYTES',
   'return function (tier, highMemory = false, extremeLow = false) {' + applyM[1] + '\n};')(
-  T, NAMES_ARR, 5, 3, E);
+  T, NAMES_ARR, 5, 3, E, TEXTURE_CAP);
 
 const FIELD = {
   raster_max_dev_w: '_raster_max_dev_w',
@@ -110,9 +112,11 @@ const mkReader = (is_open, poolLen) => ({
 for (const tier of NAMES_ARR) {
   const r = mkReader(true, 3);
   apply.call(r, tier, false, false);
+  // L2 只在高内存模式下启用：默认预算为 0
+  const want = (k) => (k === 'bitmap_l2_bytes' ? 0 : T[tier][k]);
   const wrong = Object.entries(FIELD)
-    .filter(([k, f]) => r[f] !== T[tier][k]).map(([k, f]) => k + '→' + f + '=' + r[f]);
-  eq(tier + ' 开关关闭：全部 ' + Object.keys(FIELD).length + ' 个字段 = 档位原值', wrong.join(','), '');
+    .filter(([k, f]) => r[f] !== want(k)).map(([k, f]) => k + '→' + f + '=' + r[f]);
+  eq(tier + ' 开关关闭：全部 ' + Object.keys(FIELD).length + ' 个字段 = 档位原值（L2 关闭）', wrong.join(','), '');
   eq(tier + ' 开关关闭：_extreme_low_spec=false', r._extreme_low_spec, false);
   eq(tier + ' 开关关闭：_high_memory_mode=false', r._high_memory_mode, false);
   eq(tier + ' 开关关闭：预挂载页数 = 常量', r._premount_near_pages, 5);

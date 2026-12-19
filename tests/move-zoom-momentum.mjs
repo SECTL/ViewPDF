@@ -63,9 +63,19 @@ function extract_method(name) {
 }
 function src_line_start(src, i) { return src[i] === '\n' ? i + 1 : i; }
 
+/* 惯性阻力表：模块级常量，切出的方法体拿不到作用域，必须显式注入 */
+const FRICTION = (() => {
+    const m = /const DR_MOMENTUM_FRICTION = \{([^}]+)\};/.exec(SRC);
+    if (!m) throw new Error('源码里找不到 DR_MOMENTUM_FRICTION');
+    return new Function('return {' + m[1] + '};')();
+})();
+
 /** 把切出的方法体编成真正可调用的函数。 */
 function method_with(name) {
     const body = extract_method(name).trim();
+    if (name === '_dr_momentum_tick') {
+        return new Function('DR_MOMENTUM_FRICTION', 'return function ' + body + ';')(FRICTION);
+    }
     return new Function('return function ' + body + ';')();
 }
 

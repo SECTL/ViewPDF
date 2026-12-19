@@ -195,6 +195,8 @@ const DRAW_CONFIG = {
     momentumEnabled: true,
     // 批注模式下两指缩放松手后的惯性滑动（默认关；移动模式双指始终无惯性）
     pinchMomentumEnabled: false,
+    // 惯性速率档位：slow / normal / fast / ultra → 不同阻力（motion.js 的 DR_MOMENTUM_FRICTION）
+    momentumLevel: 'normal',
     // 侧边栏缩略图 2x 超采样（默认关：1x 已够用，开多了占显存）
     sidebarThumbHighRes: false,
     minScale: 0.5,
@@ -224,6 +226,9 @@ const DRAW_CONFIG = {
     penSmoothness: 0.8,
     penEffectMode: 'full',
     penMinWidthRatio: 0.4,
+    // 真实笔感：独立宽度模型（压力 0.6–1.4 + 速度 + 首尾包络），
+    // 开启时接管「钢笔效果」。默认关，旧路径逐位不变。
+    penRealFeelEnabled: false,
     gestureFrameDelta: 60
 };
 
@@ -1479,6 +1484,9 @@ function main_setup_pdf_file_open() {
         if (settings.penMinWidthRatio !== undefined && DRAW_CONFIG.developerMode) {
             DRAW_CONFIG.penMinWidthRatio = settings.penMinWidthRatio;
         }
+        if (settings.penRealFeelEnabled !== undefined) {
+            DRAW_CONFIG.penRealFeelEnabled = settings.penRealFeelEnabled === true;
+        }
         if (settings.maxScaleImage !== undefined && DRAW_CONFIG.developerMode) {
             DRAW_CONFIG.maxScaleImage = settings.maxScaleImage;
         }
@@ -1491,6 +1499,9 @@ function main_setup_pdf_file_open() {
         }
         if (settings.pinchMomentumEnabled !== undefined) {
             DRAW_CONFIG.pinchMomentumEnabled = settings.pinchMomentumEnabled;
+        }
+        if (settings.momentumLevel !== undefined) {
+            DRAW_CONFIG.momentumLevel = settings.momentumLevel;
         }
         if (settings.sidebarThumbHighRes !== undefined) {
             // 缩略图缓存是本次会话的旧位图；按需求「重启后生效」，这里只同步配置，
@@ -1514,8 +1525,13 @@ function main_setup_pdf_file_open() {
         if (settings.renderPerfTier !== undefined) {
             window.__renderPerfTier = settings.renderPerfTier;
         }
+        if (settings.gpuTextureBudgetMB !== undefined) {
+            // 聚合纹理预算上限（MB）：改了要立即重放档位，否则要等下次切档才生效。
+            window.__gpuTextureBudgetMB = Number(settings.gpuTextureBudgetMB) > 0
+                ? Number(settings.gpuTextureBudgetMB) : 1024;
+        }
         if (settings.highMemoryMode !== undefined || settings.renderPerfTier !== undefined
-            || settings.extremeLowSpecMode !== undefined) {
+            || settings.extremeLowSpecMode !== undefined || settings.gpuTextureBudgetMB !== undefined) {
             window.documentReaderManager?.apply_perf_tier?.(
                 window.__renderPerfTier, window.__highMemoryMode === true,
                 window.__extremeLowSpecMode === true);

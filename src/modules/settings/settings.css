@@ -1505,7 +1505,11 @@ dialog.sp-modal-overlay::backdrop {
     flex: 1 0 100%;
 }
 
-#pageUpdate .sp-select-native {
+/* 原生 <select>：更新页与开发者选项共用同一外观。
+   开发者选项的下拉是原生控件（保留键盘/读屏语义），没有这条规则时
+   会退回浏览器默认样式，与全应用的自定义下拉格格不入。 */
+#pageUpdate .sp-select-native,
+#pageDevOptions .sp-select-native {
     /* 父级是 flex 行，原来的 width:100% 会把标签挤出去。min-width:0 是必需的：
        没有它，flex 子项的 min-content 宽度会顶破容器，窄块反而撑成宽块 */
     flex: 1 1 120px;
@@ -1523,14 +1527,23 @@ dialog.sp-modal-overlay::backdrop {
     cursor: pointer;
 }
 
-#pageUpdate .sp-select-native option {
+#pageUpdate .sp-select-native option,
+#pageDevOptions .sp-select-native option {
     /* 原生弹层的选项显式跟随主题文字色，不依赖 WebView2 的继承行为 */
     color: var(--color-ink, #fff);
+    background: var(--color-surface-card, #2a2a2a);
 }
 
-#pageUpdate .sp-select-native:focus-visible {
+#pageUpdate .sp-select-native:focus-visible,
+#pageDevOptions .sp-select-native:focus-visible {
     outline: 2px solid var(--color-primary, #3498db);
     outline-offset: 1px;
+}
+
+/* 开发者页的选项较长（“0.40（默认）”），给下拉一个上限避免把标签挤掉 */
+#pageDevOptions .sp-select-native {
+    flex: 0 1 200px;
+    max-width: 200px;
 }
 
 #pageUpdate .sp-update-banner {

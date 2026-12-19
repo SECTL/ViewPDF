@@ -17,14 +17,18 @@ const exSrc = /const EXTREME_LOW_SPEC\s*=\s*\{[\s\S]*?\n\};/.exec(src);
 if (!exSrc) { console.error('FAIL  未找到 EXTREME_LOW_SPEC'); process.exit(1); }
 const E = new Function(exSrc[0] + ' return EXTREME_LOW_SPEC;')();
 
+// --- 聚合纹理预算上限（从源码解析） ---
+const TEXTURE_CAP = new Function('return ' +
+  /const TEXTURE_BUDGET_CAP_BYTES = ([^;]+);/.exec(src)[1] + ';')();
+
 // --- 抠出方法体，转成可调用函数 ---
 const m = /apply_perf_tier\s*\([^)]*\)\s*\{([\s\S]*?)\n    \}/.exec(src);
 if (!m) { console.error('FAIL  未找到 apply_perf_tier'); process.exit(1); }
-// 方法体现在还引用 highMemory 形参和两个预挂载常量（高内存模式），一并注入
+// 方法体现在还引用 highMemory 形参和两个预挂载常量（高内存模式）与聚合上限，一并注入
 const apply = new Function('RENDER_PERF_TIERS', 'RENDER_PERF_TIER_NAMES',
-  'PREMOUNT_NEAR_PAGES', 'HIGH_MEMORY_PRELOAD_MULT', 'EXTREME_LOW_SPEC',
+  'PREMOUNT_NEAR_PAGES', 'HIGH_MEMORY_PRELOAD_MULT', 'EXTREME_LOW_SPEC', 'TEXTURE_BUDGET_CAP_BYTES',
   'return function (tier, highMemory = false, extremeLow = false) {' + m[1] + '\n};')(
-  T, NAMES_ARR, 5, 3, E);
+  T, NAMES_ARR, 5, 3, E, TEXTURE_CAP);
 
 let pass = 0, fail = 0;
 const eq = (label, got, want) => {
@@ -78,7 +82,9 @@ const mkReader = (is_open, poolLen) => {
 for (const tier of NAMES_ARR) {
   const r = mkReader(true, 3);
   apply.call(r, tier);
-  const wrong = Object.entries(FIELD).filter(([k, f]) => r[f] !== T[tier][k]).map(([k, f]) => k + '→' + f + '=' + r[f]);
+  // L2 只在高内存模式下启用：默认（未开高内存）预算为 0
+  const want = (k) => (k === 'bitmap_l2_bytes' ? 0 : T[tier][k]);
+  const wrong = Object.entries(FIELD).filter(([k, f]) => r[f] !== want(k)).map(([k, f]) => k + '→' + f + '=' + r[f]);
   eq(tier + ' 档把全部 ' + Object.keys(FIELD).length + ' 个参数落到实例字段', wrong.join(','), '');
   eq(tier + ' 档镜像字段同步', r.render_perf_tier, tier);
 }
@@ -176,9 +182,10 @@ for (const tier of NAMES_ARR) {
   apply.call(r, tier, false, false);
   eq(tier + ' 开关关闭：_extreme_low_spec 为 false', r._extreme_low_spec, false);
   eq(tier + ' 开关关闭：_high_memory_mode 为 false', r._high_memory_mode, false);
+  const want = (k) => (k === 'bitmap_l2_bytes' ? 0 : T[tier][k]);
   const wrong = Object.entries(FIELD)
-    .filter(([k, f]) => r[f] !== T[tier][k]).map(([k, f]) => k + '→' + f + '=' + r[f]);
-  eq(tier + ' 开关关闭：全部字段等于档位原值（零回归）', wrong.join(','), '');
+    .filter(([k, f]) => r[f] !== want(k)).map(([k, f]) => k + '→' + f + '=' + r[f]);
+  eq(tier + ' 开关关闭：全部字段等于档位原值（零回归，L2 关闭）', wrong.join(','), '');
   eq(tier + ' 开关关闭：预挂载页数等于常量', r._premount_near_pages, 5);
 }
 {

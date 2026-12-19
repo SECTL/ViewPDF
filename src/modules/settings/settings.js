@@ -340,6 +340,20 @@ async function initSettings() {
                     if (window.DRAW_CONFIG) window.DRAW_CONFIG.pinchMomentumEnabled = pinchMomentumEnabled;
                 }
 
+                // 惯性速率：4 档对应不同阻力（映射在 motion.js 的 DR_MOMENTUM_FRICTION）
+                const momentumLevel = settings.momentumLevel || 'normal';
+                if (window.DRAW_CONFIG) window.DRAW_CONFIG.momentumLevel = momentumLevel;
+                const momentumLevelSelected = document.getElementById('momentumLevelSelected');
+                const momentumLevelOptions = document.getElementById('momentumLevelOptions');
+                if (momentumLevelSelected && momentumLevelOptions) {
+                    momentumLevelOptions.querySelectorAll('.sp-select-option').forEach(opt => {
+                        const on = opt.dataset.value === momentumLevel;
+                        opt.classList.toggle('sp-selected', on);
+                        opt.setAttribute('aria-selected', on ? 'true' : 'false');
+                        if (on) momentumLevelSelected.textContent = opt.textContent;
+                    });
+                }
+
                 const sidebarThumbHighResToggle = document.getElementById('sidebarThumbHighResToggle');
                 if (sidebarThumbHighResToggle) {
                     sidebarThumbHighResToggle.checked = settings.sidebarThumbHighRes === true;
@@ -470,6 +484,14 @@ async function initSettings() {
                     }
                 }
                 
+                // 真实笔感：独立开关，开启时接管钢笔效果（旧选择保留）。
+                const penRealFeelToggle = document.getElementById('penRealFeelToggle');
+                if (penRealFeelToggle) {
+                    const on = settings.penRealFeelEnabled === true;
+                    penRealFeelToggle.checked = on;
+                    if (window.DRAW_CONFIG) window.DRAW_CONFIG.penRealFeelEnabled = on;
+                }
+
                 const penEffectModeGroup = document.getElementById('penEffectModeGroup');
                 if (penEffectModeGroup) {
                     const mode = settings.penEffectMode || 'full';
@@ -514,6 +536,19 @@ async function initSettings() {
                         const txt = k ? window.i18n?.format_translate('settings.' + k) : '';
                         if (txt) hint.textContent = txt;
                     }
+                }
+
+                // 聚合纹理预算上限（MB）：回显存档值，缺省 1024。
+                const texBudgetSelected = document.getElementById('gpuTextureBudgetSelected');
+                const texBudgetOptions = document.getElementById('gpuTextureBudgetOptions');
+                if (texBudgetSelected && texBudgetOptions) {
+                    const saved = String(Number(settings.gpuTextureBudgetMB) || 1024);
+                    texBudgetOptions.querySelectorAll('.sp-select-option').forEach(opt => {
+                        const on = opt.dataset.value === saved;
+                        opt.classList.toggle('sp-selected', on);
+                        opt.setAttribute('aria-selected', on ? 'true' : 'false');
+                        if (on) texBudgetSelected.textContent = opt.textContent;
+                    });
                 }
 
                 // 外观设置 — 深浅色 / 强调色 / 工具栏位置（写 <html> 属性，立即生效）
@@ -1184,6 +1219,21 @@ async function initSettings() {
         });
     }
 
+    // 惯性速率：档位 → DR_MOMENTUM_FRICTION（motion.js 消费）
+    const momentumLevelSelect = document.getElementById('momentumLevelSelect');
+    const momentumLevelSelected = document.getElementById('momentumLevelSelected');
+    const momentumLevelOptions = document.getElementById('momentumLevelOptions');
+    if (momentumLevelSelect && momentumLevelSelected && momentumLevelOptions) {
+        momentumLevelOptions.querySelectorAll('.sp-select-option').forEach(option => {
+            option.addEventListener('click', async () => {
+                momentumLevelSelected.textContent = option.textContent;
+                closeSelect(momentumLevelSelect);
+                if (window.DRAW_CONFIG) window.DRAW_CONFIG.momentumLevel = option.dataset.value;
+                await settings_save_all_local({ momentumLevel: option.dataset.value });
+            });
+        });
+    }
+
     const sidebarThumbHighResToggle = document.getElementById('sidebarThumbHighResToggle');
     if (sidebarThumbHighResToggle) {
         sidebarThumbHighResToggle.addEventListener('change', async () => {
@@ -1648,6 +1698,15 @@ async function initSettings() {
     }
     
     // 钢笔效果模式选择
+    const penRealFeelToggle = document.getElementById('penRealFeelToggle');
+    if (penRealFeelToggle) {
+        penRealFeelToggle.addEventListener('change', async () => {
+            const value = penRealFeelToggle.checked;
+            if (window.DRAW_CONFIG) window.DRAW_CONFIG.penRealFeelEnabled = value;
+            await settings_save_all_local({ penRealFeelEnabled: value });
+        });
+    }
+
     const penEffectModeGroup = document.getElementById('penEffectModeGroup');
     if (penEffectModeGroup) {
         const buttons = penEffectModeGroup.querySelectorAll('.sp-option-btn');
@@ -1707,6 +1766,20 @@ async function initSettings() {
                 buttons.forEach(b => b.classList.toggle('sp-active', b === btn));
                 setHint(tier);
                 await settings_save_all_local({ renderPerfTier: tier });
+            });
+        });
+    }
+
+    // 聚合纹理预算上限：保存后由 main.js 的 settings-changed 重放 apply_perf_tier。
+    const texBudgetSelect = document.getElementById('gpuTextureBudgetSelect');
+    const texBudgetSelected = document.getElementById('gpuTextureBudgetSelected');
+    const texBudgetOptions = document.getElementById('gpuTextureBudgetOptions');
+    if (texBudgetSelect && texBudgetSelected && texBudgetOptions) {
+        texBudgetOptions.querySelectorAll('.sp-select-option').forEach(option => {
+            option.addEventListener('click', async () => {
+                texBudgetSelected.textContent = option.textContent;
+                closeSelect(texBudgetSelect);
+                await settings_save_all_local({ gpuTextureBudgetMB: Number(option.dataset.value) });
             });
         });
     }
