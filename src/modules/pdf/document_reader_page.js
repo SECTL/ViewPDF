@@ -85,6 +85,14 @@ export class DocumentReaderPageManager {
                 page.pdf_canvas.height = 0;
             }
             page.pdf_canvas = null;
+            page._dr_canvas_painted = false;
+            if (page._dr_bmp_canvas) {
+                page._dr_bmp_canvas.width = 0;
+                page._dr_bmp_canvas.height = 0;
+            }
+            page._dr_bmp_canvas = null;
+            page._dr_bmp_ctx = null;
+            page._dr_bmp_active = false;
             page.pdf_render_css_width = 0;
             page.pdf_render_promise = null;
             page.pdf_render_task = null;

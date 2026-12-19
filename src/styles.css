@@ -2411,6 +2411,20 @@ html.is-fullscreen .titlebar {
     -webkit-user-select: none;
 }
 
+/* 零拷贝显示层：bitmaprenderer 直接合成 ImageBitmap 的纹理，叠在 2D 画布之上。
+   尺寸由 JS 按页的 CSS 宽高写入；2D 画布在这层生效时让出 backing store，
+   同一页只保留一份整页纹理。 */
+.doc-reader-pdf-bitmap {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 1;
+    display: none;
+    pointer-events: none;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
 /* 实验性分层混合渲染：非文字背景 canvas。位于文字层下方、批注层上方。 */
 .doc-reader-hybrid-bg {
     position: absolute;

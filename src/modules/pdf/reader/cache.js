@@ -653,7 +653,8 @@ const cache_methods = {
      */
     _archive_page_bitmap(page_index) {
         const page_data = this.page_manager.pages_list[page_index];
-        const canvas = page_data?.pdf_canvas;
+        // 零拷贝显示生效时内容在位图画布上，2D 画布已被让出（width=0）。
+        const canvas = page_data?._dr_bmp_active ? page_data._dr_bmp_canvas : page_data?.pdf_canvas;
         if (!canvas || !(canvas.width > 0) || !(canvas.height > 0)) return;
         if (!(page_data.pdf_render_css_width > 0) || !(page_data.pdf_render_dpr > 0)) return;
         // 只在缓存里已有**不低于**当前密度的条目时跳过：同宽的 0.5x 占位条目
@@ -705,6 +706,11 @@ const cache_methods = {
     _release_pdf_page_render(page_index) {
         const page_data = this.page_manager.pages_list[page_index];
         if (!page_data) return;
+        // 延迟释放定时器必须撤销：否则它会在画布已归还之后再触发一次。
+        if (page_data._canvas_release_timer) {
+            clearTimeout(page_data._canvas_release_timer);
+            page_data._canvas_release_timer = null;
+        }
 
         // 实验性分层管线：卸载页时统一释放（旧栅格逻辑不感知其内部状态）
         this._hybrid?.release(page_data);
@@ -726,6 +732,10 @@ const cache_methods = {
             page_data._dr_render_worker_active = false;
         }
 
+        // 零拷贝显示层与 2D 画布同生命周期：先清位图并复位标志，
+        // 避免已卸载页的画布继续持有整页纹理。
+        this._dr_clear_display_bitmap(page_data);
+
         // 位图留档只在 _on_page_hidden 做一次（画布仍挂着内容、尚未还池）。
         // 这里不再重复调用：离开视口的页 pdf_canvas 早已置 null，重复调用
         // 只会白走一遍无效守卫；预渲染页的留档由它自己的路径负责。
@@ -745,6 +755,7 @@ const cache_methods = {
             }
         }
         page_data.pdf_canvas = null;
+        page_data._dr_canvas_painted = false;
         page_data.pdf_render_css_width = 0;
         // 关键：必须清空渲染守卫 promise，否则页面被虚拟化卸载后重建时，
         // _render_pdf_page_direct 会因 pdf_render_promise 残留（truthy）而直接
