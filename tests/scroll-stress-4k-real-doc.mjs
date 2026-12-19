@@ -220,7 +220,12 @@ function make_canvas(env, role = 'page') {
         removeChild(x) { if (x) x.parentNode = null; return x; },
         replaceChild(n, o) { n.parentNode = c; if (o) o.parentNode = null; return o; },
         addEventListener() {}, removeEventListener() {},
-        getContext() { return c._ctx || (c._ctx = make_ctx(env, c)); },
+        // 本探针的画布是 2D 上下文：其它上下文类型如实返回 null，
+        // 否则 Proxy 的「未知方法一律无操作」会把 bitmaprenderer 也伪装成可用。
+        getContext(kind) {
+            if (kind && kind !== '2d') return null;
+            return c._ctx || (c._ctx = make_ctx(env, c));
+        },
         getBoundingClientRect() {
             const ww = parseFloat(c.style.width) || c.width || 0;
             const hh = parseFloat(c.style.height) || c.height || 0;

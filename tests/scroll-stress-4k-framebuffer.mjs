@@ -196,7 +196,12 @@ function make_canvas(env, role = 'page') {
         removeChild(x) { if (x) x.parentNode = null; return x; },
         replaceChild(n, o) { n.parentNode = c; if (o) o.parentNode = null; return o; },
         addEventListener() {}, removeEventListener() {},
-        getContext() { return c._ctx || (c._ctx = make_ctx(env, c)); },
+        // 本探针的画布是 2D 上下文：其它上下文类型如实返回 null，
+        // 否则 Proxy 的「未知方法一律无操作」会把 bitmaprenderer 也伪装成可用。
+        getContext(kind) {
+            if (kind && kind !== '2d') return null;
+            return c._ctx || (c._ctx = make_ctx(env, c));
+        },
         getBoundingClientRect() {
             const ww = parseFloat(c.style.width) || c.width || 0;
             const hh = parseFloat(c.style.height) || c.height || 0;
@@ -614,6 +619,9 @@ function make_world(env, opts = {}) {
 
     // 初始化（与 framebuffer-stress-8k-reader 同一字段集）
     reader.apply_perf_tier('balanced');
+    // L2 现在只在高内存模式下启用；本探针专门验证 L2 编解码与峰值，
+    // 单独把它打开到旧默认值（48MB），其余预算保持 balanced 基线。
+    reader._bitmap_l2_max_bytes = 48 * 1024 * 1024;
     reader._dr_last_move_time = env.now - 10;
     reader._prerender_enabled = true;
     reader._open_prerender_locked = false;

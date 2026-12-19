@@ -598,6 +598,9 @@ function make_world(env, display_dpr) {
 
     // ── 阅读器初始化（与 4K 探针同一字段集） ─────────────────────────────
     reader.apply_perf_tier('balanced');
+    // L2 现在只在高内存模式下启用；本探针专门验证 L2 编解码与预算，
+    // 单独把它打开到旧默认值（48MB），其余预算保持 balanced 基线。
+    reader._bitmap_l2_max_bytes = 48 * 1024 * 1024;
     reader._dr_last_move_time = env.now - 10;
     reader._prerender_enabled = true;
     reader._open_prerender_locked = false;
