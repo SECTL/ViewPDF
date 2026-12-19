@@ -328,8 +328,8 @@ const M = [
     {
         label: 'destroy 不放掉四叉树（清空重画后旧笔画复活）',
         file: 'src/modules/canvas/tile-renderer.js',
-        from: '        this._quadtree = null;\n        this._builtStrokeVersion = -1;',
-        to: '',
+        from: '        this._quadtree = null;\n        this._builtStrokeVersion = -1;\n        this._strokeIndex = null;\n        this._strokeIndexVersion = -1;\n        this.dirty.clear();',
+        to: '        this._builtStrokeVersion = -1;\n        this._strokeIndex = null;\n        this._strokeIndexVersion = -1;\n        this.dirty.clear();',
         expect: '清空重画后旧笔画不复活',
     },
 

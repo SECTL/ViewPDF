@@ -37,8 +37,8 @@ const M = [
   {
     label: 'scale 字段回到硬编码 1（渲染侧兜底永远算原值）',
     expect: 'scale=2: scale 字段记真实缩放',
-    from: 'scale: this.dr_scale || 1,',
-    to: 'scale: 1,',
+    from: '\n            scale: this.dr_scale || 1,\n            bounds:',
+    to: '\n            scale: 1,\n            bounds:',
   },
   {
     label: 'current_line_width 没折算（与线宽不同量纲）',
