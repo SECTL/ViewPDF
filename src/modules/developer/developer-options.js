@@ -30,6 +30,7 @@ async function developer_options_load() {
     let savedFrameDelta = 60;
     let savedTailDuration = 50;
     let savedEllipseStroke = false;
+    let savedHighPressure = false;
 
     if (invoke) {
         try {
@@ -50,6 +51,8 @@ async function developer_options_load() {
                 ?? s.penTailDuration
                 ?? 30;
             savedEllipseStroke = s.ellipseStrokeEnabled === true;
+            // 默认关闭：只有显式开启过（=== true）才回显为开。
+            savedHighPressure = s.devHighPressureMode === true;
         } catch (_) {
             savedWidthRatio = window.DRAW_CONFIG?.penMinWidthRatio ?? 0.4;
             savedMaxScale = window.DRAW_CONFIG?.maxScaleImage ?? 4;
@@ -59,7 +62,7 @@ async function developer_options_load() {
         savedMaxScale = window.DRAW_CONFIG?.maxScaleImage ?? 4;
     }
 
-    developer_options_show_main(savedWidthRatio, savedMaxScale, savedDevMode, savedFrameDelta, savedTailDuration, savedEllipseStroke);
+    developer_options_show_main(savedWidthRatio, savedMaxScale, savedDevMode, savedFrameDelta, savedTailDuration, savedEllipseStroke, savedHighPressure);
 }
 
 function _tk(key) { return window.i18n?.format_translate(key) ?? key; }
@@ -115,7 +118,7 @@ function _devNativeSelect(id, presets, currentValue, currentLabel, parseFn) {
     return select;
 }
 
-function developer_options_show_main(currentWidthRatio, currentMaxScale, devModeEnabled, currentFrameDelta, currentTailDuration, ellipseStrokeEnabled) {
+function developer_options_show_main(currentWidthRatio, currentMaxScale, devModeEnabled, currentFrameDelta, currentTailDuration, ellipseStrokeEnabled, highPressureEnabled = false) {
     const page = document.getElementById('pageDevOptions');
     if (!page) return;
     // 整页重建前先清掉上一页未完成的防抖保存：旧闭包不能再写设置。
@@ -124,6 +127,20 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
     const devModeOn = devModeEnabled !== false;
     // 事件回调单独取 invoke：它不在 developer_options_init 的词法作用域内
     const invoke = window.__TAURI__?.core?.invoke;
+    // 开发者开关统一走 settings_save_all_local：它会 emit settings-changed，
+    // 主窗口据此同步 ResolutionController 的高压系数并重放渲染档位预算。
+    // 回退到裸 invoke 时没有事件通道，由调用方直接通知控制器。
+    const saveDeveloperSetting = (patch) => {
+        if (typeof window.settings_save_all_local === 'function') {
+            return window.settings_save_all_local(patch);
+        }
+        if (invoke) {
+            const changed = window.ResolutionController?.apply_dev_pressure?.(patch) === true;
+            if (changed) window.ResolutionController.refresh_all(true);
+            return invoke('settings_save_all', { settings: patch });
+        }
+        return Promise.resolve(false);
+    };
 
     const _presetDefault = _tk('developer.presetDefault');
     const _presetDisabled = _tk('developer.presetDisabled');
@@ -176,6 +193,15 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
         devModeToggle.setAttribute('role', 'switch');
     }
 
+    // 高压模式：只在开发者模式开启时可见（整页本身由开发者模式控制），
+    // 关闭时设备像素系数恒为 1。
+    const highPressureToggle = _devEl('input', { id: 'devHighPressureToggle', attrs: { type: 'checkbox' } });
+    highPressureToggle.setAttribute('switch', '');
+    if (highPressureEnabled === true) highPressureToggle.checked = true;
+    if (typeof HTMLInputElement !== 'undefined' && !('switch' in HTMLInputElement.prototype)) {
+        highPressureToggle.setAttribute('role', 'switch');
+    }
+
     // 一次性构造整页结构；不经 HTML 字符串解析
     page.replaceChildren(
         _devEl('h2', { className: 'sp-page-title', text: _tk('developer.title') }),
@@ -193,6 +219,22 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
                 devModeToggle,
                 _devEl('span', { className: 'sp-toggle-slider' })
             ])
+        ]),
+
+        _devEl('div', { className: 'sp-setting-item sp-flex-start' }, [
+            _devEl('label', {
+                className: 'sp-setting-label',
+                for: 'devHighPressureToggle',
+                text: _tk('developer.highPressureMode')
+            }),
+            _devEl('label', { className: 'sp-toggle-switch' }, [
+                highPressureToggle,
+                _devEl('span', { className: 'sp-toggle-slider' })
+            ]),
+            _devEl('span', {
+                className: 'sp-setting-hint',
+                text: _tk('developer.highPressureModeHint')
+            })
         ]),
 
         _devEl('div', { className: 'sp-setting-item' }, [
@@ -267,17 +309,31 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
         if (!toggle) return;
         toggle.addEventListener('change', () => {
             const enabled = toggle.checked;
-            if (invoke) {
-                invoke('settings_save_all', { settings: { developerMode: enabled } });
-            }
-            // 交给设置面板的统一入口：关闭时复位 dev_loaded、隐藏按钮并跳回
-            // 关于页，下次点 logo 5 次能重新激活（旧实现只隐藏按钮，关了就再也打不开）
+            // 统一入口：关闭时复位 dev_loaded、隐藏按钮并跳回关于页，
+            // 下次点 logo 5 次能重新激活（旧实现关了再也打不开）。
             if (typeof window.developer_options_set_active === 'function') {
                 window.developer_options_set_active(enabled, false);
             } else {
                 const devBtn = document.getElementById('btnDevOptions');
                 if (devBtn) devBtn.style.display = enabled ? '' : 'none';
             }
+            // 保存必须广播：开发者模式关闭时高压系数要立即回落为 1
+            // （高压开关本身可能仍为 true）。无写盘入口时退回裸 invoke。
+            if (typeof window.settings_save_all_local === 'function') {
+                window.settings_save_all_local({ developerMode: enabled });
+            } else if (invoke) {
+                invoke('settings_save_all', { settings: { developerMode: enabled } });
+            }
+        });
+    })();
+
+    // 高压模式开关：设备像素 ×2，仅用于在 1080p 窗口上模拟 4K 负载。
+    // CSS 布局几何（页盒/页位置/滚动范围）不随之变化，由 ResolutionController 统一乘。
+    (function setup_high_pressure_toggle() {
+        const toggle = document.getElementById('devHighPressureToggle');
+        if (!toggle) return;
+        toggle.addEventListener('change', () => {
+            saveDeveloperSetting({ devHighPressureMode: toggle.checked });
         });
     })();
 

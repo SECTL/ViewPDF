@@ -54,6 +54,51 @@ class ResolutionController {
 
         // 显示 DPR 变化监听器（跨显示器 / 系统缩放变更）
         this._dprWatcher = null;
+
+        // ===== 开发者模式「高压模式」（settings.devHighPressureMode）=====
+        // 在 1080p 窗口上模拟 4K 设备像素负载：两个开关同时为 true 时，
+        // 设备像素系数为 2（见 device_pixel_factor）。它只乘**设备像素量**
+        // （页位图宽高、瓦片 backing、覆盖层 backing 与各项字节预算），
+        // 绝不参与 CSS 布局几何（页盒尺寸、页位置、滚动范围、落点）。
+        // 开关关闭时系数恒为 1，所有 calc_* 与预算逐项等于旧值。
+        this._developer_mode = false;
+        this._dev_high_pressure = false;
+        this._DEV_PRESSURE_FACTOR = 2;
+    }
+
+    /**
+     * 设备像素压力系数：开发者模式 + 高压模式 → 2，否则 1。
+     *
+     * 这是高压模式在**全应用唯一**的读取口：各模块不得自行读设置或全局变量，
+     * 一律经 calc_tile_dpr / calc_overlay_dpr / overlay_pixel_budget 或本 getter
+     * 取得。只影响设备像素量，不影响任何 CSS 布局几何。
+     * @returns {number} 1 或 2
+     */
+    device_pixel_factor() {
+        return (this._developer_mode && this._dev_high_pressure)
+            ? this._DEV_PRESSURE_FACTOR
+            : 1;
+    }
+
+    /**
+     * 回放 / 更新开发者模式与高压模式。
+     *
+     * 只处理对象里**出现**的键：settings-changed 的 payload 是增量补丁
+     * （只带本次保存的键），未出现的键保持原值。开发者模式关闭时高压开关
+     * 即使在配置里仍为 true 也不生效（系数只看两者的与）。
+     * @param {object} settings
+     * @returns {boolean} 设备像素系数是否发生变化（调用方据此重建上下文/预算）
+     */
+    apply_dev_pressure(settings) {
+        if (!settings) return false;
+        const before = this.device_pixel_factor();
+        if (Object.prototype.hasOwnProperty.call(settings, 'developerMode')) {
+            this._developer_mode = settings.developerMode === true;
+        }
+        if (Object.prototype.hasOwnProperty.call(settings, 'devHighPressureMode')) {
+            this._dev_high_pressure = settings.devHighPressureMode === true;
+        }
+        return this.device_pixel_factor() !== before;
     }
 
     /**
@@ -177,9 +222,15 @@ class ResolutionController {
      */
     calc_tile_dpr(scale, opts = {}) {
         const cfg = this._cfg();
+        // 高压模式只乘最终设备像素密度：系数为 1 时 dpr * 1 逐位等于旧值
+        // （零回归）；为 2 时同一 CSS 尺寸下位图宽高各翻倍。
+        const pressure = this.device_pixel_factor();
         if (cfg.dynamicDprEnabled === false) {
-            return this.static_dpr();
+            return this.static_dpr() * pressure;
         }
+        // 高压模式乘在守卫结果上，不改变守卫本身的判定；系数为 1 时
+        // 走下面与原实现逐位一致的快速路径（零回归）。
+        if (pressure !== 1 && opts.memoryGuard && this.is_memory_pressured()) return pressure;
         if (opts.memoryGuard && this.is_memory_pressured()) return 1;
 
         const baseDpr = this.base_dpr();
@@ -192,11 +243,13 @@ class ResolutionController {
 
         switch (opts.role) {
             case 'neighbor':
+                // 加压时同一封顶再乘系数；系数为 1 时保留原语句（零回归）。
+                if (pressure !== 1) return Math.min(dpr, 2) * pressure;
                 return Math.min(dpr, 2);
             case 'offscreen':
-                return (scale || 1) > 3 ? 1 : dpr;
+                return ((scale || 1) > 3 ? 1 : dpr) * pressure;
             default:
-                return dpr;
+                return dpr * pressure;
         }
     }
 
@@ -224,7 +277,19 @@ class ResolutionController {
         } else {
             dpr = Math.min(this.display_dpr(), cfg.dprMax || 4);
         }
+        // 高压模式：乘设备像素系数后再走像素预算/物理上限夹取
+        // （系数为 1 时逐位等于旧值；放大后仍不得越过画布物理上限）。
+        const pressure = this.device_pixel_factor();
+        if (pressure !== 1) dpr *= pressure;
         return this._clamp_overlay_pixels(dpr, opts);
+    }
+
+    /**
+     * 覆盖层软像素预算（设备像素口径）：高压模式下随设备像素系数放大，
+     * 使夹取的相对余量与关闭时一致。物理上限不随它放大。
+     */
+    overlay_pixel_budget() {
+        return this.MAX_OVERLAY_PIXELS * this.device_pixel_factor();
     }
 
     /**
@@ -251,10 +316,13 @@ class ResolutionController {
         const step = this.dpr_step();
         let out = dpr;
 
-        // 1) 软预算 MAX_OVERLAY_PIXELS：清晰度下限（不压到显示 DPR 以下）允许顶回它。
-        const maxDpr = Math.sqrt(this.MAX_OVERLAY_PIXELS / (w * h));
+        // 1) 软预算（设备像素口径，高压模式下随系数放大）：清晰度下限
+        //    （不压到显示 DPR 以下）允许顶回它。
+        const maxDpr = Math.sqrt(this.overlay_pixel_budget() / (w * h));
         if (maxDpr < out) {
             const stepped = Math.floor((maxDpr + 1e-6) / step) * step;
+            // 清晰度下限仍是显示 DPR（物理密度，不随压力系数放大）：
+            // 它是「不许比屏幕更糊」的底线，不是可加压的预算。
             const sharp_floor = Math.min(out, this.display_dpr());
             out = Math.max(0.5, sharp_floor, Number(stepped.toFixed(3)));
         }
@@ -326,6 +394,9 @@ class ResolutionController {
      */
     apply_persisted(settings) {
         if (!settings) return [];
+        // 开发者高压模式必须在首帧前就位：它决定设备像素系数，而下面回放的
+        // DPR 设置与随后的渲染档位预算都会按它求值。
+        this.apply_dev_pressure(settings);
         const changed = this.update_settings({
             dynamicDprEnabled: settings.dynamicDprEnabled,
             dprMin: settings.dprMin,
@@ -412,3 +483,8 @@ class ResolutionController {
 }
 
 window.ResolutionController = new ResolutionController();
+
+// 开发者诊断入口（只读）。生产模块一律走 ResolutionController.device_pixel_factor()
+// 或 calc_*，**不得**直接读这个全局：它只是给控制台/高压模式排查用的别名，
+// tests/dev-high-pressure.mjs 会守住「只有本文件出现这个名字」。
+window.__devPressureFactor = () => window.ResolutionController.device_pixel_factor();

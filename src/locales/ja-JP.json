@@ -475,6 +475,8 @@
   "developer": {
     "title": "開発者オプション",
     "devMode": "開発者モード",
+    "highPressureMode": "高負荷モード",
+    "highPressureModeHint": "1080p ウィンドウで 4K デバイスのピクセル負荷（DPR 予算 ×2）をシミュレートします。性能テスト専用。",
     "docDetection": "文書検出",
     "perfMonitor": "パフォーマンスモニター",
     "perfInterval": "モニター更新間隔",

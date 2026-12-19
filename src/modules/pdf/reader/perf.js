@@ -29,6 +29,13 @@ const perf_methods = {
     apply_perf_tier(tier, highMemory = false, extremeLow = false) {
         const name = RENDER_PERF_TIER_NAMES.includes(tier) ? tier : 'balanced';
         const p = RENDER_PERF_TIERS[name];
+        // 开发者高压模式：设备像素系数**只**从 ResolutionController 读取
+        // （DPR 单源的唯一入口），不读设置、不读全局镜像。提取方法执行的测试
+        // 可能没有 window，此时按 1 处理（与旧行为逐项一致）。
+        const _pressure_rc = (typeof window !== 'undefined') ? window.ResolutionController : null;
+        const pf = (_pressure_rc && typeof _pressure_rc.device_pixel_factor === 'function')
+            ? _pressure_rc.device_pixel_factor()
+            : 1;
         this.render_perf_tier = name;
         // 极低配置是独立的覆盖层，不是第四个档位（档位表仍是三档）。
         // 与高内存模式互斥且极低优先：高内存会把预加载/缓存预算放大 3 倍，
@@ -85,6 +92,19 @@ const perf_methods = {
             this._display_canvas_pool_max_count = e.display_canvas_pool_count;
             this._canvas_budget_bytes = e.canvas_budget_bytes;
             this._sidebar_thumbnail_cache_max = e.sidebar_thumbnail_cache_max;
+        }
+
+        // 高压模式只乘**设备像素口径的预算/上限**：位图宽上限、运动期密度、
+        // 位图与二级缓存字节、显示画布池字节、瓦片像素预算。页数/屏数窗口与
+        // 计数类上限保持档位原值（它们描述的是「留几页」，不是「多少像素」）。
+        // 系数为 1 时整段不执行：三档 × 极低 × 高内存的全部字段逐项等于旧值。
+        if (pf !== 1) {
+            this._raster_max_dev_w *= pf;
+            this._DR_MOTION_DPR_MAX *= pf;
+            this._bitmap_cache_max_bytes *= pf;
+            this._bitmap_l2_max_bytes *= pf;
+            this._display_canvas_pool_max_bytes *= pf;
+            this._canvas_budget_bytes *= pf;
         }
 
         // 渲染线程并发与手势期限流同口径（set_throttled 的 on 分支写 1）

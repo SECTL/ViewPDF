@@ -475,6 +475,8 @@
   "developer": {
     "title": "Options de développement",
     "devMode": "Mode développeur",
+    "highPressureMode": "Mode haute charge",
+    "highPressureModeHint": "Simule la charge de pixels d'un appareil 4K dans une fenêtre 1080p (budget DPR ×2). Uniquement pour les tests de performance.",
     "docDetection": "Détection de documents",
     "perfMonitor": "Moniteur de performance",
     "perfInterval": "Intervalle de mise à jour du moniteur",

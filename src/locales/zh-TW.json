@@ -446,6 +446,8 @@
   "developer": {
     "title": "開發者選項",
     "devMode": "開發者模式",
+    "highPressureMode": "高壓模式",
+    "highPressureModeHint": "在 1080p 視窗上模擬 4K 裝置像素負載（×2 DPR 預算），僅用於效能測試",
     "docDetection": "文件載入檢測",
     "perfMonitor": "效能監視器",
     "perfInterval": "監視器更新頻率",

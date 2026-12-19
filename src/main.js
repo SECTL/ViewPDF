@@ -1390,8 +1390,18 @@ function main_setup_pdf_file_open() {
         const dpr_changed = window.ResolutionController
             ? window.ResolutionController.update_settings(settings)
             : [];
-        if (dpr_changed.length > 0) {
+        // 开发者高压模式：系数变化同样要重建全部 DPR 上下文，并且按新系数
+        // 重放渲染档位预算（位图宽上限/缓存/画布池都是 apply_perf_tier 写入的）。
+        const pressure_changed = window.ResolutionController
+            ? window.ResolutionController.apply_dev_pressure(settings)
+            : false;
+        if (dpr_changed.length > 0 || pressure_changed) {
             window.ResolutionController?.refresh_all(true);
+        }
+        if (pressure_changed) {
+            window.documentReaderManager?.apply_perf_tier?.(
+                window.__renderPerfTier, window.__highMemoryMode === true,
+                window.__extremeLowSpecMode === true);
         }
 
         if (settings.penColors && Array.isArray(settings.penColors)) {

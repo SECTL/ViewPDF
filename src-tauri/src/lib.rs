@@ -2073,6 +2073,10 @@ fn config_fetch_default() -> serde_json::Value {
         "wordCacheClearDays": 30,
         "lastWordCacheClearDate": "",
         "developerMode": false,
+        // 开发者高压模式：在 1080p 窗口上模拟 4K 设备像素负载（×2 DPR 预算），
+        // 仅用于性能测试。只在 developerMode 开启时生效；放进 defaults 才能
+        // 吃到 config_validate_and_merge 的 bool 类型校验。
+        "devHighPressureMode": false,
         "penMinWidthRatio": 0.2,
         "lastOpenDoc": null,
         "restoreLastDoc": true,

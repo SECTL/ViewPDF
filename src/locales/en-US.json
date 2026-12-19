@@ -475,6 +475,8 @@
   "developer": {
     "title": "Developer Options",
     "devMode": "Developer Mode",
+    "highPressureMode": "High Pressure Mode",
+    "highPressureModeHint": "Simulate 4K device-pixel load on a 1080p window (×2 DPR budget). For performance testing only.",
     "docDetection": "Document Detection",
     "perfMonitor": "Performance Monitor",
     "perfInterval": "Monitor Update Interval",

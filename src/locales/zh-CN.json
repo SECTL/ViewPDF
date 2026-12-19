@@ -475,6 +475,8 @@
   "developer": {
     "title": "开发者选项",
     "devMode": "开发者模式",
+    "highPressureMode": "高压模式",
+    "highPressureModeHint": "在 1080p 窗口上模拟 4K 设备像素负载（×2 DPR 预算），仅用于性能测试",
     "docDetection": "文档加载检测",
     "perfMonitor": "性能监视器",
     "perfInterval": "监视器更新频率",

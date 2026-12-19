@@ -475,6 +475,8 @@
   "developer": {
     "title": "개발자 옵션",
     "devMode": "개발자 모드",
+    "highPressureMode": "고부하 모드",
+    "highPressureModeHint": "1080p 창에서 4K 기기의 픽셀 부하(DPR 예산 ×2)를 시뮬레이션합니다. 성능 테스트 전용.",
     "docDetection": "문서 감지",
     "perfMonitor": "성능 모니터",
     "perfInterval": "모니터 업데이트 간격",
