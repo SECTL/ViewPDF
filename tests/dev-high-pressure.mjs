@@ -1,12 +1,12 @@
 /**
  * dev-high-pressure.mjs —— 开发者模式「高压模式」（settings.devHighPressureMode）的执行型守卫
  *
- * 高压模式在 1080p 窗口上模拟 4K 设备像素负载：开发者模式 + 高压模式同时开启时，
+ * 高压模式在 1080p 窗口上模拟 8K 设备像素负载：开发者模式 + 高压模式同时开启时，
  * ResolutionController 的设备像素系数为 2，否则为 1。硬性要求：
  *   - 开关关闭（含开发者模式开/关两种组合）：calc_* 与旧公式逐项相等（零回归）；
  *   - 开发者模式关 + 高压开：系数仍为 1（未生效）；
- *   - 两者都开：设备像素量 ×2，而 CSS 布局几何（页盒/落点/滚动范围）逐项相等；
- *   - 位图宽、瓦片 backing、覆盖层 backing、画布/位图/预渲染预算按 ×2 口径变化；
+ *   - 两者都开：设备像素量 ×4，而 CSS 布局几何（页盒/落点/滚动范围）逐项相等；
+ *   - 位图宽、瓦片 backing、覆盖层 backing、画布/位图/预渲染预算按 ×4 口径变化；
  *   - 与极低配置 / 高内存模式组合时，只乘设备像素，不改它们的语义；
  *   - 设置保存/回放、Rust 默认值、9 个语言包齐全。
  *
@@ -156,18 +156,18 @@ eq('开发者模式关 + 高压开：系数仍 1', RC.device_pixel_factor(), 1);
 eqAll('开发者模式关 + 高压开：全部 calc_* 零回归', capture(), baseline);
 
 eq('开发者模式再开：系数变化被报告', RC.apply_dev_pressure({ developerMode: true }), true);
-eq('两者都开：系数 = 2', RC.device_pixel_factor(), 2);
-eq('诊断别名 __devPressureFactor 同步为 2', APP.win.__devPressureFactor(), 2);
+eq('两者都开：系数 = 4', RC.device_pixel_factor(), 4);
+eq('诊断别名 __devPressureFactor 同步为 4', APP.win.__devPressureFactor(), 4);
 {
   const on = capture();
-  const tileOk = on.tile.every(([s, role, v], i) => Object.is(v, baseline.tile[i][2] * 2));
-  eq('两者都开：瓦片/页面 DPR 逐项 ×2', tileOk, true);
-  const overlayOk = on.overlay.every(([s, v], i) => Object.is(v, baseline.overlay[i][1] * 2));
-  eq('两者都开：覆盖层 DPR 逐项 ×2（未触发预算）', overlayOk, true);
-  const sizedOk = on.overlaySized.every(([w, h, v], i) => Object.is(v, baseline.overlaySized[i][2] * 2));
-  eq('两者都开：带尺寸的覆盖层 DPR 逐项 ×2', sizedOk, true);
+  const tileOk = on.tile.every(([s, role, v], i) => Object.is(v, baseline.tile[i][2] * 4));
+  eq('两者都开：瓦片/页面 DPR 逐项 ×4', tileOk, true);
+  const overlayOk = on.overlay.every(([s, v], i) => Object.is(v, baseline.overlay[i][1] * 4));
+  eq('两者都开：覆盖层 DPR 逐项 ×4（未触发预算）', overlayOk, true);
+  const sizedOk = on.overlaySized.every(([w, h, v], i) => Object.is(v, baseline.overlaySized[i][2] * 4));
+  eq('两者都开：带尺寸的覆盖层 DPR 逐项 ×4', sizedOk, true);
   eqAll('两者都开：display_dpr 不变', { display: on.display }, { display: baseline.display });
-  eqAll('两者都开：calc_ui_dpr 不变（缩略图是 UI 装饰，不参与 4K 负载模拟）',
+  eqAll('两者都开：calc_ui_dpr 不变（缩略图是 UI 装饰，不参与 8K 负载模拟）',
     { ui: on.ui }, { ui: baseline.ui });
   eqAll('两者都开：静态倍率不变（DRAW_CONFIG.dpr 不由压力系数改写）',
     { static: on.static }, { static: baseline.static });
@@ -180,8 +180,8 @@ eq('诊断别名 __devPressureFactor 同步为 2', APP.win.__devPressureFactor()
   const off = capture();
   RC.apply_dev_pressure({ developerMode: true, devHighPressureMode: true });
   const on = capture();
-  eq('动态关闭：瓦片 DPR 逐项 ×2', on.tile.every(([s, r, v], i) => Object.is(v, off.tile[i][2] * 2)), true);
-  eq('动态关闭：覆盖层 DPR 逐项 ×2', on.overlay.every(([s, v], i) => Object.is(v, off.overlay[i][1] * 2)), true);
+  eq('动态关闭：瓦片 DPR 逐项 ×4', on.tile.every(([s, r, v], i) => Object.is(v, off.tile[i][2] * 4)), true);
+  eq('动态关闭：覆盖层 DPR 逐项 ×4', on.overlay.every(([s, v], i) => Object.is(v, off.overlay[i][1] * 4)), true);
   eq('动态关闭：静态倍率本身不变', on.static, off.static);
   RC.apply_dev_pressure({ devHighPressureMode: false });
   eqAll('动态关闭：关闭后全部 calc_* 回到未加压值', capture(), off);
@@ -193,19 +193,19 @@ eq('诊断别名 __devPressureFactor 同步为 2', APP.win.__devPressureFactor()
   APP.sandbox.performance.memory.usedJSHeapSize = 600 * 1024 * 1024;
   eq('关闭：内存压力下页面栅格化降到 1x', RC.calc_tile_dpr(2, { memoryGuard: true }), 1);
   RC.apply_dev_pressure({ developerMode: true, devHighPressureMode: true });
-  eq('开启：内存压力下 = 1 × 设备像素系数', RC.calc_tile_dpr(2, { memoryGuard: true }), 2);
+  eq('开启：内存压力下 = 1 × 设备像素系数', RC.calc_tile_dpr(2, { memoryGuard: true }), 4);
   RC.apply_dev_pressure({ devHighPressureMode: false });
   APP.sandbox.performance.memory.usedJSHeapSize = 0;
 }
 
 RC.apply_dev_pressure({ devHighPressureMode: true });
 eq('重复回放同一值：不报告变化', RC.apply_dev_pressure({ developerMode: true, devHighPressureMode: true }), false);
-eq('空补丁不改变系数', (() => { RC.apply_dev_pressure({}); return RC.device_pixel_factor(); })(), 2);
+eq('空补丁不改变系数', (() => { RC.apply_dev_pressure({}); return RC.device_pixel_factor(); })(), 4);
 
 eq('关掉开发者模式（高压仍开）：系数变化被报告', RC.apply_dev_pressure({ developerMode: false }), true);
 eq('关掉开发者模式后系数回 1（高压开关不越过开发者模式）', RC.device_pixel_factor(), 1);
 eqAll('关掉开发者模式后全部 calc_* 回到基线', capture(), baseline);
-eq('重新打开开发者模式：系数回到 2', (() => { RC.apply_dev_pressure({ developerMode: true }); return RC.device_pixel_factor(); })(), 2);
+eq('重新打开开发者模式：系数回到 4', (() => { RC.apply_dev_pressure({ developerMode: true }); return RC.device_pixel_factor(); })(), 4);
 eq('关掉高压模式：系数回 1', (() => { RC.apply_dev_pressure({ devHighPressureMode: false }); return RC.device_pixel_factor(); })(), 1);
 eqAll('关掉高压模式后全部 calc_* 回到基线（往返无残留）', capture(), baseline);
 
@@ -216,14 +216,14 @@ cfg.overlayDpr = 6;
 const ovOff = RC.calc_overlay_dpr(1, { css_w: 1920, css_h: 1080 });
 RC.apply_dev_pressure({ developerMode: true, devHighPressureMode: true });
 const ovOn = RC.calc_overlay_dpr(1, { css_w: 1920, css_h: 1080 });
-eq('开启时软预算 ×2', RC.overlay_pixel_budget(), RC.MAX_OVERLAY_PIXELS * 2);
+eq('开启时软预算 ×4', RC.overlay_pixel_budget(), RC.MAX_OVERLAY_PIXELS * 4);
 ok('开启后覆盖层设备像素确实增加（' + ovOff + '→' + ovOn + '）', ovOn > ovOff);
 ok('开启后仍不越过画布物理上限（不产生黑画布）',
   ovOn <= Math.sqrt(RC.MAX_CANVAS_AREA / (1920 * 1080)) + 1e-9);
 delete cfg.overlayDpr;
 RC.apply_dev_pressure({ devHighPressureMode: false });
 
-/* ══════════ 3. OverlayManager：backing ×2，CSS 尺寸不变 ══════════ */
+/* ══════════ 3. OverlayManager：backing ×4，CSS 尺寸不变 ══════════ */
 console.log('\n--- 3. 覆盖层 backing 与 CSS 几何 ---');
 vm.runInContext(read('src/modules/canvas/overlay-manager.js'), APP.sandbox, { filename: 'overlay-manager.js' });
 {
@@ -236,14 +236,14 @@ vm.runInContext(read('src/modules/canvas/overlay-manager.js'), APP.sandbox, { fi
 
   RC.apply_dev_pressure({ developerMode: true, devHighPressureMode: true });
   om.resize(1024, 768);
-  eq('开启时 backing 宽 ×2', canvas.width, 2048);
-  eq('开启时 backing 高 ×2', canvas.height, 1536);
+  eq('开启时 backing 宽 ×4', canvas.width, 4096);
+  eq('开启时 backing 高 ×4', canvas.height, 3072);
   eq('开启时 CSS 宽不变', canvas.style.width, '1024px');
   eq('开启时 CSS 高不变', canvas.style.height, '768px');
   RC.apply_dev_pressure({ devHighPressureMode: false });
 }
 
-/* ══════════ 4. TileRenderer：瓦片网格不变，单块 backing ×2 ══════════ */
+/* ══════════ 4. TileRenderer：瓦片网格不变，单块 backing ×4 ══════════ */
 console.log('\n--- 4. 瓦片网格与单块 backing ---');
 vm.runInContext(read('src/modules/canvas/tile-renderer.js'), APP.sandbox, { filename: 'tile-renderer.js' });
 {
@@ -261,11 +261,11 @@ vm.runInContext(read('src/modules/canvas/tile-renderer.js'), APP.sandbox, { file
   eq('关闭时瓦片 backing 高 = 瓦片内容高', info.canvas.height, info.rect.height);
 
   RC.apply_dev_pressure({ developerMode: true, devHighPressureMode: true });
-  eq('开启时目标 DPR = 2', tr._calc_target_dpr(1), 2);
+  eq('开启时目标 DPR = 4', tr._calc_target_dpr(1), 4);
   const info2 = tr.tileInfos[1];
   tr._ensure_tile_canvas(info2, tr._calc_target_dpr(1));
-  eq('开启时瓦片 backing 宽 ×2', info2.canvas.width, info2.rect.width * 2);
-  eq('开启时瓦片 backing 高 ×2', info2.canvas.height, info2.rect.height * 2);
+  eq('开启时瓦片 backing 宽 ×4', info2.canvas.width, info2.rect.width * 4);
+  eq('开启时瓦片 backing 高 ×4', info2.canvas.height, info2.rect.height * 4);
   eq('开启时瓦片 CSS 宽不变', info2.canvas.style.width, info2.rect.width + 'px');
   eq('开启时瓦片 CSS 高不变', info2.canvas.style.height, info2.rect.height + 'px');
   eq('开启时瓦片网格列数不变', tr._gridCols, gridOff.cols);
@@ -287,14 +287,14 @@ console.log('\n--- 5. 页面位图 DPR（_calculate_adaptive_dpr）---');
   eq('关闭：离屏 scale5 = 1', call(5, false, false), 1);
   RC.apply_dev_pressure({ developerMode: true, devHighPressureMode: true });
   const dprOn = call(1, true, true);
-  eq('开启：活动页 scale1 = 2', dprOn, 2);
-  eq('开启：邻页 scale2.5 = 4', call(2.5, false, true), 4);
-  eq('开启：离屏 scale5 = 2', call(5, false, false), 2);
+  eq('开启：活动页 scale1 = 4', dprOn, 4);
+  eq('开启：邻页 scale2.5 = 8', call(2.5, false, true), 8);
+  eq('开启：离屏 scale5 = 4', call(5, false, false), 4);
   // 页位图宽 = ceil(css_w × dpr)，css_w 由第 6 节证明与压力无关。
   const CSS_W = 1888;
   eq('页位图宽：关闭 = css_w', Math.ceil(CSS_W * dprOff), CSS_W);
-  eq('页位图宽：开启 = 2 × css_w', Math.ceil(CSS_W * dprOn), CSS_W * 2);
-  eq('页位图高同步 ×2（同一宽高比）', Math.ceil(CSS_W * dprOn / 0.70710678) / Math.ceil(CSS_W * dprOff / 0.70710678) > 1.99, true);
+  eq('页位图宽：开启 = 4 × css_w', Math.ceil(CSS_W * dprOn), CSS_W * 4);
+  eq('页位图高同步 ×4（同一宽高比）', Math.ceil(CSS_W * dprOn / 0.70710678) / Math.ceil(CSS_W * dprOff / 0.70710678) > 3.99, true);
   RC.apply_dev_pressure({ devHighPressureMode: false });
 }
 
@@ -356,7 +356,7 @@ console.log('\n--- 6. CSS 布局几何（页盒 / 位置 / 滚动范围）---');
   RC.apply_dev_pressure({ devHighPressureMode: false });
 }
 
-/* ══════════ 7. 渲染档位预算：零回归 / ×2 / 与极低·高内存组合 ══════════ */
+/* ══════════ 7. 渲染档位预算：零回归 / ×4 / 与极低·高内存组合 ══════════ */
 console.log('\n--- 7. apply_perf_tier 预算 ---');
 const readerSrc = read_reader_source();
 const applyM = /apply_perf_tier\s*\([^)]*\)\s*\{([\s\S]*?)\n    \}/.exec(readerSrc);
@@ -366,9 +366,9 @@ const NAMES = new Function('return [' + /const RENDER_PERF_TIER_NAMES\s*=\s*\[([
 const E = new Function(/const EXTREME_LOW_SPEC\s*=\s*\{[\s\S]*?\n\};/.exec(readerSrc)[0] + ' return EXTREME_LOW_SPEC;')();
 
 const makeApply = (winMock) => new Function('window', 'RENDER_PERF_TIERS', 'RENDER_PERF_TIER_NAMES',
-  'PREMOUNT_NEAR_PAGES', 'HIGH_MEMORY_PRELOAD_MULT', 'EXTREME_LOW_SPEC',
+  'PREMOUNT_NEAR_PAGES', 'HIGH_MEMORY_PRELOAD_MULT', 'EXTREME_LOW_SPEC', 'TEXTURE_BUDGET_CAP_BYTES',
   'return function (tier, highMemory = false, extremeLow = false) {' + applyM[1] + '\n};')(
-  winMock, T, NAMES, 5, 3, E);
+  winMock, T, NAMES, 5, 3, E, TEXTURE_CAP);
 
 const mkReader = (is_open, poolLen = 3) => ({
   is_open,
@@ -404,39 +404,58 @@ const FIELD = {
   canvas_budget_bytes: '_canvas_budget_bytes',
   sidebar_thumbnail_cache_max: '_sidebar_thumbnail_cache_max',
 };
-// 设备像素口径的字段（高压模式下 ×2）；其余是页数/屏数/计数，保持档位原值。
+// 设备像素口径的字段（高压模式下 ×4）；其余是页数/屏数/计数，保持档位原值。
 const PIXEL_FIELDS = ['raster_max_dev_w', 'motion_dpr_max', 'bitmap_cache_bytes',
   'bitmap_l2_bytes', 'display_canvas_pool_bytes', 'canvas_budget_bytes'];
+// 聚合纹理预算上限：从源码解析（不在探针里抄一份值）。
+const TEXTURE_CAP = new Function('return ' +
+  /const TEXTURE_BUDGET_CAP_BYTES = ([^;]+);/.exec(readerSrc)[1] + ';')();
+const CAP_FIELDS = ['bitmap_cache_bytes', 'bitmap_l2_bytes',
+  'display_canvas_pool_bytes', 'canvas_budget_bytes'];
+// 高内存模式关闭时 L2 被关闭（v0.5.0 之后新增的缓存，只在高内存模式启用）
+const l2_off = (src) => ({ ...src, bitmap_l2_bytes: 0 });
+/** 聚合上限的缩放比：四项字节预算 × mul 之后若超上限，按比例缩 */
+const cap_scale = (src, mul) => {
+  const sum = CAP_FIELDS.reduce((a, k) => a + src[k] * mul, 0);
+  return sum > TEXTURE_CAP ? TEXTURE_CAP / sum : 1;
+};
 
 const applyNoWin = makeApply(undefined);  // 无 window：零回归路径
 const applyF1 = makeApply({ ResolutionController: { device_pixel_factor: () => 1 } });
-const applyF2 = makeApply({ ResolutionController: { device_pixel_factor: () => 2 } });
+const applyF4 = makeApply({ ResolutionController: { device_pixel_factor: () => 4 } });
 
 for (const tier of NAMES) {
   {
     const r = mkReader(true); applyNoWin.call(r, tier);
-    const wrong = Object.entries(FIELD).filter(([k, f]) => r[f] !== T[tier][k]).map(([k]) => k);
-    eq(tier + ' 无 window：全部字段 = 档位原值（零回归）', wrong.join(','), '');
+    const base = l2_off(T[tier]);
+    const wrong = Object.entries(FIELD).filter(([k, f]) => r[f] !== base[k]).map(([k]) => k);
+    eq(tier + ' 无 window：全部字段 = 档位原值（零回归，L2 关闭）', wrong.join(','), '');
   }
   {
     const r = mkReader(true); applyF1.call(r, tier);
-    const wrong = Object.entries(FIELD).filter(([k, f]) => r[f] !== T[tier][k]).map(([k]) => k);
-    eq(tier + ' 系数=1：全部字段 = 档位原值（零回归）', wrong.join(','), '');
+    const base = l2_off(T[tier]);
+    const wrong = Object.entries(FIELD).filter(([k, f]) => r[f] !== base[k]).map(([k]) => k);
+    eq(tier + ' 系数=1：全部字段 = 档位原值（零回归，L2 关闭）', wrong.join(','), '');
   }
   {
-    const r = mkReader(true); applyF2.call(r, tier);
+    const r = mkReader(true); applyF4.call(r, tier);
+    const src4 = l2_off(T[tier]);
+    const s4 = cap_scale(src4, 4);
     const wrong = Object.entries(FIELD).filter(([k, f]) => {
-      const want = PIXEL_FIELDS.includes(k) ? T[tier][k] * 2 : T[tier][k];
+      const want = !PIXEL_FIELDS.includes(k) ? T[tier][k]
+        : (CAP_FIELDS.includes(k) ? Math.floor(src4[k] * 4 * s4) : T[tier][k] * 4);
       return r[f] !== want;
     }).map(([k]) => k);
-    eq(tier + ' 系数=2：设备像素字段 ×2，窗口/计数不变', wrong.join(','), '');
-    eq(tier + ' 系数=2：档位镜像不变', r.render_perf_tier, tier);
+    eq(tier + ' 系数=4：设备像素字段 ×4，窗口/计数不变', wrong.join(','), '');
+    eq(tier + ' 系数=4：档位镜像不变', r.render_perf_tier, tier);
   }
 }
 {
-  const r = mkReader(true); applyF2.call(r, 'balanced', false, true);
+  const r = mkReader(true); applyF4.call(r, 'balanced', false, true);
+  const se = cap_scale(E, 4);
   const wrong = Object.entries(FIELD).filter(([k, f]) => {
-    const want = PIXEL_FIELDS.includes(k) ? E[k] * 2 : E[k];
+    const want = !PIXEL_FIELDS.includes(k) ? E[k]
+      : (CAP_FIELDS.includes(k) ? Math.floor(E[k] * 4 * se) : E[k] * 4);
     return r[f] !== want;
   }).map(([k]) => k);
   eq('极低配置 + 高压：逐字段 = 极低值 × 设备像素系数（语义不变）', wrong.join(','), '');
@@ -444,21 +463,38 @@ for (const tier of NAMES) {
   eq('极低配置 + 高压：_extreme_low_spec 仍为 true', r._extreme_low_spec, true);
 }
 {
-  const r = mkReader(true); applyF2.call(r, 'balanced', true, false);
+  const r = mkReader(true); applyF4.call(r, 'balanced', true, false);
   eq('高内存 + 高压：预加载窗口仍按 3 倍（窗口不改）',
     r._image_keep_distance, T.balanced.image_keep_distance * 3);
-  eq('高内存 + 高压：位图缓存 = 档位 × 3 × 2',
-    r._bitmap_cache_max_bytes, T.balanced.bitmap_cache_bytes * 3 * 2);
+  const shm = cap_scale(T.balanced, 12);
+  eq('高内存 + 高压：位图缓存 = 档位 × 3 × 4 × 聚合缩放',
+    r._bitmap_cache_max_bytes, Math.floor(T.balanced.bitmap_cache_bytes * 3 * 4 * shm));
+  eq('高内存 + 高压：L2 = 档位 × 3 × 4 × 聚合缩放',
+    r._bitmap_l2_max_bytes, Math.floor(T.balanced.bitmap_l2_bytes * 3 * 4 * shm));
   eq('高内存 + 高压：_high_memory_mode 仍为 true', r._high_memory_mode, true);
 }
 {
-  const r = mkReader(true); applyF2.call(r, 'low', true, true);
+  // 聚合上限来自设置：调到 8GB 时同样的 ×4 预算不再被缩放
+  const applyF4Cap8 = makeApply({
+    ResolutionController: { device_pixel_factor: () => 4 },
+    __gpuTextureBudgetMB: 8192,
+  });
+  const r = mkReader(true); applyF4Cap8.call(r, 'balanced');
+  const wrong = Object.entries(FIELD).filter(([k, f]) => {
+    const want = k === 'bitmap_l2_bytes' ? 0
+      : (PIXEL_FIELDS.includes(k) ? T.balanced[k] * 4 : T.balanced[k]);
+    return r[f] !== want;
+  }).map(([k]) => k);
+  eq('聚合上限可调：8GB 时不再缩放', wrong.join(','), '');
+}
+{
+  const r = mkReader(true); applyF4.call(r, 'low', true, true);
   eq('极低 + 高内存 + 高压：高内存仍被忽略', r._high_memory_mode, false);
   eq('极低 + 高内存 + 高压：预加载不放大', r._image_keep_distance, E.image_keep_distance);
 }
 eq('RENDER_PERF_TIER_NAMES 仍是三档（高压不是第四个档位）', NAMES.join(','), 'low,balanced,high');
 
-// 预渲染字节预算由位图缓存派生：balanced 下必须 ×2。
+// 预渲染字节预算由位图缓存派生：balanced 下必须 ×4。
 // 方法体引用的模块级常量（如 PRERENDER_CACHE_SHARE）从源码里现取，不在这里抄一份值。
 {
   const methodSrc = extract_reader_method('_prerender_byte_budget').trim();
@@ -471,8 +507,8 @@ eq('RENDER_PERF_TIER_NAMES 仍是三档（高压不是第四个档位）', NAMES
   }).join('\n');
   const fn = new Function(injected + '\nreturn function ' + methodSrc + ';')();
   const off = fn.call({ _bitmap_cache_max_bytes: T.balanced.bitmap_cache_bytes });
-  const on = fn.call({ _bitmap_cache_max_bytes: T.balanced.bitmap_cache_bytes * 2 });
-  eq('预渲染字节预算随位图缓存 ×2（balanced）', on, off * 2);
+  const on = fn.call({ _bitmap_cache_max_bytes: T.balanced.bitmap_cache_bytes * 4 });
+  eq('预渲染字节预算随位图缓存 ×4（balanced）', on, off * 4);
   ok('预渲染字节预算为非零有限值', Number.isFinite(on) && on > 0);
 }
 
@@ -482,9 +518,9 @@ console.log('\n--- 8. 设置保存与回放 ---');
   const sb = make_app_sandbox({ dpr: 1 });
   const rc = sb.win.ResolutionController;
   rc.apply_persisted({ developerMode: true, devHighPressureMode: true });
-  eq('启动回放后系数 = 2', rc.device_pixel_factor(), 2);
+  eq('启动回放后系数 = 4', rc.device_pixel_factor(), 4);
   rc.apply_persisted({});
-  eq('回放增量补丁：缺键保持原值', rc.device_pixel_factor(), 2);
+  eq('回放增量补丁：缺键保持原值', rc.device_pixel_factor(), 4);
   rc.apply_persisted({ developerMode: false });
   eq('回放 developerMode=false：高压不再生效', rc.device_pixel_factor(), 1);
   rc.apply_persisted({ developerMode: true, devHighPressureMode: false });
@@ -520,6 +556,9 @@ console.log('\n--- 9. Rust 默认值与语言包 ---');
   ok('默认值表含 devHighPressureMode 且默认 false（新配置不会默认开启）',
     !!defaults && /"devHighPressureMode":\s*false/.test(defaults[0]));
   ok('developerMode 默认值仍是 false', !!defaults && /"developerMode":\s*false/.test(defaults[0]));
+  ok('默认值表含 gpuTextureBudgetMB 且默认 1024',
+    !!defaults && /"gpuTextureBudgetMB":\s*1024/.test(defaults[0]));
+  ok('数值校验覆盖 gpuTextureBudgetMB', /"gpuTextureBudgetMB" =>/.test(rs));
 }
 {
   const localeDir = path.join(ROOT, 'src/locales');
@@ -574,11 +613,51 @@ console.log('\n--- 10. 因子单一来源（DPR 单源）---');
     hits(/__devPressureFactor/).join(','), 'modules/canvas/resolution-controller.js');
   eq('高压开关状态 _dev_high_pressure 只存在于控制器',
     hits(/_dev_high_pressure/).join(','), 'modules/canvas/resolution-controller.js');
-  eq('device_pixel_factor 只由控制器定义、perf 经它读取',
+  // 读取方白名单：控制器是唯一定义处；perf 用它放预算，loaf-monitor 用它
+  // 决定是否做 rIC 归因。新增读取方必须在这里登记，否则「别处又散读一份」
+  // 的变异会被漏掉。
+  eq('device_pixel_factor 只由控制器定义、读取方全部登记',
     hits(/device_pixel_factor/).join(','),
-    'modules/canvas/resolution-controller.js,modules/pdf/reader/perf.js');
+    'modules/canvas/resolution-controller.js,modules/pdf/reader/perf.js,modules/perf/loaf-monitor.js');
   eq('裸读 devicePixelRatio 仍只限控制器',
     hits(/devicePixelRatio/).join(','), 'modules/canvas/resolution-controller.js');
+}
+
+/* ══════════ 11. 预渲染 idle 批处理按 deadline 收口 ══════════ */
+// 背景：8K 下单个 idle 回调实测 1.7~4.8s（LoAF user-callback），固定「连做 3 页」
+// 把三块整页位图的提交拼进同一个回调。改为按 rIC 的 deadline 决定连做几页：
+// 预算耗尽就立刻让出，下个 idle 继续（总量与顺序不变）。
+console.log('\n--- 11. 预渲染 idle 批处理 ---');
+{
+  const methodSrc = extract_reader_method('_process_prerender_queue').trim();
+  const run = async (remaining) => {
+    const ric = [];
+    const win = {
+      requestIdleCallback: (cb, opts) => { ric.push({ cb, opts }); return ric.length; },
+    };
+    const fn = new Function('window', 'return function ' + methodSrc + ';')(win);
+    const calls = [];
+    const ctx = {
+      _prerender_queue: [0, 1, 2, 3],
+      _prerender_enabled: true,
+      _is_prerendering: false,
+      _idle_batch_left: 0,
+      _idle_batch_until: 0,
+      _dr_is_zooming: false,
+      page_manager: { pages_list: [{}, {}, {}, {}] },
+      _prerender_fits_budget: () => true,
+      _prerender_page: (i) => { calls.push(i); return Promise.resolve(); },
+      // 队列续体通过 this 递归回自己；提取出来的方法不在原型上，手动挂上
+      _process_prerender_queue: fn,
+    };
+    fn.call(ctx);
+    ric.shift().cb({ timeRemaining: () => remaining });
+    // 排空微任务链：每页的 .then 续体都要在同一个 idle 任务里跑完
+    for (let i = 0; i < 3; i++) await new Promise(r => setImmediate(r));
+    return calls.length;
+  };
+  eq('idle 预算耗尽时只预渲染一页', await run(0), 1);
+  eq('idle 有余量时连做三页', await run(100), 3);
 }
 
 console.log('');

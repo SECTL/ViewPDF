@@ -227,14 +227,18 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
                 for: 'devHighPressureToggle',
                 text: _tk('developer.highPressureMode')
             }),
-            _devEl('label', { className: 'sp-toggle-switch' }, [
-                highPressureToggle,
-                _devEl('span', { className: 'sp-toggle-slider' })
-            ]),
-            _devEl('span', {
-                className: 'sp-setting-hint',
-                text: _tk('developer.highPressureModeHint')
-            })
+            // 开关 + 说明放进右对齐列：说明是 width:100% 的整行元素，
+            // 若与开关平级，space-between 会把开关挤到中间（与其它项不一致）。
+            _devEl('div', { style: 'display:flex;flex-direction:column;align-items:flex-end;gap:4px;' }, [
+                _devEl('label', { className: 'sp-toggle-switch' }, [
+                    highPressureToggle,
+                    _devEl('span', { className: 'sp-toggle-slider' })
+                ]),
+                _devEl('span', {
+                    className: 'sp-setting-hint',
+                    text: _tk('developer.highPressureModeHint')
+                })
+            ])
         ]),
 
         _devEl('div', { className: 'sp-setting-item' }, [
@@ -327,7 +331,7 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
         });
     })();
 
-    // 高压模式开关：设备像素 ×2，仅用于在 1080p 窗口上模拟 4K 负载。
+    // 高压模式开关：设备像素 ×4，仅用于在 1080p 窗口上模拟 8K 负载。
     // CSS 布局几何（页盒/页位置/滚动范围）不随之变化，由 ResolutionController 统一乘。
     (function setup_high_pressure_toggle() {
         const toggle = document.getElementById('devHighPressureToggle');
