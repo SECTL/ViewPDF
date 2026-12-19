@@ -145,7 +145,7 @@ console.log('\n=== 3. installDownload ===');
 console.log('\n=== 4. 配置 ===');
 const conf = read('src-tauri/tauri.conf.json');
 ok('installMode currentUser（无 UAC）', /"installMode":\s*"currentUser"/.test(conf));
-ok('updater installMode passive（有进度、无交互、无 UAC）', /"installMode":\s*"passive"/.test(conf));
+ok('updater installMode quiet（完全无界面、不走 UAC）', /"installMode":\s*"quiet"/.test(conf));
 ok('createUpdaterArtifacts 开启', /"createUpdaterArtifacts":\s*true/.test(conf));
 ok('requireSignedVersion 开启（防降级，camelCase 才是正确键名）', /"requireSignedVersion":\s*true/.test(conf));
 ok('没有写错的 snake_case 键名', !/"require_signed_version"/.test(conf));

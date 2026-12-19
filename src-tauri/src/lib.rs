@@ -1,6 +1,11 @@
 // lib.rs — ViewPDF Rust 后端
 // Tauri IPC 命令注册入口，集成了图像处理、设置管理、文件转换、更新检测等核心模块
 
+// serde_json::json! 的展开是递归的，默认 128 的递归上限在默认值表多轮追加后
+// 会被顶穿（recursion limit reached while expanding `$crate::json_internal!`）。
+// 只影响编译期宏展开深度，不影响运行时。
+#![recursion_limit = "256"]
+
 use tauri::{Manager, Emitter};
 use tauri::ipc::Response;
 
@@ -2078,6 +2083,9 @@ fn config_fetch_default() -> serde_json::Value {
         // 吃到 config_validate_and_merge 的 bool 类型校验。
         "devHighPressureMode": false,
         "penMinWidthRatio": 0.2,
+        // 真实笔感：独立宽度模型（压力 0.6–1.4 + 速度 + 首尾包络），
+        // 开启时接管钢笔效果。放进 defaults 才能吃到 bool 类型校验。
+        "penRealFeelEnabled": false,
         "lastOpenDoc": null,
         "restoreLastDoc": true,
         // 渲染性能档位（low / balanced / high）。首次运行的 OOBE 会调
@@ -2085,6 +2093,10 @@ fn config_fetch_default() -> serde_json::Value {
         // 放进 defaults 才能吃到 config_validate_and_merge 的类型校验
         // （未知键会被原样保留、不校验），档位值拼错时才能被挡下。
         "renderPerfTier": "balanced",
+        // 聚合纹理预算上限（MB）：位图 L1、L2、显示画布池、批注瓦片四项预算
+        // 之和的天花板。高内存/高压模式会把它们放大数倍，低端核显可能因此
+        // 丢掉 GPU 进程（整窗黑掉）。放进 defaults 才能吃到数值范围校验。
+        "gpuTextureBudgetMB": 1024,
         // 复杂文字兼容模式：开启后用系统字体补全 PDF 缺失字形。
         // 放进 defaults 才能吃到 config_validate_and_merge 的 bool 类型校验。
         "systemFontFallback": false,
@@ -2106,6 +2118,9 @@ fn config_fetch_default() -> serde_json::Value {
         // 高内存模式：内存充裕的电脑主动开启，拉大预加载/预挂载与缓存窗口。
         // 放进 defaults 才能吃到 config_validate_and_merge 的 bool 类型校验。
         "highMemoryMode": false,
+        // 惯性速率档位（slow / normal / fast / ultra）：对应不同阻力。
+        // 放进 defaults 才能吃到类型校验，非法值由 config_sanitize_value 挡下。
+        "momentumLevel": "normal",
         // 极低配置模式：内存很少 / CPU 很慢的旧电脑。与高内存模式互斥（极低优先），
         // 强制关闭 L2 位图缓存、缩略图高清与实验性纯文字直排。
         // 放进 defaults 才能吃到 bool 类型校验。
@@ -2182,6 +2197,14 @@ fn config_sanitize_value(key: &str, value: &serde_json::Value) -> bool {
         }
         "overlayDpr" => {
             value.as_f64().is_some_and(|n| (0.25..=8.0).contains(&n))
+        }
+        // 聚合纹理预算（MB）：低于 128 连一页 4K 位图都装不下，高于 8192 没有意义。
+        "gpuTextureBudgetMB" => {
+            value.as_f64().is_some_and(|n| (128.0..=8192.0).contains(&n))
+        }
+        // 惯性速率：只接受四档之一（映射在 motion.js 的 DR_MOMENTUM_FRICTION）
+        "momentumLevel" => {
+            matches!(value.as_str(), Some("slow") | Some("normal") | Some("fast") | Some("ultra"))
         }
         "autoClearCacheDays" => {
             value.as_f64().is_some_and(|n| (0.0..=3650.0).contains(&n))
@@ -2937,17 +2960,23 @@ async fn update_install_release(app: tauri::AppHandle, file_path: String) -> Res
 
     #[cfg(target_os = "windows")]
     {
-        let exe_path = path.to_string_lossy().to_string();
-        std::process::Command::new("cmd")
-            .arg("/c")
-            .arg("start")
-            .arg("")
-            .arg(&exe_path)
-            .spawn()
-            .map_err(|e| {
-                log::error!("启动安装程序失败: {}", e);
-                format!("启动安装程序失败: {}", e)
-            })?;
+        // 静默安装：更新是应用内发起的，不需要再弹一遍安装向导。
+        // NSIS 用 /S，MSI 用 msiexec /qn（UAC 提权框无法隐藏，那是系统行为）。
+        // 原先 `cmd /c start` 会完整显示安装包窗口。
+        let ext = path.extension().and_then(|e| e.to_str())
+            .unwrap_or("").to_ascii_lowercase();
+        let spawned = if ext == "msi" {
+            std::process::Command::new("msiexec.exe")
+                .arg("/i").arg(path)
+                .arg("/qn").arg("/norestart")
+                .spawn()
+        } else {
+            std::process::Command::new(path).arg("/S").spawn()
+        };
+        spawned.map_err(|e| {
+            log::error!("启动安装程序失败: {}", e);
+            format!("启动安装程序失败: {}", e)
+        })?;
     }
 
     #[cfg(not(target_os = "windows"))]
