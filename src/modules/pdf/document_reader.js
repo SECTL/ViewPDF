@@ -114,6 +114,21 @@ class DocumentReaderManager {
         // 的页。收尾扫描只遍历这个集合（通常为空）把它们解析掉，而不是每帧遍历
         // 全部可见页；离场时移除，回视由 _on_page_visible 重新登记。
         this._dr_annotation_pending = new Set();
+        // 批注层临近预加载（只装有笔迹的页）：骨架已建好、尚未进入视口。
+        // 窗口/上限是 pages-render.js 的 ANNOTATION_PRELOAD_SPAN / _MAX；
+        // 每帧由 _dr_preload_near_annotation_layers 收敛（方向反转时旧侧整体让路），
+        // 页可见时被 _init_page_tiles 复用并移出，销毁时由 _destroy_page_tiles 摘除。
+        this._dr_annotation_preload_set = new Set();
+        // 预加载的窗口签名缓存：同一 (center, dir, 页数) 且集合未被外部改动时整段早退。
+        this._dr_preload_sig = null;
+        this._dr_preload_sig_epoch = -1;
+        this._dr_preload_epoch = 0;
+        this._dr_preload_targets = [];     // 每帧复用的目标数组（不 new）
+        this._dr_preload_scratch = [];     // 每帧复用的让路快照（不 [...set]）
+        this._dr_preload_cursor = 0;       // 交错补位游标（见 _dr_preload_fill_targets）
+        // 空骨架小池（page_index → { renderer, w, h }）：方向反转时旧侧让路但不销毁
+        // 网格元数据，同页回来时直接复用；上限 K，零 backing store。
+        this._dr_preload_pool = new Map();
         this._layout_gap = 16;              // 页面间垂直间距（与 CSS .dr-zoom-wrapper gap 同步，构建时实测）
         this._layout_pad = 16;              // 滚动容器内边距（与 CSS padding 同步，构建时实测）
         this._prerender_distance = 5;           // 预渲染距离：静止/对称时前后各 N 屏
@@ -927,6 +942,12 @@ class DocumentReaderManager {
         // （与 close 同一理由，_dr_prev_visible 由下一次扫描重建）
         this._dr_annotation_pending.clear();
         this.page_manager = new DocumentReaderPageManager();
+        // 预加载集合同理：骨架随保活视图一起留在后台标签，索引对新文档毫无意义；
+        // 不清理还会占满新标签的预加载名额（上限按集合大小计）。
+        this._dr_annotation_preload_set.clear();
+        this._dr_preload_epoch = (this._dr_preload_epoch || 0) + 1;
+        this._dr_preload_sig = null;
+        this._dr_preload_pool_clear();
         this._zoom_wrapper = null;
         this.is_open = false;
         this._save_ready = false;
@@ -1324,6 +1345,9 @@ class DocumentReaderManager {
         this._dr_prev_visible = null;
         // 懒加载挂起集合同样按文档作废（旧页码在新文档里毫无意义）
         this._dr_annotation_pending.clear();
+        this._dr_annotation_preload_set.clear();
+        this._dr_preload_epoch = (this._dr_preload_epoch || 0) + 1;
+        this._dr_preload_sig = null;
 
         // 渲染线程：关闭文档（丢弃渲染线程侧字节副本与在途请求，worker 保留复用）
         this._render_host?.close_document();

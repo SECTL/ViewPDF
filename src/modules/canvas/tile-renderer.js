@@ -848,6 +848,40 @@ class TileRenderer {
     }
 
     /**
+     * 预加载骨架换页（批注层临近预加载专用）。
+     *
+     * 骨架是懒分配的空网格：全部 tile 无 canvas，网格矩形只由画布尺寸与
+     * TILE_SIZE 决定。尺寸相同就把整张网格连同 tileInfos 交给另一页复用，
+     * 省掉一次 88 格 info 对象 + Map/Set 重建；尺寸不同返回 false，由调用方
+     * 销毁后按新尺寸重建（旧网格绝不能用于新尺寸）。
+     *
+     * 只接受「零内容」骨架：任何一块有 canvas 都说明它已参与过真实渲染，
+     * 像素不能随对象搬到别的页。
+     */
+    rebase_preload({ strokeHistoryRef, getVisibleRect, wrapper, canvasW, canvasH, scale } = {}) {
+        const w = Math.max(1, canvasW || 0);
+        const h = Math.max(1, canvasH || 0);
+        if (this._canvasW !== w || this._canvasH !== h) return false;
+        for (const info of this.tileInfos) {
+            if (info.canvas) return false;
+        }
+        this._destroyed = false;
+        this._strokeHistoryRef = strokeHistoryRef || null;
+        this._getVisibleRectFn = getVisibleRect || null;
+        this._wrapper = wrapper || null;
+        this._lastScale = scale || 1;
+        // 与 destroy() 的清空同口径：旧页的笔画索引/四叉树版本不能带进新页。
+        this._quadtree = null;
+        this._builtStrokeVersion = -1;
+        this._strokeIndex = null;
+        this._strokeIndexVersion = -1;
+        this._strokeVersion = 0;
+        this.dirty.clear();
+        for (const info of this.tileInfos) this.dirty.add(info.key);
+        return true;
+    }
+
+    /**
      * 画布尺寸变化时的网格增删（窗口 resize / 页面尺寸变化）。
      *
      * 与 init_tiles 的本质区别：**保留内容仍然有效的瓦片**。

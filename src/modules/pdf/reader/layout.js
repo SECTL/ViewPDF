@@ -183,6 +183,9 @@ const layout_methods = {
         // 轻量通道的 rAF 可能晚一帧，这一帧里 _dr_update_move_bound /
         // _resize_page_layout 仍会读到旧宽度。
         this._invalidate_base_width_cache();
+        // 预加载窗口的早退签名同样作废：页尺寸变了，同一窗口下的骨架网格
+        // 可能已不匹配，必须重新走一遍差集/网格校验。
+        this._dr_preload_sig = null;
         // 轻量通道：每帧最多一次，拖拽/动画期间保持视觉正确
         if (this._resize_light_raf === null) {
             this._resize_light_raf = requestAnimationFrame(() => {
@@ -448,6 +451,49 @@ const layout_methods = {
     },
 
     /**
+     * 临近页预加载：只给**有笔迹**的页建批注层骨架（TileRenderer + 懒分配
+     * 网格信息，不栅格化笔迹），供页进入视口时由 _init_page_tiles 复用。
+     *
+     * 返回是否新建了骨架。所有拒绝条件都是「预加载不该做」的硬边界：
+     *  - 空笔迹页：永远不因预加载分配画布（懒加载的核心语义）；
+     *  - 已可见/已初始化/已有渲染器：不重复；
+     *  - 未挂载（虚拟化卸载）的页：预加载不负责建 DOM（那是预挂载窗口的职责）；
+     *  - 批注缓存未恢复：此时的 stroke_history 不代表真实内容。
+     */
+    _dr_preload_annotation_layer(page_index) {
+        const pages = this.page_manager?.pages_list;
+        const page_data = pages?.[page_index];
+        if (!page_data || page_data.is_visible || page_data.is_virtualized) return false;
+        if (page_data.render_mode !== 'pdfjs') return false;
+        if (page_data.is_tiles_initialized || page_data.tile_renderer ||
+            page_data._dr_annotation_preloaded) return false;
+        if ((page_data.stroke_history?.length || 0) === 0) return false;
+        if (!page_data.page_element || !page_data._tiles_container) return false;
+        if (!this._cache_ready) return false;
+
+        // 骨架小池优先：方向反转/窗口回摆时同一页的旧骨架还在池里，复用它
+        // （零 backing store 的网格元数据）比销毁后按同样尺寸重建便宜。
+        if (this._dr_preload_pool_take(page_index, page_data)) return true;
+
+        // 临时的「只建骨架」标记：_init_page_tiles 是本方法唯一的建层入口，
+        // 用实例标记而不是改它的签名，其它调用点（可见页/错峰队列/落笔）完全不变。
+        this._dr_preloading_annotation = true;
+        try {
+            this._init_page_tiles(page_index);
+        } finally {
+            this._dr_preloading_annotation = false;
+        }
+        return page_data._dr_annotation_preloaded === true;
+    },
+
+    /** 释放预加载骨架：进小池等待同页复用（语义上旧侧已让路，见 pages-render.js） */
+    _dr_release_preloaded_annotation(page_index) {
+        const page_data = this.page_manager?.pages_list?.[page_index];
+        if (!page_data || !page_data._dr_annotation_preloaded) return;
+        this._dr_preload_pool_put(page_index, page_data);
+    },
+
+    /**
      * 空笔迹页的批注图层最终态：不建画布、不申请 backing store，只落 deferred
      * 标记（首次落笔时由 _ensure_page_tiles 真正初始化）。
      *
@@ -486,6 +532,36 @@ const layout_methods = {
             return;
         }
 
+        // 临近预加载的骨架复用：网格与瓦片信息已在预加载时建好（懒分配，零
+        // backing store），这里只补真正的内容（笔迹栅格化），不重复创建
+        // TileRenderer。预加载之后页宽可能因窗口 resize 变化，网格不匹配时
+        // 骨架作废、走下面的完整重建（否则批注会按旧网格落块）。
+        if (page_data._dr_annotation_preloaded && page_data.tile_renderer) {
+            const el = page_data.page_element;
+            const cur_w = Math.round(parseFloat(el?.style.width) || el?.clientWidth || 800);
+            const cur_h = Math.round(parseFloat(el?.style.height) || el?.clientHeight ||
+                (cur_w / this._get_page_aspect(page_data)));
+            if (page_data._dr_preload_grid_w === cur_w &&
+                page_data._dr_preload_grid_h === cur_h &&
+                page_data.stroke_history.length > 0) {
+                page_data._dr_annotation_preloaded = false;
+                this._dr_annotation_preload_set?.delete(page_index);
+                // 集合被外部改动：早退签名作废，下一帧重新收敛窗口。
+                this._dr_preload_epoch = (this._dr_preload_epoch || 0) + 1;
+                page_data.is_tiles_initialized = true;
+                this._pages_with_tiles.add(page_index);
+                if (this.batch_draw && page_index === this.active_page_index) {
+                    this.batch_draw._tileRenderer = page_data.tile_renderer;
+                }
+                // 与完整初始化路径一致：batch_draw 是笔迹实时预览的宿主，
+                // 预加载页可能是本进程第一个初始化的页（打开文档后立即进入视口）。
+                if (!this.batch_draw) this._init_batch_draw();
+                this._render_page_strokes(page_index);
+                return;
+            }
+            this._dr_release_preloaded_annotation(page_index);
+        }
+
         const tiles_container = page_data._tiles_container;
         if (!tiles_container) return;
 
@@ -496,8 +572,14 @@ const layout_methods = {
 
         tiles_container.style.width = tile_w + 'px';
         tiles_container.style.height = tile_h + 'px';
-        page_data.coord_width = tile_w;
-        page_data.coord_height = tile_h;
+        // 预加载只建骨架：不写批注坐标基准。坐标基准一旦确立，之后（预加载→
+        // 进入视口之间的）窗口 resize 会被 _resize_page_layout 当成批注基准变化
+        // 去缩放笔迹；而不预加载的路径是首次初始化，根本不缩放。留到进入视口时
+        // 由 _resize_page_layout 按当时的宽度确立，两条路径逐项一致。
+        if (!this._dr_preloading_annotation) {
+            page_data.coord_width = tile_w;
+            page_data.coord_height = tile_h;
+        }
 
         // 诊断总闸：drDiag=1 时同时打开 tile 层详细日志与 diag_content_ratio 的
         // GPU 回读。读取一次即缓存（见下方 _diag_verbose 的惰性求值）。
@@ -521,6 +603,17 @@ const layout_methods = {
 
         tile_renderer.init_tiles(tiles_container, this.dr_scale || 1);
         page_data.tile_renderer = tile_renderer;
+
+        // 临近预加载：只建骨架（TileRenderer + 懒分配网格信息，零 backing
+        // store），不标记已初始化、不栅格化笔迹 —— 页进入视口时由上面的复用
+        // 分支补内容。空笔迹页在上面已提前返回，永远不会走到这里被预加载。
+        if (this._dr_preloading_annotation) {
+            page_data._dr_annotation_preloaded = true;
+            page_data._dr_preload_grid_w = tile_w;
+            page_data._dr_preload_grid_h = tile_h;
+            return;
+        }
+
         page_data.is_tiles_initialized = true;
         this._pages_with_tiles.add(page_index);
 
@@ -624,6 +717,14 @@ const layout_methods = {
         const tiles_container = page_data._tiles_container;
         if (tiles_container) tiles_container.innerHTML = '';
         page_data.is_tiles_initialized = false;
+        // 预加载骨架一并作废：标志若残留，下次 _init_page_tiles 会以为网格还
+        // 在而跳过创建（tile_renderer 已为 null），批注永远建不起来。
+        page_data._dr_annotation_preloaded = false;
+        page_data._dr_preload_grid_w = 0;
+        page_data._dr_preload_grid_h = 0;
+        this._dr_annotation_preload_set?.delete(page_index);
+        // 集合被外部改动：早退签名作废（见 _dr_preload_near_annotation_layers）。
+        this._dr_preload_epoch = (this._dr_preload_epoch || 0) + 1;
         this._pages_with_tiles.delete(page_index);
         this._dr_diag('destroy', { page: page_index + 1, hist: page_data.stroke_history.length });
     },
@@ -632,6 +733,7 @@ const layout_methods = {
         for (let i = 0; i < this.page_manager.pages_list.length; i++) {
             this._destroy_page_tiles(i);
         }
+        this._dr_preload_pool_clear();
     },
 
     /** 刷新容器矩形缓存（可见性判定与 tile 可见键共用的唯一入口） */

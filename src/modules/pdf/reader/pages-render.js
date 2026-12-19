@@ -12,6 +12,20 @@ import { NAV_PRERENDER_DISTANCE } from './constants.js';
 // 预算 → 后栅格化的驱逐先前的，用户到达时几乎全部已被驱逐（白栅格化 + 驱逐）。
 const PRERENDER_CACHE_SHARE = 0.5;
 
+/**
+ * 批注层临近预加载（只针对**有笔迹**的页）。
+ *
+ * 窗口 N = 2：阅读器一屏通常 1~2 页，以视口中心页为圆心 ±2 页正好覆盖
+ * 「下一屏 + 再下一屏的入口」；它比近邻预挂载窗口（±5）更窄，所以窗口内的页
+ * 必然已有 DOM（预加载只建骨架，不负责挂载）。再大就退化成整章铺开。
+ *
+ * 上限 K = 3：每页骨架是一个 TileRenderer + 网格信息（4K 页 88 块，懒分配
+ * 不申请 backing store）。3 页把「单方向前 2 页」之外的波动（静止窗口两侧、
+ * 方向反转的过渡帧）也限制在常量级，避免 4K 下整页瓦片开销随窗口线性增长。
+ */
+const ANNOTATION_PRELOAD_SPAN = 2;
+const ANNOTATION_PRELOAD_MAX = 3;
+
 const pages_render_methods = {
     /** 手动检查每页是否在视口中（用 offsetTop 数学推算，避免 getBoundingClientRect 布局抖动）
      *
@@ -324,6 +338,12 @@ const pages_render_methods = {
             this._pending_far_target = -1;
         }
 
+        // 批注层临近预加载（只针对有笔迹页）：不等页进入视口，在每一帧可见性
+        // 扫描（含运动中的 visible_only 补扫）里收敛一次窗口。放在 active 页
+        // 同步之后：中心页与本帧方向都已确定。
+        this._dr_preload_near_annotation_layers(
+            nearest_page >= 0 ? nearest_page : this.active_page_index, dir);
+
         // 去抖文档级 cleanup（滚动停止约 3 秒后释放 PDF.js 内部缓存）
         const active_folder = this._get_active_folder();
         if (active_folder?.pdfDoc?.cleanup) {
@@ -370,6 +390,174 @@ const pages_render_methods = {
             // 缓存未就绪时保留登记，下一次扫描重试。
             if (this._dr_resolve_empty_annotation(pd)) pending.delete(i);
         }
+    },
+
+    /**
+     * 批注层临近预加载的窗口收敛（每次可见性扫描跑一次，含运动中的补扫）。
+     *
+     * 只碰**有笔迹**的页（判据在 _dr_preload_annotation_layer），空笔迹页永远
+     * 不会因预加载而分配画布。窗口以视口中心页为圆心前后各 N 页，数量上限 K。
+     *
+     * 方向策略：
+     *  - 本帧有位移（dir≠0）时只铺方向前方 N 页；反方向已预加载的页在下方
+     *    差集里被释放 —— 方向反转时旧侧整体让路，不会两个方向同时铺。
+     *  - 静止时两侧交替（前 1、后 1、前 2、后 2），K 截断。
+     *
+     * 成本：骨架 = TileRenderer + 懒分配网格信息，不栅格化笔迹（那一步留给
+     * 页进入视口后的 _init_page_tiles 复用分支）。每帧最多新增 K 页、且集合
+     * 已满时零新增，所以运动中调用也便宜。
+     */
+    _dr_preload_near_annotation_layers(center, dir) {
+        const preload = this._dr_annotation_preload_set;
+        const pages = this.page_manager?.pages_list;
+        if (!preload || !pages || center < 0 || center >= pages.length) return;
+        // 打开期几何为 0（建骨架会得到错位网格）；批注缓存未恢复时笔迹为空，
+        // 预加载会把有笔迹页误判成空页。两者都等下一次扫描。
+        if (this._open_prerender_locked || !this._cache_ready) {
+            // 条件解除后同一个窗口必须重跑一遍（不能命中早退签名）。
+            this._dr_preload_sig = null;
+            return;
+        }
+
+        // 窗口未变化时整段早退：上一轮已对同一个 (center, dir, 页数) 完整收敛，
+        // 且预加载集合自那以后没有被外部改动（进入视口的消费、销毁、清空都会
+        // 推进 epoch）→ 没有差集可做，也没有目标可补。
+        // 每帧扫描都会调用本方法，而绝大多数帧窗口不变，这一段是纯重复工作。
+        const sig = center + '|' + dir + '|' + pages.length;
+        if (this._dr_preload_sig === sig &&
+            this._dr_preload_sig_epoch === (this._dr_preload_epoch || 0)) {
+            return;
+        }
+
+        const span = ANNOTATION_PRELOAD_SPAN;
+        const max = ANNOTATION_PRELOAD_MAX;
+        const forward = dir !== 0 ? (dir > 0 ? 1 : -1) : 1;
+        // 实例级复用数组：每帧 new 一次 targets/快照在 120–240Hz 的扫描里是纯 GC 压力。
+        const targets = this._dr_preload_targets || (this._dr_preload_targets = []);
+        targets.length = 0;
+        for (let d = 1; d <= span; d++) {
+            const i = center + forward * d;
+            if (i >= 0 && i < pages.length) targets.push(i);
+        }
+        if (dir === 0) {
+            for (let d = 1; d <= span; d++) {
+                const i = center - forward * d;
+                if (i >= 0 && i < pages.length) targets.push(i);
+            }
+        }
+
+        // 让路与补位交错：每释放一页就立刻按优先级补位。最终集合与「先全部
+        // 释放再补」是同一个固定点，但小池命中发生在旧侧入池之前 —— 池恰好
+        // 装着「下一次反转要用的那侧」时，不会被刚释放的页挤掉。
+        this._dr_preload_cursor = 0;
+        const scratch = this._dr_preload_scratch || (this._dr_preload_scratch = []);
+        scratch.length = 0;
+        for (const i of preload) scratch.push(i);
+        let released = 0;
+        while (true) {
+            while (this._dr_preload_cursor < targets.length) {
+                if (preload.size >= max) break;
+                const i = targets[this._dr_preload_cursor++];
+                if (preload.has(i)) continue;
+                if (this._dr_preload_annotation_layer(i)) preload.add(i);
+            }
+            if (released >= scratch.length) break;
+            const i = scratch[released++];
+            if (targets.includes(i)) continue;
+            if (pages[i]?.is_visible) continue;
+            this._dr_release_preloaded_annotation(i);
+        }
+
+        this._dr_preload_sig = sig;
+        this._dr_preload_sig_epoch = this._dr_preload_epoch || 0;
+    },
+
+    /**
+     * 预加载骨架小池（page_index → { renderer, w, h }，最多 K 条）。
+     *
+     * 为什么池化：骨架是纯网格元数据（懒分配，全部 tile 无 canvas）。方向反转时
+     * 旧侧整体让路，下一次反转回来又要按相同页尺寸重建同一张 88 格网格。池里只存
+     * 「已从页上摘除」的空骨架 —— 语义上旧侧已经让路（页上 tile_renderer 为 null、
+     * 标志复位、集合摘除），对象留给同页复用。
+     *
+     * 上限 K：与并发骨架数同一个常数，最坏多占 K 份空网格元数据（零 backing store）。
+     * 池按 page_index 保留：只有回到同一页才命中；尺寸不一致时当场销毁（旧网格
+     * 绝不能用于新尺寸，否则批注按旧网格落块）。
+     */
+    _dr_preload_pool_take(page_index, page_data) {
+        const pool = this._dr_preload_pool;
+        if (!pool || pool.size === 0) return false;
+        const entry = pool.get(page_index);
+        if (!entry) return false;
+        pool.delete(page_index);
+        const el = page_data.page_element;
+        const w = Math.round(parseFloat(el?.style?.width) || el?.clientWidth || 800);
+        const h = Math.round(parseFloat(el?.style?.height) || el?.clientHeight ||
+            (w / this._get_page_aspect(page_data)));
+        const renderer = entry.renderer;
+        if (entry.w !== w || entry.h !== h ||
+            typeof renderer.rebase_preload !== 'function' ||
+            !renderer.rebase_preload({
+                strokeHistoryRef: page_data.stroke_history,
+                getVisibleRect: () => this._get_page_visible_rect(page_index),
+                wrapper: page_data._tiles_container,
+                canvasW: w,
+                canvasH: h,
+                scale: this.dr_scale || 1,
+            })) {
+            renderer.destroy();
+            return false;
+        }
+        page_data.tile_renderer = renderer;
+        page_data._dr_annotation_preloaded = true;
+        page_data._dr_preload_grid_w = w;
+        page_data._dr_preload_grid_h = h;
+        return true;
+    },
+
+    /** 骨架进池（见 _dr_preload_pool_take）。从页上摘除的动作在这里完成。 */
+    _dr_preload_pool_put(page_index, page_data) {
+        const renderer = page_data.tile_renderer;
+        const w = page_data._dr_preload_grid_w;
+        const h = page_data._dr_preload_grid_h;
+        // 先摘除：页状态与集合都回到「未预加载」，让路的语义与直接销毁时逐项一致。
+        page_data.tile_renderer = null;
+        page_data._dr_annotation_preloaded = false;
+        page_data._dr_preload_grid_w = 0;
+        page_data._dr_preload_grid_h = 0;
+        this._dr_annotation_preload_set?.delete(page_index);
+        this._dr_preload_epoch = (this._dr_preload_epoch || 0) + 1;
+        const pool = this._dr_preload_pool;
+        // 只有「零内容」的骨架能换页/回池：任何一块有 canvas 都意味着它已参与
+        // 过真实渲染，像素不能随对象搬走。
+        const empty = renderer && renderer.tileInfos &&
+            renderer.tileInfos.every((info) => !info.canvas);
+        if (!renderer || !pool || !w || !h || !empty ||
+            typeof renderer.rebase_preload !== 'function') {
+            renderer?.destroy?.();
+            return;
+        }
+        const prev = pool.get(page_index);
+        if (prev) {
+            pool.delete(page_index);
+            prev.renderer.destroy();
+        }
+        // 不占已卸载页的 DOM：容器引用由下一次 take 重新绑定。
+        renderer._wrapper = null;
+        pool.set(page_index, { renderer, w, h });
+        while (pool.size > ANNOTATION_PRELOAD_MAX) {
+            const oldest = pool.keys().next().value;
+            pool.get(oldest).renderer.destroy();
+            pool.delete(oldest);
+        }
+    },
+
+    /** 关文档/切标签时连同骨架池一起释放。 */
+    _dr_preload_pool_clear() {
+        const pool = this._dr_preload_pool;
+        if (!pool || pool.size === 0) return;
+        for (const entry of pool.values()) entry.renderer.destroy();
+        pool.clear();
     },
 
     /** 主动预加载 keep_distance 范围内的图片（避免滚动到时白屏） */
