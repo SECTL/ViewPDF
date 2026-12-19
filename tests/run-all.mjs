@@ -67,6 +67,8 @@ const GROUPS = {
     'zoom-commit-optimize.mjs',      // 缩放期提交：画布换帧 / 离屏 idle 换帧 / 不重复回贴 / 暂停预渲染（执行型）
     'mount-gate.mjs',
     'annotation-canvas-lazy.mjs',     // 批注画布懒加载：运动期零画布 / 收尾立即解析 / 笔迹不丢 / 输出等价（执行型）
+    'annotation-canvas-preload.mjs',  // 批注层临近预加载：只预加载有笔迹的临近页 / 方向优先 / 骨架复用 / 输出等价（执行型）
+    'annotation-canvas-preload-perf.mjs', // 4K×88 格固定轨迹：窗口早退 / 骨架池 / 零每帧分配 / 加权分上限（执行型）
     'move-cursor-icon.mjs',
     'fullscreen-button.mjs',
     'oobe-titlebar.mjs',
@@ -103,6 +105,7 @@ const GROUPS = {
     'recent-time-group.mjs',
     'page-center-x.mjs',
     'developer-mode-toggle.mjs',
+    'dev-high-pressure.mjs',        // 开发者高压模式：设备像素 ×2、CSS 几何零变化、预算/回放/9 locale（执行型）
     'update-resolve.mjs',
     'settings-update-i18n-probe.mjs', // 设置/配置回放/更新检查/i18n 深度探针（执行型，191 条）
     'stroke-width-scale.mjs',
@@ -133,6 +136,7 @@ const GROUPS = {
   ],
   mutation: [
     'perf-tier-mutation.mjs',
+    'dev-high-pressure-mutation.mjs', // 高压模式守卫的变异自检（31 项）
     'extreme-low-spec-mutation.mjs',   // 极低配置守卫的变异自检（16 项）
     'page-base-width-cache-mutation.mjs', // 基准页宽缓存守卫的变异自检（6 项）
     'reader-offpage-pan-mutation.mjs',
@@ -144,6 +148,8 @@ const GROUPS = {
     'annotate-pinch-blank-probe-mutation.mjs', // 批注捏合收尾守卫的变异自检（13 项）
     'mount-gate-mutation.mjs',
     'annotation-canvas-lazy-mutation.mjs', // 批注画布懒加载守卫的变异自检（18 项）
+    'annotation-canvas-preload-mutation.mjs', // 批注层临近预加载守卫的变异自检（17 项）
+    'annotation-canvas-preload-perf-mutation.mjs', // 预加载性能守卫的变异自检（10 项）
     'move-cursor-icon-mutation.mjs',
     'fullscreen-button-mutation.mjs',
     'oobe-titlebar-mutation.mjs',
