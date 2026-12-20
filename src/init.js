@@ -12,8 +12,11 @@ import * as Eraser from './modules/eraser/eraser.js';
 // 开发者打开控制台就是为了在**还没进设置面板**的时候改版本看效果。
 // 本模块无副作用（除注册全局），挂进来没有代价。
 import './modules/build-identity.js';
+// 缩放白屏探针：只在控制台命令开启后才跑（默认零成本），见模块头注释。
+import { init_zoom_blank_probe } from './modules/perf/zoom-blank-probe.js';
 
 console.log('[init] module loaded, readyState:', document.readyState);
+init_zoom_blank_probe();
 
 let currentView = 'recent'; // 'recent' | 'starred'
 
@@ -54,9 +57,8 @@ window.addEventListener('unhandledrejection', (e) => {
     if (r && r.name === 'RenderingCancelledException') e.preventDefault();
 });
 
-// pdf.js 改为首次打开文档时动态加载（main_wait_pdfjs）：启动期它通常还没加载，
-// 此时调用 init_pdfjs 只会 console.warn「PDF.js 库未加载」。等真正用到时
-// wait_pdfjs 会在库就绪后自己完成 workerSrc / verbosity 配置。
+// pdf.js 由 main_preload_pdfjs 在启动空闲时统一预加载（见 main_init_all）。
+// 若此刻已经就绪（预加载先于本段执行 / 测试环境），立即配置 workerSrc 与 verbosity。
 if (window.pdfjsLib) window.main_init_pdfjs();
 
 // 初始化缓存路径（并行获取）
@@ -1038,6 +1040,10 @@ async function main_init_all() {
 
         // 绑定事件
         main_setup_events();
+
+        // pdf.js 在启动期统一预加载（idle 调度，不抢首屏）：首次打开文档
+        // 不再付 100ms 级的模块解析成本；预加载失败仍由 main_wait_pdfjs 重试。
+        window.main_preload_pdfjs?.();
 
         // 注册退出保存流程（Rust 拦截关闭 → 保存批注/位置 → 确认退出）
         init_app_close_flow();

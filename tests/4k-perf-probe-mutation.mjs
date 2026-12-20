@@ -79,7 +79,7 @@ const MUTATIONS = [
     {
         label: '退化重试恢复无条件全量重读页位置',
         file: F.pagesRender,
-        mutate: (t) => rep(t, '                if (this._page_positions.stale) this._batch_read_page_positions();',
+        mutate: (t) => rep(t, '                this._refresh_stale_page_positions();',
             '                this._batch_read_page_positions();'),
         expect: '退化重试不再每次全量重读页位置',
     },

@@ -33,6 +33,29 @@ import {
     is_password_error,
 } from './modules/pdf/pdf-password.js';
 import { create_doc_info_dialog } from './modules/pdf/doc-info.js';
+import {
+    open_trace,
+    open_trace_arm,
+    open_trace_disarm,
+    open_trace_dump,
+    open_trace_is_enabled,
+    open_trace_report,
+    open_trace_resume,
+} from './modules/perf/open-trace.js';
+
+// 打开链路探针：默认关闭，dev-tools/perf/stream-load-probe.js 在控制台开启。
+// resume 读一次 localStorage，开启状态可跨重启；关闭时打点只有一次布尔判断。
+if (typeof window !== 'undefined') {
+    open_trace_resume();
+    window.__vpOpenTrace = {
+        arm: open_trace_arm,
+        disarm: open_trace_disarm,
+        dump: open_trace_dump,
+        report: open_trace_report,
+        mark: open_trace,
+        enabled: open_trace_is_enabled,
+    };
+}
 
 // PDF.js 附属资源基址（标准字体 / CMaps），随应用打包在 modules/pdf 下。
 // 不提供则 useSystemFonts:false 时标准字体（Helvetica/Times/Courier 等）页无法正确渲染，
@@ -143,9 +166,33 @@ function main_init_pdfjs() {
 // 共享的动态加载 Promise：两个标签同时打开文档时只 import 一次。
 let _pdfjs_load_promise = null;
 
+/**
+ * 启动期预加载 pdf.js（空闲时执行，不抢首屏）。
+ *
+ * 与 main_wait_pdfjs 共用同一个动态 import promise：预加载还在飞时用户就打开了
+ * 文档，main_wait_pdfjs 等的是同一份，不会重复解析。失败时清掉 promise，
+ * 首次打开仍会重试。
+ */
+function main_preload_pdfjs() {
+    if (window.pdfjsLib || _pdfjs_load_promise) return _pdfjs_load_promise;
+    const start = () => {
+        if (window.pdfjsLib || _pdfjs_load_promise) return;
+        _pdfjs_load_promise = import('./modules/pdf/pdf.min.mjs')
+            .then(() => { DocLoader.init_pdfjs(); })
+            .catch((e) => {
+                console.error('[pdf] pdf.js 预加载失败:', e);
+                _pdfjs_load_promise = null;   // 允许首次打开时重试
+            });
+    };
+    // idle 调度：启动期的布局/首绘优先；timeout 保证忙时也会开始。
+    if (typeof requestIdleCallback === 'function') requestIdleCallback(start, { timeout: 2000 });
+    else setTimeout(start, 200);
+    return null;
+}
+
 async function main_wait_pdfjs(maxWait = 10000) {
-    // pdf.js 不再随启动 eager 加载（index.html 已移除那个模块脚本）：主页交互
-    // 不需要它，第一次真正打开文档时才付解析成本，main_wait_pdfjs 本就是等待式接口。
+    // pdf.js 由启动期的 main_preload_pdfjs 统一预加载；这里保留等待式接口，
+    // 预加载未完成（或失败重试）时仍然自己发起同一份动态 import。
     if (!window.pdfjsLib) {
         if (!_pdfjs_load_promise) {
             _pdfjs_load_promise = import('./modules/pdf/pdf.min.mjs').catch((e) => {
@@ -969,6 +1016,7 @@ async function main_get_pdf_source(filePath) {
     const core = window.__TAURI__?.core;
     if (core?.invoke) {
         try {
+            window.__vpOpenTrace?.mark?.('source:start');
             // 采样指纹与流服务并行启动：O(1) 读 ~1MB，打开流程稍后（建 folder 时）结算。
             // 失败只退回路径 id，不阻断打开。
             const fingerprintPromise = core.invoke('file_fingerprint', { path: filePath })
@@ -1000,6 +1048,7 @@ async function main_get_pdf_source(filePath) {
                     }
                 };
                 const hashPromise = computeHash();
+                window.__vpOpenTrace?.mark?.('source:ready', { size, ranged: true, path: filePath });
                 return { url, size, chunkSize: pdfjs_range_chunk(size), hashPromise, fingerprintPromise };
             }
         } catch (e) {
@@ -1007,6 +1056,7 @@ async function main_get_pdf_source(filePath) {
         }
     }
     const payload = await main_load_pdf_bytes(filePath);
+    window.__vpOpenTrace?.mark?.('source:ready', { size: payload.bytes?.length || 0, ranged: false, path: filePath });
     return { data: payload.bytes, md5: payload.md5 };
 }
 
@@ -1591,6 +1641,7 @@ function main_setup_pdf_file_open() {
 const PDF_INITIAL_RENDER_PAGES = 20;
 
 async function main_load_pdf_from_path(filePath, autoOpen = false) {
+    window.__vpOpenTrace?.mark?.('open:start', { file: String(filePath || '').split(/[\\/]/).pop() || '' });
     if (currentSourceId) {
         main_save_current_source_data();
     }
@@ -1916,6 +1967,7 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
     
     try {
         const pdfReady = await main_wait_pdfjs();
+        window.__vpOpenTrace?.mark?.('pdfjs:ready', { ok: !!pdfReady });
         if (!pdfReady) {
             main_hide_loading_overlay();
             console.error('PDF.js 库加载超时');
@@ -1964,6 +2016,8 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
         // 必须先抄下来。早先这里直接读 pdfSource.size，等于每次打开 PDF 都抛
         // TypeError，落入下方 catch 变成「导入失败」弹窗。
         const sourceSize = pdfSource.size || 0;
+        // 文档解析的起点：与 document:ready 配对，把「等传输」和「解析」分开。
+        window.__vpOpenTrace?.mark?.('document:start');
         try {
             loadedPdfDoc = await pdfjsLib.getDocument({
                 // URL 路径：pdf.js 自己按 Range 拉。disableStream 是关键：让 pdf.js
@@ -2003,6 +2057,7 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
         }
         main_attach_pdf_source(loadedPdfDoc, pdfSource);
         pdfSource = null;
+        window.__vpOpenTrace?.mark?.('document:ready', { pages: loadedPdfDoc.numPages });
         console.log('PDF加载成功，页数:', loadedPdfDoc.numPages);
         
         const totalPages = loadedPdfDoc.numPages;
@@ -2012,6 +2067,7 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
         // 并行优化：仅读取首页真实尺寸（1 次 getPage，极快），其余页按首页尺寸估算；
         // reader.open 立即用真实首页尺寸渲染首屏，剩余真实尺寸由 reader 在后台并行回填。
         const firstInfo = await get_pdf_page_info(loadedPdfDoc, 1, docNumber);
+        window.__vpOpenTrace?.mark?.('page1:ready', { w: firstInfo.width, h: firstInfo.height });
         const pages = new Array(totalPages);
         pages[0] = firstInfo;
         for (let i = 1; i < totalPages; i++) {
@@ -2029,6 +2085,7 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
 
         const fileFingerprint = fingerprintPromise
             ? await fingerprintPromise.catch(() => null) : null;
+        window.__vpOpenTrace?.mark?.('fingerprint:ready', { valid: !!fileFingerprint });
         const folder = {
             name: fileName,
             pages: pages,
@@ -2079,6 +2136,7 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
         window.main_add_recent_file?.(filePath);
         
         // 导入完成：填充占位标签并打开（首屏立即渲染；剩余页尺寸后台并行回填）
+        window.__vpOpenTrace?.mark?.('folder:ready', { pages: totalPages });
         main_finish_import_view(_importIdx, folder, autoOpen);
     } catch (error) {
         if (loadedPdfDoc) {
@@ -2848,6 +2906,31 @@ async function main_ask_system_font_fallback(folder) {
     dialog.showModal();
 }
 
+/**
+ * 字体探测要解析 1–3 页文字层：推迟到首帧提交之后再做，避免与首屏渲染
+ * 抢主线程和 pdf.js worker。用 idle 轮询 `_pending_first_render`，
+ * 文档已被换掉则放弃（提示只属于那个文档）。
+ */
+function main_ask_font_fallback_after_first_render(folder) {
+    const reader = window.documentReaderManager;
+    const schedule = (fn) => {
+        if (typeof requestIdleCallback === 'function') requestIdleCallback(fn, { timeout: 2000 });
+        else setTimeout(fn, 200);
+    };
+    let attempts = 0;
+    const attempt = () => {
+        if (!reader) return;
+        // 打开还在进行（或首帧未提交）：等下一次空闲，最多重排 20 次（约几十秒上限）。
+        if ((!reader.is_open || reader._pending_first_render) && ++attempts < 20) {
+            schedule(attempt);
+            return;
+        }
+        if (reader._active_folder !== folder) return;
+        main_ask_system_font_fallback(folder);
+    };
+    schedule(attempt);
+}
+
 function main_finish_import_view(idx, folder, autoOpen) {
     const reader = window.documentReaderManager;
     if (idx >= 0 && state.fileList[idx]) {
@@ -2859,7 +2942,7 @@ function main_finish_import_view(idx, folder, autoOpen) {
         if (reader) {
             reader._loading_index = null;
             reader.open(idx);
-            main_ask_system_font_fallback(ph);
+            main_ask_font_fallback_after_first_render(ph);
         }
     } else {
         // 非 autoOpen：沿用原行为（仅入列，autoOpen 才打开）；
@@ -2868,7 +2951,7 @@ function main_finish_import_view(idx, folder, autoOpen) {
         state.fileList.push(folder);
         if (autoOpen && reader) {
             reader.open(state.fileList.length - 1);
-            main_ask_system_font_fallback(folder);
+            main_ask_font_fallback_after_first_render(folder);
         }
     }
 }
@@ -4605,6 +4688,7 @@ window.main_update_move_bound = main_update_move_bound;
 window.main_update_pen_style = main_update_pen_style;
 window.main_update_canvas_transform = main_update_canvas_transform;
 window.main_init_pdfjs = main_init_pdfjs;
+window.main_preload_pdfjs = main_preload_pdfjs;
 window.main_hide_window = main_hide_window;
 window.main_toggle_maximize = main_toggle_maximize;
 window.main_toggle_fullscreen = main_toggle_fullscreen;

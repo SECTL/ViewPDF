@@ -11,6 +11,9 @@ const ORIG = fs.readFileSync(SRC, 'utf8').replace(/\r\n/g, '\n');
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-mut-'));
 fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
 fs.copyFileSync(HARNESS, path.join(tmpDir, HARNESS));
+// 宿主 import 的依赖：缺了它整份 harness 加载失败，所有变异都「没抓到」。
+fs.mkdirSync(path.join(tmpDir, 'src/modules/perf'), { recursive: true });
+fs.copyFileSync('src/modules/perf/open-trace.js', path.join(tmpDir, 'src/modules/perf/open-trace.js'));
 const dst = path.join(tmpDir, SRC);
 fs.mkdirSync(path.dirname(dst), { recursive: true });
 

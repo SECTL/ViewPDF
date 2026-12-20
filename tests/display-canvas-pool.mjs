@@ -35,6 +35,7 @@ const end = SRC.indexOf('\nconst documentReaderManager = new DocumentReaderManag
 if (start < 0 || end < 0) throw new Error('找不到类边界');
 const window = { state: {}, DRAW_CONFIG: {}, innerWidth: 1600, innerHeight: 900 };
 let reallocs = 0;
+let wipes = [];
 const document = {
     getElementById: () => null,
     createElement(tag) {
@@ -46,7 +47,12 @@ const document = {
             set width(v) { if (v !== w) reallocs++; w = v; },
             get height() { return h; },
             set height(v) { if (v !== h) reallocs++; h = v; },
-            getContext() { return { setTransform() {}, drawImage() {} }; },
+            getContext() {
+                return {
+                    setTransform() {}, drawImage() {},
+                    fillRect(x, y, w, h) { wipes.push([x, y, w, h]); },
+                };
+            },
             removeChild() {},
         };
     },
@@ -74,10 +80,13 @@ console.log('=== 1. _acquire / _release_display_canvas ===');
     eq('归还后池里有 1 块', r._display_canvas_pool.length, 1);
     eq('字节计数正确', r._display_canvas_pool_bytes, 1960 * 2774 * 4);
 
+    wipes = [];
     const c2 = r._acquire_display_canvas(1960, 2774);
     ok('同尺寸取用复用同一块画布', c1 === c2);
     eq('复用不触发任何重分配', reallocs, 2);
     eq('取用后池已空', r._display_canvas_pool.length, 0);
+    ok('复用前抹掉旧页像素（否则会闪现别的页面内容）',
+        wipes.some(([x, y, w, h]) => x === 0 && y === 0 && w === 1960 && h === 2774));
 
     r._release_display_canvas(c2);
     const before = r._display_canvas_pool.length;

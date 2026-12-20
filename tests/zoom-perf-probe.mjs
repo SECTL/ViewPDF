@@ -806,6 +806,12 @@ for (const u of UNITS) {
 // 这不是重复排定时器：_dr_schedule_disable_smooth_transform 已有「id 非空
 // 只后移截止时间、不重建」的合并逻辑；且批注模式只剩一指按住时，
 // onPinchCompleted 的收尾分支不会执行，收尾里的这一次调度是唯一的释放点。
+//
+// timer_arm 29→41（2026-12 有界等待）：_await_bounded 给每个外部 await
+// （渲染线程 open/render、主线程 getPage/render）注册一个超时定时器，完成时
+// 清除；arm 与 clear 各计一次，故每个等待 +2（本轨迹 6 个）。换的是「promise
+// 永不落地时 finally 仍会执行、_render_in_flight 归还」，没有它几个卡死请求
+// 之后整份文档都排在槽位闸门前（整屏空白）。只改本项、total 不动。
 const BASELINE = {
     total: 99671,
     units: {
@@ -829,7 +835,7 @@ const BASELINE = {
         move_bound_compute: 14,
         mark_interaction: 12,
         gesture_mark: 12,
-        timer_arm: 29,
+        timer_arm: 41,
         visibility_scan: 20,
     },
 };

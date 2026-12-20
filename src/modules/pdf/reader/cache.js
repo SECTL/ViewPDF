@@ -80,6 +80,25 @@ const cache_methods = {
         if (canvas.height) canvas.height = 0;
     },
 
+    /**
+     * 抹掉池化画布上的旧像素。
+     *
+     * 池化画布保留着上一页的整页内容；取用后它会先挂到新页面上，异步渲染完成
+     * 前用户看到的就是别的页面的图（"错用其他页面内容"的闪现）。fillRect 不重
+     * 分配 backing store，成本远低于一次 ~200ms 的重分配；白底与 PDF 纸张一致
+     * （alpha:false 下 clearRect 是黑色，更突兀）。
+     */
+    _wipe_display_canvas(c) {
+        if (!c || !(c.width > 0) || !(c.height > 0)) return;
+        try {
+            const g = c.getContext('2d', { alpha: false });
+            if (!g || typeof g.fillRect !== 'function') return;
+            g.setTransform(1, 0, 0, 1, 0, 0);
+            g.fillStyle = '#ffffff';
+            g.fillRect(0, 0, c.width, c.height);
+        } catch (_) { /* 取不到上下文：保持旧行为 */ }
+    },
+
     /** 取一块已按 (w,h) 分配好 backing store 的显示画布；复用时绝不重赋
      *  width/height——那会重新分配，正是要消掉的开销。池空才新建（唯一一次分配）。 */
     _acquire_display_canvas(w, h) {
@@ -96,6 +115,7 @@ const cache_methods = {
                 // 旧路径会再插一块白底画布盖住真正的内容。
                 c.className = 'doc-reader-pdf-canvas';
                 c.style.background = '';
+                this._wipe_display_canvas(c);
                 return c;
             }
         }
@@ -108,6 +128,7 @@ const cache_methods = {
             s.__pooled = false;
             s.className = 'doc-reader-pdf-canvas';
             s.style.background = '';
+            this._wipe_display_canvas(s);
             return s;
         }
         const c = document.createElement('canvas');
@@ -305,6 +326,8 @@ const cache_methods = {
             this._enforce_canvas_budget();
             this._bitmap_l2_trim_under_pressure();
         }
+        // 聚合纹理压力：90% 起清理过时缓存，清理后仍超上限才关缓存（内部节流）。
+        this._check_texture_pressure?.();
     },
 
     _bitmap_cache_delete(page_index) {
@@ -442,6 +465,9 @@ const cache_methods = {
      */
     _bitmap_l2_capture(page_index, entry) {
         if (!(this._bitmap_l2_max_bytes > 0)) return;
+        // 连续滑动/缩放期间不编码（与留档同口径）：PNG 编码是主线程 CPU，
+        // 运动帧优先给渲染。翻页动画例外（动画中主线程空闲，回翻很常见）。
+        if (this._dr_motion_active?.() === true && this._dr_flip_anim_timer == null) return;
         if (!entry || entry.placeholder) return;   // 0.5x 占位不值得进 L2（回贴也只是糊图）
         // 亚 1x 的运动位图同样不进：L2 的消费者是「停稳后回访」，而停稳后的目标
         // DPR 恒 ≥ 1（dprMin 默认 1），0.75x 的副本按参数根本匹配不上。4K 下

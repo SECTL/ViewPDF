@@ -39,8 +39,8 @@ const M = [
     {
         label: '换帧后归还的是新画布而不是旧画布（池被污染）',
         expect: '旧画布已归还池',
-        from: '                    page_data.pdf_canvas = fresh;\n                    this._release_display_canvas(canvas);',
-        to: '                    page_data.pdf_canvas = fresh;\n                    this._release_display_canvas(fresh);',
+        from: '                    page_data.pdf_canvas = fresh;\n                    page_data._dr_canvas_painted = false;\n                    this._release_display_canvas(canvas);',
+        to: '                    page_data.pdf_canvas = fresh;\n                    page_data._dr_canvas_painted = false;\n                    this._release_display_canvas(fresh);',
     },
     {
         label: '换帧后仍往旧画布上绘制（新画布永远空白）',

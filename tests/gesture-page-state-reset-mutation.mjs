@@ -20,20 +20,20 @@ const M = [
     {
         label: '离屏不复位占位资格',
         expect: '占位资格复位（回视可重新发起 0.5x 占位）',
-        from: '        page_data._dr_placeholder_done = false;\n        page_data.pdf_render_inflight = null;\n        this._dr_cancel_page_deferred_commit(page_index);',
-        to: '        page_data.pdf_render_inflight = null;\n        this._dr_cancel_page_deferred_commit(page_index);',
+        from: '        page_data._dr_placeholder_done = false;\n        page_data.pdf_render_inflight = null;',
+        to: '        page_data.pdf_render_inflight = null;',
     },
     {
         label: '离屏不清除在途参数快照',
         expect: '在途参数快照清除',
-        from: '        page_data._dr_placeholder_done = false;\n        page_data.pdf_render_inflight = null;\n        this._dr_cancel_page_deferred_commit(page_index);',
-        to: '        page_data._dr_placeholder_done = false;\n        this._dr_cancel_page_deferred_commit(page_index);',
+        from: '        page_data._dr_placeholder_done = false;\n        page_data.pdf_render_inflight = null;',
+        to: '        page_data._dr_placeholder_done = false;',
     },
     {
         label: '离屏不丢弃挂起提交',
         expect: '挂起表已清空',
-        from: '        page_data._dr_placeholder_done = false;\n        page_data.pdf_render_inflight = null;\n        this._dr_cancel_page_deferred_commit(page_index);',
-        to: '        page_data._dr_placeholder_done = false;\n        page_data.pdf_render_inflight = null;',
+        from: '        page_data._dr_blank_soft_at = 0;\n        this._dr_cancel_page_deferred_commit(page_index);',
+        to: '        page_data._dr_blank_soft_at = 0;',
     },
     {
         label: '虚拟化卸载不丢弃挂起提交',

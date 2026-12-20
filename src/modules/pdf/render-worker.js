@@ -310,7 +310,33 @@ self.onmessage = async (e) => {
                     await task_promise;
                     render_tasks.delete(req);
 
-                    const bitmap = canvas.transferToImageBitmap();
+                    // transferToImageBitmap 可能失败（GPU 上下文丢失 / 纹理内存压力 /
+                    // 位图构造失败）。失败时先试复制式 createImageBitmap：
+                    // transfer 失败通常只发生在 GPU 侧的移交上，而画布内容在失败时
+                    // 通常仍完整；复制路径走另一条构造，且画布不必被重置、可继续复用。
+                    // 两者都失败才放弃：清空整池（池里全是 GPU 纹理，压力下留着只会
+                    // 让下一页继续失败）、清零本画布、不回池，并回带尺寸的错误
+                    // （日志里只有笼统的 construction failed 时无法判断是不是大页）。
+                    let bitmap;
+                    try {
+                        bitmap = canvas.transferToImageBitmap();
+                    } catch (e) {
+                        bitmap = null;
+                        if (typeof createImageBitmap === 'function') {
+                            try { bitmap = await createImageBitmap(canvas); } catch (_) {}
+                        }
+                        if (!bitmap) {
+                            for (const s2 of pool.map.values()) {
+                                try { s2.canvas.width = 0; s2.canvas.height = 0; } catch (_) {}
+                            }
+                            pool.map.clear();
+                            pool.bytes = 0;
+                            try { canvas.width = 0; canvas.height = 0; } catch (_) {}
+                            slot = null;
+                            throw new Error(
+                                `transferToImageBitmap failed (${w}x${h}): ${(e && e.message) || e}`);
+                        }
+                    }
                     // 归还画布：同尺寸已有条目或超上限时直接释放 backing store
                     if (!pool.map.has(ckey) && pool.map.size < pool.max_entries &&
                         pool.bytes + slot.bytes <= pool.max_bytes) {

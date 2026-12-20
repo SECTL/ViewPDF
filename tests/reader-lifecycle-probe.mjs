@@ -489,7 +489,10 @@ await group('8. 笔画进行中切标签不串文档', async () => {
     await down(evDown);
     eq('起笔后处于书写态', r.is_drawing, true);
     await move({ id: 1, position: { x: 200, y: 200 }, originEvent: { pressure: 0.5 } });
-    eq('笔画已采到一个点', r.current_stroke?.points.length, 1);
+    // 笔迹按采样步长插值，一次 move 会产出多个点（不再是一 move 一点）：
+    // 要证明的是「move 被记入同一笔画」，用 >= 2（起点 + 至少一个移动点）。
+    ok('笔画的移动点已采入', (r.current_stroke?.points.length || 0) >= 2,
+        'points=' + (r.current_stroke?.points.length || 0));
 
     // 第二个标签（带一份已捕获的保活视图），fileList 两项
     const folderA = { pdfDoc: {}, pages: [{}], fileMd5: 'A' };

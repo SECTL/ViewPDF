@@ -22,17 +22,16 @@ const eq = (label, got, want) => {
 const ok = (label, cond, extra = '') => eq(label + (extra ? '  ' + extra : ''), !!cond, true);
 
 // ---- 抠出 hidden 差集块 ----
-// 锚点是块的首尾两条语句；末端取 else 分支里的最终赋值（动画分支只有 `: cur_visible;`）。
+// 锚点是块的首尾两条语句；止点用「最终赋值 + 8 空格闭合」的完整模式，
+// 因为动画分支里也有一处同样的赋值（只找赋值会截在 if 分支内部，
+// 差集与收敛就根本没被提取）。
 function extractHiddenBlock() {
   const a = SRC.indexOf('const prev_visible = this._dr_prev_visible;');
   if (a < 0) return null;
-  const endMarker = 'this._dr_prev_visible = cur_visible;';
-  const b = SRC.indexOf(endMarker, a);
+  const tail = 'this._dr_prev_visible = cur_visible;\n        }';
+  const b = SRC.indexOf(tail, a);
   if (b < 0) return null;
-  // 末尾连同 else 的闭合花括号一起取，保证抠出的片段本身括号平衡
-  const c = SRC.indexOf('\n        }', b);
-  if (c < 0) return null;
-  const body = SRC.slice(a, c + '\n        }'.length);
+  const body = SRC.slice(a, b + tail.length);
   try {
     return new Function('return function(cur_visible) {\n' + body + '\n};')();
   } catch (e) {

@@ -17,12 +17,16 @@ fs.copyFileSync('tests/_reader-source.mjs', path.join(tmpDir, 'tests', '_reader-
 // harness 还会读阅读器源码：临时树里放一份拼接后的 document_reader.js。
 fs.mkdirSync(path.join(tmpDir, 'src/modules/pdf'), { recursive: true });
 fs.writeFileSync(path.join(tmpDir, 'src/modules/pdf/document_reader.js'), read_reader_source(), 'utf8');
+// 宿主在临时树里被 import，它的依赖也必须存在（否则整份 harness 加载失败，
+// 变异看起来「没抓到」，其实一条断言都没跑）。
+fs.mkdirSync(path.join(tmpDir, 'src/modules/perf'), { recursive: true });
+fs.copyFileSync('src/modules/perf/open-trace.js', path.join(tmpDir, 'src/modules/perf/open-trace.js'));
 const dst = path.join(tmpDir, SRC);
 
 const MUTATIONS = [
   {
     label: '删掉 promise 的 noop catch（取消未捕获）',
-    expect: '没有未处理的 rejection',
+    expect: 'render() 返回的 promise 统一兜底',
     from: '        promise.catch(() => {});\n        return promise;',
     to: '        return promise;',
   },

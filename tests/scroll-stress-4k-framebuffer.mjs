@@ -825,6 +825,9 @@ async function main() {
         const offBefore = env.offscreens;
         r._dr_mark_render_gesture();          // 仍在手势窗口内
         ok('前提：此刻处于手势暂停窗口', r._dr_renders_paused());
+        // L2 门控看的是 _dr_motion_active（连续运动），不是 _dr_renders_paused：
+        // 前提不成立时下面的“运动期不编码”断言永远绿，变异也就永远抓不到。
+        ok('前提：此刻处于连续运动中', r._dr_motion_active() === true);
         const seed1 = small();
         r._bitmap_l2_capture(near + 1, {
             bitmap: seed1, css_w: BASE_W, dpr: 1, placeholder: false, seen: true,
@@ -860,6 +863,22 @@ async function main() {
         sub.close();
         await env.advance(20);
         eq('亚 1x 位图不进 L2（回访参数必然不匹配）', env.offscreens, offBeforeSub);
+
+        // 两道门控分别保护，避免只测到其中一道：
+        // 1) 惯性期：motion_active=true 但手势暂停窗口已过期（paused=false）。
+        r._render_pause_until = 0;
+        r._dr_momentum_active = true;
+        ok('前提：惯性期 renders_paused=false 但 motion=true',
+            !r._dr_renders_paused() && r._dr_motion_active() === true);
+        const offMomentum = env.offscreens;
+        const seedM = small();
+        r._bitmap_l2_capture(near + 4, {
+            bitmap: seedM, css_w: BASE_W, dpr: 1, placeholder: false, seen: true,
+        });
+        seedM.close();
+        await env.advance(20);
+        eq('惯性期同样不发起 L2 编码（按 motion 判定）', env.offscreens, offMomentum);
+        r._dr_momentum_active = false;
     }
     const peakAt60 = {
         total: meter.peakTotal,

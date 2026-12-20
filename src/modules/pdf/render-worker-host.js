@@ -14,6 +14,7 @@
  * 打开失败）只会让 available=false 或 ensure_document 返回 false，
  * 调用方（document_reader）回退到主线程 pdf.js 渲染路径。
  */
+import { open_trace } from '../perf/open-trace.js';
 
 function _cancelled_error() {
     const err = new Error('render cancelled');
@@ -203,6 +204,44 @@ export class PdfRenderWorkerHost {
     }
 
     /**
+     * 有界等待 worker 回复。
+     *
+     * open 的等待挂在 `_open_serial` 链上：worker 永不回复时整条链卡死，
+     * 此后再也没有文档能打开（与渲染请求不同，它没有合流/取消来兜底）。
+     * 超时只放弃这一次等待，`on_timeout` 负责清理等待者条目，链得以继续。
+     */
+    _with_timeout(promise, ms, label, on_timeout) {
+        let timer = null;
+        const timeout = new Promise((_, reject) => {
+            timer = setTimeout(() => {
+                try { on_timeout?.(); } catch (_) {}
+                const err = new Error('渲染线程响应超时: ' + label);
+                err.name = 'RenderTimeoutError';
+                reject(err);
+            }, ms);
+        });
+        return Promise.race([promise, timeout]).finally(() => {
+            if (timer !== null) clearTimeout(timer);
+        });
+    }
+
+    /**
+     * 同步查询：该文档是否已在渲染线程就绪（不等待、不触发打开）。
+     * 首帧用它决定「等 worker 解析完」还是「先用主线程画出来」。
+     */
+    has_document(pdfDoc) {
+        return !!(pdfDoc && this.available && this._cur_doc === pdfDoc);
+    }
+
+    /**
+     * 同步查询：该页是否还有真实的渲染请求（排队或在途）。
+     * 空白页补扫据此区分「正在慢慢画」与「承诺卡死、其实没有任何任务」。
+     */
+    has_page_request(pageNum) {
+        return this._by_page.has(pageNum) || this._by_page.has('thumb:' + pageNum);
+    }
+
+    /**
      * 确保渲染线程已装载该文档。按 pdfDoc 对象身份记忆：
      * 同一文档重复调用零开销；换文档自动关闭旧文档；
      * 打开失败按文档记忆，本会话内快速失败（不再反复拷贝字节）。
@@ -231,12 +270,14 @@ export class PdfRenderWorkerHost {
         // 192MB 的整份 transfer 是此前首屏最大的单项（实测 5.1s）。
         const docUrl = pdfDoc?._vpPdfUrl;
         if (typeof docUrl === 'string' && /^http:\/\/127\.0\.0\.1:\d+\//.test(docUrl)) {
+            const t0 = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+            open_trace('render:open-start');
             try {
                 if (gen !== this._doc_generation) return false;
                 this._ensure_worker();
-                await new Promise((resolve, reject) => {
-                    const id = ++this._req_id;
-                    this._open_waiters.set(id, { resolve, reject });
+                const open_id = ++this._req_id;
+                await this._with_timeout(new Promise((resolve, reject) => {
+                    this._open_waiters.set(open_id, { resolve, reject });
                     // chunkSize 必须与主线程同口径：pdf.js 要求 contentLength > 2*rangeChunkSize，
                 // 否则判定"不支持 Range"，文档根本打不开。worker 侧无法自己知道文件大小，
                 // 所以由主线程算好后随 open 消息带过来。
@@ -245,16 +286,22 @@ export class PdfRenderWorkerHost {
                 // 开启时 worker 用 FontFace 路径渲染特殊字符，不再回主线程。
                 const useSystemFonts = pdfDoc?._vpUseSystemFonts === true;
                 this._worker.postMessage({
-                    type: 'open', id, url: docUrl,
+                    type: 'open', id: open_id, url: docUrl,
                     ...(Number(chunk) > 0 ? { chunkSize: Number(chunk) } : {}),
                     ...(useSystemFonts ? { useSystemFonts: true } : {}),
                 });
-                });
+                }), 30000, 'open', () => this._open_waiters.delete(open_id));
                 this._cur_doc = pdfDoc;
+                open_trace('render:open-done', {
+                    ms: Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0),
+                });
                 return true;
             } catch (e) {
                 console.warn('[render-worker-host] URL 投递失败，回退字节路径:', e);
-                if (gen === this._doc_generation) this._open_failed_doc = pdfDoc;
+                // 超时不钉死文档：worker 可能只是慢，下次仍可再试。
+                if (e?.name !== 'RenderTimeoutError' && gen === this._doc_generation) {
+                    this._open_failed_doc = pdfDoc;
+                }
                 return false;
             }
         }
@@ -294,15 +341,15 @@ export class PdfRenderWorkerHost {
                 return false;
             }
             this._ensure_worker();
-            await new Promise((resolve, reject) => {
-                const id = ++this._req_id;
-                this._open_waiters.set(id, { resolve, reject });
+            const open_id = ++this._req_id;
+            await this._with_timeout(new Promise((resolve, reject) => {
+                this._open_waiters.set(open_id, { resolve, reject });
                 const useSystemFonts = pdfDoc?._vpUseSystemFonts === true;
                 this._worker.postMessage({
-                    type: 'open', id, data: bytes,
+                    type: 'open', id: open_id, data: bytes,
                     ...(useSystemFonts ? { useSystemFonts: true } : {}),
                 }, [bytes.buffer]);
-            });
+            }), 30000, 'open-bytes', () => this._open_waiters.delete(open_id));
             this._cur_doc = pdfDoc;
             return true;
         } catch (e) {
@@ -314,7 +361,10 @@ export class PdfRenderWorkerHost {
                 try { pdfDoc._vpSourceBytes = bytes; } catch (_) {}
             }
             console.warn('[render-worker-host] 文档投递失败，回退主线程渲染:', e);
-            if (gen === this._doc_generation) this._open_failed_doc = pdfDoc;
+            // 超时不钉死文档：worker 可能只是慢，下次仍可再试。
+            if (e?.name !== 'RenderTimeoutError' && gen === this._doc_generation) {
+                this._open_failed_doc = pdfDoc;
+            }
             return false;
         }
     }
@@ -347,7 +397,11 @@ export class PdfRenderWorkerHost {
             // est_bytes：调用方对本次位图字节的估计（w×h×4）。只用于在途字节闸门，
             // 缺省 0 = 不参与（与旧行为一致）。
             const est_bytes = Math.max(0, Number(opts?.est_bytes) | 0);
-            const item = { reqId, pageNum, cssW, dpr, is_prerender, rotation, key, est_bytes };
+            // render_seq：调用方的渲染代次（单调递增）。用于识别「旧请求晚到」：
+            // 旧请求绝不能取消更新的请求，否则新渲染被掐死、页面停在空白。
+            const raw_seq = Number(opts?.render_seq);
+            const seq = Number.isFinite(raw_seq) ? raw_seq : null;
+            const item = { reqId, pageNum, cssW, dpr, is_prerender, rotation, key, est_bytes, seq };
 
             // 按页合流：同页旧请求立即作废（队列中直接出队；在途中向 worker 发 cancel）。
             // 调用方（document_reader）的 seq 守卫本就会丢弃过期结果，提前取消把
@@ -355,6 +409,14 @@ export class PdfRenderWorkerHost {
             // 注定被丢弃的过期请求」，最新画面更快就位。
             const prev_id = this._by_page.get(key);
             if (prev_id != null) {
+                const prev_meta = this._pending.get(prev_id) || this._inflight.get(prev_id);
+                // 旧请求晚到（例如占位渲染在升清请求之后才走到宿主）：直接作废
+                // 本次，绝不能取消更新的那条。否则新渲染以取消告终、无人重试，
+                // 页面就一直空白到下一次缩放。
+                if (seq != null && prev_meta?.seq != null && prev_meta.seq > seq) {
+                    reject(_cancelled_error());
+                    return;
+                }
                 // 旧请求可能排在主队列，也可能排在缩略图车道：两条都要找。
                 const main_i = this._queue.findIndex(it => it.reqId === prev_id);
                 const thumb_i = main_i >= 0 ? -1 : this._thumb_queue.findIndex(it => it.reqId === prev_id);
@@ -367,7 +429,14 @@ export class PdfRenderWorkerHost {
                         pp.reject(_cancelled_error());
                     }
                 } else if (this._inflight.has(prev_id)) {
-                    // inflight 条目保留：worker 回 render-error(cancelled) 时统一清理
+                    // 旧请求已派发给 worker：立即让出槽位给新请求，不要等 worker 回复。
+                    // worker 可能卡死、或正在 _get_page 阶段（cancel 会被静默丢弃），
+                    // 否则旧请求会永久占住 max_inflight 槽位，新请求无法派发，页面白屏。
+                    const old = this._inflight.get(prev_id);
+                    this._inflight.delete(prev_id);
+                    this._release_inflight_bytes(old);
+                    if (this._by_page.get(old.key) === prev_id) this._by_page.delete(old.key);
+                    old.reject(_cancelled_error());
                     try { this._worker?.postMessage({ type: 'cancel', req: prev_id }); } catch (_) {}
                 }
             }
@@ -421,7 +490,7 @@ export class PdfRenderWorkerHost {
                 }
             }
 
-            this._pending.set(reqId, { resolve, reject, pageNum, is_prerender, is_thumb, key });
+            this._pending.set(reqId, { resolve, reject, pageNum, is_prerender, is_thumb, key, seq });
             this._by_page.set(key, reqId);
             if (is_thumb) this._thumb_queue.push(item);
             else if (is_prerender) this._queue.push(item);
@@ -525,6 +594,7 @@ export class PdfRenderWorkerHost {
         } catch (e) {
             this._inflight.delete(item.reqId);
             this._release_inflight_bytes(p);
+            if (this._by_page.get(p.key) === item.reqId) this._by_page.delete(p.key);
             p.reject(e);
         }
         return true;
@@ -594,7 +664,14 @@ export class PdfRenderWorkerHost {
             return;
         }
         if (this._inflight.has(reqId)) {
+            const old = this._inflight.get(reqId);
+            this._inflight.delete(reqId);
+            this._release_inflight_bytes(old);
+            if (this._by_page.get(pageNum) === reqId) this._by_page.delete(pageNum);
+            old.reject(_cancelled_error());
             try { this._worker?.postMessage({ type: 'cancel', req: reqId }); } catch (_) {}
+            this._drain(); // 槽位已空：让排队的请求立刻接上
+            return;
         }
     }
 
@@ -617,7 +694,13 @@ export class PdfRenderWorkerHost {
             return true;
         }
         if (this._inflight.has(reqId)) {
+            const old = this._inflight.get(reqId);
+            this._inflight.delete(reqId);
+            this._release_inflight_bytes(old);
+            this._by_page.delete(key);
+            old.reject(_cancelled_error());
             try { this._worker?.postMessage({ type: 'cancel', req: reqId }); } catch (_) {}
+            this._drain(); // 槽位已空：让排队的请求立刻接上
             return true;
         }
         return false;

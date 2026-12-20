@@ -104,6 +104,10 @@ function extractMethod(src, name) {
       _release_display_canvas() {},
       _acquire_temp_canvas: () => mkCanvas(),
       _release_temp_canvas() {},
+      // 本用例只验证取消语义：有界等待直接透传，不引入超时
+      _await_bounded: (p) => p,
+      _dr_recover_lost_canvas() {},
+      _enforce_live_page_canvas_cap() {},
       _bitmap_cache_get: () => null,
       _bitmap_cache_peek: () => null,
       _pdf_commit_render_result: () => true,
@@ -133,7 +137,8 @@ function extractMethod(src, name) {
     const s1 = await settle(p1, 'p1');
     const s2 = await settle(p2, 'p2');
     eq('整页 force 取消：旧调用正常 settle', Object.hasOwn(s1, 'v') || Object.hasOwn(s1, 'e'), true);
-    eq('整页 force 取消：没有未捕获 rejection', unhandled.length, 0);
+    eq('整页 force 取消：没有未捕获 rejection', unhandled.length, 0,
+      unhandled.map(e => String(e?.message || e)).join(' | '));
     eq('整页新渲染完成', Object.hasOwn(s2, 'v') || Object.hasOwn(s2, 'e'), true);
   }
 }
@@ -220,6 +225,79 @@ function extractMethod(src, name) {
   }
 }
 
+// ===== 3b. 渲染线程：transferToImageBitmap 失败 =====
+// 失败必须回 render-error（带尺寸），不能留下悬空请求或未捕获 rejection；
+// 画布清零且不得放回池（真机上这条失败会让整页回退主线程，2494ms 帧饿）。
+{
+  await resetUnhandled();
+  const m = /self\.onmessage = async \(e\) => \{([\s\S]*?)\n\};/.exec(RW);
+  eq('抽出 render-worker onmessage（transfer 失败）', !!m, true);
+  if (m) {
+    globalThis.OffscreenCanvas = class {
+      constructor(w, h) { this.width = w; this.height = h; }
+      getContext() { return ctx2d(); }
+      transferToImageBitmap() { throw new Error('ImageBitmap construction failed'); }
+    };
+    const page = {
+      getViewport: (o) => ({ width: 800 * (o?.scale || 1), height: 1000 * (o?.scale || 1) }),
+      render() { const t = mkTask(83); setTimeout(() => t.finish(), 0); return t; },
+    };
+    const posted = [];
+    const selfStub = { postMessage: (msg) => posted.push(msg) };
+    const tasks = new Map();
+    const onmessage = new Function('self', 'pdfjsLib', 'BASE_OPTIONS', 'render_tasks', 'page_cache',
+      'PAGE_CACHE_MAX', '_get_page', 'OffscreenCanvas', 'pdf_doc',
+      'return async (e) => {' + m[1] + '\n}')(
+      selfStub, {}, {}, tasks, new Map(), 4, async () => page, globalThis.OffscreenCanvas,
+      { numPages: 90, getPage: async () => page, destroy: async () => {} });
+    await settle(onmessage({ data: { type: 'render', req: 9, pageNum: 83, cssW: 800, dpr: 1, rotation: 0 } }), 'transfer-fail');
+    const err = posted.find(p => p.type === 'render-error');
+    eq('transfer 失败回 render-error', !!err, true);
+    eq('错误消息带画布尺寸', err?.error?.includes('800x1000'), true);
+    eq('失败不发 render-done', posted.some(p => p.type === 'render-done'), false);
+    eq('失败后任务登记已清理', tasks.size, 0);
+    eq('失败后不把画布放回池', selfStub.__vp_render_canvas_pool?.map?.size ?? 0, 0);
+    eq('失败没有未捕获 rejection', unhandled.length, 0);
+  }
+}
+
+// ===== 3c. transfer 失败但有 createImageBitmap：复制兜底，画布仍可复用 =====
+// GPU 侧移交失败时，复制路径走另一条构造；画布没有被移交，必须留在池里，
+// 否则每一页都会重新分配整页 backing store。
+{
+  await resetUnhandled();
+  const m = /self\.onmessage = async \(e\) => \{([\s\S]*?)\n\};/.exec(RW);
+  eq('抽出 render-worker onmessage（复制兜底）', !!m, true);
+  if (m) {
+    globalThis.OffscreenCanvas = class {
+      constructor(w, h) { this.width = w; this.height = h; }
+      getContext() { return ctx2d(); }
+      transferToImageBitmap() { throw new Error('ImageBitmap construction failed'); }
+    };
+    globalThis.createImageBitmap = async () => ({ copied: true });
+    try {
+      const page = {
+        getViewport: (o) => ({ width: 800 * (o?.scale || 1), height: 1000 * (o?.scale || 1) }),
+        render() { const t = mkTask(84); setTimeout(() => t.finish(), 0); return t; },
+      };
+      const posted = [];
+      const selfStub = { postMessage: (msg) => posted.push(msg) };
+      const onmessage = new Function('self', 'pdfjsLib', 'BASE_OPTIONS', 'render_tasks', 'page_cache',
+        'PAGE_CACHE_MAX', '_get_page', 'OffscreenCanvas', 'pdf_doc',
+        'return async (e) => {' + m[1] + '\n}')(
+        selfStub, {}, {}, new Map(), new Map(), 4, async () => page, globalThis.OffscreenCanvas,
+        { numPages: 90, getPage: async () => page, destroy: async () => {} });
+      await settle(onmessage({ data: { type: 'render', req: 10, pageNum: 84, cssW: 800, dpr: 1, rotation: 0 } }), 'copy-fallback');
+      eq('复制兜底回 render-done', posted.some(p => p.type === 'render-done'), true);
+      eq('复制兜底不发 render-error', posted.some(p => p.type === 'render-error'), false);
+      eq('复制兜底后画布留在池里可复用', selfStub.__vp_render_canvas_pool?.map?.size ?? 0, 1);
+      eq('复制兜底没有未捕获 rejection', unhandled.length, 0);
+    } finally {
+      delete globalThis.createImageBitmap;
+    }
+  }
+}
+
 // ===== 4. 源码守卫：三处 page.render() 都在 await 之前给同一个 promise 挂了 noop catch =====
 // 执行用例证明「await 仍能收到取消异常」，这三条静态守卫负责让「删掉 noop catch」
 // 立刻变红 —— 纯行为测试对删除不敏感（await 本身也算一个 rejection handler）。
@@ -234,7 +312,7 @@ function extractMethod(src, name) {
   eq('整页主线程 render：task promise 创建即挂 noop catch',
     near(dr, 'const render_task = pdf_page.render({', /const task_promise = render_task\.promise;\s*task_promise\.catch\(\(\) => \{\}\)/), true);
   eq('整页主线程 render：await 的就是被兜底的 promise',
-    near(dr, 'const render_task = pdf_page.render({', /await task_promise;/), true);
+    dr.includes('await this._await_bounded(task_promise,'), true);
   eq('整页顶层渲染 promise 统一兜底', dr.includes('render_promise.catch(() => {});'), true);
   eq('缩略图 render：task promise 创建即挂 noop catch',
     near(dr, 'const task = pdf_page.render({', /const thumb_promise = task\.promise;\s*thumb_promise\.catch\(\(\) => \{\}\)/), true);

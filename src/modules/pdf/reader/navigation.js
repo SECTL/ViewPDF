@@ -5,8 +5,29 @@
  * 安装到 DocumentReaderManager.prototype 上，this 语义与拆分前一致。
  */
 import { history_init_manager } from '../../history.js';
+import { open_trace, open_trace_is_enabled } from '../../perf/open-trace.js';
 
 const navigation_methods = {
+    // ====== 导航分段计时（默认零成本） ======
+    // LoAF 能指出长帧归因于 onkeydown，但指不出 715ms 花在哪一段。
+    // 这里按段打点，只有显式开启探针（__vpOpenTrace.arm()）时才取时刻。
+    // typeof 防御：局部 harness 通过 new Function 装载本模块、不定义这两个
+    // 导入名；未声明标识符用 typeof 判安全，真实环境行为不变。
+    _nav_trace_start() {
+        return (typeof open_trace_is_enabled === 'function' && open_trace_is_enabled())
+            ? { t: performance.now(), marks: {} } : null;
+    },
+    _nav_trace_mark(tr, name) {
+        if (!tr) return;
+        const now = performance.now();
+        tr.marks[name] = Math.round(now - tr.t);
+        tr.t = now;
+    },
+    _nav_trace_end(tr, tag, extra) {
+        if (!tr) return;
+        if (typeof open_trace === 'function') open_trace(tag, { ...tr.marks, ...extra });
+    },
+
     // ====== 连续程序化翻页（只管批注层，不管渲染启动） ======
     // 背景：程序化翻页刻意不续期渲染暂停窗口（见 _dr_sync_transform 的 impulse
     // 说明），因为那条门控会让目标页等 290ms 才起步。但批注瓦片初始化是另一回事
@@ -38,29 +59,43 @@ const navigation_methods = {
 
     async handle_page_nav_prev() {
         if (this.is_drawing) return;
+        const tr = this._nav_trace_start?.();
         await this._submit_stroke();
+        this._nav_trace_mark?.(tr, 'submit');
         const moved = this.page_manager.nav_prev();
         if (moved) {
             // 滑动动画：工具栏翻页要有看得见的位移，否则用户以为没点到
             this._dr_flip_animate_start();
+            this._nav_trace_mark?.(tr, 'anim');
             await this._scroll_to_page(this.page_manager.current_index);
+            this._nav_trace_mark?.(tr, 'scroll');
             this._update_page_indicator();
+            this._nav_trace_mark?.(tr, 'indicator');
             this._sync_page_buttons();
             this._update_button_status();
+            this._nav_trace_mark?.(tr, 'buttons');
+            this._nav_trace_end?.(tr, 'nav:prev');
         }
     },
 
     async handle_page_nav_next() {
         if (this.is_drawing) return;
+        const tr = this._nav_trace_start?.();
         await this._submit_stroke();
+        this._nav_trace_mark?.(tr, 'submit');
         const moved = this.page_manager.nav_next();
         if (moved) {
             // 滑动动画：工具栏翻页要有看得见的位移，否则用户以为没点到
             this._dr_flip_animate_start();
+            this._nav_trace_mark?.(tr, 'anim');
             await this._scroll_to_page(this.page_manager.current_index);
+            this._nav_trace_mark?.(tr, 'scroll');
             this._update_page_indicator();
+            this._nav_trace_mark?.(tr, 'indicator');
             this._sync_page_buttons();
             this._update_button_status();
+            this._nav_trace_mark?.(tr, 'buttons');
+            this._nav_trace_end?.(tr, 'nav:next');
         }
     },
 
@@ -68,6 +103,7 @@ const navigation_methods = {
         if (!this._scroll_container || !this._zoom_wrapper) return;
         const page_data = this.page_manager.pages_list[page_index];
         if (!page_data) return;
+        const tr = this._nav_trace_start?.();
 
         // 候选2 懒建 DOM：open 时仅构建近活动页 ±K 的包裹，翻页目标可能尚未建。
         // 必须在滚动前确保目标页元素存在——否则视图永不移动，_check_page_visibility
@@ -78,6 +114,7 @@ const navigation_methods = {
             page_el = this._ensure_page_element(page_index);
         }
         if (!page_el) return;
+        this._nav_trace_mark?.(tr, 'ensureDom');
 
         const container = this._scroll_container;
         const s = this.dr_scale;
@@ -107,6 +144,7 @@ const navigation_methods = {
         const bounded_w = this._get_page_base_width() * s;
         this.dr_canvas_x = (viewport_w - bounded_w) / 2;
         this.dr_canvas_y = viewport_center_y - page_center_y * s;
+        this._nav_trace_mark?.(tr, 'geom');
         // impulse：程序化翻页不是手势。传 true 后本次 transform 写入不再续期
         // 120ms 渲染暂停、不限流渲染线程、不武装 170ms 恢复定时器——目标页
         // 在下方 _check_page_visibility 中立即按目标清晰度启动渲染。
@@ -124,6 +162,7 @@ const navigation_methods = {
         } finally {
             this._dr_flip_target = -1;
         }
+        this._nav_trace_mark?.(tr, 'apply');
 
         // 记录翻页方向：预渲染选页按方向优先（后退时先选 target-1，前进先选
         // target+1），否则字节预算只够一页时永远留给 +1，后退翻页反而没有就绪邻页。
@@ -135,6 +174,8 @@ const navigation_methods = {
         // 翻页后预渲染相邻页面
         this._dr_note_flip();
         this._prerender_for_navigation(page_index);
+        this._nav_trace_mark?.(tr, 'prerender');
+        this._nav_trace_end?.(tr, 'nav:scroll', { page: page_index + 1 });
     },
 
     _update_page_indicator() {

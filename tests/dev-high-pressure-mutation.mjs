@@ -162,6 +162,32 @@ const MUTATIONS = [
   ['别处散读 __devPressureFactor 全局',
     F.main, (t) => t + '\nconst __pressure_probe = window.__devPressureFactor;\n',
     /__devPressureFactor 只在控制器里定义/],
+
+  // ── 纹理压力守卫 ─────────────────────────────────────────
+  ['70% 以下也清理（每次都清）',
+    F.perf, (t) => t.replace('        if (ratio < 0.7) return this._texture_pressure_level || 0;\n', ''),
+    /占用 50%：不做任何清理/],
+  ['90% 也不关缓存',
+    F.perf, (t) => t.replace('if (ratio >= 0.9) this._apply_texture_pressure(2);',
+      'if (ratio >= 1.5) this._apply_texture_pressure(2);'),
+    /占用 95%：级别 2/],
+  ['没有滞回（70% 以下就恢复）',
+    F.perf, (t) => t.replace('if (ratio < 0.4) {', 'if (ratio < 0.7) {'),
+    /50%：不恢复/],
+  ['恢复次数没有上限（反复重建缓存）',
+    F.perf, (t) => t.replace('if ((this._texture_pressure_restarts || 0) >= 3) {',
+      'if ((this._texture_pressure_restarts || 0) >= 30) {'),
+    /第 4 次不再恢复/],
+  ['快速滑动时也刷新缓存',
+    F.perf, (t) => t.replace(`        if (this._dr_renders_paused?.() === true) {
+            this._texture_pressure_deferred = true;
+            return this._texture_pressure_level || 0;
+        }
+`, ''),
+    /滑动中不刷新缓存/],
+  ['去掉节流（每次调用都清理）',
+    F.perf, (t) => t.replace('if (!force && now - (this._texture_pressure_at || 0) < 500) {', 'if (false) {'),
+    /节流窗口内不重复清理/],
 ];
 
 const before = run();

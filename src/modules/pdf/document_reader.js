@@ -423,6 +423,9 @@ class DocumentReaderManager {
         // 多页同现的渲染峰值（避免 getPage + drawImage 在主线程堆叠卡顿），首屏活动页优先
         this._render_in_flight = 0;
         this._RENDER_MAX = 2;
+        // 单个渲染等待外部依赖（渲染线程回复 / pdf.js 任务）的上限：永不落地
+        // 的 await 会让并发计数永不归还，最终整份文档排在闸门前。见 _await_bounded。
+        this._render_wait_max_ms = 20000;
 
         // ====== 手势期渲染暂停（平移/缩放流畅优先） ======
         // _render_pause_until 之前不启动新渲染、挂起渲染结果提交：
@@ -581,6 +584,7 @@ class DocumentReaderManager {
         }
 
         try {
+            window.__vpOpenTrace?.mark?.('reader:open', { folder: folder_index });
             const folder = window.state.fileList[folder_index];
             if (!folder || !folder.pages || folder.pages.length === 0) return;
 
@@ -665,6 +669,7 @@ class DocumentReaderManager {
         const cachePromise = this._load_annotations_from_cache();
 
         this._build_page_dom();
+        window.__vpOpenTrace?.mark?.('reader:dom-built', { pages: folder.pages.length });
 
         // 确保滚动容器事件已绑定（close() 可能已移除）
         this._setup_events();
@@ -678,6 +683,7 @@ class DocumentReaderManager {
 
         // 等待缓存就绪
         const saved_state = await cachePromise;
+        window.__vpOpenTrace?.mark?.('reader:cache-loaded', { has_state: !!saved_state });
         // 批注已恢复：此后"空页面"延迟判定才是可靠的
         this._cache_ready = true;
 
@@ -733,6 +739,7 @@ class DocumentReaderManager {
 
         // 滚动到初始页面（会触发 _dr_apply_scale → _check_page_visibility → _on_page_visible → 首批页面渲染）
         await this._scroll_to_page(target_page);
+        window.__vpOpenTrace?.mark?.('reader:scroll-done', { page: target_page + 1 });
 
         // 恢复缩放 transform（_scroll_to_page 内部会调 _dr_apply_scale，此处需重新设置）；
         // 窗口尺寸在缓存保存后已变化时偏移失效，保持 _scroll_to_page 的重新锚定结果
@@ -820,7 +827,7 @@ class DocumentReaderManager {
         this._cached_container_rect = null;
         this._dr_transform_changed = true;
         this._dr_mb_dom_dirty = true;
-        if (this._page_positions) this._page_positions.stale = true;
+        this._invalidate_page_positions();
         this._dr_cancel_zoom_debounce();
 
         // 重应用保存的视图状态（_scroll_to_page 会重置偏移），随后统一触发首批渲染；
@@ -835,6 +842,7 @@ class DocumentReaderManager {
         this._dr_apply_scale(true);
 
         await this._wait_panel_settled(panel);
+        window.__vpOpenTrace?.mark?.('reader:panel-settled');
         if (!this.is_open) return;
 
         // 面板已稳定：几何已可信，强制执行一次全量重布局，对齐阅读器关闭期间
@@ -844,7 +852,7 @@ class DocumentReaderManager {
         this._cached_container_rect = null;
         this._dr_transform_changed = true;
         this._dr_mb_dom_dirty = true;
-        if (this._page_positions) this._page_positions.stale = true;
+        this._invalidate_page_positions();
         this._dr_cancel_zoom_debounce();
         this._sync_reader_overlay_size();
         this._handle_reader_resize();

@@ -26,9 +26,11 @@ const MUTATIONS = [
   {
     label: '动画期间不保留并集（只留当前可见集）',
     expect: '动画结束的补扫统一回收',
-    from: `            this._dr_prev_visible = prev_visible
-                ? new Set([...prev_visible, ...cur_visible])
-                : cur_visible;`,
+    from: `            if (!prev_visible) {
+                this._dr_prev_visible = cur_visible;
+            } else {
+                for (const i of cur_visible) prev_visible.add(i);
+            }`,
     to: `            this._dr_prev_visible = cur_visible;`,
   },
   {

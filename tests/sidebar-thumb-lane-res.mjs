@@ -98,14 +98,38 @@ console.log('\n=== 3. 抢占 ===');
     // 注意缩略图用 is_prerender=false：它有自己的车道，不再靠优先级排布
     host.render(8, 900, 2, true, 0);
     eq('预渲染先派发', renders(posted).length, 1);
+    const preReq = renders(posted)[0].req;
     host.render(8, 240, 1, false, 0, thumbReq(8));
     eq('缩略图拿到余量槽位', renders(posted).length, 2);
     const th = renders(posted)[1].req;
     host.render(8, 900, 2, false, 0);          // 正文可见页到达，槽位已满
-    ok('正文请求先取消在途缩略图（而不是等它栅格化完）', cancels(posted).some(c => c.req === th));
-    host._on_message({ type: 'render-error', req: th, cancelled: true });
-    ok('腾出的槽位给了正文', renders(posted).length === 3 && renders(posted)[2].cssW === 900,
+    // 同页在途的旧正文请求被立即接管：不等 worker 回复就释放槽位，
+    // 因此不需要牺牲缩略图（它服务的是另一条消费通道）。
+    ok('正文请求接管同页在途旧请求', cancels(posted).some(c => c.req === preReq));
+    ok('不误杀缩略图', !cancels(posted).some(c => c.req === th));
+    ok('腾出的槽位立即给了正文', renders(posted).length === 3 && renders(posted)[2].cssW === 900,
         `renders=${renders(posted).map(r => r.cssW).join(',')}`);
+    // 旧请求的迟到回复与正文完成：账本必须干净
+    const done = (req) => host._on_message({ type: 'render-done', req, bitmap: null, width: 1, height: 1, pageW: 1, pageH: 1 });
+    done(preReq);
+    done(renders(posted)[2].req);
+    eq('正文完成后仍在途的只剩缩略图', host._inflight.size, 1);
+    done(th);
+    eq('全部完成后无在途残留', host._inflight.size, 0);
+}
+
+/* ══════════ 3b. 不同页的正文请求：按优先级抢占 ══════════ */
+// 合流只处理同页；不同页的正文请求到达时槽位仍满，才轮到抢占：
+// 先牺牲缩略图，再牺牲最新预渲染。
+{
+    const { host, posted } = mkHost();
+    host.render(8, 900, 2, true, 0);                 // 预渲染占一个槽位
+    host.render(9, 240, 1, false, 0, thumbReq(9));   // 缩略图占另一个
+    const preReq = renders(posted)[0].req;
+    const thumbReqId = renders(posted)[1].req;
+    host.render(7, 900, 2, false, 0);                // 不同页的正文请求
+    ok('正文请求先取消在途缩略图', cancels(posted).some(c => c.req === thumbReqId));
+    ok('有缩略图时不动预渲染', !cancels(posted).some(c => c.req === preReq));
 }
 
 /* ══════════ 4. lane:'thumb' 路由 ══════════ */

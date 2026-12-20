@@ -208,9 +208,10 @@ const pages_dom_methods = {
 
     // ====== 页面位置缓存（避免 _check_page_visibility 中反复读 offsetTop 触发布局） ======
 
-    /** 标记页面位置缓存为脏（页面尺寸变更后调用） */
+    /** 标记页面位置缓存为脏（页面尺寸变更后调用）。
+     *  缓存可能还没建（首次打开前）或已被换文档整体替换：空值不得抛错。 */
     _invalidate_page_positions() {
-        this._page_positions.stale = true;
+        if (this._page_positions) this._page_positions.stale = true;
         // 内容总高是移动边界几何的输入之一，布局重算后必须同步失效（见 _dr_update_move_bound）
         this._dr_mb_dom_dirty = true;
     },

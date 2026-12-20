@@ -1201,8 +1201,15 @@ const BASELINE = {
             move_bound_compute: 15,
             mark_interaction: 772,
             gesture_mark: 772,
-            timer_arm: 2756,
+            // 2765 = 原 2756 + 9：_await_bounded 每次等待注册并清除一个超时定时器
+            // （arm 与 clear 各计一次）。这是有界等待的固定成本，换的是「外部
+            // promise 永不落地时并发计数仍能归还」；没有它，几个卡死请求之后
+            // 整份文档都排在槽位闸门前（整屏空白）。
+            timer_arm: 2765,
             transform_write: 63,
+            // 挂载新页会使坐标失效：必须真正重算（旧实现只重读缓存并清 stale，
+            // 会把错误布局一直用到下次缩放）。两次，计入基线。
+            layout_recompute: 2,
         },
     },
     'fhd2': {
@@ -1235,6 +1242,9 @@ const BASELINE = {
             gesture_mark: 772,
             timer_arm: 2773,
             transform_write: 63,
+            // 挂载新页会使坐标失效：必须真正重算（旧实现只重读缓存并清 stale，
+            // 会把错误布局一直用到下次缩放）。两次，计入基线。
+            layout_recompute: 2,
         },
     },
     'fhd1': {
@@ -1267,6 +1277,9 @@ const BASELINE = {
             gesture_mark: 772,
             timer_arm: 2773,
             transform_write: 63,
+            // 挂载新页会使坐标失效：必须真正重算（旧实现只重读缓存并清 stale，
+            // 会把错误布局一直用到下次缩放）。两次，计入基线。
+            layout_recompute: 2,
         },
     },
 };

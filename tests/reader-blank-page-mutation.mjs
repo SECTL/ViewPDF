@@ -19,6 +19,80 @@ const srcFile = path.join(tmpDir, 'reader-src.js');
 
 const M = [
     {
+        label: '年轻渲染也被 force 掐死',
+        expect: '年轻渲染不被再次掐死',
+        from: `                        && age > 3000;`,
+        to: `                        ;`,
+    },
+    {
+        label: 'force 没有节流（慢页永远画不完）',
+        expect: '3 秒内不重复 force',
+        from: `                    if (pd._dr_blank_force_at && now - pd._dr_blank_force_at < 3000) {`,
+        to: `                    if (false) {`,
+    },
+    {
+        label: '空白兜底没有次数上限（可能空转）',
+        expect: '超过 3 次不再武装',
+        from: `        if ((pd._dr_blank_rearm || 0) >= 3) return false;`,
+        to: `        if (false) return false;`,
+    },
+    {
+        label: '虚拟化 stale 时只重读旧缓存',
+        expect: '虚拟化 stale：调用计算',
+        from: `        if (this._dom_virtualize()) {
+            this._compute_page_layout();
+            this._apply_page_positions();
+        } else {
+            this._batch_read_page_positions();
+        }`,
+        to: `        this._batch_read_page_positions();`,
+    },
+    {
+        label: '运动中也重算页位置',
+        expect: '运动中：延后不重算',
+        from: `        if ((this._dr_motion_active?.() === true || this._dr_is_zooming === true) &&
+            this._page_positions.tops?.length === this.page_manager.pages_list.length) {`,
+        to: `        if (false &&
+            this._page_positions.tops?.length === this.page_manager.pages_list.length) {`,
+    },
+    {
+        label: '卡死的承诺永远只等不接管',
+        expect: '第二轮接管卡死的承诺',
+        from: `const stuck = round >= 1 && !!pd.pdf_render_promise`,
+        to: `const stuck = round >= 9 && !!pd.pdf_render_promise`,
+    },
+    {
+        label: '运动中照常补扫（白栅格化）',
+        expect: '运动中不补扫',
+        from: `            if (this._dr_motion_active?.() === true || this._dr_resize_in_progress?.() === true) {`,
+        to: `            if (false) {`,
+    },
+    {
+        label: '补扫不用 force（被参数守卫挡回）',
+        expect: '补扫用 force',
+        from: `                this._render_pdf_page_direct(pd.index, true);`,
+        to: `                this._render_pdf_page_direct(pd.index, false);`,
+    },
+    {
+        label: '翻页不发低清占位（等整页画完）',
+        expect: '占位渲染带 is_placeholder',
+        from: `            const wants_quick_preview = this._dr_renders_paused()
+                || this._dr_flip_target === page_index;`,
+        to: `            const wants_quick_preview = this._dr_renders_paused();`,
+    },
+    {
+        label: '可见页优先级反过来（最远的先渲染）',
+        expect: '按距当前页由近到远排序',
+        from: `return pages.slice().sort((a, b) => Math.abs(a - center) - Math.abs(b - center));`,
+        to: `return pages.slice().sort((a, b) => Math.abs(b - center) - Math.abs(a - center));`,
+    },
+    {
+        label: 'resize 期间不再暂停渲染',
+        expect: 'resize 进行中暂停渲染',
+        from: `            || this._dr_resize_in_progress?.() === true`,
+        to: `            || false`,
+    },
+    {
         label: 'vis_key 早退退回「只看参数」',
         expect: '空白可见页必须重新驱动渲染',
         from: `            if (was_visible && key !== null && page_data._vis_key === key &&
@@ -44,12 +118,10 @@ const M = [
     {
         label: '内容判定忽略密度（0.5x 占位被当成达标）',
         expect: '0.5x 占位必须继续升清',
-        from: `            const has_content = (!!page_data.pdf_canvas || page_data._dr_bmp_active === true) &&
-                page_data._dr_canvas_painted !== false &&
+        from: `            const has_content = this._dr_page_has_display_content(page_data) &&
                 page_data.pdf_render_css_width > 0 &&
                 (page_data.pdf_render_dpr || 0) >= want.target_dpr - 0.001;`,
-        to: `            const has_content = (!!page_data.pdf_canvas || page_data._dr_bmp_active === true) &&
-                page_data._dr_canvas_painted !== false &&
+        to: `            const has_content = this._dr_page_has_display_content(page_data) &&
                 page_data.pdf_render_css_width > 0;`,
     },
     {
@@ -128,6 +200,107 @@ const M = [
         expect: '切换后 PDFPage 命中作废',
         from: `        this._pdf_page_cache?.clear();`,
         to: `        // mutated`,
+    },
+    {
+        label: '闸门放行后不复查页面是否已可见',
+        expect: '等闸门期间变可见：不再预渲染',
+        from: `            if (page_data.is_visible || page_data.pdf_render_promise) return;`,
+        to: `            if (false) return;`,
+    },
+    {
+        label: '闸门放行后不复查在途承诺',
+        expect: '等闸门期间已有在途承诺：不再预渲染',
+        from: `            if (page_data.is_visible || page_data.pdf_render_promise) return;`,
+        to: `            if (page_data.is_visible) return;`,
+    },
+    {
+        label: '闸门放行后不复查已达标',
+        expect: '等闸门期间已达标：不再预渲染',
+        from: `            if (this._prerender_already_adequate(page_index, page_data)) return;`,
+        to: `            if (false) return;`,
+    },
+    {
+        label: '闸门放行后不复查虚拟化',
+        expect: '等闸门期间被虚拟化：不再预渲染',
+        from: `            if (page_data.is_virtualized || !page_data.page_element) return;`,
+        to: `            if (false) return;`,
+    },
+    {
+        label: '闸门放行后不复查挂载窗口',
+        expect: '等闸门期间滚出挂载窗口：不再预渲染',
+        from: `            if (this._dom_virtualize() && !this._in_mount_window(page_index)) return;`,
+        to: `            if (false) return;`,
+    },
+    {
+        label: '槽位等待没有逃生上限（整屏空白）',
+        expect: '槽位长时间不释放：放行本页渲染',
+        from: `                if (now_wait - slot_wait_start >= _SLOT_WAIT_MAX_MS &&
+                    now_wait - (this._render_slot_escape_at || 0) >= _SLOT_WAIT_MAX_MS) {`,
+        to: `                if (false) {`,
+    },
+    {
+        label: '逃生不限制频率（等待者集体冲出）',
+        expect: '同一窗口内只放行一个',
+        from: `                if (now_wait - slot_wait_start >= _SLOT_WAIT_MAX_MS &&
+                    now_wait - (this._render_slot_escape_at || 0) >= _SLOT_WAIT_MAX_MS) {`,
+        to: `                if (now_wait - slot_wait_start >= _SLOT_WAIT_MAX_MS) {`,
+    },
+    {
+        label: '同一页强制重渲没有上限（真机刷屏）',
+        expect: '同一页反复强制重渲有上限',
+        from: `                    if (strikes > 5) {`,
+        to: `                    if (false) {`,
+    },
+    {
+        label: '参数变化后不重置强制次数',
+        expect: '参数变化后重新允许',
+        from: `                    if (pd._dr_blank_strike_key !== pd._vis_key) {`,
+        to: `                    if (false) {`,
+    },
+    {
+        label: '早退判据退回「画布存在即可」',
+        expect: '0x0 画布不算有内容（不得早退）',
+        from: `            const has_content = this._dr_page_has_display_content(page_data) &&`,
+        to: `            const has_content = (!!page_data.pdf_canvas || page_data._dr_bmp_active === true) &&
+                page_data._dr_canvas_painted !== false &&`,
+    },
+    {
+        label: '有界等待没有超时（承诺永不落地）',
+        expect: '永不落地的请求最终被放弃',
+        from: `        return Promise.race([promise, timeout]).finally(() => {`,
+        to: `        return promise.finally(() => {`,
+    },
+    {
+        label: '阶段标记不收尾',
+        expect: '阶段标记收尾',
+        from: `            page_data._dr_render_stage = 'done';`,
+        to: `            // mutated`,
+    },
+    {
+        label: '并集每帧重新分配（O(n) 复制）',
+        expect: '并集原地合并（不重复分配）',
+        from: `            if (!prev_visible) {
+                this._dr_prev_visible = cur_visible;
+            } else {
+                for (const i of cur_visible) prev_visible.add(i);
+            }`,
+        to: `            this._dr_prev_visible = prev_visible
+                ? new Set([...prev_visible, ...cur_visible])
+                : cur_visible;`,
+    },
+    {
+        label: '在途无快照也 force（每帧取消一次）',
+        expect: '在途但快照缺失时不 force',
+        from: `                : page_data.pdf_render_promise
+                    ? false`,
+        to: `                : false
+                    ? false`,
+    },
+    {
+        label: '强制次数用尽后永久停手（不再自愈）',
+        expect: '30 秒后软接管再试一次',
+        from: `                        if (now - (pd._dr_blank_soft_at || 0) >= 30000) {`,
+        to: `                        if (false) {`,
     },
 ];
 

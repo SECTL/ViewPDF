@@ -21,6 +21,8 @@ const TREES = [
     'src/modules/pdf/document_reader.js',
     'src/modules/pdf/render-worker-host.js',
     'src/modules/pdf/pdf-password.js',
+    // render-worker-host 依赖打开链路探针（默认关闭时零成本）
+    'src/modules/perf/open-trace.js',
 ];
 const READER_DIR = 'src/modules/pdf/reader';
 
@@ -278,6 +280,13 @@ const M = [
         from: '                if (count >= limit && oldest) {',
         to: '                if (false && oldest) {',
         expect: '9.13',
+    },
+    {
+        label: '旧请求晚到时仍取消新请求',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: '                if (seq != null && prev_meta?.seq != null && prev_meta.seq > seq) {',
+        to: '                if (false) {',
+        expect: '9.40',
     },
     {
         label: '正文不再抢占在途预渲染',

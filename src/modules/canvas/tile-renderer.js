@@ -25,6 +25,14 @@ const OFFSCREEN_MAX_PIXELS = 16 * 1024 * 1024;
  */
 const CANVAS_MAX_SIDE = 16384;
 
+/**
+ * 打开链路探针：只在显式开启时记录（关闭时一次布尔判断）。
+ * 瓦片渲染器也会在 node:vm 沙箱里运行，没有 window 时静默。
+ */
+function _vp_trace(tag, data) {
+    try { window.__vpOpenTrace?.mark?.(tag, data); } catch (_) { /* 探针不影响渲染 */ }
+}
+
 class TileRenderer {
     /**
      * 诊断总闸（默认关）。控制 diag_content_ratio 是否真的执行
@@ -475,6 +483,10 @@ class TileRenderer {
         info.canvas = canvas;
         info.ctx = ctx;
         info.dpr = target;
+        _vp_trace('tile:create', {
+            key: info.key, dpr: target,
+            w: canvas.width, h: canvas.height, bytes: canvas.width * canvas.height * 4,
+        });
         return info;
     }
 
@@ -546,6 +558,7 @@ class TileRenderer {
         // （没有画布就没有残留像素；真有内容时 add_stroke/重建会直接处理）。
         if (!canvas || !ctx) {
             info.dpr = newDpr;
+            _vp_trace('tile:rebuild', { key: info.key, dpr: newDpr, lazy: true });
             return;
         }
 
@@ -577,6 +590,10 @@ class TileRenderer {
         info.dpr = newDpr;
         this.dirty.add(info.key);
         this.diag_hook?.('recreate', { key: info.key, dpr: newDpr });
+        _vp_trace('tile:rebuild', {
+            key: info.key, dpr: newDpr,
+            w: canvas.width, h: canvas.height, bytes: canvas.width * canvas.height * 4,
+        });
     }
 
     _acquire_snapshot(w, h) {
@@ -1068,6 +1085,9 @@ class TileRenderer {
         // 移除越界块
         for (const [key, info] of prev) {
             if (this._tileMap.has(key)) continue;
+            _vp_trace('tile:release', {
+                key, bytes: (info.canvas?.width | 0) * (info.canvas?.height | 0) * 4,
+            });
             if (info.canvas && info.canvas.parentNode) {
                 info.canvas.parentNode.removeChild(info.canvas);
             }

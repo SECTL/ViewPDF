@@ -223,6 +223,8 @@ function makeVisibleReader({ motion = false } = {}) {
     _pdf_desired_render_params: () => ({ css_w: 800, target_dpr: 1 }),
     _page_vis_key: () => 'k',
     _dr_has_pending_commit: () => false,
+    // 早退判据与补扫同源（画布尺寸/位图层有效性），mock 按“无成图”处理
+    _dr_page_has_display_content: () => false,
     _ensure_page_runtime_dom: (i) => calls.push(['runtime', i]),
     _open_prerender_locked: false,
     _dr_renders_paused: () => motion,

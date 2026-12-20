@@ -512,6 +512,138 @@ eq('RENDER_PERF_TIER_NAMES 仍是三档（高压不是第四个档位）', NAMES
   ok('预渲染字节预算为非零有限值', Number.isFinite(on) && on > 0);
 }
 
+/* ══════════ 7b. 纹理压力守卫：70% 清理 / 90% 关缓存 / 40% 恢复 ══════════ */
+console.log('\n--- 7b. 纹理压力守卫 ---');
+{
+  const names = ['_texture_pressure_usage', '_check_texture_pressure',
+    '_purge_texture_caches', '_apply_texture_pressure'];
+  const methodsSrc = names.map((n) => extract_reader_method(n)).join(',');
+  const fakeConsole = { info() {}, warn() {} };
+  const makeGuard = (perf) => new Function('performance', 'console',
+    'return {' + methodsSrc + '};')(perf, fakeConsole);
+
+  const makePressureReader = ({ l1 = 0, l2 = 0, pool = 0, tiles = [], total = 100 } = {}) => {
+    const calls = [];
+    const r = {
+      _texture_budget_total_bytes: total,
+      _bitmap_cache_bytes: l1,
+      _bitmap_l2_bytes: l2,
+      _display_canvas_pool_bytes: pool,
+      _pages_with_tiles: new Set(tiles.map((_, i) => i)),
+      page_manager: { pages_list: tiles.map((b) => ({ tile_renderer: { estimate_bytes: () => b } })) },
+      _display_canvas_pool: [{ width: 10, height: 10, __pooled: true }],
+      _display_canvas_spill: [{ width: 20, height: 20 }],
+      _bitmap_cache_max_bytes: 40,
+      _bitmap_cache_max_entries: 8,
+      _bitmap_l2_max_bytes: 20,
+      _display_canvas_pool_max_bytes: 20,
+      _display_canvas_pool_max_count: 4,
+      _texture_pressure_level: 0,
+      _texture_pressure_at: 0,
+      _texture_pressure_purging: false,
+      calls,
+      _bitmap_l2_clear() { calls.push('l2'); this._bitmap_l2_bytes = 0; },
+      _bitmap_cache_evict() { calls.push('l1'); this._bitmap_cache_bytes = 0; },
+      _cleanup_hidden_page_gpu() { calls.push('cleanup'); },
+      _cancel_sidebar_thumb_prefetch() { calls.push('prefetch'); },
+      _render_host: { cancel_queued_prerenders() { calls.push('prerender'); } },
+    };
+    r._texture_pressure_snapshot = {
+      _bitmap_cache_max_bytes: r._bitmap_cache_max_bytes,
+      _bitmap_cache_max_entries: r._bitmap_cache_max_entries,
+      _bitmap_l2_max_bytes: r._bitmap_l2_max_bytes,
+      _display_canvas_pool_max_bytes: r._display_canvas_pool_max_bytes,
+      _display_canvas_pool_max_count: r._display_canvas_pool_max_count,
+    };
+    return r;
+  };
+
+  {
+    // 50% < 70%：正常区，绝不能清理。
+    const r = makePressureReader({ l1: 30, l2: 10, pool: 5, tiles: [5], total: 100 });
+    const M = makeGuard({ now: () => 1000 }); Object.assign(r, M);
+    eq('占用 50%：级别 0', r._check_texture_pressure(true), 0);
+    eq('占用 50%：不做任何清理', r.calls.join(','), '');
+  }
+  {
+    const r = makePressureReader({ l1: 40, l2: 10, pool: 10, tiles: [15], total: 100 });
+    const M = makeGuard({ now: () => 1000 }); Object.assign(r, M);
+    eq('占用 75%：清理但不关缓存', r._check_texture_pressure(true), 1);
+    for (const c of ['l2', 'l1', 'cleanup', 'prefetch', 'prerender']) {
+      ok('75% 执行 ' + c, r.calls.includes(c));
+    }
+    eq('75%：L2 上限未改', r._bitmap_l2_max_bytes, 20);
+    eq('75%：L1 上限未改', r._bitmap_cache_max_bytes, 40);
+    eq('75%：空闲画布（含冷备）已清空',
+      r._display_canvas_pool.length + r._display_canvas_spill.length, 0);
+  }
+  {
+    // 95% ≥ 90%：直接关缓存（不等清理后的结果）
+    const r = makePressureReader({ l1: 40, l2: 20, pool: 10, tiles: [25], total: 100 });
+    const M = makeGuard({ now: () => 1000 }); Object.assign(r, M);
+    eq('占用 95%：级别 2', r._check_texture_pressure(true), 2);
+    eq('级别 2：L2 关闭', r._bitmap_l2_max_bytes, 0);
+    ok('级别 2：L1 压到 16MB 以内', r._bitmap_cache_max_bytes <= 16 * 1024 * 1024);
+    eq('级别 2：显示池上限归零', r._display_canvas_pool_max_bytes, 0);
+  }
+  {
+    // 滞回：<40% 才恢复；70% / 50% 都保持级别 2
+    const r = makePressureReader({ l1: 95, tiles: [], total: 100 });
+    const M = makeGuard({ now: () => 1000 }); Object.assign(r, M);
+    eq('先到级别 2', r._check_texture_pressure(true), 2);
+    r._bitmap_cache_bytes = 70;
+    eq('70%：不恢复', r._check_texture_pressure(true), 2);
+    r._bitmap_cache_bytes = 50;
+    eq('50%：不恢复', r._check_texture_pressure(true), 2);
+    r._bitmap_cache_bytes = 35;
+    eq('35%：恢复', r._check_texture_pressure(true), 0);
+    eq('恢复后 L2 上限回到快照', r._bitmap_l2_max_bytes, 20);
+    eq('恢复后 L1 上限回到快照', r._bitmap_cache_max_bytes, 40);
+  }
+  {
+    // 快速滑动：不刷新缓存；停手后补一次（75% 只清理，不关缓存）。
+    const r = makePressureReader({ l1: 75, tiles: [], total: 100 });
+    const M = makeGuard({ now: () => 1000 }); Object.assign(r, M);
+    r._dr_renders_paused = () => true;
+    eq('滑动中：级别不变', r._check_texture_pressure(true), 0);
+    eq('滑动中不刷新缓存', r.calls.join(','), '');
+    eq('滑动中记下待刷新', r._texture_pressure_deferred, true);
+    r._dr_renders_paused = () => false;
+    eq('停手后：级别 1', r._check_texture_pressure(true), 1);
+    ok('停手后刷新缓存', r.calls.includes('l1'));
+    eq('刷新后清掉待办', r._texture_pressure_deferred, false);
+  }
+  {
+    // 振荡上限：恢复 3 次后不再开缓存，防止反复重建。
+    const r = makePressureReader({ l1: 95, tiles: [], total: 100 });
+    Object.assign(r, makeGuard({ now: () => 1000 }));
+    for (let i = 1; i <= 3; i++) {
+      eq('第 ' + i + ' 次先进入级别 2', r._check_texture_pressure(true), 2);
+      r._bitmap_cache_bytes = 35;
+      eq('第 ' + i + ' 次恢复', r._check_texture_pressure(true), 0);
+      r._bitmap_cache_bytes = 95;
+    }
+    eq('第 4 次先进入级别 2', r._check_texture_pressure(true), 2);
+    r._bitmap_cache_bytes = 35;
+    eq('第 4 次不再恢复', r._check_texture_pressure(true), 2);
+    eq('达到上限后预算保持关闭值', r._bitmap_l2_max_bytes, 0);
+  }
+  {
+    // 节流：500ms 内的第二次调用不重复清理
+    let now = 1000;
+    const r = makePressureReader({ l1: 95, tiles: [], total: 100 });
+    const G = makeGuard({ now: () => now }); Object.assign(r, G);
+    r._check_texture_pressure(false);
+    const first = r.calls.length;
+    r._bitmap_l2_bytes = 95;
+    r._check_texture_pressure(false);
+    eq('节流窗口内不重复清理', r.calls.length, first);
+    now += 600;
+    r._check_texture_pressure(false);
+    ok('节流窗口过后重新检查', r.calls.length > first);
+  }
+}
+
 /* ══════════ 8. 设置保存 / 回放 ══════════ */
 console.log('\n--- 8. 设置保存与回放 ---');
 {

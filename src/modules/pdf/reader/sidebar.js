@@ -852,6 +852,9 @@ const sidebar_methods = {
         // 8K 下每张缩略图的页解析 + 栅格化还会和正文抢 GPU/渲染槽位
         //（LoAF 实测整条预取链拼出数秒回调）。手势结束由恢复路径重新武装。
         if (this._dr_renders_paused?.()) return;
+        // 窗口尺寸变化中不预取：几何与页位置每帧都在变，预取窗口立即作废，
+        // 且 resize 的轻量通道本身就在跑全量可见性扫描（LoAF 实测）。
+        if (this._resize_heavy_timer != null) return;
         if (document.getElementById('drPageSidebar')) return; // 已打开：交给正常加载流程
         const run = () => {
             this._sidebar_prefetch_idle = null;
@@ -873,6 +876,8 @@ const sidebar_methods = {
         if (!this.is_open || document.getElementById('drPageSidebar')) return;
         // idle 回调可能在手势开始后才执行：调度时是空闲，执行时不是了。
         if (this._dr_renders_paused?.()) return;
+        // 同 _schedule：idle 可能在 resize 开始后才触发，这一轮直接放弃。
+        if (this._resize_heavy_timer != null) return;
         // 后台预取只在渲染线程可用时做：没有 worker 时宁可不预取，
         // 也不把 20 页缩略图栅格化压到主线程上（那会挤占正常操作）。
         if (!this._render_host?.available) return;

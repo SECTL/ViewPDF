@@ -44,8 +44,8 @@ const M = [
     {
         label: '瓦片 DPR 刷新退回「同一缩放下也刷邻近页」（空转）',
         expect: '缩放未变时只刷新可见页',
-        from: '            if (!pd.is_visible &&\n                !(scale_changed && this._is_page_near_active(i, this._tile_keep_distance))) continue;',
-        to: '            if (!(pd.is_visible || this._is_page_near_active(i, this._tile_keep_distance))) continue;',
+        from: '                if (!pd.is_visible &&\n                    !(scale_changed && this._is_page_near_active(i, this._tile_keep_distance))) continue;',
+        to: '                if (!(pd.is_visible || this._is_page_near_active(i, this._tile_keep_distance))) continue;',
     },
     {
         label: '缩放变化时不再刷新邻近页（滚入前没升清）',
@@ -58,6 +58,25 @@ const M = [
         expect: '首次不碰远页',
         from: '                !(scale_changed && this._is_page_near_active(i, this._tile_keep_distance))) continue;',
         to: '                !(scale_changed && true)) continue;',
+    },
+    {
+        label: '连点仍做 CSS 翻页插值（拖尾 + 并集膨胀）',
+        expect: '连点不做 CSS 插值',
+        from: `        if (!rapid) {
+            this._dr_enable_smooth_transform();
+            w.style.transitionDuration = this._dr_flip_anim_ms + 'ms';
+        }`,
+        to: `        if (true) {
+            this._dr_enable_smooth_transform();
+            w.style.transitionDuration = this._dr_flip_anim_ms + 'ms';
+        }`,
+    },
+    {
+        label: '连点期间仍重排预渲染（刚排出即过期）',
+        expect: '连点期间不重排预渲染队列',
+        from: `        // （flip-perf-probe 实测：放开后 raster_page 59→69，重复栅格化更多。）
+        if (this._dr_flipping_rapidly()) return;`,
+        to: `        // （flip-perf-probe 实测：放开后 raster_page 59→69，重复栅格化更多。）`,
     },
 ];
 

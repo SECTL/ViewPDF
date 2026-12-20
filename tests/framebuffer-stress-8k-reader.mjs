@@ -991,6 +991,14 @@ async function main() {
             r._dr_is_zooming = false;
             r._render_pause_until = 0;
             r._dr_flip_anim_timer = null;
+            // 运动期同样跳过 L2 编码（新增判据）：本段前提是非运动，两个输入都归零
+            r._dr_momentum_active = false;
+            r._dr_mount_block_until = 0;
+            // 前面的 8K 段可能触发纹理压力守卫把 L2 关掉：本段只考察
+            // 「按源位图大小跳过」这一条判据，先把守卫隔离掉并给 L2 预算。
+            r._texture_budget_total_bytes = 0;
+            r._texture_pressure_level = 0;
+            r._bitmap_l2_max_bytes = 48 * 1024 * 1024;
             const huge = new ImageBitmapMock(env, fullW, fullH, 'huge');
             env.offscreens = 0;
             env.encodes.length = 0;
@@ -1013,6 +1021,10 @@ async function main() {
                     mount: r._in_mount_window(ACTIVE_PAGE + 1),
                     pressured: r._bitmap_l2_memory_pressured(),
                     dup: r._page_bitmap_l2.has(ACTIVE_PAGE + 1),
+                    motion: r._dr_motion_active?.(),
+                    blockUntil: r._dr_mount_block_until,
+                    now: performance.now(),
+                    l2max: r._bitmap_l2_max_bytes,
                 }));
             eq('E5 对照：普通整页照常编码为 PNG', env.encodes.map(e => e.type).join(','), 'image/png');
 

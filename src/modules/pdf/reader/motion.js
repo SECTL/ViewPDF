@@ -278,10 +278,24 @@ const motion_methods = {
         }
     },
 
+    /**
+     * 是否处于连续运动（拖拽 / 惯性 / 缩放的手势帧）。
+     *
+     * `_dr_mount_block_until` 是「连续移动」的唯一权威信号（由
+     * `_dr_mark_render_gesture` 每帧续期），再加上惯性的显式状态。
+     * 程序化翻页（impulse）不经过手势标记，不会被误判成滑动。
+     */
+    _dr_motion_active() {
+        return this._dr_momentum_active === true
+            || (typeof performance !== 'undefined'
+                && performance.now() < (this._dr_mount_block_until || 0));
+    },
+
     /** 应用当前缩放比到 wrapper transform + TileRenderer LOD
      *  @param {boolean} impulse - 冲量位移，透传给 _dr_sync_transform（见其注释）。
      *   拖拽/惯性/滚轮/捏合等真实手势路径保持默认 false。 */
     _dr_apply_scale(impulse = false) {
+        const tr = this._nav_trace_start?.();
         const s = this.dr_scale;
         this.dr_cached_inv_scale = 1 / s;
 
@@ -291,13 +305,16 @@ const motion_methods = {
         }
 
         this._dr_update_move_bound();
+        this._nav_trace_mark?.(tr, 'bound');
         this._dr_update_canvas_position();
         this._dr_sync_transform(impulse);
+        this._nav_trace_mark?.(tr, 'transform');
 
         // 缩放进行中跳过 tile DPR 更新和覆盖层尺寸，由缩放结束后批量刷新；
         // 但可见性补扫不能停：进入视口的页必须在手势期内拿到占位写入者。
         if (this._dr_is_zooming) {
             this._dr_motion_scan();
+            this._nav_trace_end?.(tr, 'scale:apply', { zooming: true });
             return;
         }
 
@@ -307,23 +324,33 @@ const motion_methods = {
         // 对它们重算 DPR 只会把整页瓦片升到目标档再等 idle 回收——纯显存与
         // 重建开销。可见页进入视野时本就会走这里（is_visible 为真），
         // 缩放真的变化时才扫描邻近页，让它们在滚入前就绪。
-        const scale_changed = s !== this._dr_tile_dpr_scale;
-        this._dr_tile_dpr_scale = s;
-        for (const i of this._pages_with_tiles) {
-            const pd = this.page_manager.pages_list[i];
-            if (!pd) continue;
-            if (!pd.is_visible &&
-                !(scale_changed && this._is_page_near_active(i, this._tile_keep_distance))) continue;
-            pd.tile_renderer?.update_visible_tile_dpr(s, false, true);
+        // 窗口尺寸变化中不更新瓦片 DPR：每一帧的 scale 都是中间值，重建的瓦片
+        // 下一帧就作废。重量级 resize 稳定后会以最终 scale 统一刷新。
+        if (!this._dr_resize_in_progress?.()) {
+            const scale_changed = s !== this._dr_tile_dpr_scale;
+            this._dr_tile_dpr_scale = s;
+            for (const i of this._pages_with_tiles) {
+                const pd = this.page_manager.pages_list[i];
+                if (!pd) continue;
+                if (!pd.is_visible &&
+                    !(scale_changed && this._is_page_near_active(i, this._tile_keep_distance))) continue;
+                pd.tile_renderer?.update_visible_tile_dpr(s, false, true);
+            }
         }
+        this._nav_trace_mark?.(tr, 'tiles');
 
         // 更新 active 页面的 overlay 尺寸（getBoundingClientRect 已包含 transform 缩放）
         if (this.active_page_index >= 0) {
             this._update_overlay_size(this.active_page_index);
         }
+        this._nav_trace_mark?.(tr, 'overlay');
 
         // 缩放/平移后检查页面可见性（已优化为纯数学计算，不触发每页布局）
         this._check_page_visibility();
+        this._nav_trace_mark?.(tr, 'scan');
+        // 交互后顺带复核纹理压力（内部 500ms 节流，开销可忽略）。
+        this._check_texture_pressure?.();
+        this._nav_trace_end?.(tr, 'scale:apply', { scale: +s.toFixed(4) });
     },
 
     /** 标记缩放进行中，延迟 150ms（自最后一次事件起算）后触发批量重绘 */
@@ -395,10 +422,13 @@ const motion_methods = {
         // 否则 _dr_commit_pending 守卫会挡住下方批量刷新）
         this._dr_flush_deferred_commits();
         this._render_host?.set_throttled?.(false);
-        for (const i of this._pages_with_tiles) {
-            const pd = this.page_manager.pages_list[i];
-            if (pd && (pd.is_visible || this._is_page_near_active(i, this._tile_keep_distance))) {
-                pd.tile_renderer?.update_visible_tile_dpr(this.dr_scale, false, true);
+        // 尺寸变化中：瓦片与补扫都交给稳定后的重量级通道，别按中间 scale 重建。
+        if (!this._dr_resize_in_progress?.()) {
+            for (const i of this._pages_with_tiles) {
+                const pd = this.page_manager.pages_list[i];
+                if (pd && (pd.is_visible || this._is_page_near_active(i, this._tile_keep_distance))) {
+                    pd.tile_renderer?.update_visible_tile_dpr(this.dr_scale, false, true);
+                }
             }
         }
         // PDF 背景：按新缩放刷新可见页分辨率（非强制；守卫过滤参数未变化的页）。
@@ -422,7 +452,9 @@ const motion_methods = {
         }
         // 收尾完整性补扫：一旦某一页在批量刷新里漏掉（或写入者丢失），
         // 它会停在白屏直到下一次缩放改 vis_key。这里给一次有界的自愈机会。
-        this._dr_arm_blank_sweep?.();
+        // 尺寸变化中不扫：几何是瞬态，扫出来的"空白"会在下一帧被推翻；
+        // 重量级 resize 收尾时会重新武装。
+        if (!this._dr_resize_in_progress?.()) this._dr_arm_blank_sweep?.();
 
         // 手势已结束：will-change 也该释放（否则这个合成层提示会一直留到下一次手势）
         this._dr_schedule_disable_smooth_transform();
@@ -503,10 +535,21 @@ const motion_methods = {
     _dr_flip_animate_start() {
         const w = this._zoom_wrapper;
         if (!w) return;
+        // 连点翻页：不做 CSS 插值，直接落位。
+        //  · 30Hz 的目标移动下 360ms 插值永远追不上，每次重启都从当前插值位置继续，
+        //    视觉上只是拖尾；
+        //  · transition 存在时每帧写入的 transform 都被拖延，而可见性扫描按落点
+        //    逻辑位置判定，屏幕上还在滑动的页已经被判离场；
+        //  · 每次重启都把这段动画里的离场页并进 _dr_prev_visible（并集只增不减），
+        //    停手后一次性收敛几十页 = 一次大卡顿。
+        // 收尾扫描仍保留（timer 照建）：停手后由它重新扫描并调度预渲染。
+        const rapid = this._dr_flipping_rapidly();
         // 连点翻页：动画中途改目标，CSS 过渡会从当前插值位置继续，视觉连续
         this._dr_flip_animate_cancel();
-        this._dr_enable_smooth_transform();
-        w.style.transitionDuration = this._dr_flip_anim_ms + 'ms';
+        if (!rapid) {
+            this._dr_enable_smooth_transform();
+            w.style.transitionDuration = this._dr_flip_anim_ms + 'ms';
+        }
         this._dr_flip_anim_timer = setTimeout(() => {
             this._dr_flip_anim_timer = null;
             w.style.transitionDuration = '';

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 const HARNESS = 'tests/worker-source-bytes.mjs';
-const FILES = ['src/main.js', 'src/modules/pdf/render-worker-host.js'];
+const FILES = ['src/main.js', 'src/modules/pdf/render-worker-host.js', 'src/modules/perf/open-trace.js'];
 const ORIG = Object.fromEntries(FILES.map(f => [f, fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n')]));
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wsb-mut-'));
@@ -75,8 +75,8 @@ const M = [
     {
         label: 'postMessage 不再带 transfer list',
         file: 'src/modules/pdf/render-worker-host.js', expect: 'postMessage 仍带 transfer list',
-        from: "type: 'open', id, data: bytes,\n                    ...(useSystemFonts ? { useSystemFonts: true } : {}),\n                }, [bytes.buffer]);",
-        to: "type: 'open', id, data: bytes,\n                    ...(useSystemFonts ? { useSystemFonts: true } : {}),\n                });",
+        from: "type: 'open', id: open_id, data: bytes,\n                    ...(useSystemFonts ? { useSystemFonts: true } : {}),\n                }, [bytes.buffer]);",
+        to: "type: 'open', id: open_id, data: bytes,\n                    ...(useSystemFonts ? { useSystemFonts: true } : {}),\n                });",
     },
     {
         label: '回退路径不再复制 getData 结果',

@@ -42,7 +42,7 @@ const clearTimeoutFn = (id) => { const i = timers.findIndex((t) => t.id === id);
 const rafs = [];
 const requestAnimationFrame = (fn) => { rafs.push(fn); return rafs.length; };
 const cancelAnimationFrame = () => {};
-const NOW = 1000;
+let NOW = 1000;
 const performanceStub = { now: () => NOW };
 
 class ProbeBitmap {
@@ -124,6 +124,94 @@ function makePage(over = {}) {
     };
 }
 
+/* ═══════════ A2. resize 期间不启动新的栅格化 ═══════════ */
+console.log('\n=== A2. resize 期间暂停渲染 ===');
+{
+    const r = new Reader();
+    r._resize_light_raf = null;
+    r._resize_heavy_timer = null;
+    r._resize_retry_timer = null;
+    r._dr_is_zooming = false;
+    r._render_pause_until = 0;
+    eq('空闲时可渲染', r._dr_renders_paused(), false);
+    r._resize_heavy_timer = 123;
+    eq('180ms 防抖挂起时判定 resize 进行中', r._dr_resize_in_progress(), true);
+    eq('resize 进行中暂停渲染', r._dr_renders_paused(), true);
+    r._resize_heavy_timer = null;
+    r._resize_light_raf = 7;
+    eq('轻量 rAF 挂起时同样暂停', r._dr_renders_paused(), true);
+    r._resize_light_raf = null;
+    r._resize_retry_timer = 9;
+    eq('窗口过渡重试期间同样暂停', r._dr_renders_paused(), true);
+    r._resize_retry_timer = null;
+    eq('全部结束后恢复', r._dr_renders_paused(), false);
+}
+
+/* ═══════════ A1. 可见页优先级：当前页最先 ═══════════ */
+console.log('\n=== A1. 可见页优先级 ===');
+{
+    const r = new Reader();
+    eq('按距当前页由近到远排序', r._order_visible_by_priority([5, 2, 9, 3], 3).join(','), '3,2,5,9');
+    eq('没有中心时保持扫描顺序', r._order_visible_by_priority([5, 2, 9], -1).join(','), '5,2,9');
+    const src = [5, 2, 9];
+    r._order_visible_by_priority(src, 2);
+    eq('排序不改原数组', src.join(','), '5,2,9');
+}
+
+/* ═══════════ A0. 页位置缓存刷新 ═══════════ */
+console.log('\n=== A0. 页位置缓存刷新 ===');
+{
+    const r = new Reader();
+    const pages = [makePage(), makePage({ index: 1, page_num: 2 })];
+    r.page_manager = { pages_list: pages };
+    r._page_positions = { tops: [0, 100], heights: [100, 100], total: 200, stale: true };
+    r._dom_virtualize = () => true;
+    let computed = 0, applied = 0, batched = 0;
+    r._compute_page_layout = () => { computed++; r._page_positions.stale = false; };
+    r._apply_page_positions = () => { applied++; };
+    r._batch_read_page_positions = () => { batched++; };
+    eq('虚拟化 stale：真正重算布局', r._refresh_stale_page_positions(), true);
+    eq('虚拟化 stale：调用计算', computed, 1);
+    eq('虚拟化 stale：应用坐标', applied, 1);
+    eq('虚拟化 stale：不只重读缓存', batched, 0);
+
+    r._page_positions.stale = true;
+    r._dr_motion_active = () => true;
+    eq('运动中：延后不重算', r._refresh_stale_page_positions(), false);
+    eq('运动中：没有再次计算', computed, 1);
+    eq('运动中：记下延后', r._page_positions_deferred, true);
+
+    r._dr_motion_active = () => false;
+    r._dom_virtualize = () => false;
+    r._page_positions.stale = true;
+    eq('非虚拟化：读真实 offset', r._refresh_stale_page_positions(), true);
+    eq('非虚拟化：走批量读取', batched, 1);
+}
+
+/* ═══════════ A3. 渲染落地后的空白兜底 ═══════════ */
+console.log('\n=== A3. 渲染落地后的空白兜底 ===');
+{
+    const r = new Reader();
+    const pd = makePage({ pdf_canvas: null, _dr_bmp_active: false });
+    r.page_manager = { pages_list: [pd] };
+    r._deferred_commits = new Map();
+    let armed = 0;
+    r._dr_arm_blank_sweep = () => { armed++; };
+    eq('空白可见页：重新武装补扫', r._dr_note_render_settled(0), true);
+    eq('计数 +1', pd._dr_blank_rearm, 1);
+    eq('补扫被武装', armed, 1);
+    pd._dr_blank_rearm = 3;
+    eq('超过 3 次不再武装', r._dr_note_render_settled(0), false);
+    eq('不再武装补扫', armed, 1);
+    pd._dr_blank_rearm = 0;
+    pd.pdf_canvas = { width: 10, height: 10 };
+    pd._dr_canvas_painted = true;
+    eq('已有成图不触发', r._dr_note_render_settled(0), false);
+    pd.pdf_canvas = null;
+    pd.is_visible = false;
+    eq('不可见页不触发', r._dr_note_render_settled(0), false);
+}
+
 /* ═══════════ A. 可见页重试：早退只在「有内容或有写入者」时成立 ═══════════ */
 console.log('=== A. 可见页重试 ===');
 
@@ -178,6 +266,171 @@ function assertPlaceholderUpgrades() {
     eq('0.5x 占位必须继续升清', r.render_calls.length, 2);
 }
 
+/** 翻页到未渲染页：先低清占位（不等手势门），提交后由收敛检查升清 */
+function assertFlipShowsQuickPreview() {
+    const pd = makePage({ pdf_canvas: null, pdf_render_css_width: 0, pdf_render_dpr: 0 });
+    const r = makeScanReader(pd);
+    r.paused = false;                        // 程序化翻页不续期渲染暂停
+    r._dr_flip_target = 0;                   // _scroll_to_page 期间等于落点页
+    r._dr_placeholder_done = false;
+    r._dr_has_pending_commit = () => false;
+    r._render_pdf_page_direct = (i, force, pre, ph) => {
+        r.render_calls.push({ i, force, pre, ph });
+        pd.pdf_render_promise = {};          // 真实路径同步写下在途承诺
+    };
+    r._on_page_visible(0);
+    eq('翻页到未渲染页先发低清占位', r.render_calls.length, 1);
+    eq('占位渲染带 is_placeholder', r.render_calls[0].ph, true);
+    r._on_page_visible(0);
+    eq('占位只发一次（在途承诺挡住重复）', r.render_calls.length, 1);
+}
+
+/** 不是翻页、也不在暂停期：不发多余占位 */
+function assertNoPlaceholderWhenIdle() {
+    const pd = makePage({ pdf_canvas: null, pdf_render_css_width: 0, pdf_render_dpr: 0 });
+    const r = makeScanReader(pd);
+    r.paused = false;
+    r._dr_flip_target = -1;
+    r._dr_placeholder_done = false;
+    r._dr_has_pending_commit = () => false;
+    r._on_page_visible(0);
+    eq('非翻页非手势不发占位', r.render_calls.length, 1);
+    eq('直接请求真实渲染', r.render_calls[0].ph, undefined);
+}
+
+/** 停手后空白页补扫：空白可见页强制重渲一次，有在途承诺后不重复 */
+function assertBlankSweepRecoversVisiblePage() {
+    timers.length = 0;
+    const pd = makePage({ pdf_canvas: null, _dr_bmp_active: false });
+    const r = makeScanReader(pd);
+    r.is_open = true;
+    r._deferred_commits = new Map();
+    r._dr_blank_sweep_timer = null;
+    r._render_pdf_page_direct = (i, force) => {
+        r.render_calls.push({ i, force });
+        // 真实路径会同步写下在途承诺，并在 worker 里留下可查询的请求。
+        pd.pdf_render_promise = {};
+        pd._dr_render_worker_active = true;
+    };
+    r._dr_arm_blank_sweep();
+    eq('补扫已排程', timers.length, 1);
+    timers.shift().fn();
+    eq('空白可见页被强制重渲', r.render_calls.length, 1);
+    eq('补扫用 force', r.render_calls[0].force, true);
+    timers.shift()?.fn();
+    eq('有在途承诺后不重复强渲', r.render_calls.length, 1);
+}
+
+/** 承诺挂着却没有任何真实任务：第二轮必须 force 接管，而不是永远等 */
+function assertBlankSweepTakesOverStuckRender() {
+    timers.length = 0;
+    const pd = makePage({ pdf_canvas: null, _dr_bmp_active: false });
+    const r = makeScanReader(pd);
+    r.is_open = true;
+    r._deferred_commits = new Map();
+    r._dr_blank_sweep_timer = null;
+    r._render_pdf_page_direct = (i, force) => {
+        r.render_calls.push({ i, force });
+        pd.pdf_render_promise = {};          // 没有 task、没有 worker 请求的承诺
+        pd.pdf_render_started_at = performance.now() - 5000;  // 挂了很久
+        pd._dr_render_worker_active = false;
+    };
+    r._dr_arm_blank_sweep();
+    timers.shift().fn();
+    eq('第一轮先给写入者时间', r.render_calls.length, 1);
+    timers.shift().fn();
+    eq('第二轮接管卡死的承诺', r.render_calls.length, 2);
+}
+
+/** 刚发起的渲染不能被 force 掐死（慢页会永远画不完） */
+function assertBlankSweepSparesYoungRender() {
+    timers.length = 0;
+    const pd = makePage({ pdf_canvas: null, _dr_bmp_active: false });
+    const r = makeScanReader(pd);
+    r.is_open = true;
+    r._deferred_commits = new Map();
+    r._dr_blank_sweep_timer = null;
+    r._render_pdf_page_direct = () => {
+        r.render_calls.push({});
+        pd.pdf_render_promise = {};
+        pd.pdf_render_started_at = performance.now();   // 刚刚发起
+        pd._dr_render_worker_active = false;
+    };
+    r._dr_arm_blank_sweep();
+    timers.shift().fn();
+    eq('先强制一次', r.render_calls.length, 1);
+    timers.shift().fn();
+    eq('年轻渲染不被再次掐死', r.render_calls.length, 1);
+}
+
+/** 同一页 3 秒内只 force 一次（force 会取消上一次） */
+function assertBlankSweepForceThrottled() {
+    timers.length = 0;
+    const pd = makePage({ pdf_canvas: null, _dr_bmp_active: false });
+    const r = makeScanReader(pd);
+    r.is_open = true;
+    r._deferred_commits = new Map();
+    r._dr_blank_sweep_timer = null;
+    r._render_pdf_page_direct = () => r.render_calls.push({});  // 不产生 promise
+    r._dr_arm_blank_sweep();
+    timers.shift().fn();
+    eq('第一轮 force', r.render_calls.length, 1);
+    timers.shift().fn();
+    eq('3 秒内不重复 force', r.render_calls.length, 1);
+}
+
+/** 同一页同一参数下反复 force 仍不成图：到上限必须停手（真机曾每 3 秒刷屏数分钟） */
+function assertBlankSweepForceCapped() {
+    timers.length = 0;
+    NOW = 1000;
+    const pd = makePage({ pdf_canvas: null, _dr_bmp_active: false });
+    const r = makeScanReader(pd);
+    r.is_open = true;
+    r._deferred_commits = new Map();
+    r._dr_blank_sweep_timer = null;
+    r._render_pdf_page_direct = (i, force) => r.render_calls.push({ i, force });  // 永不产生内容/承诺
+    const run = () => {
+        NOW += 3000;                        // 越过 3 秒节流
+        r._dr_arm_blank_sweep();
+        while (timers.length) timers.shift().fn();
+    };
+    for (let i = 0; i < 8; i++) run();
+    eq('同一页反复强制重渲有上限', r.render_calls.length, 5);
+    pd._vis_key = 'new-key';                 // 参数变化 = 一次新的、有意义的尝试
+    run();
+    eq('参数变化后重新允许', r.render_calls.length, 6);
+    // 用尽之后不能永久停手（那就是「这页永远白，直到缩放/离场」）：
+    // 每 30 秒一次**不取消**的软接管。
+    pd._dr_blank_strikes = 6;
+    pd._dr_blank_soft_at = 0;
+    NOW += 30000;
+    r._dr_arm_blank_sweep();
+    while (timers.length) timers.shift().fn();
+    eq('30 秒后软接管再试一次', r.render_calls.length, 7);
+    eq('软接管不 force（不取消旧任务）', r.render_calls[6].force, false);
+    NOW = 1000;
+}
+
+/** 运动中不补扫，停手后再补 */
+function assertBlankSweepWaitsForMotion() {
+    timers.length = 0;
+    const pd = makePage({ pdf_canvas: null, _dr_bmp_active: false });
+    const r = makeScanReader(pd);
+    r.is_open = true;
+    r._deferred_commits = new Map();
+    r._dr_blank_sweep_timer = null;
+    r.motion = true;
+    r._dr_motion_active = () => r.motion;
+    r._render_pdf_page_direct = (i, force) => r.render_calls.push({ i, force });
+    r._dr_arm_blank_sweep();
+    timers.shift().fn();
+    eq('运动中不补扫', r.render_calls.length, 0);
+    eq('运动中重新排程', timers.length, 1);
+    r.motion = false;
+    timers.shift().fn();
+    eq('停手后补扫', r.render_calls.length, 1);
+}
+
 /** 挂起提交被上限丢弃后必须重试 */
 function assertRetryAfterDeferredEvicted() {
     const pd = makePage();
@@ -224,11 +477,108 @@ function assertNoDuplicateWork() {
         r._on_page_visible(0);
         eq('挂起提交的页不重复渲染', r.render_calls.length, base);
     }
+    {
+        // 有画布引用但尺寸为 0，painted 还是残留的 true：旧判据只看
+        // 「画布存在 + painted !== false」就早退，这一页永远不再重渲染。
+        const { r, pd, base } = mk();
+        pd.pdf_canvas = makeCanvas(0, 0);
+        pd._dr_canvas_painted = true;
+        pd.pdf_render_css_width = 800;
+        pd.pdf_render_dpr = 1;
+        r._on_page_visible(0);
+        ok('0x0 画布不算有内容（不得早退）', r.render_calls.length > base);
+    }
+    {
+        // 在途渲染存在但参数快照缺失：不得 force。force 会取消这条渲染，
+        // 每次扫描都判 need_sharp 就是「每帧取消一次、永远画不完」。
+        // 必须在首次可见之前设好 promise：已可见且有承诺时早退，根本走不到判定。
+        const pd = makePage();
+        const r = makeScanReader(pd);
+        pd.pdf_render_promise = Promise.resolve();
+        pd.pdf_render_inflight = null;
+        pd.pdf_render_css_width = 0;
+        pd.pdf_render_dpr = 0;
+        r._on_page_visible(0);
+        const last = r.render_calls[r.render_calls.length - 1];
+        eq('在途但快照缺失时不 force', last?.force, false);
+    }
 }
 assertRetryAfterSkippedRender();
 assertPlaceholderUpgrades();
+assertFlipShowsQuickPreview();
+assertNoPlaceholderWhenIdle();
+assertBlankSweepRecoversVisiblePage();
+assertBlankSweepTakesOverStuckRender();
+assertBlankSweepSparesYoungRender();
+assertBlankSweepForceThrottled();
+assertBlankSweepForceCapped();
+assertBlankSweepWaitsForMotion();
 assertRetryAfterDeferredEvicted();
 assertNoDuplicateWork();
+
+/* ═══════════ A4. 预渲染在闸门等待期间的状态复查 ═══════════ */
+// 闸门一次只放一页（4K 下前一页可达数百 ms），等待期间页可能已进入视口、
+// 已有在途承诺、已达标、被虚拟化或滚出挂载窗口。不复查就会以
+// is_prerender=true 进入渲染入口：把可见页的代次前移（它的结果被判过期丢弃），
+// 或用邻页密度覆盖刚画好的活动页，表现为闪一下变糊 / 停在空白。
+console.log('\n=== A4. 预渲染等闸门期间复查 ===');
+async function assertPrerenderRechecksAfterGate() {
+    const mk = () => {
+        const pd = makePage({ is_visible: false });
+        const r = new Reader();
+        r.is_open = true;
+        r.page_manager = { pages_list: [pd] };
+        r.virtual = false;
+        r._dom_virtualize = () => r.virtual;
+        r.mountWindow = true;
+        r._in_mount_window = () => r.mountWindow;
+        r._mount_allowed_offscreen = () => true;
+        r.adequate = false;
+        r._prerender_already_adequate = () => r.adequate;
+        r._ensure_page_element = () => null;
+        r._ensure_page_runtime_dom = () => {};
+        r.calls = [];
+        r._render_pdf_page_direct = (...a) => { r.calls.push(a); return Promise.resolve(); };
+        return { r, pd };
+    };
+    const run = async (during) => {
+        const { r, pd } = mk();
+        const held = await r._dr_prerender_acquire();   // 占住闸门
+        const p = r._prerender_page(0);                 // 挂在闸门上
+        during({ r, pd });
+        r._dr_prerender_release(held);                  // 放行
+        await p;
+        return { r, pd };
+    };
+    {
+        const { r } = await run(() => {});
+        eq('闸门放行后正常预渲染', r.calls.length, 1);
+        eq('预渲染以 is_prerender 进入渲染入口', r.calls[0]?.[2], true);
+        eq('闸门用完即归还', r._dr_prerender_gate.busy, false);
+    }
+    {
+        const { r } = await run(({ pd }) => { pd.is_visible = true; });
+        eq('等闸门期间变可见：不再预渲染', r.calls.length, 0);
+        eq('变可见后闸门仍归还', r._dr_prerender_gate.busy, false);
+    }
+    {
+        const { r } = await run(({ pd }) => { pd.pdf_render_promise = Promise.resolve(); });
+        eq('等闸门期间已有在途承诺：不再预渲染', r.calls.length, 0);
+    }
+    {
+        const { r } = await run(({ r: rr }) => { rr.adequate = true; });
+        eq('等闸门期间已达标：不再预渲染', r.calls.length, 0);
+    }
+    {
+        const { r } = await run(({ pd }) => { pd.is_virtualized = true; });
+        eq('等闸门期间被虚拟化：不再预渲染', r.calls.length, 0);
+    }
+    {
+        const { r } = await run(({ r: rr }) => { rr.virtual = true; rr.mountWindow = false; });
+        eq('等闸门期间滚出挂载窗口：不再预渲染', r.calls.length, 0);
+    }
+}
+await assertPrerenderRechecksAfterGate();
 
 /* ═══════════ B. 离场留档的异步快照 ═══════════ */
 console.log('\n=== B. 离场留档 ===');
@@ -290,11 +640,14 @@ console.log('\n=== C. 翻页动画 ===');
 function extractHiddenBlock() {
     const a = SRC.indexOf('const prev_visible = this._dr_prev_visible;');
     if (a < 0) return null;
-    const b = SRC.indexOf('this._dr_prev_visible = cur_visible;', a);
+    // 止点必须是 else 分支末尾的「赋值 + 闭合」组合：if 分支里也有一处
+    // `= cur_visible;`（原地合并），只找赋值会把块截在 if 分支内部，
+    // 差集与收敛就根本没被提取，断言却在「看似通过」的并集分支上。
+    const tail = 'this._dr_prev_visible = cur_visible;\n        }';
+    const b = SRC.indexOf(tail, a);
     if (b < 0) return null;
-    const c = SRC.indexOf('\n        }', b);
-    if (c < 0) return null;
-    return new Function('return function(cur_visible) {\n' + SRC.slice(a, c + '\n        }'.length) + '\n};')();
+    return new Function('return function(cur_visible) {\n'
+        + SRC.slice(a, b + tail.length) + '\n};')();
 }
 const hiddenBlock = extractHiddenBlock();
 ok('抠出 hidden 差集块', typeof hiddenBlock === 'function');
@@ -315,9 +668,13 @@ else {
         const r = mk();
         hiddenBlock.call(r, new Set([0]));
         r._dr_flip_animate_start();
+        const unionRef = r._dr_prev_visible;
         hiddenBlock.call(r, new Set([3]));
         eq('动画中不回收起点可见页', r.hidden.length, 0);
         eq('并集保留旧页', [...r._dr_prev_visible].sort((a, b) => a - b).join(), '0,3');
+        // 原地合并：每帧 new Set([...old, ...new]) 在连点/缩放下是 O(n) 复制，
+        // 而集合只增不减。内容不变的前提下复用同一个 Set。
+        ok('并集原地合并（不重复分配）', r._dr_prev_visible === unionRef);
         r._dr_flip_animate_cancel();
         hiddenBlock.call(r, new Set([3]));
         eq('动画结束/取消后差集回收', r.hidden.join(), '0');
@@ -461,6 +818,96 @@ function makeRenderReader(behaviour) {
     eq('失败交给恢复路径', r.failures.join(), '0');
     eq('失败后承诺清零', pd.pdf_render_promise, null);
     eq('失败后并发计数归还', r._render_in_flight, 0);
+}
+
+/* ═══════════ F3. 永不落地的外部等待 ═══════════ */
+// 渲染线程不回复 / pdf.js 任务永不结束：await 永不返回 → finally 永不执行 →
+// _render_in_flight 永不归还。几个之后整份文档都排在闸门前（真机日志：
+// inflight 3 = cap 3，补扫反复接管同一页）。有界等待让这一次放弃并归还计数。
+console.log('\n=== F3. 有界等待 ===');
+// 本 harness 的 setTimeout 是手动推进的假定时器：等代码走到 await 后，
+// 显式触发那条超时定时器。
+const tickMicrotasks = async (n = 10) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
+{
+    const { r, pd } = makeRenderReader(() => cancelledError());
+    r._render_wait_max_ms = 20;
+    let cancelled = 0;
+    r._render_host.render = () => new Promise(() => {});   // 永不落地
+    r._render_host.cancel_render = () => { cancelled++; };
+    const p = r._render_pdf_page_direct(0);
+    await tickMicrotasks(40);
+    eq('等待期间登记了阶段', pd._dr_render_stage, 'worker-render');
+    const t = timers.find((x) => x.ms === 20);
+    ok('等待注册了超时定时器', !!t);
+    clearTimeoutFn(t.id);
+    t.fn();                                            // 触发超时
+    // 之后全是微任务：多推进几轮即可确定性地看到结局（不依赖真实定时器）。
+    let state = 'pending';
+    p.then(() => { state = 'done'; }, () => { state = 'rejected'; });
+    await tickMicrotasks(40);
+    ok('永不落地的请求最终被放弃', state !== 'pending');
+    eq('超时后并发计数归还', r._render_in_flight, 0);
+    eq('超时后承诺清零', pd.pdf_render_promise, null);
+    ok('超时后尽力取消宿主请求', cancelled >= 1);
+    eq('阶段标记收尾', pd._dr_render_stage, 'done');
+}
+{
+    const r = new Reader();
+    const before = timers.length;
+    eq('正常完成的等待不受影响', await r._await_bounded(Promise.resolve(7), 1000, 'probe'), 7);
+    eq('正常完成后不残留定时器', timers.length, before);
+    let err = null;
+    const hung = r._await_bounded(new Promise(() => {}), 5, 'probe');
+    await tickMicrotasks();
+    const t = timers.find((x) => x.ms === 5);
+    ok('超时等待注册了定时器', !!t);
+    clearTimeoutFn(t.id);
+    t.fn();
+    await hung.catch((e) => { err = e; });
+    eq('永不落地的等待超时', err?.name, 'RenderTimeoutError');
+}
+
+/* ═══════════ F2. 渲染槽位焊死时的逃生 ═══════════ */
+// 并发计数只在每个渲染的 finally 里归还：一个在途渲染永不落地（渲染线程
+// 无响应 / 旧 promise 卡死），计数就永远停在上限，此后整份文档每一页都排在
+// 闸门前 → 整屏空白，且没有任何页面失败可重试。上限是性能参数，放行只多跑
+// 一个栅格化；死等的代价是全部页面。
+console.log('\n=== F2. 渲染槽位逃生 ===');
+{
+    NOW = 1000;
+    rafs.length = 0;
+    const { r } = makeRenderReader(() => cancelledError());
+    r._render_in_flight = 99;                    // 槽位焊死：永远 >= 上限
+    r.diags = [];
+    r._dr_diag = (tag) => r.diags.push(tag);
+    const escapes = () => r.diags.filter((t) => t === 'render-slot-wedge').length;
+    const frame = async () => {
+        const cb = rafs.shift();
+        if (cb) cb();
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+    };
+    let rendered = 0;
+    r._render_host.render = async () => { rendered++; throw cancelledError(); };
+    r._render_pdf_page_direct(0);                // 不 await：它可能永远等下去
+    for (let i = 0; i < 10; i++) await frame();
+    eq('未到逃生上限前继续等待', rendered, 0);
+    NOW += 8000;                                 // 超过槽位等待上限
+    for (let i = 0; i < 5 && rendered === 0; i++) await frame();
+    eq('槽位长时间不释放：放行本页渲染', rendered, 1);
+    eq('逃生被记录', escapes(), 1);
+    // 同一窗口里的第二个等待者不能一起冲出（峰值会放大数倍）：
+    // 两个等待者同帧起跑、同时等够上限，只有一个拿到本次逃生名额。
+    r._render_in_flight = 99;
+    r._render_pdf_page_direct(0, true);
+    r._render_pdf_page_direct(0, true);
+    for (let i = 0; i < 3; i++) await frame();     // 让两个等待者都进入等待循环
+    NOW += 8000;
+    for (let i = 0; i < 6; i++) await frame();
+    eq('同一窗口内只放行一个', escapes(), 2);
+    NOW += 8000;                                 // 频率窗口过去
+    for (let i = 0; i < 6; i++) await frame();
+    eq('下一个窗口再放行一个', escapes(), 3);
+    NOW = 1000;
 }
 
 /* ═══════════ G. 关文档再开：闸门代号 ═══════════ */

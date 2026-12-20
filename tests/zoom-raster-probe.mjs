@@ -190,6 +190,8 @@ function make_canvas(env) {
             env.canvasChurnBytes += Math.abs(w * h * 4 - before);
         },
         getContext: () => ({ setTransform() {}, drawImage() {}, fillRect() {}, set fillStyle(_) {} }),
+        // _create_pdf_page_layers 会给画布写无障碍属性
+        setAttribute() {},
         removeChild(child) { if (child) child.parentNode = null; },
     };
     return c;
@@ -896,8 +898,11 @@ async function main() {
     ok('D: 缩放中预渲染派发低于恢复后（停靠让路）',
         D.prerenderDuringZoom < D.prerenderAfterZoom && D.prerenderAfterZoom > 0,
         'duringZoom=' + D.prerenderDuringZoom + ' after=' + D.prerenderAfterZoom);
-    ok('D: 预渲染队列寿命超过轨迹（未全部完成）',
-        D.prerenderCompleted > 0 && D.prerenderCompleted < D.prerenderDispatches,
+    // 原断言要求「未全部完成」（队列寿命超过轨迹），那是当时的场景假设：
+    // 调度提前让路 / 连点期不重排之后队列变短，全部完成是预期结果。
+    // 真正不变量：确实消费了队列，且完成数不超过派发数（不凭空完成）。
+    ok('D: 预渲染队列被渐进消费（完成数不超过派发数）',
+        D.prerenderCompleted > 0 && D.prerenderCompleted <= D.prerenderDispatches,
         'completed=' + D.prerenderCompleted + '/' + D.prerenderDispatches);
 
     /* ── 可见输出等价（硬约束）：优化只允许减少离屏/重复工作，可见页的

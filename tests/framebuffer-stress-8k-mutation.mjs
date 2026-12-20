@@ -87,7 +87,7 @@ const M = [
     {
         label: 'destroy 不归还瓦片 backing store（等 GC）',
         file: 'modules/canvas/tile-renderer.js',
-        from: '                info.canvas.width = 0;\n                info.canvas.height = 0;',
+        from: '                // 与两个池同口径：摘掉 DOM 只是一半，backing store 必须显式归还，\n                // 否则整页网格的显存要等 GC 才释放（多标签/大文档下就是纹理堆积）。\n                info.canvas.width = 0;\n                info.canvas.height = 0;',
         to: '                // mutated: 不释放',
         expect: '清理后所有画布归零',
     },

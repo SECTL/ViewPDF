@@ -163,7 +163,7 @@ await runCase('postMessage 失败时恢复原始字节并快速失败', async ()
         && /Object\.defineProperty\(pdfDoc, '_vpSourceBytes'/.test(MAIN));
     ok('worker 宿主优先把 URL 交给 worker（不再 transfer 整份文件）',
         /pdfDoc\?\._vpPdfUrl/.test(fs.readFileSync('src/modules/pdf/render-worker-host.js', 'utf8'))
-        && /postMessage\(\{\n\s*type: 'open', id, url: docUrl,/.test(fs.readFileSync('src/modules/pdf/render-worker-host.js', 'utf8')));
+        && /postMessage\(\{\n\s*type: 'open', id: open_id, url: docUrl,/.test(fs.readFileSync('src/modules/pdf/render-worker-host.js', 'utf8')));
     ok('helper 拒绝非完整视图',
         /bytes\.byteOffset !== 0 \|\| bytes\.byteLength !== bytes\.buffer\.byteLength/.test(MAIN));
     ok('WASM 资源参数三处仍在（白屏修复不能回退）',
@@ -175,11 +175,11 @@ await runCase('postMessage 失败时恢复原始字节并快速失败', async ()
     ok('Worker 校验完整视图',
         /src\.byteOffset === 0[\s\S]{0,80}?src\.byteLength === src\.buffer\.byteLength/.test(HOST));
     const clear = HOST.indexOf('pdfDoc._vpSourceBytes = null;');
-    const post = HOST.indexOf("type: 'open', id, data: bytes,");
+    const post = HOST.indexOf("type: 'open', id: open_id, data: bytes,");
     ok('transfer 前先清空属性（防重复 transfer 已 detach 的 buffer）',
         clear > 0 && post > 0 && clear < post);
     ok('postMessage 仍带 transfer list',
-        /type: 'open', id, data: bytes,[\s\S]{0,120}?\[bytes\.buffer\]\)/.test(HOST));
+        /type: 'open', id: open_id, data: bytes,[\s\S]{0,120}?\[bytes\.buffer\]\)/.test(HOST));
     ok('getData 复制回退仍在（原生快路径不承担正确性）',
         /getData\(\)[\s\S]{0,120}?new Uint8Array\(raw\.length\)[\s\S]{0,80}?bytes\.set\(raw\)/.test(HOST));
     ok('postMessage 失败时恢复原始字节（且只还回未 detach 的字节）',

@@ -30,10 +30,17 @@ const M = [
         to: '            if (false) {',
     },
     {
+        label: '复用画布不抹旧像素（闪现别的页内容）',
+        expect: '复用前抹掉旧页像素',
+        from: `                c.style.background = '';
+                this._wipe_display_canvas(c);`,
+        to: `                c.style.background = '';`,
+    },
+    {
         label: '页面隐藏时不再归还画布',
         expect: '归还调用一次',
-        from: '            this._release_display_canvas(canvas);\n            page_data.pdf_canvas = null;',
-        to: '            page_data.pdf_canvas = null;',
+        from: '            this._release_display_canvas(canvas);\n            this._dr_clear_display_bitmap(page_data);\n            page_data.pdf_canvas = null;',
+        to: '            this._dr_clear_display_bitmap(page_data);\n            page_data.pdf_canvas = null;',
     },
 ];
 

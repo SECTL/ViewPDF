@@ -53,10 +53,12 @@ const M = [
     {
         label: '收尾时不批量刷新可见页瓦片 DPR',
         expect: 'S2-TILE 松手瞬间可见页瓦片 DPR 被批量刷新',
-        from: `        for (const i of this._pages_with_tiles) {
-            const pd = this.page_manager.pages_list[i];
-            if (pd && (pd.is_visible || this._is_page_near_active(i, this._tile_keep_distance))) {
-                pd.tile_renderer?.update_visible_tile_dpr(this.dr_scale, false, true);
+        from: `        if (!this._dr_resize_in_progress?.()) {
+            for (const i of this._pages_with_tiles) {
+                const pd = this.page_manager.pages_list[i];
+                if (pd && (pd.is_visible || this._is_page_near_active(i, this._tile_keep_distance))) {
+                    pd.tile_renderer?.update_visible_tile_dpr(this.dr_scale, false, true);
+                }
             }
         }`,
         to: ``,

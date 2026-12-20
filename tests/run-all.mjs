@@ -78,10 +78,13 @@ const GROUPS = {
     'pdfjs-wasm-assets.mjs',         // pdf.js 全部随包资源（wasm/cmaps/字体/ICC）的完整性与接线
     'native-file-io.mjs',            // 文件读取 + MD5 / loopback 流服务 / 后台哈希的接线与哈希向量
     'open-perf-wiring.mjs',          // 打开链路性能：worker 预热 / panelSettle 上限 / 缓存 id 锁定
+    'open-trace.mjs',               // 打开链路探针：默认零成本 / 时间轴 / 环形缓冲 / 阶段接线
     'pdf-open-source-lifetime.mjs',  // PDF 打开：source 置 null 后仍可读 size / LRU 重载分片口径（执行型）
     'open-stress.mjs',               // 打开链路压力：200 次开关 / 200 并发来源 / 兜底幂等 / 失败注入
     'file-open-dedup.mjs',           // 打开前路径去重：不能把 loading 占位当「已打开」（点开即回主页）
     'worker-source-bytes.mjs',       // 渲染 Worker 直传原始字节（省两次全量拷贝）
+    'render-host-scheduling.mjs',    // 渲染宿主调度：合流/抢占/队列上限/字节闸门/三通道取消（执行型）
+    'zoom-probe-module.mjs',         // 放大白屏探针模块：不误报 / 收尾评估 / 命中即采集并自动停止（执行型）
     'worker-module-graph.mjs',       // worker 入口链模块图：说明符真实存在（区分大小写）/ new URL(import.meta.url)（执行型）
     'experimental-text-layer.mjs',   // 实验性分层混合渲染：管线/隔离/设置接线的执行守卫
     'hybrid-text-overflow.mjs',      // 透明文字层：并发合并 / 同步回收 / 几何上限 / 异常隔离 / 字节预算
@@ -196,9 +199,11 @@ const GROUPS = {
     'large-doc-mutation.mjs',
     'native-file-io-mutation.mjs',   // 原生读取守卫的变异自检（23 项）
     'open-perf-wiring-mutation.mjs', // 打开链路性能守卫的变异自检（6 项）
+    'open-trace-mutation.mjs',      // 打开链路探针守卫的变异自检（5 项）
     'pdf-open-source-lifetime-mutation.mjs', // PDF 打开链路守卫的变异自检（3 项）
     'open-stress-mutation.mjs',      // 打开链路压力守卫的变异自检（6 项）
     'worker-source-bytes-mutation.mjs', // Worker 直传守卫的变异自检（13 项）
+    'render-host-scheduling-mutation.mjs', // 渲染宿主调度守卫的变异自检（9 项）
     'worker-module-graph-mutation.mjs', // worker 模块图守卫的变异自检（19 项）
     'pdfjs-assets-mutation.mjs',     // 资源完整性守卫的变异自检（13 项）
     'experimental-text-layer-mutation.mjs', // 分层渲染守卫的变异自检（35 项）

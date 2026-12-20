@@ -32,8 +32,8 @@ const M = [
   {
     label: '几何变化入口不再同步失效（等 rAF 的一帧里用旧宽度）',
     expect: '几何变化同步失效（不等 rAF 回调）',
-    from: '        this._invalidate_base_width_cache();\n        // 预加载窗口的早退签名同样作废：页尺寸变了，同一窗口下的骨架网格',
-    to: '        // 预加载窗口的早退签名同样作废：页尺寸变了，同一窗口下的骨架网格',
+    from: '        this._invalidate_base_width_cache();\n        // 缩略图后台预取在尺寸变化期间没有意义：页位置每帧都在动，预取窗口',
+    to: '        // 缩略图后台预取在尺寸变化期间没有意义：页位置每帧都在动，预取窗口',
   },
   {
     label: 'ResizeObserver 回调先比较后失效（缓存自锁，永不重读）',

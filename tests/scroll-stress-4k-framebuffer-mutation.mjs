@@ -83,11 +83,11 @@ const M = [
         expect: '解码位图峰值不超过 max(一页, L2 预算)',
     },
     {
-        label: '运动期不暂停 L2 编码（滑行中持续 encode）',
+        label: '惯性期不暂停 L2 编码（滑行中持续 encode）',
         file: 'src/modules/pdf/reader/cache.js',
-        from: '        if (this._bitmap_l2_encoding >= encode_cap) return;\n        if (this._dr_renders_paused() && this._dr_flip_anim_timer === null) return;',
-        to: '        if (this._bitmap_l2_encoding >= encode_cap) return;',
-        expect: '运动期不发起 L2 编码（不分配编码画布）',
+        from: '        if (this._dr_motion_active?.() === true && this._dr_flip_anim_timer == null) return;',
+        to: '',
+        expect: '惯性期同样不发起 L2 编码（按 motion 判定）',
     },
     {
         label: 'L2 解码位图又写进 L1（双份常驻）',
@@ -156,7 +156,12 @@ for (const m of M) {
     }
     const caught = out.split('\n').some((l) => l.includes('FAIL') && l.includes(m.expect));
     if (caught) { pass++; console.log('PASS  ' + m.label); }
-    else { fail++; console.log('FAIL  [' + m.label + '] 没抓到（预期 ' + m.expect + '）'); }
+    else {
+        fail++;
+        console.log('FAIL  [' + m.label + '] 没抓到（预期 ' + m.expect + '）');
+        // 留下现场：崩溃与“断言没红”看起来一样，堆栈是唯一区分手段。
+        console.log(out.split('\n').filter((l) => /FAIL|Error|at /.test(l)).slice(-12).join('\n'));
+    }
     write(m.file, orig);
 }
 fs.rmSync(tmpDir, { recursive: true, force: true });

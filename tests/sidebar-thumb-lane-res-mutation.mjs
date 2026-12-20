@@ -157,15 +157,15 @@ const M = [
     label: '静态骨架又带上动画',
     expect: '骨架是静态纹样（不带 animation）',
     file: CSS,
-    from: '    background-image: repeating-linear-gradient(\n        to bottom,\n        rgba(255, 255, 255, 0.055) 0 6px,\n        transparent 6px 16px\n    );\n}',
-    to: '    background-image: repeating-linear-gradient(\n        to bottom,\n        rgba(255, 255, 255, 0.055) 0 6px,\n        transparent 6px 16px\n    );\n    animation: pulse 1s infinite;\n}',
+    from: '.dr-page-sidebar-thumb.is-loading {\n    background-color: var(--color-surface-card);\n    /* 静态「文字行」纹样：像一份没渲染完的页面，不参与任何动画 */\n    background-image: repeating-linear-gradient(\n        to bottom,\n        rgba(255, 255, 255, 0.055) 0 6px,\n        transparent 6px 16px\n    );\n}',
+    to: '.dr-page-sidebar-thumb.is-loading {\n    background-color: var(--color-surface-card);\n    /* 静态「文字行」纹样：像一份没渲染完的页面，不参与任何动画 */\n    background-image: repeating-linear-gradient(\n        to bottom,\n        rgba(255, 255, 255, 0.055) 0 6px,\n        transparent 6px 16px\n    );\n    animation: pulse 1s infinite;\n}',
   },
   {
     label: '旋转 spinner 又回来说明，并且回到条目中央',
     expect: '进度条是薄薄一条',
     file: CSS,
-    from: '    height: 2px;\n    background: var(--color-brand-accent);\n    transform-origin: 0 50%;',
-    to: '    height: 20px;\n    border-radius: 50%;\n    background: transparent;',
+    from: '    bottom: 0;\n    height: 2px;\n    background: var(--color-brand-accent);\n    transform-origin: 0 50%;',
+    to: '    bottom: 0;\n    height: 20px;\n    border-radius: 50%;\n    background: transparent;',
   },
 ];
 
@@ -177,6 +177,10 @@ for (const f of FILES) {
 fs.mkdirSync(path.dirname(path.join(tmp, HARNESS)), { recursive: true });
 fs.copyFileSync(HARNESS, path.join(tmp, HARNESS));
 fs.copyFileSync('tests/_reader-source.mjs', path.join(tmp, 'tests', '_reader-source.mjs'));
+// 宿主 import 的依赖必须一起复制：缺了它整份 harness 加载失败，
+// 全部变异看起来都「未触发」，实际一条断言都没跑。
+fs.mkdirSync(path.join(tmp, 'src/modules/perf'), { recursive: true });
+fs.copyFileSync('src/modules/perf/open-trace.js', path.join(tmp, 'src/modules/perf/open-trace.js'));
 
 let pass = 0, fail = 0;
 for (const m of M) {
