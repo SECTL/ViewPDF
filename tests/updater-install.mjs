@@ -177,7 +177,7 @@ ok('进度事件 updater-progress', lib.includes('"updater-progress"'));
 const n300 = (lib.match(/from_secs\(300\)/g) || []).length;
 ok('timeout 已设置（check 30s / 下载 300s，后者两处：旧下载 + updater）',
   lib.includes('from_secs(30)') && n300 >= 2, `from_secs(300) count=${n300}`);
-ok('旧 update_install_release 保留（beta/完整包路径）', lib.includes('async fn update_install_release'));
+ok('旧 update_install_release 保留（beta/完整包路径）', /async fn update_install_release\(/.test(lib));
 ok('旧域名白名单保留（函数定义还在）', lib.includes('fn url_validate_update_source('));
 ok('无 state 缓存 Update（一段式）', !lib.includes('Mutex<Option<Update'));
 

@@ -1,7 +1,7 @@
 /**
  * home-update-entry.js —— 主页「有可用更新」入口控制器
  *
- * 独立于设置面板：默认关闭（autoCheckUpdate=false），开启后启动时静默检查，
+ * 独立于设置面板：默认关闭（autoUpdateMode=off），开启后启动时静默检查，
  * 仅在明确 has_update 时显示侧边栏底部的入口。失败 / 通道为空一律不显示、
  * 不打扰用户。所有外部依赖通过 deps 注入，便于 node 测试真跑。
  *
@@ -77,9 +77,9 @@ export function create_home_update_controller(deps = {}) {
     }
 
     return {
-        /** 启动时回放设置。只在显式 true 时才检查。 */
+        /** 启动时回放设置。只在 autoUpdateMode 非 off 时才检查。 */
         start(settings) {
-            enabled = settings?.autoCheckUpdate === true;
+            enabled = (settings?.autoUpdateMode || 'off') !== 'off';
             channel = settings?.updateChannel === 'prerelease' ? 'prerelease' : 'stable';
             hasUpdate = false;
             ready = false;
@@ -98,8 +98,8 @@ export function create_home_update_controller(deps = {}) {
         on_settings_changed(settings) {
             const prevEnabled = enabled;
             const prevChannel = channel;
-            if (typeof settings?.autoCheckUpdate === 'boolean') {
-                enabled = settings.autoCheckUpdate === true;
+            if (typeof settings?.autoUpdateMode === 'string') {
+                enabled = settings.autoUpdateMode !== 'off';
                 if (!enabled) { hasUpdate = false; ready = false; }
             }
             if (settings?.updateChannel) {

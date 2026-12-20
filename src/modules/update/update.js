@@ -257,6 +257,18 @@ export async function installDownload(filePath) {
   await invoke('update_install_release', { filePath });
 }
 
+/**
+ * 退出应用时的自动安装（`autoUpdateMode = install` 的最后一环）。
+ *
+ * filePath 为 null 表示安装 updater 已验签暂存在内存里的包；否则是完整安装包路径。
+ * 是否真的允许安装由 Rust 再判一次：预发布构建直接返回 false，路径也必须在
+ * 更新目录内。任何失败都不应阻止关闭，调用方吞掉异常即可。
+ */
+export async function installOnExit(filePath) {
+  const { invoke } = window.__TAURI__.core;
+  return await invoke('auto_update_install_on_exit', { filePath: filePath ?? null });
+}
+
 export async function cancelDownload() {
   const { invoke } = window.__TAURI__.core;
   await invoke('update_download_cancel');

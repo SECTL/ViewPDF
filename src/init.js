@@ -1177,6 +1177,14 @@ function init_app_close_flow() {
             }
             // 标记已完成，beforeunload 兜底保存可跳过（避免大文档退出时双倍序列化+写盘）
             window.__appCloseSaveDone = true;
+
+            // 自动更新（完全自动档位）：数据都保存完了，退出前静默安装。
+            // 失败只记日志、绝不阻止关闭；正式版门控与路径白名单在 Rust 侧。
+            try {
+                await window.autoUpdate?.install_on_exit?.();
+            } catch (e) {
+                console.warn('[close-flow] 退出时自动安装更新失败:', e);
+            }
         } catch (e) {
             console.error('[close-flow] 退出保存失败:', e);
         } finally {

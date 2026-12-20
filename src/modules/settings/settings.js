@@ -22,6 +22,9 @@ import { resolve_build_identity, on_build_identity_change } from '../build-ident
 let _init_promise = null;
 let _open_update_page = null;
 let _auto_unsub = null;   // 面板初始化失败重试时，先退订旧监听再重新订阅
+// 自动更新档位的回显状态：设置与构建身份是两个异步来源，谁后到谁触发同步。
+let _auto_update_mode = 'off';
+let _build_prerelease = null; // null = 未知（按正式版展示；Rust 安装前仍会复核）
 
 /**
  * 初始化设置面板（幂等：重复调用返回同一个 Promise，避免"正在初始化时
@@ -242,6 +245,9 @@ async function initSettings() {
             if (versionNumber) {
                 versionNumber.textContent = info?.prerelease ? (info.tag || v) : v;
             }
+            // 「完全自动」档位只在正式版构建上出现；预发布构建按「检查并下载」回显。
+            _build_prerelease = info?.prerelease === true;
+            settings_sync_auto_update_mode();
 
             if (banner) {
                 if (info?.prerelease) {
@@ -259,7 +265,29 @@ async function initSettings() {
             if (banner) banner.style.display = 'none';
         }
     }
-    
+
+    /**
+     * 回显自动更新档位。设置与构建身份异步到达，两边各调用一次。
+     *
+     * 预发布构建不提供「完全自动」：选项隐藏，已保存的 install 按 download
+     * 回显（实际安装也会被 Rust 拒绝）。这里只改显示，不改写配置。
+     */
+    function settings_sync_auto_update_mode() {
+        const selected = document.getElementById('autoUpdateModeSelected');
+        const options = document.getElementById('autoUpdateModeOptions');
+        if (!selected || !options) return;
+        const stable = _build_prerelease !== true;
+        const installOption = document.getElementById('autoUpdateInstallOption');
+        if (installOption) installOption.style.display = stable ? '' : 'none';
+        const effective = (_auto_update_mode === 'install' && !stable) ? 'download' : _auto_update_mode;
+        options.querySelectorAll('.sp-select-option').forEach(opt => {
+            const on = opt.dataset.value === effective;
+            opt.classList.toggle('sp-selected', on);
+            opt.setAttribute('aria-selected', on ? 'true' : 'false');
+            if (on) selected.textContent = opt.textContent;
+        });
+    }
+
     // ==================== 设置加载 ====================
     /**
      * 从后端加载设置并更新UI
@@ -610,17 +638,11 @@ async function initSettings() {
                     telemetryToggle.checked = telemetryEnabled;
                 }
 
-                // 自动检查更新：默认关闭，只有显式 true 才回显为开。
-                const autoCheckUpdateToggle = document.getElementById('autoCheckUpdateToggle');
-                if (autoCheckUpdateToggle) {
-                    autoCheckUpdateToggle.checked = settings.autoCheckUpdate === true;
-                }
-
-                // 自动下载更新：默认关闭。开启后只影响「下载」这一环，安装始终要用户点。
-                const autoDownloadUpdateToggle = document.getElementById('autoDownloadUpdateToggle');
-                if (autoDownloadUpdateToggle) {
-                    autoDownloadUpdateToggle.checked = settings.autoDownloadUpdate === true;
-                }
+                // 自动更新档位：off / check / download / install（默认关闭）。
+                // 选项文本由 i18n 负责，这里只同步选中态。
+                _auto_update_mode = ['off', 'check', 'download', 'install'].includes(settings.autoUpdateMode)
+                    ? settings.autoUpdateMode : 'off';
+                settings_sync_auto_update_mode();
 
                 // 应用内快捷更新：默认开启，只有显式 false 才回显为关。
                 const inAppUpdateToggle = document.getElementById('inAppUpdateToggle');
@@ -2309,27 +2331,20 @@ async function initSettings() {
         });
     }
 
-    // 自动检查更新：保存后 settings-changed 会通知主页入口重新决定是否检查。
-    const autoCheckUpdateToggle = document.getElementById('autoCheckUpdateToggle');
-    if (autoCheckUpdateToggle) {
-        autoCheckUpdateToggle.addEventListener('change', async () => {
-            await settings_save_all_local({ autoCheckUpdate: autoCheckUpdateToggle.checked });
-        });
-    }
-
-    // 自动下载更新：开启了但「自动检查」关着时没有意义 —— 保存时一并把检查打开，
-    // 否则用户会得到一个「看起来开了、其实永远不触发」的组合。
-    const autoDownloadUpdateToggle = document.getElementById('autoDownloadUpdateToggle');
-    if (autoDownloadUpdateToggle) {
-        autoDownloadUpdateToggle.addEventListener('change', async () => {
-            const downloading = autoDownloadUpdateToggle.checked;
-            const payload = { autoDownloadUpdate: downloading };
-            const checkToggle = document.getElementById('autoCheckUpdateToggle');
-            if (downloading && checkToggle && !checkToggle.checked) {
-                checkToggle.checked = true;
-                payload.autoCheckUpdate = true;
-            }
-            await settings_save_all_local(payload);
+    // 自动更新档位：一个下拉同时决定 检查 / 下载 / 退出时安装。
+    // 保存后 settings-changed 会通知控制器与主页入口按新档位重排。
+    const autoUpdateModeSelect = document.getElementById('autoUpdateModeSelect');
+    const autoUpdateModeOptions = document.getElementById('autoUpdateModeOptions');
+    if (autoUpdateModeSelect && autoUpdateModeOptions) {
+        autoUpdateModeOptions.querySelectorAll('.sp-select-option').forEach(option => {
+            option.addEventListener('click', async () => {
+                // 预发布构建上「完全自动」不允许选中（Rust 安装前还会复核一次）。
+                if (_build_prerelease === true && option.dataset.value === 'install') return;
+                _auto_update_mode = option.dataset.value;
+                settings_sync_auto_update_mode();
+                closeSelect(autoUpdateModeSelect);
+                await settings_save_all_local({ autoUpdateMode: option.dataset.value });
+            });
         });
     }
 

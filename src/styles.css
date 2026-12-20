@@ -392,7 +392,7 @@ html.is-fullscreen .titlebar {
     padding-top: 8px;
 }
 
-/* 主页「有可用更新」入口：仅在 autoCheckUpdate 开启且确有更新时显示 */
+/* 主页「有可用更新」入口：仅在 autoUpdateMode 非 off 且确有更新时显示 */
 #sideUpdate {
     color: var(--color-brand-accent, var(--color-ink));
     font-weight: 600;

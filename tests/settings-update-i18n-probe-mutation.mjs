@@ -86,10 +86,12 @@ const MUTATIONS = [
         expect: 'A14 2xx 但 latest 没有 tag',
     },
     {
-        name: '检查途中关闭自动更新后仍发布结论并静默下载',
+        // 关掉开关后 autoDownload 也是派生值 false，所以「静默下载」这一半已由档位
+        // 本身挡住；真正能观察到的后果是旧结论被发布给主页入口（D3 的 hasUpdate）。
+        name: '检查途中关闭自动更新后仍发布旧结论',
         file: AUTO,
         pairs: [['            if (!enabled) return;\n', '\n']],
-        expect: 'D1 检查途中关闭自动更新',
+        expect: 'D3 检查途中关闭自动更新',
     },
     {
         name: '切通道后仍把旧通道结论当成当前结论发布',
@@ -180,6 +182,12 @@ const MUTATIONS = [
         rust: true,
         pairs: [['        "updateChannel": "stable",', '        "updateChannelRenamed": "stable",']],
         expect: 'J1 Rust defaults 登记 updateChannel',
+    },
+    {
+        name: '旧自动更新键迁移后没有删除（两个事实来源并存）',
+        rust: true,
+        pairs: [['        m.remove("autoCheckUpdate");', '        /* kept */']],
+        expect: 'J3b 旧的自动更新开关迁移为档位并删除旧键',
     },
 ];
 

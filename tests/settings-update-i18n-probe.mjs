@@ -386,9 +386,9 @@ function mk_auto_deps(over = {}) {
     const env = mk_auto_deps();
     env.deps.check = async () => { env.log.checks++; await gate; return { has_update: true, channel: 'stable', current_is_prerelease: false, latest_version: '0.9.0' }; };
     const c = create_auto_update_controller(env.deps);
-    c.start({ autoCheckUpdate: true, autoDownloadUpdate: true, updateChannel: 'stable' });
+    c.start({ autoUpdateMode: 'download', updateChannel: 'stable' });
     await flush();
-    c.on_settings_changed({ autoCheckUpdate: false });
+    c.on_settings_changed({ autoUpdateMode: 'off' });
     release();
     await flush_many();
     eq('D1 检查途中关闭自动更新：不启动静默下载', env.log.updaterDownloads, 0);
@@ -402,9 +402,9 @@ function mk_auto_deps(over = {}) {
     const env = mk_auto_deps();
     env.deps.check = (opts) => new Promise(r => resolvers.push({ channel: opts?.channel, r }));
     const c = create_auto_update_controller(env.deps);
-    c.start({ autoCheckUpdate: true, updateChannel: 'prerelease' });
+    c.start({ autoUpdateMode: 'check', updateChannel: 'prerelease' });
     await flush();
-    c.on_settings_changed({ autoCheckUpdate: true, updateChannel: 'stable' });
+    c.on_settings_changed({ autoUpdateMode: 'check', updateChannel: 'stable' });
     await flush();
     eq('D4 切通道时第二次检查被排队而不是并发', resolvers.length, 1);
     resolvers[0].r({ has_update: true, channel: 'prerelease', latest_version: '0.9.0-beta' });
@@ -422,7 +422,7 @@ function mk_auto_deps(over = {}) {
     const env = mk_auto_deps();
     env.deps.check = async () => { throw new Error('offline'); };
     const c = create_auto_update_controller(env.deps);
-    c.start({ autoCheckUpdate: true });
+    c.start({ autoUpdateMode: 'check' });
     await flush_many();
     eq('D10 检查失败后不点亮入口', c.get_state().hasUpdate, false);
     eq('D11 检查失败后回到 idle', c.get_state().phase, 'idle');
@@ -432,7 +432,7 @@ function mk_auto_deps(over = {}) {
 {
     const env = mk_auto_deps();
     const c = create_auto_update_controller(env.deps);
-    c.start({ autoCheckUpdate: true });
+    c.start({ autoUpdateMode: 'check' });
     await flush();
     eq('D13 一个启动只排一个定时器', env.timers.length, 1);
     c.on_settings_changed({ telemetryEnabled: true });
@@ -450,7 +450,7 @@ function mk_auto_deps(over = {}) {
     const env = mk_auto_deps();
     env.deps.check = async () => ({ has_update: true, latest_version: version });
     const c = create_auto_update_controller(env.deps);
-    c.start({ autoCheckUpdate: true, autoDownloadUpdate: true });
+    c.start({ autoUpdateMode: 'download' });
     await flush_many();
     eq('D18 自动下载完成后进入 ready', c.get_state().phase, 'ready');
     const readyPath = c.get_state().filePath;
@@ -492,9 +492,9 @@ const mk_home_doc = (btn) => ({ getElementById: id => id === 'sideUpdate' ? btn 
         document: mk_home_doc(btn),
         check: async () => { await new Promise(r => { release = r; }); return { has_update: true }; },
     });
-    c.start({ autoCheckUpdate: true });
+    c.start({ autoUpdateMode: 'check' });
     await flush();
-    c.on_settings_changed({ autoCheckUpdate: false });
+    c.on_settings_changed({ autoUpdateMode: 'off' });
     release();
     await flush_many();
     eq('E1 检查途中关闭后，在途结论不能重新点亮 hasUpdate', c.get_state().hasUpdate, false);
@@ -504,7 +504,7 @@ const mk_home_doc = (btn) => ({ getElementById: id => id === 'sideUpdate' ? btn 
 {
     const btn = mk_home_btn();
     const c = HOME.create_home_update_controller({ document: mk_home_doc(btn), check: async () => ({ has_update: false }), translate: (k, fb) => fb });
-    c.start({ autoCheckUpdate: true });
+    c.start({ autoUpdateMode: 'check' });
     eq('E3 空通道不点入口', c.apply_result({ has_update: false, channel_empty: true }), false);
     eq('E4 有更新才点入口', c.apply_result({ has_update: true }), true);
     eq('E5 有更新时按钮显示', btn.style.display, '');
@@ -518,7 +518,7 @@ const mk_home_doc = (btn) => ({ getElementById: id => id === 'sideUpdate' ? btn 
 {
     const btn = mk_home_btn();
     const c = HOME.create_home_update_controller({ document: mk_home_doc(btn), check: async () => { throw new Error('offline'); } });
-    c.start({ autoCheckUpdate: true });
+    c.start({ autoUpdateMode: 'check' });
     await flush_many();
     eq('E9 检查失败静默（按钮保持隐藏）', btn.style.display, 'none');
 }
@@ -527,10 +527,10 @@ const mk_home_doc = (btn) => ({ getElementById: id => id === 'sideUpdate' ? btn 
     let threw = null;
     try {
         const c = HOME.create_home_update_controller({ document: { getElementById: () => null }, check: async () => ({ has_update: true }) });
-        c.start({ autoCheckUpdate: true });
+        c.start({ autoUpdateMode: 'check' });
         c.apply_result({ has_update: true });
         c.set_ready(true);
-        c.on_settings_changed({ autoCheckUpdate: false });
+        c.on_settings_changed({ autoUpdateMode: 'off' });
     } catch (e) { threw = e; }
     eq('E10 入口按钮缺失时不抛错', threw, null);
 }
@@ -1131,13 +1131,17 @@ console.log('\n=== J. Rust 配置契约 ===');
     };
     const defaults = fn_body('config_fetch_default');
     ok('J0 找到 config_fetch_default 函数体', defaults.length > 0);
-    for (const key of ['autoCheckUpdate', 'autoDownloadUpdate', 'updateChannel', 'inAppUpdate', 'highMemoryMode', 'extremeLowSpecMode', 'renderPerfTier']) {
+    for (const key of ['autoUpdateMode', 'updateChannel', 'inAppUpdate', 'highMemoryMode', 'extremeLowSpecMode', 'renderPerfTier']) {
         ok('J1 Rust defaults 登记 ' + key + '（否则既无默认值也无类型校验）',
             new RegExp('"' + key + '"\\s*:').test(defaults));
     }
     const migration = fn_body('config_migrate_legacy_keys') || rust;
     ok('J2 旧 theme 键只在 themeMode 缺失时迁移（不覆盖新值）', /if\s*!\s*m\.contains_key\("themeMode"\)/.test(migration));
     ok('J3 迁移后删除旧 theme 键', /m\.remove\("theme"\)/.test(migration));
+    ok('J3b 旧的自动更新开关迁移为档位并删除旧键',
+        /autoCheckUpdate/.test(migration)
+        && /m\.remove\("autoCheckUpdate"\)/.test(migration)
+        && /m\.remove\("autoDownloadUpdate"\)/.test(migration));
     ok('J4 配置读改写共用一把进程内锁', /config_lock\(\)/.test(rust));
     ok('J5 写配置是临时文件 + rename 的原子替换', /fn write_atomic\([\s\S]{0,400}?std::fs::rename\(/.test(rust));
 }
