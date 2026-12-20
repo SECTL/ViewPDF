@@ -31,6 +31,7 @@ async function developer_options_load() {
     let savedTailDuration = 50;
     let savedEllipseStroke = false;
     let savedHighPressure = false;
+    let savedInAppUpdate = true;
 
     if (invoke) {
         try {
@@ -53,6 +54,8 @@ async function developer_options_load() {
             savedEllipseStroke = s.ellipseStrokeEnabled === true;
             // 默认关闭：只有显式开启过（=== true）才回显为开。
             savedHighPressure = s.devHighPressureMode === true;
+            // 默认开启：只有显式关闭过（=== false）才回显为关。
+            savedInAppUpdate = s.inAppUpdate !== false;
         } catch (_) {
             savedWidthRatio = window.DRAW_CONFIG?.penMinWidthRatio ?? 0.4;
             savedMaxScale = window.DRAW_CONFIG?.maxScaleImage ?? 4;
@@ -62,7 +65,7 @@ async function developer_options_load() {
         savedMaxScale = window.DRAW_CONFIG?.maxScaleImage ?? 4;
     }
 
-    developer_options_show_main(savedWidthRatio, savedMaxScale, savedDevMode, savedFrameDelta, savedTailDuration, savedEllipseStroke, savedHighPressure);
+    developer_options_show_main(savedWidthRatio, savedMaxScale, savedDevMode, savedFrameDelta, savedTailDuration, savedEllipseStroke, savedHighPressure, savedInAppUpdate);
 }
 
 function _tk(key) { return window.i18n?.format_translate(key) ?? key; }
@@ -118,7 +121,7 @@ function _devNativeSelect(id, presets, currentValue, currentLabel, parseFn) {
     return select;
 }
 
-function developer_options_show_main(currentWidthRatio, currentMaxScale, devModeEnabled, currentFrameDelta, currentTailDuration, ellipseStrokeEnabled, highPressureEnabled = false) {
+function developer_options_show_main(currentWidthRatio, currentMaxScale, devModeEnabled, currentFrameDelta, currentTailDuration, ellipseStrokeEnabled, highPressureEnabled = false, inAppUpdateEnabled = true) {
     const page = document.getElementById('pageDevOptions');
     if (!page) return;
     // 整页重建前先清掉上一页未完成的防抖保存：旧闭包不能再写设置。
@@ -202,6 +205,15 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
         highPressureToggle.setAttribute('role', 'switch');
     }
 
+    // 应用内快捷更新：默认开启。普通设置页不再暴露，只有开发者选项里能改
+    // （出问题时用来快速回退到完整安装包路径）。
+    const inAppUpdateToggle = _devEl('input', { id: 'devInAppUpdateToggle', attrs: { type: 'checkbox' } });
+    inAppUpdateToggle.setAttribute('switch', '');
+    if (inAppUpdateEnabled !== false) inAppUpdateToggle.checked = true;
+    if (typeof HTMLInputElement !== 'undefined' && !('switch' in HTMLInputElement.prototype)) {
+        inAppUpdateToggle.setAttribute('role', 'switch');
+    }
+
     // 一次性构造整页结构；不经 HTML 字符串解析
     page.replaceChildren(
         _devEl('h2', { className: 'sp-page-title', text: _tk('developer.title') }),
@@ -237,6 +249,24 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
                 _devEl('span', {
                     className: 'sp-setting-hint',
                     text: _tk('developer.highPressureModeHint')
+                })
+            ])
+        ]),
+
+        _devEl('div', { className: 'sp-setting-item sp-flex-start' }, [
+            _devEl('label', {
+                className: 'sp-setting-label',
+                for: 'devInAppUpdateToggle',
+                text: _tk('developer.inAppUpdate')
+            }),
+            _devEl('div', { style: 'display:flex;flex-direction:column;align-items:flex-end;gap:4px;' }, [
+                _devEl('label', { className: 'sp-toggle-switch' }, [
+                    inAppUpdateToggle,
+                    _devEl('span', { className: 'sp-toggle-slider' })
+                ]),
+                _devEl('span', {
+                    className: 'sp-setting-hint',
+                    text: _tk('developer.inAppUpdateHint')
                 })
             ])
         ]),
@@ -338,6 +368,17 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
         if (!toggle) return;
         toggle.addEventListener('change', () => {
             saveDeveloperSetting({ devHighPressureMode: toggle.checked });
+        });
+    })();
+
+    // 应用内快捷更新开关：默认开启，关闭后 stable+Windows 也走完整安装包路径。
+    // 当前窗口立即同步全局值；settings-changed 还会再同步一次（幂等）。
+    (function setup_in_app_update_toggle() {
+        const toggle = document.getElementById('devInAppUpdateToggle');
+        if (!toggle) return;
+        toggle.addEventListener('change', () => {
+            window.__inAppUpdateEnabled = toggle.checked;
+            saveDeveloperSetting({ inAppUpdate: toggle.checked });
         });
     })();
 

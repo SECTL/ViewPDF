@@ -98,15 +98,19 @@ ok('main.js settings-changed 同步开关',
   /settings\.inAppUpdate\s*!==\s*undefined/.test(main) &&
   /window\.__inAppUpdateEnabled\s*=\s*settings\.inAppUpdate\s*!==\s*false/.test(main));
 
+// 普通设置页不再暴露这个开关：默认开启，只在开发者选项里能改。
 const settings = strip(read('src/modules/settings/settings.js'));
-ok('settings 回显用 !== false（默认开）',
-  /inAppUpdateToggle\.checked\s*=\s*settings\.inAppUpdate\s*!==\s*false/.test(settings));
-ok('settings 保存 inAppUpdate',
-  /settings_save_all_local\(\{\s*inAppUpdate:\s*inAppUpdateToggle\.checked\s*\}\)/.test(settings));
-
 const panel = read('src/modules/settings/settings-panel.js');
-ok('设置面板有开关 DOM', /id="inAppUpdateToggle"/.test(panel));
-ok('开关文案有 data-i18n', /data-i18n="settings\.inAppUpdate"/.test(panel));
+ok('普通设置页删掉了开关', !/inAppUpdateToggle/.test(settings) && !/id="inAppUpdateToggle"/.test(panel));
+
+const dev = strip(read('src/modules/developer/developer-options.js'));
+ok('开发者选项回显用 !== false（默认开）',
+  /savedInAppUpdate\s*=\s*s\.inAppUpdate\s*!==\s*false/.test(dev));
+ok('开发者选项保存 inAppUpdate',
+  /saveDeveloperSetting\(\{\s*inAppUpdate:\s*toggle\.checked\s*\}\)/.test(dev));
+ok('开发者选项有开关 DOM', /id:\s*'devInAppUpdateToggle'/.test(dev));
+ok('开发者选项文案走 i18n',
+  /_tk\('developer\.inAppUpdate'\)/.test(dev) && /_tk\('developer\.inAppUpdateHint'\)/.test(dev));
 // 更新通道用自有下拉框（与其余设置项一致），不是原生 select
 ok('更新通道用自定义下拉框', /id="updateChannelSelect"[^>]*class="sp-custom-select"/.test(panel) || /class="sp-custom-select" id="updateChannelSelect"/.test(panel));
 ok('没有原生 sp-select-native 下拉', !/id="updateChannelSelect"[^>]*class="sp-select-native"/.test(panel));
@@ -134,8 +138,10 @@ eq('9 种语言', locales.length, 9);
 for (const f of locales) {
   const j = JSON.parse(read('src/locales/' + f));
   ok(`${f} 含 inAppUpdate + hint`,
-    typeof j.settings?.inAppUpdate === 'string' && j.settings.inAppUpdate.length > 0 &&
-    typeof j.settings?.inAppUpdateHint === 'string' && j.settings.inAppUpdateHint.length > 0);
+    typeof j.developer?.inAppUpdate === 'string' && j.developer.inAppUpdate.length > 0 &&
+    typeof j.developer?.inAppUpdateHint === 'string' && j.developer.inAppUpdateHint.length > 0);
+  ok(`${f} 设置页不再残留旧 key`,
+    j.settings?.inAppUpdate === undefined && j.settings?.inAppUpdateHint === undefined);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

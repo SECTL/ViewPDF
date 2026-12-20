@@ -644,12 +644,6 @@ async function initSettings() {
                     ? settings.autoUpdateMode : 'off';
                 settings_sync_auto_update_mode();
 
-                // 应用内快捷更新：默认开启，只有显式 false 才回显为关。
-                const inAppUpdateToggle = document.getElementById('inAppUpdateToggle');
-                if (inAppUpdateToggle) {
-                    inAppUpdateToggle.checked = settings.inAppUpdate !== false;
-                }
-
                 // 复杂文字兼容模式：只有显式开启过（=== true）才回显为开。
                 const systemFontFallbackToggle = document.getElementById('systemFontFallbackToggle');
                 if (systemFontFallbackToggle) {
@@ -2345,15 +2339,6 @@ async function initSettings() {
                 closeSelect(autoUpdateModeSelect);
                 await settings_save_all_local({ autoUpdateMode: option.dataset.value });
             });
-        });
-    }
-
-    // 应用内快捷更新开关：保存后 settings-changed 同步 window.__inAppUpdateEnabled，
-    // 下一次点更新即按新路径走（无需重启）。
-    const inAppUpdateToggle = document.getElementById('inAppUpdateToggle');
-    if (inAppUpdateToggle) {
-        inAppUpdateToggle.addEventListener('change', async () => {
-            await settings_save_all_local({ inAppUpdate: inAppUpdateToggle.checked });
         });
     }
 
