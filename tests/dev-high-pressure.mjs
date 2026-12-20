@@ -559,6 +559,15 @@ console.log('\n--- 9. Rust 默认值与语言包 ---');
   ok('默认值表含 gpuTextureBudgetMB 且默认 1024',
     !!defaults && /"gpuTextureBudgetMB":\s*1024/.test(defaults[0]));
   ok('数值校验覆盖 gpuTextureBudgetMB', /"gpuTextureBudgetMB" =>/.test(rs));
+  // 下拉里的每个值都必须落在 Rust 校验区间内，否则保存后会被重置回默认值。
+  ok('纹理上限下拉选项都在 Rust 校验范围内（128–8192MB）', (() => {
+    const panel = read('src/modules/settings/settings-panel.js');
+    const at = panel.indexOf('id="gpuTextureBudgetOptions"');
+    const block = at >= 0 ? panel.slice(at, at + 1200) : '';
+    const vals = [...block.matchAll(/data-value="(\d+)"/g)].map((m) => Number(m[1]));
+    return vals.includes(128) && vals.includes(256) && vals.includes(1024)
+      && vals.every((v) => v >= 128 && v <= 8192);
+  })());
 }
 {
   const localeDir = path.join(ROOT, 'src/locales');

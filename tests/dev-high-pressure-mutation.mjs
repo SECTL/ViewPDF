@@ -12,6 +12,7 @@ const F = {
   perf: 'src/modules/pdf/reader/perf.js',
   pagesDom: 'src/modules/pdf/reader/pages-dom.js',
   pagesRender: 'src/modules/pdf/reader/pages-render.js',
+  panel: 'src/modules/settings/settings-panel.js',
   layout: 'src/modules/pdf/reader/layout.js',
   dev: 'src/modules/developer/developer-options.js',
   main: 'src/main.js',
@@ -131,6 +132,9 @@ const MUTATIONS = [
   ['Rust 默认值缺纹理预算',
     F.rs, (t) => t.replace('"gpuTextureBudgetMB": 1024,', ''),
     /默认值表含 gpuTextureBudgetMB/],
+  ['下拉选项超出 Rust 校验范围',
+    F.panel, (t) => t.replace('data-value="128">128MB', 'data-value="64">64MB'),
+    /纹理上限下拉选项都在 Rust 校验范围内/],
 
   // ── 接线 ──────────────────────────────────────────────────
   ['主窗口设置变更不更新压力系数',
