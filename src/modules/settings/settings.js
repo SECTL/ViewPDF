@@ -768,6 +768,17 @@ async function initSettings() {
             settings_init_all_selects._docClickBound = true;
             document.addEventListener('click', closeAllSelects);
         }
+        // 下拉是 portal 到 body + fixed 定位：页面一滚就与触发项脱节，直接收起。
+        // scroll 不冒泡，必须在捕获阶段监听；选项列表自身可滚动（max-height +
+        // overflowY:auto），那一种滚动要放过，否则列表一长就滚不动。
+        if (!settings_init_all_selects._scrollBound) {
+            settings_init_all_selects._scrollBound = true;
+            document.addEventListener('scroll', (e) => {
+                const t = e.target;
+                if (t && t.nodeType === 1 && t.closest?.('.sp-select-options')) return;
+                closeAllSelects();
+            }, true);
+        }
         let selectId = 0;
         document.querySelectorAll('.sp-custom-select').forEach(select => {
             const selected = select.querySelector('.sp-select-selected');
