@@ -67,6 +67,67 @@ const M = [
     from: '            this._dr_snap_deferred_motion();',
     to: '            this._dr_cancel_momentum();',
   },
+  // ===== 视图作废后迟到的缩放收尾 =====
+  {
+    label: 'abort 不取消缩放收尾定时器（150ms 后仍对新视图收尾）',
+    expect: 'abort 清空缩放收尾定时器字段',
+    from: '        if (this._zoom_complete_timer !== null) {\n            clearTimeout(this._zoom_complete_timer);\n            this._zoom_complete_timer = null;\n        }\n        if (this._smooth_transform_timeout_id !== null) {',
+    to: '        if (this._smooth_transform_timeout_id !== null) {',
+  },
+  {
+    label: 'abort 不取消 will-change 释放定时器（手势期摘合成层）',
+    expect: 'abort 清空 will-change 释放定时器字段',
+    from: '        if (this._smooth_transform_timeout_id !== null) {\n            clearTimeout(this._smooth_transform_timeout_id);\n            this._smooth_transform_timeout_id = null;\n        }\n        // 视图代号自增',
+    to: '        // 视图代号自增',
+  },
+  {
+    label: 'abort 不清 overscroll 回弹定时器（250ms 后落到新视图）',
+    expect: 'abort 清空 overscroll 回弹落点定时器',
+    from: '        if (this._dr_overscroll_timer != null) {\n            clearTimeout(this._dr_overscroll_timer);\n            this._dr_overscroll_timer = null;\n        }\n',
+    to: '',
+  },
+  {
+    label: 'abort 不作废旧视图的可见差集（新文档按旧页索引误回收）',
+    expect: 'abort 作废旧视图的可见差集快照',
+    from: '        this._dr_prev_visible = null;\n\n        this._dr_cancel_momentum();',
+    to: '\n        this._dr_cancel_momentum();',
+  },
+  {
+    label: 'abort 不自增视图代号（迟到的收尾无法被识别）',
+    expect: 'abort 自增视图代号',
+    from: '        this._dr_view_generation = (this._dr_view_generation || 0) + 1;',
+    to: '',
+  },
+  {
+    label: '收尾只看 is_open、不看视图代号（切标签后仍作用于新视图）',
+    expect: '旧代号收尾不补扫新视图',
+    from: '        if (!this.is_open || (armed != null && armed !== (this._dr_view_generation || 0))) return;',
+    to: '        if (!this.is_open) return;',
+  },
+  {
+    label: '收尾不看 is_open（关文档后仍补扫）',
+    expect: '关文档后的收尾不补扫',
+    from: '        if (!this.is_open || (armed != null && armed !== (this._dr_view_generation || 0))) return;',
+    to: '        if (armed != null && armed !== (this._dr_view_generation || 0)) return;',
+  },
+  {
+    label: '武装收尾时不记录视图代号（守卫永远放行）',
+    expect: '武装时记录当前视图代号',
+    from: '        this._dr_finish_armed_gen = this._dr_view_generation || 0;\n        const finish = () => {',
+    to: '        const finish = () => {',
+  },
+  {
+    label: '立即收尾不取消恢复定时器（重复 flush/排空/补扫）',
+    expect: '立即收尾清空恢复定时器字段',
+    from: '        // 都不会碰。字段与 render.js 共用同一对象，直接在这里取消。\n        if (this._render_resume_timer !== null) {',
+    to: '        // 都不会碰。字段与 render.js 共用同一对象，直接在这里取消。\n        if (false) {',
+  },
+  {
+    label: '翻页动画进行中仍摘 will-change（动画跳到终点）',
+    expect: '翻页动画进行中不释放 will-change',
+    from: '        if (this._dr_flip_anim_timer === null) this._dr_schedule_disable_smooth_transform();',
+    to: '        this._dr_schedule_disable_smooth_transform();',
+  },
 ];
 
 let pass = 0, fail = 0;

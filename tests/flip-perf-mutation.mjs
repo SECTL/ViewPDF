@@ -38,8 +38,8 @@ const M = [
     {
         label: '活动页判据漏掉 page_index（可见页一律直通）',
         expect: '非活动可见页的真实提交仍被节流',
-        from: '        const is_active_real = !is_prerender && !is_placeholder &&\n            page_data.is_visible && page_index === this.active_page_index;',
-        to: '        const is_active_real = !is_prerender && !is_placeholder &&\n            page_data.is_visible;',
+        from: '        const is_active_real = !is_prerender && !is_placeholder &&\n            page_data.is_visible && page_index === this.active_page_index &&\n            !this.is_drawing;',
+        to: '        const is_active_real = !is_prerender && !is_placeholder &&\n            page_data.is_visible && !this.is_drawing;',
     },
     {
         label: '瓦片 DPR 刷新退回「同一缩放下也刷邻近页」（空转）',
@@ -58,6 +58,60 @@ const M = [
         expect: '首次不碰远页',
         from: '                !(scale_changed && this._is_page_near_active(i, this._tile_keep_distance))) continue;',
         to: '                !(scale_changed && true)) continue;',
+    },
+    {
+        label: '预渲染退回到连点窗口之后（±10 预暖被自己永久挡掉）',
+        expect: '首次翻页真的走到预渲染（连点窗口未开启）',
+        from: '        this._prerender_for_navigation(page_index);\n        this._dr_note_flip();',
+        to: '        this._dr_note_flip();\n        this._prerender_for_navigation(page_index);',
+    },
+    {
+        label: '闸门等待上限被删掉（长翻页 burst 等待链无界增长）',
+        expect: '超过上限的请求按取消语义拒绝',
+        from: '        if (gate.waiters.length >= max) {',
+        to: '        if (false) {',
+    },
+    {
+        label: '等待上限判断放宽一位（上限形同虚设）',
+        expect: '超过上限的请求按取消语义拒绝',
+        from: '        if (gate.waiters.length >= max) {',
+        to: '        if (gate.waiters.length > max) {',
+    },
+    {
+        label: '实例上限脱离源码常量（单一来源被破坏）',
+        expect: '实例上限与源码常量一致',
+        from: '    _dr_prerender_waiters_max: PRERENDER_GATE_MAX_WAITERS,',
+        to: '    _dr_prerender_waiters_max: 1000000,',
+    },
+    {
+        label: '可见页进入重复计算期望参数（同一组输入算两遍）',
+        expect: '一次进入只算一次期望参数',
+        from: '            const want = (vis_want && vis_box_w && parseFloat(vis_box_w) > 0 &&\n                page_data.page_element.style.width === vis_box_w)\n                ? vis_want\n                : this._pdf_desired_render_params(page_index, page_data, false);',
+        to: '            const want = this._pdf_desired_render_params(page_index, page_data, false);',
+    },
+    {
+        label: '文档 cleanup 退回 clear+rebuild（热路径每帧分配定时器）',
+        expect: '连续 100 次扫描只建一个定时器',
+        from: '        if (this._doc_cleanup_timer !== null) return;',
+        to: '        if (false) return;',
+    },
+    {
+        label: '到期不再按剩余时间续排（滚动中提前 cleanup）',
+        expect: '未到截止时间不 cleanup',
+        from: '            if (remain > 0) {\n                this._doc_cleanup_timer = setTimeout(finish, remain);\n                return;\n            }',
+        to: '            if (false) {\n                this._doc_cleanup_timer = setTimeout(finish, remain);\n                return;\n            }',
+    },
+    {
+        label: '笔迹重建后不再收敛画布预算（非空出口）',
+        expect: '重建笔迹后立即收敛画布预算',
+        from: '        this._enforce_canvas_budget?.();\n    },',
+        to: '    },',
+    },
+    {
+        label: '空笔迹早退路径不再收敛画布预算',
+        expect: '空笔迹早退路径也收敛预算',
+        from: '            this._enforce_annotation_canvas_budget?.(page_index);\n            this._enforce_canvas_budget?.();',
+        to: '            this._enforce_annotation_canvas_budget?.(page_index);',
     },
 ];
 

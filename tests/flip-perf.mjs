@@ -138,6 +138,37 @@ console.log('\n=== 2. _scroll_to_page：_dr_flip_target 只在 apply_scale 期�
     eq('异常路径也复位 _dr_flip_target', r._dr_flip_target, -1);
 }
 
+/* ══════════ 2b. _scroll_to_page：预渲染先于连点窗口 ══════════ */
+// 执行真实 _prerender_for_navigation 的守卫：它第一行就是「连点期间不预渲染」。
+// 若 _dr_note_flip 先跑，窗口在调用前几微秒刚立起，每次翻页都被自己挡掉。
+console.log('\n=== 2b. _scroll_to_page：预渲染看到的是上一轮翻页状态 ===');
+{
+    const r = new Reader();
+    r.is_open = true;
+    r.dr_scale = 1;
+    r._prerender_enabled = true;
+    r._dr_prev_visible = new Set();
+    r._dr_nav_dir = 1;
+    r._dr_flip_recent_until = 0;
+    r._dr_flip_rapid_window_ms = 260;
+    r._dr_flip_drain_timer = null;
+    r._dr_arm_motion_upgrade = () => {};
+    r._dr_drain_tile_init_queue = () => {};
+    const pd = { page_element: {}, _cached_top: 100, _cached_h: 1000, tile_renderer: null };
+    r.page_manager = { pages_list: [pd], current_index: 0, get_page_count: () => 1 };
+    r._dom_virtualize = () => false;
+    r._scroll_container = { clientHeight: 900, clientWidth: 1600 };
+    r._zoom_wrapper = { style: {} };
+    r._dr_apply_scale = () => {};
+    const cancels = [];
+    r._render_host = { cancel_queued_prerenders(keep) { cancels.push(keep.size); } };
+
+    await r._scroll_to_page(0);
+    eq('首次翻页真的走到预渲染（连点窗口未开启）', cancels.length, 1);
+    await r._scroll_to_page(0);
+    eq('紧接着的第二翻被连点守卫挡下（窗口由第一翻开启）', cancels.length, 1);
+}
+
 /* ══════════ 3. 提交节流：活动页直通、预渲染仍被节流 ══════════ */
 console.log('\n=== 3. _pdf_commit_render_result：活动页提交直通 ===');
 // ImageBitmap instanceof 判定用的是 vm 工厂注入的类，故用同一个 ProbeBitmap 重新装载
@@ -268,6 +299,174 @@ console.log('\n=== 4. _dr_apply_scale：瓦片 DPR 刷新不空转 ===');
     pages[4].is_visible = false;   // 无可见页：同一缩放下一次都不该刷
     r._dr_apply_scale(true);
     eq('无可见页且缩放未变时不刷新任何瓦片', calls.length, 0);
+}
+
+/* ══════════ 5. 预渲染闸门：等待链有硬上限 ══════════ */
+// 每次 _prerender_page 派发都在闸门上占一个等待位（翻页邻域一次 ±10 = 21 页）。
+// 渲染线程每页数十到数百毫秒，长翻页 burst 里旧批未排空、新批又进来时等待链
+// 会无界增长，且绝大多数轮到时早已过期。上限按取消语义拒绝，调用方全部 catch。
+console.log('\n=== 5. 预渲染闸门等待链的硬上限 ===');
+{
+    const r = new Reader();
+    const cap = r._dr_prerender_waiters_max;
+    const parsed = Number(/PRERENDER_GATE_MAX_WAITERS = (\d+)/.exec(SRC)?.[1] || 0);
+    ok('闸门等待上限已定义且在合理范围', Number.isInteger(cap) && cap > 0 && cap <= 64, `cap=${cap}`);
+    eq('实例上限与源码常量一致（单一来源）', cap, parsed);
+
+    const held = await r._dr_prerender_acquire();
+    const pending = [];
+    for (let i = 0; i < parsed; i++) pending.push(r._dr_prerender_acquire());
+    eq('等待链装到上限为止', r._dr_prerender_gate.waiters.length, parsed);
+
+    // 竞速而非裸 await：上限被改坏时第 parsed+1 个请求会永远 pending，
+    // 裸 await 会让整个探针挂死（超时被杀 ≠ 守卫变红）。
+    // 兜底分支必须用真定时器：已 resolve 的哨兵 Promise 会靠一次微任务抢先
+    // 于「拒绝 → then 回调 → 再 resolve」两步链，正确实现也会被误判成 pending。
+    const extra = await Promise.race([
+        r._dr_prerender_acquire().then(() => 'acquired', (e) => e),
+        new Promise((res) => setTimeout(() => res('pending'), 50)),
+    ]);
+    ok('超过上限的请求按取消语义拒绝（不再增长等待链）',
+        extra?.name === 'RenderingCancelledException' &&
+        r._dr_prerender_gate.waiters.length === parsed,
+        `extra=${extra?.name || extra} waiters=${r._dr_prerender_gate.waiters.length}`);
+
+    r._dr_prerender_release(held);
+    eq('释放后等待链少一个', r._dr_prerender_gate.waiters.length, parsed - 1);
+    eq('FIFO：最早的等待者拿到许可', await pending[0], held);
+
+    r._dr_prerender_reset();
+    const settled = await Promise.allSettled(pending.slice(1));
+    ok('reset 拒绝所有剩余等待者',
+        settled.every((x) => x.status === 'rejected' && x.reason?.name === 'RenderingCancelledException'));
+    eq('reset 后闸门复位', r._dr_prerender_gate.busy, false);
+    eq('reset 后可以立即再进入', await r._dr_prerender_acquire(), r._dr_prerender_gate.gen);
+}
+
+/* ══════════ 6. 文档级 cleanup 去抖：热路径不重建定时器 ══════════ */
+// _check_page_visibility 在滚动手势里 33ms 一次。旧实现每次 clear+set 一个新
+// Timer；现在只后移截止时间，定时器只在没有在途时创建一次。
+console.log('\n=== 6. 文档级 cleanup 去抖不逐帧重建定时器 ===');
+{
+    const r = new Reader();
+    let cleanups = 0;
+    let has_doc = true;
+    r._get_active_folder = () => has_doc
+        ? { pdfDoc: { cleanup: () => { cleanups++; return { catch() {} }; } } }
+        : null;
+    r._doc_cleanup_timer = null;
+    r._doc_cleanup_deadline = 0;
+    perf.now = () => 1000;
+
+    const before = timers.size;
+    for (let i = 0; i < 100; i++) r._dr_arm_doc_cleanup();
+    eq('连续 100 次扫描只建一个定时器（不是 clear+rebuild）', timers.size - before, 1);
+
+    const id1 = r._doc_cleanup_timer;
+    perf.now = () => 2000;          // 截止时间（4000）尚未到
+    timers.get(id1)();
+    eq('未到截止时间不 cleanup', cleanups, 0);
+    const id2 = r._doc_cleanup_timer;
+    ok('到期但被推后：续排而不是提前执行', id2 != null && id2 !== id1);
+    perf.now = () => 100000;        // 越过截止点
+    timers.get(id2)?.();
+    eq('越过截止时间后 cleanup 恰好一次', cleanups, 1);
+    eq('cleanup 后定时器字段清空', r._doc_cleanup_timer, null);
+
+    has_doc = false;
+    const before2 = timers.size;
+    r._dr_arm_doc_cleanup();
+    eq('无活动文档时不武装定时器', timers.size - before2, 0);
+}
+
+/* ══════════ 7. _on_page_visible：期望渲染参数一次进入只算一次 ══════════ */
+// 同一次可见页进入里，期望参数只在页盒宽变化时才需要重算：入口为幂等 key 算
+// 一遍，升清判定再算一遍就是同一组输入白算。执行真实 _on_page_visible。
+console.log('\n=== 7. _on_page_visible：期望参数不重复计算 ===');
+{
+    const mkReader = (boxAfterResize) => {
+        const r = new Reader();
+        const pd = {
+            index: 0, page_num: 1, render_mode: 'pdfjs', is_visible: false,
+            page_element: { style: { width: '1000px' } },
+            pdf_canvas: {}, pdf_render_css_width: 0, pdf_render_dpr: 0,
+            stroke_history: [], is_tiles_initialized: false, _vis_key: null,
+        };
+        r.page_manager = { pages_list: [pd], current_index: 0 };
+        r._open_prerender_locked = false;
+        r._cache_ready = true;
+        r._page_rotation = 0;
+        r._get_page_base_width = () => 1000;
+        r._page_bitmap_cache = new Map();
+        r._idle_canvas_swaps = new Set();
+        r._dom_virtualize = () => false;
+        r._ensure_page_runtime_dom = () => {};
+        r._init_page_tiles = () => {};
+        r._update_overlay_size = () => {};
+        r._render_pdf_page_direct = () => {};
+        r._dr_renders_paused = () => false;
+        r._dr_flipping_rapidly = () => false;
+        r._dr_tile_init_draining = false;
+        r._dr_has_pending_commit = () => false;
+        r._dr_annotation_canvas_allowed = () => true;
+        r._dr_defer_tile_init = () => {};
+        r._resize_page_layout = () => { if (boxAfterResize) pd.page_element.style.width = boxAfterResize; };
+        let calls = 0;
+        r._pdf_desired_render_params = () => { calls++; return { css_w: 1000, target_dpr: 1.5 }; };
+        return { r, calls: () => calls };
+    };
+
+    {
+        const { r, calls } = mkReader(null);
+        r._on_page_visible(0);
+        eq('页盒未变：一次进入只算一次期望参数', calls(), 1);
+    }
+    {
+        // 页盒被 _ensure_page_runtime_dom / _resize_page_layout 改写时，入口那次
+        // 计算已过期，必须按新宽度重算 —— 复用不得越过这个前提。
+        const { r, calls } = mkReader('900px');
+        r._on_page_visible(0);
+        eq('页盒被改写：按新宽度重算（复用不越过它）', calls(), 2);
+    }
+}
+
+/* ══════════ 8. 笔迹瓦片分配后立即收敛画布预算 ══════════ */
+// 预算此前只在 _bitmap_cache_put（1s 节流）与 apply_perf_tier 里执行，而瓦片
+// backing store 是在 _render_page_strokes（_init_page_tiles 的两条出口、批注
+// 恢复的共同落点）申请的：两次执行之间可超出预算。执行真实方法，断言两条
+// 出口都在分配之后立刻调用了 _enforce_canvas_budget。
+console.log('\n=== 8. 笔迹瓦片分配后立即收敛画布预算 ===');
+{
+    const r = new Reader();
+    const pd = {
+        index: 0, page_element: { style: { width: '800px', height: '1132px' } },
+        stroke_history: [{ id: 's1' }],
+        tile_renderer: {
+            _strokeHistoryRef: null,
+            mark_strokes_changed() {}, mark_all() {}, rebuild_all() {},
+            diag_content_ratio: () => ({}),
+        },
+    };
+    r.page_manager = { pages_list: [pd] };
+    r._dr_diag = () => {};
+    r._enforce_annotation_canvas_budget = () => {};
+    let budgetCalls = 0;
+    r._enforce_canvas_budget = () => { budgetCalls++; };
+
+    r._render_page_strokes(0);
+    eq('重建笔迹后立即收敛画布预算', budgetCalls, 1);
+
+    budgetCalls = 0;
+    pd.stroke_history = [];
+    r._render_page_strokes(0);
+    eq('空笔迹早退路径也收敛预算', budgetCalls, 1);
+
+    // 未定义时必须安全（局部测试/尚未安装 cache 方法的切片）
+    budgetCalls = 0;
+    r._enforce_canvas_budget = undefined;
+    let threw = false;
+    try { pd.stroke_history = [{ id: 's2' }]; r._render_page_strokes(0); } catch (_) { threw = true; }
+    ok('未安装预算方法时不抛错（可选调用）', !threw);
 }
 
 console.log('');

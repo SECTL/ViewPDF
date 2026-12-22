@@ -76,10 +76,13 @@ const input_methods = {
                 }
 
                 this.active_page_index = page_index;
-                this.page_manager.switch_page(page_index);
-
-                this._update_page_indicator();
-                this._sync_page_buttons();
+                // 只有页码真的变了才刷新指示器/按钮：switch_page 返回是否变化。
+                // 同页落笔是批注的常态，而 _update_page_indicator 会连带扫一遍
+                // 侧边栏条目、排预取、排保存 —— 每次落笔白做一遍。
+                if (this.page_manager.switch_page(page_index)) {
+                    this._update_page_indicator();
+                    this._sync_page_buttons();
+                }
             }
 
             // 拖拽平移（move 模式）
@@ -109,10 +112,12 @@ const input_methods = {
                 // 笔画归属：后续只认这根手指的 move/up（见 inputMove/inputUp）
                 this._strokeFingerId = ev.id;
                 this._strokeStartedAt = performance.now();
+                // 先读页面矩形再写样式：反过来的话 touchAction 的样式失效会让
+                // 这次 getBoundingClientRect 变成一次强制同步布局（起笔首点延迟）。
+                const rect = target.getBoundingClientRect();
                 if (this._scroll_container) {
                     this._scroll_container.style.touchAction = 'none';
                 }
-                const rect = target.getBoundingClientRect();
                 this.draw_canvas_rect = rect;
                 const inv = this.dr_cached_inv_scale;
                 this.last_x = (ev.position.x - rect.left) * inv;
@@ -453,10 +458,19 @@ const input_methods = {
                         this._zoom_wrapper.classList.add('smooth-transform');
                     }
                     this._dr_apply_scale();
-                    if (this._zoom_wrapper) {
-                        setTimeout(() => {
-                            this._zoom_wrapper.classList.remove('smooth-transform');
-                            this._zoom_wrapper.style.transitionDuration = '';
+                    const snap_wrapper = this._zoom_wrapper;
+                    if (snap_wrapper) {
+                        // 先撤掉上一轮尚未兑现的回弹收尾：连续两次 overscroll 松手
+                        // 会叠加多个 250ms 定时器，各自对新 wrapper 摘类、清 duration。
+                        if (this._dr_overscroll_timer != null) clearTimeout(this._dr_overscroll_timer);
+                        // 代号守卫：close/切标签/旋转会经 _dr_abort_gesture 自增代号并清
+                        // 定时器；即便回调已入队，也不能再落到新视图上。
+                        const gen = this._dr_view_generation || 0;
+                        this._dr_overscroll_timer = setTimeout(() => {
+                            this._dr_overscroll_timer = null;
+                            if (gen !== (this._dr_view_generation || 0)) return;
+                            snap_wrapper.classList.remove('smooth-transform');
+                            snap_wrapper.style.transitionDuration = '';
                             // 回弹落点补扫（勿删）：transform 回弹是 CSS 过渡动画，
                             // 上面 _dr_apply_scale 的可见性扫描发生在 t≈0（弹性越界
                             // 位置）——落点处真正可见的页被判 hidden 并记入 800ms

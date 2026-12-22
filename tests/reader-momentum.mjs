@@ -22,7 +22,8 @@ function ok(label, got) { eq(label, !!got, true); }
 // 从真实源码抠出方法体，保留 this 语义
 const methods = {};
 for (const name of ['_dr_update_move_bound', '_dr_update_canvas_position',
-  '_dr_start_momentum', '_dr_momentum_tick', '_dr_snap_deferred_motion']) {
+  '_dr_start_momentum', '_dr_momentum_tick', '_dr_snap_deferred_motion',
+  '_dr_set_zooming', '_dr_finish_zooming', '_dr_finish_zooming_now', '_dr_abort_gesture']) {
   const m = new RegExp('(?:^|\\n)\\s*' + name + '\\s*\\([^)]*\\)\\s*\\{([\\s\\S]*?)\\n    \\}').exec(SRC);
   if (!m) { console.error('FAIL  未找到方法 ' + name); process.exit(1); }
   methods[name] = new Function(m[1]);
@@ -62,17 +63,38 @@ const build = (opts = {}) => {
     _dr_transform_raf_id: null, _dr_pending_transform: null,
     dr_cached_inv_scale: 1,
     overlay_inv: 0,
-    batch_draw: { overlay: { invalidate_transform() { self.overlay_inv++; } } },
+    batch_draw: { overlay: {
+      invalidate_transform() { self.overlay_inv++; },
+      sync_dpr_now() { self.overlay_sync++; },
+      show() { self.overlay_show++; },
+      hide() {},
+    } },
     _dr_gesture_vx: 0, _dr_gesture_vy: 0,
     _dr_multi_touch_active: false, _dr_last_move_time: null,
     _dr_is_zooming: false,
     vis_calls: 0, transforms: 0, scale_applies: 0, pump_stops: 0,
+    // 缩放收尾的观测面：overlay 恢复 / 挂起提交回贴 / will-change 释放。
+    overlay_show: 0, overlay_sync: 0, flush_calls: 0, schedule_calls: 0,
+    _zoom_complete_timer: null, _smooth_transform_timeout_id: null,
+    _render_resume_timer: null, _dr_zoom_deadline: 0,
+    _dr_view_generation: 0, _dr_finish_armed_gen: null,
+    _dr_flip_anim_timer: null,
+    _pages_with_tiles: new Set(),
+    page_manager: { pages_list: [] },
+    active_page_index: 0,
+    _image_keep_distance: 0,
+    is_open: true,
+    _ignoredFingerIds: new Set(),
+    _dr_momentum_final_id: null, _wheel_raf_id: null,
+    _dr_wheel_vx: 0, _dr_wheel_vy: 0,
+    _dr_mark_render_gesture() {},
+    _dr_flip_animate_cancel() {},
+    _dr_flush_deferred_commits() { self.flush_calls++; },
     _get_page_base_width: () => Math.max(200, container.clientWidth - 32),
     _dr_stop_prerender_pump() { self.pump_stops++; },
     _check_page_visibility() { self.vis_calls++; },
     _dr_sync_transform() { self.transforms++; },
-    _dr_schedule_disable_smooth_transform() {},
-    _dr_flip_animate_cancel() {},
+    _dr_schedule_disable_smooth_transform() { self.schedule_calls++; },
     _dr_cancel_momentum() {
       if (self._dr_momentum_raf !== null) { ctl.rafs.delete(self._dr_momentum_raf); self._dr_momentum_raf = null; }
     },
@@ -330,6 +352,97 @@ ok('inputDown 接线：调用了 _dr_snap_deferred_motion',
   self.dr_canvas_y = -999999;
   self._dr_update_canvas_position();
   eq('越界位置被钳回 min−eps', self.dr_canvas_y, -(14000 - 1080) - 0.001);
+}
+
+// ========== 8. 视图作废后，迟到的缩放收尾不得执行 ==========
+// _dr_abort_gesture 的调用点（关文档 / 切标签 / 旋转）之后，150ms 的缩放收尾
+// 回调仍可能落地。它若继续执行，会拿旧页索引对**新**视图同步 overlay DPR、
+// 回贴提交、补扫可见性并遍历 _pages_with_tiles。
+{
+  const c = build();
+  bindClock(c);
+  const self = c.self;
+  // 假定时器：本段要断言 clearTimeout 真的发生，而不是只把字段置空。
+  const timers = new Map();
+  let seq = 0;
+  const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+  globalThis.setTimeout = (fn) => { const id = ++seq; timers.set(id, fn); return id; };
+  globalThis.clearTimeout = (id) => { timers.delete(id); };
+  try {
+    // --- 8a. abort 取消缩放收尾 / will-change 释放两个定时器 ---
+    const tZoom = globalThis.setTimeout(() => {}, 150);
+    const tSmooth = globalThis.setTimeout(() => {}, 150);
+    const tOver = globalThis.setTimeout(() => {}, 250);
+    self._zoom_complete_timer = tZoom;
+    self._smooth_transform_timeout_id = tSmooth;
+    self._dr_overscroll_timer = tOver;
+    self._dr_prev_visible = new Set([0, 1]);
+    self._dr_abort_gesture();
+    eq('abort 清空缩放收尾定时器字段', self._zoom_complete_timer, null);
+    eq('  且真的 clearTimeout（不是只置空字段）', timers.has(tZoom), false);
+    eq('abort 清空 will-change 释放定时器字段', self._smooth_transform_timeout_id, null);
+    eq('  且真的 clearTimeout', timers.has(tSmooth), false);
+    eq('abort 清空 overscroll 回弹落点定时器', self._dr_overscroll_timer, null);
+    eq('  且真的 clearTimeout', timers.has(tOver), false);
+    eq('abort 作废旧视图的可见差集快照', self._dr_prev_visible, null);
+    eq('abort 自增视图代号', self._dr_view_generation, 1);
+
+    // --- 8b. 迟到的收尾按代号拒绝，当前代号的收尾照常 ---
+    const visBase = self.vis_calls;
+    self._dr_finish_armed_gen = 0;       // 属于旧视图
+    self._dr_finish_zooming();
+    eq('旧代号收尾不补扫新视图', self.vis_calls, visBase);
+    eq('  也不恢复 overlay', self.overlay_show, 0);
+
+    self.is_open = false;
+    self._dr_finish_armed_gen = self._dr_view_generation;
+    self._dr_finish_zooming();
+    eq('关文档后的收尾不补扫', self.vis_calls, visBase);
+    self.is_open = true;
+
+    self._dr_finish_armed_gen = self._dr_view_generation;
+    self._dr_finish_zooming();
+    ok('当前视图的收尾照常补扫', self.vis_calls > visBase);
+    eq('  并恢复 overlay', self.overlay_show, 1);
+
+    // --- 8c. _dr_set_zooming 武装的是当时的代号；abort 之后回调作废 ---
+    self._dr_view_generation = 7;
+    self._dr_finish_armed_gen = null;
+    self._zoom_complete_timer = null;
+    self._dr_set_zooming();
+    eq('武装时记录当前视图代号', self._dr_finish_armed_gen, 7);
+    const armedTimer = self._zoom_complete_timer;
+    ok('收尾定时器已创建', armedTimer != null && timers.has(armedTimer));
+    self._dr_abort_gesture();             // 视图切换
+    eq('abort 后该定时器被取消', timers.has(armedTimer), false);
+    const visBeforeLate = self.vis_calls;
+    self._dr_finish_zooming();            // 模拟已入队的回调仍然执行
+    eq('迟到的回调被代号守卫拒绝', self.vis_calls - visBeforeLate, 0);
+
+    // --- 8d. 立即收尾取消待定的恢复定时器（避免重复 flush/drain/scan）---
+    self._zoom_complete_timer = globalThis.setTimeout(() => {}, 150);
+    self._render_resume_timer = globalThis.setTimeout(() => {}, 120);
+    const tResume = self._render_resume_timer;
+    self._dr_is_zooming = true;
+    self._dr_finish_armed_gen = self._dr_view_generation;
+    self._dr_finish_zooming_now();
+    eq('立即收尾清空恢复定时器字段', self._render_resume_timer, null);
+    eq('  且真的 clearTimeout（不再重复一轮 flush/排空/补扫）', timers.has(tResume), false);
+
+    // --- 8e. 翻页动画进行中不摘 will-change（否则动画跳到终点）---
+    self.schedule_calls = 0;
+    self._dr_flip_anim_timer = 42;
+    self._dr_finish_armed_gen = self._dr_view_generation;
+    self._dr_finish_zooming();
+    eq('翻页动画进行中不释放 will-change', self.schedule_calls, 0);
+    self._dr_flip_anim_timer = null;
+    self._dr_finish_armed_gen = self._dr_view_generation;
+    self._dr_finish_zooming();
+    eq('无翻页动画时照常释放', self.schedule_calls, 1);
+  } finally {
+    globalThis.setTimeout = realSet;
+    globalThis.clearTimeout = realClear;
+  }
 }
 
 console.log('');

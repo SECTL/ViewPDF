@@ -126,7 +126,13 @@ function build({ draw_mode = 'comment', active_page_index = 0 } = {}) {
     _scroll_container: { style: {} },
     _dr_tile_init_queue: new Set(),
     batch_draw: { _tileRenderer: 'stale' },
-    page_manager: { pages_list: mkPages(), switched: [], switch_page(i) { this.switched.push(i); } },
+    page_manager: { pages_list: mkPages(), switched: [], current_index: 0,
+        switch_page(i) {
+            this.switched.push(i);
+            const changed = this.current_index !== i;
+            this.current_index = i;
+            return changed;
+        } },
     counts: { cancel_momentum: 0, snap_deferred: 0, on_page_visible: 0, indicator: 0, sync_buttons: 0, start_stroke: 0, ensure_tiles: 0, eraser_hint: 0 },
     _dr_cancel_momentum() { this.counts.cancel_momentum++; },
     _dr_snap_deferred_motion() { this.counts.snap_deferred++; },
@@ -214,6 +220,19 @@ const run = async () => {
     eq(`[${mode}] 页面内起手切到第 1 页`, s.active_page_index, 1);
     eq(`[${mode}] 页面内起手调 switch_page`, s.page_manager.switched.join(), '1');
   }
+  // 同页落笔是批注的常态：页码没变就不刷新指示器/按钮（那会连带扫一遍侧边栏）
+  {
+    const s = build({ draw_mode: 'comment', active_page_index: 0 });
+    await run1('same-page', down(s, mkOnPage(0), { x: 300, y: 400 }, 1));
+    eq('同页落笔不刷页码/按钮（省掉一次侧边栏扫描）',
+      s.counts.indicator + s.counts.sync_buttons, 0);
+  }
+  {
+    const s = build({ draw_mode: 'comment', active_page_index: 0 });
+    await run1('changed-page', down(s, mkOnPage(1), { x: 300, y: 400 }, 1));
+    eq('换页落笔照常刷页码', s.counts.indicator, 1);
+    eq('换页落笔照常刷按钮', s.counts.sync_buttons, 1);
+  }
   {
     const s = build({ draw_mode: 'comment' });
     await run1('comment-on', down(s, mkOnPage(1)));
@@ -233,6 +252,22 @@ const run = async () => {
     const s = build({ draw_mode: 'comment', active_page_index: 0 });
     await run1('scoped', down(s, mkOnPage(1)));
     eq('批注分支重新取的 page_data 用 active_page_index', s.batch_draw._tileRenderer === s.page_manager.pages_list[1].tile_renderer, true);
+  }
+  // 起笔首点的矩形读取必须在 touchAction 写入之前：反过来就是「写样式 → 读布局」，
+  // 浏览器只能强制一次同步布局，全部落在落笔到首点之间。
+  {
+    const s = build({ draw_mode: 'comment', active_page_index: 0 });
+    let seen_at_read = 'unset';
+    const page = {
+      dataset: { page: '0' },
+      getBoundingClientRect: () => {
+        seen_at_read = s._scroll_container.style.touchAction;
+        return { left: 100, top: 200, right: 900, bottom: 1300 };
+      },
+    };
+    await run1('rect-before-style', down(s, { closest: () => page }, { x: 300, y: 400 }, 1));
+    eq('先读页面矩形，再写 touchAction（不制造强制同步布局）', seen_at_read, undefined);
+    eq('  touchAction 仍然被写成 none', s._scroll_container.style.touchAction, 'none');
   }
   // 页面数据缺失时不能抛（`page_data?.` 兜底）
   {

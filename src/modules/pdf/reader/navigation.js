@@ -28,9 +28,12 @@ const navigation_methods = {
         // 这里按窗口到期单独武装一次：_dr_drain_tile_init_queue 内部会自行
         // 逐帧续批直到队列空，无需重复武装。
         if (this._dr_flip_drain_timer != null) clearTimeout(this._dr_flip_drain_timer);
+        // 视图代号：切标签 / 旋转 / 关文档都会经 _dr_abort_gesture 自增它。
+        // 到点时若已换视图，队列里的页码属于旧视图，排空只会给新文档误建瓦片。
+        const gen = this._dr_view_generation || 0;
         this._dr_flip_drain_timer = setTimeout(() => {
             this._dr_flip_drain_timer = null;
-            this._dr_drain_tile_init_queue();
+            if (this.is_open && gen === (this._dr_view_generation || 0)) this._dr_drain_tile_init_queue();
         }, this._dr_flip_rapid_window_ms + 20);
         // 连点同样会触发运动期降密度，故也要武装 hold 到期后的升清补扫
         this._dr_arm_motion_upgrade();
@@ -132,9 +135,15 @@ const navigation_methods = {
         const prev_page = this.active_page_index;
         if (page_index !== prev_page) this._dr_nav_dir = page_index < prev_page ? -1 : 1;
 
-        // 翻页后预渲染相邻页面
-        this._dr_note_flip();
+        // 翻页后预渲染相邻页面。
+        // 顺序是语义的一部分：必须先预渲染、再记连点窗口。_dr_note_flip 会立刻
+        // 把窗口开到 260ms 之后，而 _prerender_for_navigation 的第一道守卫正是
+        // 「连点期间不预渲染」—— 旧顺序下窗口在调用前几微秒刚立起，每次程序化
+        // 翻页都被自己判成连点，±10 预渲染 / DOM 预挂载 / 取消过期排队全部永久
+        // 死掉。反过来则守卫看到的是**上一轮**翻页的状态：单次翻页放行，260ms
+        // 内的连点仍被挡下（窗口由上一次 _dr_note_flip 开着）。
         this._prerender_for_navigation(page_index);
+        this._dr_note_flip();
     },
 
     _update_page_indicator() {

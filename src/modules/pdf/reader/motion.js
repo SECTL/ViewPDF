@@ -324,6 +324,9 @@ const motion_methods = {
         // 又被推后，就按剩余时间续排。
         this._dr_zoom_deadline = performance.now() + 150;
         if (this._zoom_complete_timer !== null) return;
+        // 记下这一轮收尾所属的视图代号：_dr_abort_gesture 会自增它（切标签 /
+        // 关文档 / 旋转），迟到的定时器回调据此判定自己已不属于当前视图。
+        this._dr_finish_armed_gen = this._dr_view_generation || 0;
         const finish = () => {
             const remain = this._dr_zoom_deadline - performance.now();
             if (remain > 0) {
@@ -346,6 +349,13 @@ const motion_methods = {
      */
     _dr_finish_zooming() {
         this._dr_is_zooming = false;
+        // 这轮收尾可能属于一个已经不存在的视图：_dr_abort_gesture（切标签 /
+        // 关文档 / 旋转）自增代号，150ms 后才到的回调若继续执行，会拿旧页索引
+        // 在新文档上同步 overlay DPR、回贴提交、补扫可见性并遍历 _pages_with_tiles。
+        // is_open 兜住关文档，代号兜住「已切到另一个标签且 is_open 又为真」。
+        const armed = this._dr_finish_armed_gen;
+        this._dr_finish_armed_gen = null;
+        if (!this.is_open || (armed != null && armed !== (this._dr_view_generation || 0))) return;
         // 手势已结束：静默窗口一并清掉。延迟收尾到期时它本就已过期，
         // 立即收尾（捏合抬手）时它可能还剩 ~120ms，留着会挡住下面的真实升清。
         this._render_pause_until = 0;
@@ -385,8 +395,10 @@ const motion_methods = {
                 this._render_pdf_page_direct(i);
             }
         }
-        // 手势已结束：will-change 也该释放（否则这个合成层提示会一直留到下一次手势）
-        this._dr_schedule_disable_smooth_transform();
+        // 手势已结束：will-change 也该释放（否则这个合成层提示会一直留到下一次手势）。
+        // 翻页动画（360ms CSS 插值）进行中例外：此刻摘掉合成层会让动画直接跳到
+        // 终点。动画自己的结束回调会先清 timer 再释放（见 _dr_flip_animate_start）。
+        if (this._dr_flip_anim_timer === null) this._dr_schedule_disable_smooth_transform();
     },
 
     /**
@@ -406,6 +418,16 @@ const motion_methods = {
             this._zoom_complete_timer = null;
         }
         if (!this._dr_is_zooming) return false;
+        // 恢复定时器（_dr_mark_render_gesture 武装）做的事下面全做了一遍：
+        // 回贴挂起提交、排空批注队列、补扫可见性、武装升清。它 120–170ms 后再跑
+        // 只会重复一轮；且 _dr_finish_zooming 会把暂停窗口清零，那次回调连限流
+        // 都不会碰。字段与 render.js 共用同一对象，直接在这里取消。
+        if (this._render_resume_timer !== null) {
+            clearTimeout(this._render_resume_timer);
+            this._render_resume_timer = null;
+        }
+        // 同步收尾不存在「迟到」：armed 代号属于上一轮也无妨，这次就是当前视图的收尾。
+        this._dr_finish_armed_gen = null;
         // 最后一帧的 transform rAF 可能还没落地（它正是被 33ms 限频挡掉的那一帧），
         // 容器矩形缓存会停在上一次扫描的位移上。落点补扫必须强制重测，
         // 与翻页动画结束 / overscroll 回弹补扫同一口径。
@@ -545,6 +567,19 @@ const motion_methods = {
         this._dr_gesture_vx = 0;
         this._dr_gesture_vy = 0;
 
+        // overscroll 回弹的 250ms 落点定时器（input.js 的 onPinchCompleted 武装）。
+        // 它没有视图门控时会在切标签后对新 wrapper 摘 smooth-transform、并在关闭后
+        // 解引用已置 null 的 _zoom_wrapper。视图不再接收输入，就地作废。
+        if (this._dr_overscroll_timer != null) {
+            clearTimeout(this._dr_overscroll_timer);
+            this._dr_overscroll_timer = null;
+        }
+
+        // 可见差集的上帧快照属于刚被作废的视图：切标签后 page_manager 整个换掉，
+        // 旧页索引参与 hidden 差集只会在新文档上误回收。close 本来也会置 null，
+        // 但切标签/旋转不经过 close。下次扫描从空集重建。
+        this._dr_prev_visible = null;
+
         this._dr_cancel_momentum();
         // 与 _dr_cancel_momentum 的区别：那里必须保留 _dr_wheel_vx/vy（其定时器
         // 回调正是靠它们起步），这里定时器已被取消，残值只会污染新文档的第一轮
@@ -556,6 +591,22 @@ const motion_methods = {
             this._dr_momentum_final_id = null;
         }
         this._dr_flip_animate_cancel();
+        // 缩放收尾与合成层释放同样是「未兑现的运动」：close() 另有清理，但切标签
+        // （_sever_active_refs）与旋转只走本方法。150ms 后 _dr_finish_zooming 会对
+        // **新**视图重跑 overlay DPR / 回贴 / 补扫 / 升清循环，而那是旧视图的缩放
+        // 轮次；will-change 的释放同理，留着还会在下一份文档上手势期间摘掉合成层。
+        if (this._zoom_complete_timer !== null) {
+            clearTimeout(this._zoom_complete_timer);
+            this._zoom_complete_timer = null;
+        }
+        if (this._smooth_transform_timeout_id !== null) {
+            clearTimeout(this._smooth_transform_timeout_id);
+            this._smooth_transform_timeout_id = null;
+        }
+        // 视图代号自增：即便某个回调已经入队（定时器刚被取出、或测试手动调用），
+        // _dr_finish_zooming 的代号守卫也会让它作废。_dr_finish_armed_gen 刻意
+        // 不在这里清空 —— 它正是那个守卫要比对的「旧代号」。
+        this._dr_view_generation = (this._dr_view_generation || 0) + 1;
         if (this._dr_transform_raf_id !== null) {
             cancelAnimationFrame(this._dr_transform_raf_id);
             this._dr_transform_raf_id = null;

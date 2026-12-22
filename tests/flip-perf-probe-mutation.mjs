@@ -28,10 +28,13 @@ fs.mkdirSync(path.dirname(dst), { recursive: true });
 const M = [
     // ===== 清晰度 / 落点 / 不空白 =====
     {
-        label: '翻页动画期不再豁免可见页的运动期降密度',
+        // 原「翻页动画期豁免被删」变异在当前轨迹上已不可见（目标页在翻页时已有预渲染内容，
+        // 实测计数逐项不变）。改为直接绕过运动判据：静止时也按运动期上限降密度，
+        // 可见页会被压在 0.75x 上重新栅格化。
+        label: '运动期上限不再受运动判据约束（静止时也降密度）',
         expect: '运动期降密度不再作用在可见页上',
-        from: '            if (page_data.is_visible && this._dr_flip_anim_timer !== null) return d;\n',
-        to: '',
+        from: '        if (!this._pdf_motion_dpr_active()) return Infinity;',
+        to: '        if (false) return Infinity;',
     },
     // ===== 翻页帧不做强制布局读 =====
     {
@@ -70,24 +73,36 @@ const M = [
     // 「被 seq 接管的旧渲染仍落到主线程栅格化」这条变异已移除：
     // L2 引入后那条回退路径的代价会被压缩副本命中吸收，探针不再能区分
     //（变异后 25 passed / 0 failed）。保留一条永远不会红的变异没有意义。
+    // ===== 100ms 可见页首内容预算 =====
+    {
+        // 手势期占位不再豁免：它变成普通渲染，被 _dr_renders_paused 门控挂起，
+        // 可见页要等整段惯性结束才有第一帧内容（>100ms）。
+        label: '手势期可见页不再派发 0.5x 占位（首内容拖到运动结束）',
+        expect: '可见页首内容',
+        from: '                this._render_pdf_page_direct(page_index, false, false, true);',
+        to: '                this._render_pdf_page_direct(page_index, false, false, false);',
+    },
     // ===== 预渲染不白做 =====
     {
         label: '连点翻页期照常预渲染（每翻一次换一批，成果全被驱逐）',
-        expect: '空白且无写入者',
+        expect: 'prerender_dispatch',
         from: '        // 邻域；与紧急预渲染泵连点期屏蔽是同一条理由（见 _check_page_visibility）。\n        if (this._dr_flipping_rapidly()) return;',
         to: '',
     },
     {
         label: '离场留档不为「装不下的页」设上限（回读注定被驱逐的位图）',
-        expect: '没有单项比基线更高',
-        from: '        {\n            const reach = Math.max(1, Math.min(this._bitmap_cache_max_entries || 1,\n                Math.floor((this._bitmap_cache_max_bytes || 0) / Math.max(1, w * h * 4))));\n            if (Math.abs(page_index - (this.active_page_index ?? page_index)) > reach) return;\n        }',
-        to: '',
+        // 期望落在 archive_readback 上而不是笼统的逐项检查：基线本身可能因别的
+        // 改动先红，那样「expect: 没有单项比基线更高」会被已有失败满足，变异
+        // 形同虚设。去掉 reach 上限后回读次数必然超过基线，才是本变异独有的信号。
+        expect: 'archive_readback',
+        from: '            if (reach < 1) return;\n            if (Math.abs(page_index - anchor) > reach) return;',
+        to: '            if (reach < 1) return;',
     },
     // ===== 后台工作不抢翻页帧 =====
     {
         label: '连点翻页期照常预取缩略图',
         expect: '没有单项比基线更高',
-        from: '        // 渲染还要和正文抢渲染线程。停手后落点补扫会重新武装。\n        if (this._dr_flipping_rapidly()) return;',
+        from: '        if (this._dr_flipping_rapidly()) return true;',
         to: '',
     },
     {
@@ -104,21 +119,21 @@ const M = [
         to: '    _bitmap_l2_capture(page_index, entry) {\n        return;\n        if (!(this._bitmap_l2_max_bytes > 0)) return;',
     },
     {
-        label: 'L2 淘汰退回纯 LRU（预渲染副本挤掉回翻页）',
-        expect: '没有单项比基线更高',
-        from: '                const seen = e.seen !== false;\n                if (victim < 0 || (victim_seen && !seen) ||\n                    (seen === victim_seen && e.last_use < oldest)) {',
-        to: '                const seen = true;\n                if (victim < 0 ||\n                    (seen === victim_seen && e.last_use < oldest)) {',
+        label: 'L2 淘汰退回纯 LRU（未上屏副本挤掉已上屏页）',
+        expect: 'L2 淘汰优先保留已上屏副本',
+        from: '            if (seen_a !== seen_b) return seen_a ? 1 : -1;\n            return a[1].last_use - b[1].last_use;',
+        to: '            return a[1].last_use - b[1].last_use;',
     },
     {
         label: 'L2 查询前多让出一个微任务（渲染启动时序改变）',
         expect: '没有单项比基线更高',
-        from: '            if (!is_placeholder && this._bitmap_l2_max_bytes > 0 &&\n                this._bitmap_l2_lookup(page_index, css_w, target_dpr) &&',
-        to: '            if (!is_placeholder && this._bitmap_l2_max_bytes > 0 &&\n                (await Promise.resolve(), this._bitmap_l2_lookup(page_index, css_w, target_dpr)) &&',
+        from: '                const l2_entry = this._bitmap_l2_lookup(page_index, css_w, target_dpr);',
+        to: '                const l2_entry = (await Promise.resolve(), this._bitmap_l2_lookup(page_index, css_w, target_dpr));',
     },
     {
         label: '离场留档不再跳过已有 L2 副本的页（白付回读）',
         expect: '没有单项比基线更高',
-        from: '        if (this._bitmap_l2_max_bytes > 0 &&\n            this._bitmap_l2_lookup(page_index, page_data.pdf_render_css_width, page_data.pdf_render_dpr)) return;',
+        from: '        if (this._bitmap_l2_max_bytes > 0 &&\n            this._bitmap_l2_peek(page_index, css_w, dpr) &&\n            this._bitmap_cache_bytes + w * h * 4 > this._bitmap_cache_max_bytes) return;',
         to: '',
     },
 ];

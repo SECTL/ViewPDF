@@ -157,6 +157,27 @@ const MUTATIONS = [
     from: '    _dr_handle_wheel(e) {\n        if (!this.is_open) return;',
     to: "    _dr_handle_wheel(e) {\n        if (!this.is_open) return;\n        if (!e.target?.closest?.('.doc-reader-page')) return;",
   },
+  {
+    label: '同页落笔也刷页码（每次落笔白扫侧边栏）',
+    expect: '同页落笔不刷页码/按钮',
+    scope: 'down',
+    from: 'if (this.page_manager.switch_page(page_index)) {',
+    to: 'if (this.page_manager.switch_page(page_index) || true) {',
+  },
+  {
+    label: '换页后不再刷页码（指示器停在旧页）',
+    expect: '换页落笔照常刷页码',
+    scope: 'down',
+    from: 'if (this.page_manager.switch_page(page_index)) {\n                    this._update_page_indicator();',
+    to: 'if (this.page_manager.switch_page(page_index)) {\n                    void 0;',
+  },
+  {
+    label: '先写 touchAction 再读矩形（起笔强制同步布局）',
+    expect: '先读页面矩形，再写 touchAction',
+    scope: 'down',
+    from: "const rect = target.getBoundingClientRect();\n                if (this._scroll_container) {\n                    this._scroll_container.style.touchAction = 'none';\n                }",
+    to: "if (this._scroll_container) {\n                    this._scroll_container.style.touchAction = 'none';\n                }\n                const rect = target.getBoundingClientRect();",
+  },
 ];
 
 // 这些赋值在文件里**多处**出现（pinch 结束后的恢复拖拽、滚轮路径都有同样的
