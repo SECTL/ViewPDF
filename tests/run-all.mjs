@@ -21,9 +21,11 @@ const GROUPS = {
     'perf-tier-apply.mjs',
     'perf-tier-scoring.mjs',
     'extreme-low-spec.mjs',          // 极低配置模式：零回归 / 覆盖层 / L2=0 / 接线（执行型）
+    'low-end-experience.mjs',        // 低端机体验：预算/画布churn/每帧成本/线程数/压力模型/恢复（执行型）
     'reader-momentum.mjs',
     'zoom-perf-probe.mjs',           // 缩放开销基线：12 帧轨迹 + 加权总分 + 防回退上限（执行型）
     '4k-perf-probe.mjs',             // 4K 渲染开销基线：三视口等价场景 + 加权分 + 清晰度逐项守卫（执行型）
+    '4k60-budget.mjs',               // 4K@60 严格预算模型：总线/填充/CPU/光栅/内存 + 源码不变式
     'framebuffer-stress-8k.mjs',     // 8K 帧缓冲极限：真实画布上限 + 1000 笔 + 多图叠加（执行型）
     'framebuffer-stress-8k-reader.mjs', // 8K 帧缓冲极限：三档 DPR × 1000 笔 × 多图页 × 缩放/翻页/惯性 + 模块图（执行型）
     'scroll-stress-4k.mjs',          // 4K 快滑 60 页 + 24 页连跳：L2 编码画布峰值 ≤ L2 预算、瓦片 DPR 只刷可见页、挂起提交 ≤ 8（执行型）
@@ -43,6 +45,12 @@ const GROUPS = {
     'flip-prerender-layout.mjs',
     'flip-perf-probe.mjs',           // 翻页开销基线：4 轮轨迹 + 加权总分 + 流畅性/输出等价守卫（执行型）
     'prerender-budget.mjs',           // 预渲染并发闸门：±10 后台渲染不挤占正文槽位（执行型）
+    'dual-render-arbiter.mjs',        // 双 worker 仲裁：显示优先、跨车道取消、节流压预取（执行型）
+    'dual-worker-crash-isolation.mjs', // 双 worker 故障隔离：预取崩溃不影响显示、有界重启（执行型）
+    'dual-worker-budget.mjs',        // 双 worker 预算分摊：合计 ≤ 全局、8K 单页不同时进两车道（执行型）
+    'dual-worker-pause-resume.mjs',   // 双 worker 暂停/恢复边界：竞态、字节不重复计、恰好一次（执行型）
+    'dual-worker-stability.mjs',     // 双 worker 高压稳定性矩阵：三视口×三 DPR×开发者开关、崩溃注入、积压/看门狗风暴（执行型）
+    'render-worker-load-stability.mjs', // 渲染 worker 负载稳定性：双车道持续负载/超额/回收/故障/合流/车道隔离（执行型）
     'display-canvas-pool.mjs',
     'zoom-raster-probe.mjs',            // 缩放轨迹：栅格化/提交节流/运动期 DPR/画布池开销（执行型探针）
     'gesture-page-state-reset.mjs',  // 缩放/移动偶发白屏：离屏复位 gesture-pending 状态
@@ -117,7 +125,7 @@ const GROUPS = {
     'history-generation.mjs',             // 切源/切页时在途命令作废且不挂起调用方（执行型）
     'blackboard-stroke-shift.mjs',
     // 严格形式化验证：全 src/ 模块的执行式 harness
-    'large-doc-harness.mjs',             // 伸缩性规格，已从 spec 组转正（39/0）
+    'large-doc-harness.mjs',             // 伸缩性规格，已从 spec 组转正（42/0）
     'large-doc-tile-upgrade.mjs',        // 瓦片可见集升级条件（mutation 守卫的执行体）
     'gesture-tolerance.mjs',
     'gesture-damper.mjs',
@@ -136,19 +144,20 @@ const GROUPS = {
   ],
   mutation: [
     'perf-tier-mutation.mjs',
-    'dev-high-pressure-mutation.mjs', // 高压模式守卫的变异自检（31 项）
+    'dev-high-pressure-mutation.mjs', // 高压模式守卫的变异自检（41 项）
     'extreme-low-spec-mutation.mjs',   // 极低配置守卫的变异自检（16 项）
+    'low-end-experience-mutation.mjs', // 低端机体验守卫的变异自检（13 项）
     'page-base-width-cache-mutation.mjs', // 基准页宽缓存守卫的变异自检（6 项）
     'reader-offpage-pan-mutation.mjs',
     'reader-multitouch-stroke-mutation.mjs', // 多指笔画归属守卫的变异自检（14 项）
     'reader-lifecycle-probe-mutation.mjs', // 生命周期守卫的变异自检（13 项）
-    'flip-hidden-release-mutation.mjs',      // 翻页 hidden 回收/留档守卫的变异自检（4 项）
+    'flip-hidden-release-mutation.mjs',      // 翻页 hidden 回收/留档守卫的变异自检（5 项）
     'reader-blank-page-mutation.mjs',         // 白屏状态机守卫的变异自检（10 项）
     'zoom-blank-probe-mutation.mjs',          // 缩放时间线守卫的变异自检（11 项）
     'annotate-pinch-blank-probe-mutation.mjs', // 批注捏合收尾守卫的变异自检（13 项）
     'mount-gate-mutation.mjs',
-    'annotation-canvas-lazy-mutation.mjs', // 批注画布懒加载守卫的变异自检（18 项）
-    'annotation-canvas-preload-mutation.mjs', // 批注层临近预加载守卫的变异自检（17 项）
+    'annotation-canvas-lazy-mutation.mjs', // 批注画布懒加载守卫的变异自检（28 项）
+    'annotation-canvas-preload-mutation.mjs', // 批注层临近预加载守卫的变异自检（20 项）
     'annotation-canvas-preload-perf-mutation.mjs', // 预加载性能守卫的变异自检（10 项）
     'move-cursor-icon-mutation.mjs',
     'fullscreen-button-mutation.mjs',
@@ -169,14 +178,21 @@ const GROUPS = {
     'render-cancel-exec-mutation.mjs', // 三路径取消守卫的变异自检（8 项）
     'flip-perf-mutation.mjs',
     'bitmap-l2-cache-mutation.mjs',     // 二级位图缓存守卫的变异自检（17 项）
-    'render-pipeline-probe-mutation.mjs', // 渲染管线探针守卫的变异自检（40 项）
+    'render-pipeline-probe-mutation.mjs', // 渲染管线探针守卫的变异自检（77 项）
+    'dual-render-arbiter-mutation.mjs',   // 双 worker 仲裁守卫的变异自检（10 项）
+    'dual-worker-crash-isolation-mutation.mjs', // 双 worker 隔离守卫的变异自检（5 项）
+    'dual-worker-budget-mutation.mjs',    // 双 worker 预算守卫的变异自检（7 项）
+    'dual-worker-pause-resume-mutation.mjs', // 双 worker 暂停/恢复守卫的变异自检（6 项）
+    'dual-worker-stability-mutation.mjs',    // 双 worker 高压矩阵守卫的变异自检（15 项）
+    'render-worker-load-stability-mutation.mjs', // 渲染 worker 负载稳定性守卫的变异自检（10 项）
     'flip-prerender-layout-mutation.mjs',
-    'flip-perf-probe-mutation.mjs',     // 翻页探针守卫的变异自检（13 项）
+    'flip-perf-probe-mutation.mjs',     // 翻页探针守卫的变异自检（15 项）
     'prerender-budget-mutation.mjs',    // 预渲染闸门守卫的变异自检（3 项）
     'display-canvas-pool-mutation.mjs',
     'zoom-raster-probe-mutation.mjs',  // 缩放探针上限守卫的变异自检（9 项）
     '4k-perf-probe-mutation.mjs',      // 4K 探针守卫的变异自检（清晰度/预算/泵/池，8 项）
-    'zoom-commit-optimize-mutation.mjs', // 缩放期提交优化守卫的变异自检（12 项）
+    '4k60-budget-mutation.mjs',        // 4K@60 预算模型守卫的变异自检（14 项）
+    'zoom-commit-optimize-mutation.mjs', // 缩放期提交优化守卫的变异自检（13 项）
     'gesture-page-state-reset-mutation.mjs',  // 白屏守卫的变异自检
     'sidebar-page-follow-mutation.mjs',       // 侧边栏跟随守卫的变异自检
     'sidebar-thumb-render-lane-mutation.mjs', // 缩略图/正文通道隔离守卫的变异自检（10 项）
@@ -192,7 +208,7 @@ const GROUPS = {
     'native-file-io-mutation.mjs',   // 原生读取守卫的变异自检（23 项）
     'open-perf-wiring-mutation.mjs', // 打开链路性能守卫的变异自检（6 项）
     'pdf-open-source-lifetime-mutation.mjs', // PDF 打开链路守卫的变异自检（3 项）
-    'open-stress-mutation.mjs',      // 打开链路压力守卫的变异自检（6 项）
+    'open-stress-mutation.mjs',      // 打开链路压力守卫的变异自检（14 项）
     'worker-source-bytes-mutation.mjs', // Worker 直传守卫的变异自检（13 项）
     'worker-module-graph-mutation.mjs', // worker 模块图守卫的变异自检（19 项）
     'pdfjs-assets-mutation.mjs',     // 资源完整性守卫的变异自检（13 项）
@@ -205,7 +221,7 @@ const GROUPS = {
     'option-group-indicator-mutation.mjs', // 选项组指示器守卫的变异自检（3 项）
     'settings-select-direction-mutation.mjs', // 下拉方向守卫的变异自检（3 项）
     'eraser-size-persist-mutation.mjs', // 工具粗细持久化不变式的变异自检（19 条）
-    'doc-cache-id-mutation.mjs',     // 缓存 id / 大文档哈希守卫的变异自检（9 项）
+    'doc-cache-id-mutation.mjs',     // 缓存 id / 大文档哈希守卫的变异自检（17 项）
     'theme-mode-mutation.mjs',       // 外观守卫的变异自检
     'toolbar-position-mutation.mjs', // 工具栏位置守卫的变异自检
     'toolbar-square-with-text-mutation.mjs', // 正方形按钮守卫的变异自检（23 项）

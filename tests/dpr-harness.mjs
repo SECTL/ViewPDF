@@ -633,8 +633,11 @@ console.log('--- 翻页预渲染扇出上限（2026-10-02 翻页延迟）---');
   // 延后不等于修复：排空泵原本挂在手势恢复上，翻页不续期手势窗口 ⇒ 必须自带兜底
   eq('_dr_note_flip 必须为错峰队列武装兜底排空定时器（否则延后页批注永不出现）',
      /_dr_flip_drain_timer = setTimeout\([\s\S]{0,200}_dr_drain_tile_init_queue\(\)/.test(note), true);
-  eq('_scroll_to_page 必须调用 _dr_note_flip',
-     /_dr_note_flip\(\);\s*\n\s*this\._prerender_for_navigation\(page_index\);/.test(method('_scroll_to_page') || ''), true);
+  // 顺序是语义的一部分：_dr_note_flip 会立刻打开连点窗口，而
+  // _prerender_for_navigation 的第一道守卫就是「连点期间不预渲染」。
+  // 旧顺序下每次翻页都把自己判成连点，±10 预渲染 / DOM 预挂载全部死掉。
+  eq('_scroll_to_page 必须先预渲染再记连点窗口（翻页仍要 stamp 连点窗口）',
+     /this\._prerender_for_navigation\(page_index\);\s*\n\s*this\._dr_note_flip\(\);/.test(method('_scroll_to_page') || ''), true);
 
   eq('连点期间屏蔽紧急预渲染泵（远页深前瞻与可见页抢线程槽位）',
      /if \(moving && this\._dr_moving_frames >= 2 && !this\._dr_flipping_rapidly\(\)[\s\S]{0,80}_dr_start_prerender_pump\(\)/.test(vis), true);
@@ -1167,6 +1170,119 @@ const TIER_KEYS = ['renderPerfTier', 'renderPerfTierLow', 'renderPerfTierBalance
   ok('惯性期按固定间隔刷新可见性（不留空白，且不全量扫描）',
      /if \(now - this\._dr_momentum_vis_t >= \d+\)/.test(readerAll));
   }
+}
+
+console.log('--- 覆盖层像素硬预算：任何视口 / 倍率都不越界（ceil 口径）---');
+{
+    // 软预算也是硬上限：清晰度可退让，显存不能溢出（用户口径 2026-12）。
+    // 对一组视口 × 请求倍率逐个验证真实 backing（ceil(w×d) × ceil(h×d)）。
+    const savedOverlay = cfg.overlayDpr;
+    const viewports = [[1920, 1080], [2560, 1440], [3840, 2160], [7680, 4320], [8192, 8192], [10000, 3000]];
+    const bad = [];
+    for (const [w, h] of viewports) {
+        for (const want of [1, 1.5, 2, 3, 4, 6, 12]) {
+            cfg.overlayDpr = want;
+            const d = RC.calc_overlay_dpr(1, { css_w: w, css_h: h });
+            const pw = Math.ceil(w * d), ph = Math.ceil(h * d);
+            const fits = d > 0 && Number.isFinite(d) &&
+                pw * ph <= RC.overlay_pixel_budget() &&
+                pw <= RC.MAX_CANVAS_SIDE && ph <= RC.MAX_CANVAS_SIDE &&
+                pw * ph <= RC.MAX_CANVAS_AREA;
+            if (!fits) bad.push(`${w}x${h}@${want}->${d} (${pw}x${ph})`);
+        }
+    }
+    eq('所有视口 × 请求倍率的 backing 都在预算与物理上限内', bad.join(' | '), '');
+
+    cfg.overlayDpr = 6;
+    eq('8K 请求 6x 被预算压到 1.5', RC.calc_overlay_dpr(1, { css_w: 7680, css_h: 4320 }), 1.5);
+    eq('4K 请求 6x 被预算压到 3', RC.calc_overlay_dpr(1, { css_w: 3840, css_h: 2160 }), 3);
+    eq('1080p 请求 6x 不变', RC.calc_overlay_dpr(1, { css_w: 1920, css_h: 1080 }), 6);
+    eq('未给尺寸的口径完全不变', RC.calc_overlay_dpr(1), 6);
+    if (savedOverlay === undefined) delete cfg.overlayDpr; else cfg.overlayDpr = savedOverlay;
+}
+
+console.log('--- OverlayManager：backing 与快照 scratch 都受预算约束 ---');
+{
+    const savedOverlay = cfg.overlayDpr;
+    cfg.overlayDpr = 6;
+    const ov8 = new OM();
+    const c8 = make_canvas();
+    ov8.attach(c8, make_ctx(), 7680, 4320);
+    eq('8K 覆盖层 dpr = 1.5（严格预算）', ov8.dpr, 1.5);
+    eq('8K 覆盖层 backing ≤ 预算', c8.width * c8.height <= RC.overlay_pixel_budget(), true);
+
+    // 有内容后改 DPR：4K 下快照 scratch 有预算余量，必须保留且计入 estimate。
+    const ov4 = new OM();
+    const c4 = make_canvas();
+    ov4.attach(c4, make_ctx(), 3840, 2160);
+    ov4.set_rect_anchor({ get_rect: () => ({ left: 0, top: 0 }), get_scale: () => 1 });
+    ov4.sync_transform();
+    ov4.ctx.beginPath(); ov4.ctx.moveTo(10, 10); ov4.ctx.lineTo(20, 10); ov4.ctx.stroke();
+    ov4.note_content_bounds({ x: 10, y: 10, x2: 20, y2: 10 });
+    cfg.overlayDpr = 2;
+    ov4.sync_dpr_now(1);
+    eq('4K 快照 scratch 被保留（预算有余量）', !!ov4._snapshotCanvas, true);
+    eq('4K estimate = 主画布 + scratch', ov4.estimate_bytes(),
+        c4.width * c4.height * 4 + ov4._snapshotCanvas.width * ov4._snapshotCanvas.height * 4);
+    eq('4K estimate ≤ 预算', ov4.estimate_bytes() <= RC.overlay_pixel_budget() * 4, true);
+
+    // 8K：主画布恰好占满预算，scratch 必须被归还。
+    const ov8b = new OM();
+    const c8b = make_canvas();
+    ov8b.attach(c8b, make_ctx(), 7680, 4320);
+    ov8b.set_rect_anchor({ get_rect: () => ({ left: 0, top: 0 }), get_scale: () => 1 });
+    ov8b.sync_transform();
+    ov8b.ctx.beginPath(); ov8b.ctx.moveTo(10, 10); ov8b.ctx.lineTo(20, 10); ov8b.ctx.stroke();
+    ov8b.note_content_bounds({ x: 10, y: 10, x2: 20, y2: 10 });
+    cfg.overlayDpr = 1;
+    ov8b.sync_dpr_now(1);
+    eq('8K 降到 1x 后 estimate ≤ 预算',
+        ov8b.estimate_bytes() <= RC.overlay_pixel_budget() * 4, true);
+    cfg.overlayDpr = 6;
+    ov8b.sync_dpr_now(1);
+    eq('8K 回到 1.5x（画布占满预算）后快照 scratch 被归还',
+        ov8b._snapshotCanvas ? ov8b._snapshotCanvas.width : -1, 0);
+    eq('8K estimate ≤ 预算（scratch 不得把总量顶出预算）',
+        ov8b.estimate_bytes() <= RC.overlay_pixel_budget() * 4, true);
+
+    // 健壮性：非法尺寸不得写进 canvas.width（NaN/Infinity/负数）
+    const ovBad = new OM();
+    const cBad = make_canvas();
+    ovBad.attach(cBad, make_ctx(), 100, 100);
+    let threw = false;
+    try { ovBad.resize(NaN, Infinity); ovBad.resize(-100, 0); } catch (e) { threw = true; }
+    eq('非法视口尺寸不抛异常', threw, false);
+    eq('非法视口尺寸被钳到合法画布',
+        Number.isFinite(cBad.width) && Number.isFinite(cBad.height) &&
+        cBad.width > 0 && cBad.height > 0, true);
+
+    ov8.destroy();
+    ov4.destroy();
+    ov8b.destroy();
+    ovBad.destroy();
+    if (savedOverlay === undefined) delete cfg.overlayDpr; else cfg.overlayDpr = savedOverlay;
+}
+
+console.log('--- 预算收尾循环：严格递减、保证终止 ---');
+{
+    // 旧实现 floor(out*1000)/1000 在 out 恰为 0.001 的整数倍且仍不放行时
+    // 原地不动 → 死循环。这里用 vm 的 timeout 真拦截（同一线程里的同步死循环
+    // 无法用 Promise.race 超时）：真死循环会以 ERR_SCRIPT_EXECUTION_TIMEOUT
+    // 抛回，而不是把整个探针挂死。
+    const savedFits = RC._overlay_fits;
+    RC._overlay_fits = () => false;      // 模拟变异/极端几何：任何倍率都不放行
+    let out, timedOut = false;
+    try {
+        out = vm.runInContext(
+            'window.ResolutionController._clamp_overlay_pixels(1, { css_w: 1000, css_h: 1000 })',
+            sandbox, { timeout: 2000 });
+    } catch (e) {
+        timedOut = e?.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT';
+    } finally {
+        RC._overlay_fits = savedFits;
+    }
+    eq('全部倍率被拒时仍在超时内终止（不是死循环）', timedOut, false);
+    eq('终止后交回最小正倍率（1/1000）', out, 0.001);
 }
 
 console.log('');
