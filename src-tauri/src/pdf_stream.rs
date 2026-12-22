@@ -37,7 +37,9 @@ const READ_BUF_BYTES: usize = 1024 * 1024;
 const KEEPALIVE_IDLE_SECS: u64 = 30;
 /// 单连接最多服务多少个请求后主动关闭（防止极端长命连接累积状态）。
 const KEEPALIVE_MAX_REQUESTS: u32 = 200;
-/// 零拷贝单次发送上限（TransmitFile 的字节数是 u32）。
+/// 零拷贝单次发送上限（TransmitFile 的字节数是 u32）。只在 Windows 的
+/// TransmitFile 路径使用；其它平台走普通缓冲复制，常量不参与编译。
+#[cfg(windows)]
 const ZERO_COPY_CHUNK: u64 = 8 * 1024 * 1024;
 /// 同时服务的连接上限。每条连接是一个线程（默认 2MB 栈，普通复制路径还会拿
 /// 1MB 读缓冲），没有上限时异常客户端（连上不断开、不断连）能让线程与缓冲
@@ -539,6 +541,9 @@ fn send_file_range(stream: &mut TcpStream, path: &Path, start: u64, len: u64,
             e
         })?;
 
+        // 只有 Windows 的 TransmitFile 分支会推进它；其它平台整个循环被 cfg 掉，
+        // mut 是非 Windows 目标上的预期未使用（不是写错）。
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut off: u64 = 0;
         #[cfg(windows)]
         {

@@ -5,6 +5,11 @@
 // 跑完注册表写入、写 JSON 报告后退出。主应用既不退出也不重启。
 // 只传路径参数，绝不把来自 WebView 的命令字符串交给提权进程执行。
 
+// 非 Windows 目标上本模块只是一组用于通过编译的桩（功能依赖 Windows 注册表与
+// UAC 提权），因此「定义了但没人用 / 导入了但没使用」是预期状态。只在非 Windows
+// 目标抑制这两个诊断，Windows 构建仍然保留全部检查。
+#![cfg_attr(not(target_os = "windows"), allow(dead_code, unused_imports))]
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

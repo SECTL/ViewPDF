@@ -14,6 +14,11 @@
 // 前端传进来的只有报告文件路径；注册表值只在这个模块内部读，绝不把
 // UninstallString 字符串从 WebView 传进来执行。
 
+// 非 Windows 目标上本模块只是一组用于通过编译的桩（功能依赖 Windows 注册表与
+// UAC 提权），因此「定义了但没人用」是预期状态。只在非 Windows 目标抑制该诊断，
+// Windows 构建仍然保留全部 dead_code 检查。
+#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
+
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
