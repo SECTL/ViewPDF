@@ -293,56 +293,90 @@ class ResolutionController {
     }
 
     /**
-     * 把覆盖层 DPR 夹到像素预算内（只在调用方提供了画布尺寸时生效）。
+     * 把覆盖层 DPR 夹到像素预算与物理上限内（只在调用方提供了画布尺寸时生效）。
      * 向下取到 dpr_step 的整数倍：倍率是画布重建的粒度，不量化的话窗口
      * 每变化 1px 都会得到一个新 DPR，使 _apply_geometry 反复重建。
      *
-     * 清晰度下限优先于预算：结果永不低于 min(入参, 显示 DPR)，即这次夹取
-     * 绝不会把一个「原本达到显示物理分辨率」的覆盖层压到它以下（那才是
-     * 用户可见的模糊）。只有视口大到连显示密度本身都放不进预算时（CSS 面积
-     * > 预算/displayDpr²，例如 8K CSS @ DPR2）才会突破预算——那种视口已经
-     * 超出现有画布能力，宁可多占内存也不糊。
+     * 预算口径（用户要求，2026-12）：**软预算也是硬上限**。此前这里有一条
+     * 「清晰度下限」（不压到显示 DPR 以下），它会让 8K@DPR2 的覆盖层达到
+     * 132.7M 像素（530MB）、超过 74.6M 的预算 78%。但预算的意义就是限制
+     * 显存，而清晰度可以退让：宁可分辨率低一点，也不能溢出。
+     * 物理上限（MAX_CANVAS_SIDE / MAX_CANVAS_AREA）始终是最后一道闸。
      *
-     * 但物理上限（MAX_CANVAS_SIDE / MAX_CANVAS_AREA）是最后一道闸，清晰度下限
-     * 也不能越过：8K CSS @ DPR3 是 23040×12960，Chromium 只会给一张黑画布。
-     * 此时降到上限以下（8K 上是 2x）是唯一还能看见内容的选择。
+     * 判定按 ceil 后的真实像素尺寸做（canvas.width = ceil(css × dpr)），
+     * 倍率恰好等于预算开方时，取整可能多出半行像素而越界。
+     *
      * @param {number} dpr
      * @param {{css_w?:number, css_h?:number}} opts
      * @returns {number}
      */
     _clamp_overlay_pixels(dpr, opts = {}) {
         const w = Number(opts.css_w), h = Number(opts.css_h);
-        if (!(w > 0) || !(h > 0)) return dpr;
+        if (!(w > 0) || !(h > 0) || !Number.isFinite(w) || !Number.isFinite(h)) return dpr;
+        if (!Number.isFinite(dpr) || dpr <= 0) return 1;
         const step = this.dpr_step();
-        let out = dpr;
 
-        // 1) 软预算（设备像素口径，高压模式下随系数放大）：清晰度下限
-        //    （不压到显示 DPR 以下）允许顶回它。
-        const maxDpr = Math.sqrt(this.overlay_pixel_budget() / (w * h));
-        if (maxDpr < out) {
-            const stepped = Math.floor((maxDpr + 1e-6) / step) * step;
-            // 清晰度下限仍是显示 DPR（物理密度，不随压力系数放大）：
-            // 它是「不许比屏幕更糊」的底线，不是可加压的预算。
-            const sharp_floor = Math.min(out, this.display_dpr());
-            out = Math.max(0.5, sharp_floor, Number(stepped.toFixed(3)));
-        }
+        // 分别反解预算与物理上限允许的最大倍率，取最小者。
+        const budgetMax = this._max_dpr_fitting(w, h, this.overlay_pixel_budget());
+        const hardMax = this._max_dpr_fitting(w, h, this.MAX_CANVAS_AREA);
+        let out = Math.min(dpr, budgetMax, hardMax);
+        // 视口大到连 1 个设备像素都放不下（荒谬尺寸）：给一个至少 1×1 的倍率。
+        if (!(out > 0)) return Math.min(1 / w, 1 / h);
 
-        // 2) 物理上限（单边 / 面积）：清晰度下限**不能**顶回它。越过时 Chromium
-        //    给的是黑画布而不是异常，所以宁可降分辨率（用户至少还能看见内容）。
-        //    canvas.width = ceil(css × dpr)，故用 (上限-1)/css 保证取整后仍不越界。
-        const hardMax = Math.min(
-            (this.MAX_CANVAS_SIDE - 1) / w,
-            (this.MAX_CANVAS_SIDE - 1) / h,
-            Math.sqrt(this.MAX_CANVAS_AREA / (w * h))
-        );
-        if (hardMax < out) {
-            const stepped = Math.floor((hardMax + 1e-6) / step) * step;
-            out = stepped > 0
-                ? Number(stepped.toFixed(3))
-                : Number((Math.floor(hardMax * 100) / 100).toFixed(3));
-            if (!(out > 0)) out = 0.01;
+        // 向下量化；量化到 0 时保留精确值（它仍满足两个上限）。
+        // +1e-6 吸收二分的下界误差（真实最大值可能是 1.4999999999）：
+        // 不加的话 8K@2 会被量化成 1.25 而不是恰好 1.5。
+        const stepped = Math.floor((out + 1e-6) / step) * step;
+        if (stepped > 0 && this._overlay_fits(w, h, stepped)) out = stepped;
+
+        // 浮点收尾：保证 ceil(w×d) × ceil(h×d) 严格落在两个上限内。
+        // 必须**严格单调递减**：旧写法 Math.floor(out*1000)/1000 在 out 恰为
+        // 0.001 的整数倍且仍不放行时原地不动 → 死循环（变异测试暴露：
+        // _overlay_fits 恒 false 时永不返回）。先减一档再下取整，每步至少
+        // 减少 0.001、下界 -0.001，必然终止。
+        while (out > 0 && !this._overlay_fits(w, h, out)) {
+            out = Math.floor(out * 1000 - 1) / 1000;
         }
-        return out;
+        return out > 0 ? out : Math.min(1 / w, 1 / h);
+    }
+
+    /**
+     * 覆盖层公开的最终夹取入口：OverlayManager 在真正写 canvas.width/height
+     * 之前再调一次，防止外部直接调用 _apply_geometry 绕过 calc_overlay_dpr。
+     */
+    clamp_overlay_dpr(dpr, css_w, css_h) {
+        return this._clamp_overlay_pixels(dpr, { css_w, css_h });
+    }
+
+    /**
+     * 在 w×h 的 CSS 视口上，满足「单边 ≤ 16384、面积 ≤ MAX_CANVAS_AREA、
+     * 且面积 ≤ limit」的最大 DPR（按 ceil 后的真实像素判定）。
+     * 二分求解：判定是单调的，80 轮足以到浮点极限。
+     */
+    _max_dpr_fitting(w, h, limit) {
+        if (!(w > 0) || !(h > 0) || !(limit > 0)) return 0;
+        const fits = (d) => {
+            const pw = Math.ceil(w * d), ph = Math.ceil(h * d);
+            return pw >= 1 && ph >= 1 && pw < this.MAX_CANVAS_SIDE && ph < this.MAX_CANVAS_SIDE &&
+                pw * ph <= Math.min(limit, this.MAX_CANVAS_AREA);
+        };
+        if (!fits(1e-9)) return 0;
+        let lo = 0, hi = 1;
+        // DPR 的真实取值远小于 1024；找不到上界时以 1024 封顶（继续二分即可）。
+        while (hi < 1024 && fits(hi)) { lo = hi; hi *= 2; }
+        for (let i = 0; i < 80; i++) {
+            const mid = (lo + hi) / 2;
+            if (fits(mid)) lo = mid; else hi = mid;
+        }
+        return lo;
+    }
+
+    /** 当前预算 + 物理上限下，w×h 视口的 dpr 是否合法（ceil 口径）。 */
+    _overlay_fits(w, h, d) {
+        const pw = Math.ceil(w * d), ph = Math.ceil(h * d);
+        return pw >= 1 && ph >= 1 &&
+            pw < this.MAX_CANVAS_SIDE && ph < this.MAX_CANVAS_SIDE &&
+            pw * ph <= Math.min(this.MAX_CANVAS_AREA, this.overlay_pixel_budget());
     }
 
     /**

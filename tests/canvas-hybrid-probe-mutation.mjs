@@ -89,21 +89,35 @@ const M = [
         to: '        const s = 1;\n        const x0 = b.x * s + this._deviceOx;',
         expect: 'overlay DPR 变化（内容区快照）',
     },
+    {
+        label: '快照 scratch 永不归还（主画布占满预算仍留着第二张整屏画布）',
+        file: 'src/modules/canvas/overlay-manager.js',
+        from: '            if (this.canvas.width * this.canvas.height + scratchPx > budget) {',
+        to: '            if (false) {',
+        expect: '快照 scratch 已归还',
+    },
+    {
+        label: '展示尺寸不做健壮化（NaN 写进 canvas 尺寸）',
+        file: 'src/modules/canvas/overlay-manager.js',
+        from: '        if (!Number.isFinite(n) || n <= 0) return 1;',
+        to: '        return n;',
+        expect: '视口被钳到有限正数',
+    },
 
     // ── ResolutionController ───────────────────────────────────────────
     {
-        label: '覆盖层像素预算被跳过（4K 上 6x 直接爆显存）',
+        label: '覆盖层像素预算被关掉（8K 分配 2x = 530MB）',
         file: 'src/modules/canvas/resolution-controller.js',
-        from: '        if (maxDpr < out) {',
-        to: '        if (false) {',
-        expect: '4K 6x',
+        from: '        return this.MAX_OVERLAY_PIXELS * this.device_pixel_factor();',
+        to: '        return Infinity;',
+        expect: '8K 预算严格',
     },
     {
-        label: '预算压到显示 DPR 以下（清晰度下限丢失）',
+        label: '单边物理上限被当成无限（分配黑画布）',
         file: 'src/modules/canvas/resolution-controller.js',
-        from: '            out = Math.max(0.5, sharp_floor, Number(stepped.toFixed(3)));',
-        to: '            out = Math.max(0.5, Number(stepped.toFixed(3)));',
-        expect: '预算永不把覆盖层压到显示 DPR 以下',
+        from: '        this.MAX_CANVAS_SIDE = 16384;',
+        to: '        this.MAX_CANVAS_SIDE = 1e9;',
+        expect: '超高视口受单边物理上限约束',
     },
     {
         label: '基准 DPR 自愈只返回不写回（派生值停旧密度）',
@@ -256,8 +270,8 @@ const M = [
     {
         label: '文本项上限差一（恰 4000 被拒）',
         file: 'src/modules/pdf/hybrid/pipeline.js',
-        from: '            if (items.length + chunk_items.length > limit) {',
-        to: '            if (items.length + chunk_items.length >= limit) {',
+        from: '            if (items.length > limit || chars > MAX_TEXT_CHARS) {',
+        to: '            if (items.length >= limit || chars > MAX_TEXT_CHARS) {',
         expect: '恰 4000 允许',
     },
     {
@@ -279,7 +293,7 @@ const M = [
     {
         label: 'invalidate_base_cache 不失效版本早退（底图再也不重建）',
         file: 'src/modules/canvas/tile-renderer.js',
-        from: '        this._baseCacheLoadId = -1;\n        this._baseCacheDpr = -1;',
+        from: '        this._baseCacheLoadId = -1;\n        this._baseCacheDpr = -1;\n        this._baseCacheNear = null;',
         to: '',
         expect: 'invalidate 后即使 loadId 不变',
     },
@@ -331,6 +345,41 @@ const M = [
         from: '        this._quadtree = null;\n        this._builtStrokeVersion = -1;\n        this._strokeIndex = null;\n        this._strokeIndexVersion = -1;\n        this.dirty.clear();',
         to: '        this._builtStrokeVersion = -1;\n        this._strokeIndex = null;\n        this._strokeIndexVersion = -1;\n        this.dirty.clear();',
         expect: '清空重画后旧笔画不复活',
+    },
+    {
+        label: '瓦片分配不做物理上限钳制（异常倍率 → 黑画布）',
+        file: 'src/modules/canvas/tile-renderer.js',
+        from: "        const safe = this._safe_tile_dpr(rect, dpr);\n        const canvas = document.createElement('canvas');",
+        to: "        const safe = dpr;\n        const canvas = document.createElement('canvas');",
+        expect: '异常倍率被物理上限钳制',
+    },
+    {
+        label: '硬预算不回收底图缓存（纯缓存占着不放）',
+        file: 'src/modules/canvas/tile-renderer.js',
+        from: 'for (const key of [...this._baseCaches.keys()]) {\n                if (this.estimate_bytes() <= cap) break;\n                this._drop_base_cache(key);\n            }',
+        to: 'for (const key of []) {\n                if (this.estimate_bytes() <= cap) break;\n                this._drop_base_cache(key);\n            }',
+        expect: '超预算先丢底图缓存',
+    },
+    {
+        label: 'estimate_bytes 返回常数 0（宿主预算永远不触发）',
+        file: 'src/modules/canvas/tile-renderer.js',
+        from: '        bytes += this._inflightSnapshotBytes + this._inflightOffscreenBytes;\n        return bytes;',
+        to: '        bytes += this._inflightSnapshotBytes + this._inflightOffscreenBytes;\n        return 0;',
+        expect: 'estimate_bytes = 实际保留画布之和',
+    },
+    {
+        label: '底图缓存不按近期集合裁剪（投机块常驻）',
+        file: 'src/modules/canvas/tile-renderer.js',
+        from: '            for (const key of [...this._baseCaches.keys()]) {\n                if (!near.has(key)) this._drop_base_cache(key);\n            }',
+        to: '            for (const key of []) {\n                if (!near.has(key)) this._drop_base_cache(key);\n            }',
+        expect: '投机块已丢弃',
+    },
+    {
+        label: '空闲时离屏画布仍留在池里（投机保留）',
+        file: 'src/modules/canvas/tile-renderer.js',
+        from: '        if (!rebuilding) this._clear_canvas_pool(this._offscreen_pool);',
+        to: '        if (false) this._clear_canvas_pool(this._offscreen_pool);',
+        expect: '空闲时离屏画布当场归还',
     },
 
     // ── context-state ─────────────────────────────────────────────────

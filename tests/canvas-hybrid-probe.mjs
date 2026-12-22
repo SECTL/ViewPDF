@@ -402,6 +402,118 @@ console.log('=== 1. OverlayManager 几何与像素等价 ===');
     eq('overlay 锚点：invalidate_transform 后必须重读', frame.reads, r2 + 1);
 }
 
+// ── 1.7 覆盖层像素硬预算：estimate 与快照 scratch 都不得越界 ────────────
+console.log('\n=== 1.7 覆盖层像素硬预算 ===');
+{
+    const { world, win } = make_overlay_env({ displayDpr: 2 });
+    const RC = win.ResolutionController;
+    const budget_bytes = RC.overlay_pixel_budget() * 4;
+
+    // 8K@显示2：预算把 2x 压到 1.5x，backing 恰好等于预算。
+    const c8 = world.make_canvas();
+    const ov8 = new win.OverlayManager();
+    ov8.attach(c8, null, 7680, 4320);
+    eq('8K 覆盖层 DPR 严格压到 1.5', ov8.dpr, 1.5);
+    eq('8K 覆盖层 backing 恰好等于预算', c8.width * c8.height, RC.overlay_pixel_budget());
+
+    // 有内容后降 DPR：8K 主画布已占满预算，快照 scratch 用完必须归还。
+    ov8.set_rect_anchor({ get_rect: () => ({ left: 0, top: 0 }), get_scale: () => 1 });
+    const bd8 = new win.RealtimeBatchDrawManager();
+    bd8.fallbackToMain = false;
+    bd8.overlay = ov8;
+    bd8.batch_draw_init_start();
+    bd8.drawRafId = -1;
+    for (let i = 0; i < 4; i++) bd8.batch_draw_create_command('draw', 100 + i * 10, 100, 108 + i * 10, 104, '#112233', 3);
+    bd8.drawRafId = null;
+    bd8.batch_draw_handle_flush();
+    win.DRAW_CONFIG.overlayDpr = 1;
+    ov8.sync_dpr_now(1);
+    check('8K 降到 1x：预算有余量时快照 scratch 保留',
+        !!ov8._snapshotCanvas && ov8._snapshotCanvas.width > 0);
+    eq('8K 1x estimate = 主画布 + scratch', ov8.estimate_bytes(),
+        c8.width * c8.height * 4 + ov8._snapshotCanvas.width * ov8._snapshotCanvas.height * 4);
+    eq('8K 1x estimate ≤ 预算', ov8.estimate_bytes() <= budget_bytes, true);
+    win.DRAW_CONFIG.overlayDpr = 6;
+    ov8.sync_dpr_now(1);
+    eq('8K 回到 1.5x（画布占满预算）后快照 scratch 已归还',
+        ov8._snapshotCanvas ? ov8._snapshotCanvas.width : -1, 0);
+    eq('8K estimate ≤ 预算', ov8.estimate_bytes() <= budget_bytes, true);
+    eq('8K estimate = 主画布实际字节', ov8.estimate_bytes(), c8.width * c8.height * 4);
+    delete win.DRAW_CONFIG.overlayDpr;
+
+    // 4K：预算有余量，scratch 保留且被 estimate 计入。
+    const c4 = world.make_canvas();
+    const ov4 = new win.OverlayManager();
+    ov4.attach(c4, null, 3840, 2160);
+    ov4.set_rect_anchor({ get_rect: () => ({ left: 0, top: 0 }), get_scale: () => 1 });
+    const bd4 = new win.RealtimeBatchDrawManager();
+    bd4.fallbackToMain = false;
+    bd4.overlay = ov4;
+    bd4.batch_draw_init_start();
+    bd4.drawRafId = -1;
+    for (let i = 0; i < 4; i++) bd4.batch_draw_create_command('draw', 100 + i * 10, 100, 108 + i * 10, 104, '#112233', 3);
+    bd4.drawRafId = null;
+    bd4.batch_draw_handle_flush();
+    win.DRAW_CONFIG.overlayDpr = 1;
+    ov4.sync_dpr_now(1);
+    check('4K 快照 scratch 保留', !!ov4._snapshotCanvas && ov4._snapshotCanvas.width > 0);
+    eq('4K estimate = 主画布 + scratch', ov4.estimate_bytes(),
+        c4.width * c4.height * 4 + ov4._snapshotCanvas.width * ov4._snapshotCanvas.height * 4);
+    eq('4K estimate ≤ 预算', ov4.estimate_bytes() <= budget_bytes, true);
+    delete win.DRAW_CONFIG.overlayDpr;
+
+    // 健壮性：NaN / Infinity / 负数不得写进 canvas 尺寸。
+    const cBad = world.make_canvas();
+    const ovBad = new win.OverlayManager();
+    ovBad.attach(cBad, null, 100, 100);
+    let threw = false;
+    try { ovBad.resize(NaN, Infinity); } catch (_) { threw = true; }
+    check('非法视口尺寸不抛异常', !threw);
+    check('NaN/Infinity 视口被钳到有限正数',
+        Number.isFinite(cBad.width) && Number.isFinite(cBad.height) && cBad.width > 0 && cBad.height > 0,
+        `${cBad.width}x${cBad.height}`);
+    try { ovBad.resize(-1, 0); } catch (_) { threw = true; }
+    check('负数/零视口被钳到有限正数',
+        Number.isFinite(cBad.width) && Number.isFinite(cBad.height) && cBad.width > 0 && cBad.height > 0,
+        `${cBad.width}x${cBad.height}`);
+
+    ov8.destroy(); ov4.destroy(); ovBad.destroy();
+}
+
+// ── 1.8 稳态硬上限：scratch 逐轴取大后只剩末尾的预算检查能发现 ────────────
+console.log('\n=== 1.8 稳态硬上限（快照逐轴增长） ===');
+{
+    // 快照 scratch 只增不减、且长宽各自取大：先要一张宽而矮的快照，再要一张
+    // 窄而高的，得到的是比两者都大的方块。改尺寸前的预检查与取快照的门都只看
+    // 「新主画布 + 本次 need」，两者都会放行；逐轴取大后的真实占用只有方法
+    // 末尾的稳态检查能看到。
+    const { world, win } = make_overlay_env({ displayDpr: 1 });
+    const RC = win.ResolutionController;
+    const budget = RC.overlay_pixel_budget();
+    const canvas = world.make_canvas();
+    const ov = new win.OverlayManager();
+    ov.attach(canvas, null, 12000, 6000);
+    ov.set_rect_anchor({ get_rect: () => ({ left: 0, top: 0 }), get_scale: () => 1 });
+    ov.sync_transform();
+
+    ov.note_content_bounds({ x: 0, y: 0, x2: 11000, y2: 0 });
+    ov.resize(12001, 6000);
+    check('稳态场景有效：旧 scratch 是宽而矮的 11008x64',
+        !!ov._snapshotCanvas && ov._snapshotCanvas.width === 11008 && ov._snapshotCanvas.height === 64,
+        ov._snapshotCanvas ? `${ov._snapshotCanvas.width}x${ov._snapshotCanvas.height}` : 'null');
+
+    ov.clear();
+    ov.show();
+    ov.sync_transform();
+    ov.note_content_bounds({ x: 0, y: 0, x2: 0, y2: 5900 });
+    ov.resize(12001, 5999);
+    check('稳态硬上限：逐轴增长后快照 scratch 已归还',
+        ov._snapshotCanvas.width === 0 && ov._snapshotCanvas.height === 0,
+        `${ov._snapshotCanvas.width}x${ov._snapshotCanvas.height}`);
+    eq('稳态硬上限：estimate ≤ 预算', ov.estimate_bytes() <= budget * 4, true);
+    ov.destroy();
+}
+
 // ══════════════════════════════════════════════════════════════════════════
 // 2. ResolutionController：DPR 数学 / 像素预算 / 上下文注册
 // ══════════════════════════════════════════════════════════════════════════
@@ -441,8 +553,13 @@ console.log('\n=== 2. ResolutionController ===');
     win.DRAW_CONFIG.overlayDpr = 1.5;
     eq('RC 1.5x 不受预算影响', RC.calc_overlay_dpr(1, { css_w: 3840, css_h: 2160 }), 1.5);
     win.DRAW_CONFIG.overlayDpr = 6;
-    eq('RC 预算永不把覆盖层压到显示 DPR 以下', RC.calc_overlay_dpr(1, { css_w: 7680, css_h: 4320 }) >= 2, true);
-    eq('RC 未给尺寸：与旧口径逐值一致', RC.calc_overlay_dpr(1), 6);
+    const d8k = RC.calc_overlay_dpr(1, { css_w: 7680, css_h: 4320 });
+    eq('RC 8K 预算严格：8K@2 被压到 1.5（宁降清晰度不溢出）', d8k, 1.5);
+    eq('RC 8K 预算严格：backing 不超过预算',
+        Math.ceil(7680 * d8k) * Math.ceil(4320 * d8k) <= RC.overlay_pixel_budget(), true);
+    const tall = RC.calc_overlay_dpr(1, { css_w: 800, css_h: 20000 });
+    eq('RC 超高视口受单边物理上限约束（不分配黑画布）',
+        Math.ceil(20000 * tall) < 16384 && Math.ceil(800 * tall) < 16384, true);    eq('RC 未给尺寸：与旧口径逐值一致', RC.calc_overlay_dpr(1), 6);
     delete win.DRAW_CONFIG.overlayDpr;
 
     // 上下文注册：Set 去重、注销生效、单个抛错不影响其余
@@ -981,14 +1098,24 @@ function make_wrapper() {
     for (const s of snaps) tr._release_snapshot(s);
     eq('tile-renderer 快照池：数量上限 3', tr._snapshotPool.length, 3);
     eq('tile-renderer 快照池：被淘汰的画布显式释放 backing store', snaps[0].width, 0);
-    // 用真实 mock 画布填离屏池
+    // 用真实 mock 画布填离屏池（只有排队重建时池才被保留）
     const mk = () => { const x = make_tile_canvas(c); x.canvas.width = 32; x.canvas.height = 32; return x.canvas; };
+    const o0 = mk();
+    tr._release_offscreen(o0);
+    eq('tile-renderer 离屏池：底层入池', tr._offscreen_pool.length, 1);
+    tr._release_speculative_pools();
+    eq('tile-renderer 离屏池：无排队工作时投机池已归还', tr._offscreen_pool.length, 0);
+    eq('tile-renderer 离屏池：归还即释放 backing store', o0.width, 0);
+    tr._rebuildQueue = [tr.tileInfos[0]];
     const o1 = mk(), o2 = mk(), o3 = mk();
     tr._release_offscreen(o1);
     tr._release_offscreen(o2);
     tr._release_offscreen(o3);
     eq('tile-renderer 离屏池：数量上限 2', tr._offscreen_pool.length, 2);
     eq('tile-renderer 离屏池：被淘汰的画布显式释放 backing store', o1.width, 0);
+    tr._rebuildQueue = null;
+    tr._release_speculative_pools();
+    eq('tile-renderer 离屏池：空闲后归还', tr._offscreen_pool.length, 0);
 
     // DPR 调度：交互期冻结、定时重试，结束后才排 rAF
     // （scale=2：baseDpr 恒等于显示 DPR 2，目标 4 只能靠缩放得到）
@@ -1046,6 +1173,20 @@ function make_wrapper() {
     const before = entry.canvas.__rec.drawImages;
     tr._ensure_base_cache(info, info.dpr + 1);
     eq('tile-renderer 底图缓存：块 dpr 变化时按块补建', entry.canvas.__rec.drawImages, before + 1);
+
+    // 保留口径（2026-12）：只缓存近期**确定**会读的块（可见/脏/队列）。
+    // 投机块必须丢弃；冷回访走重建而不是命中一份过度生长的缓存。
+    tr.dirty.clear();
+    tr._update_base_cache();          // 可见集 = {0_0}
+    check('tile-renderer 底图缓存：近期块保留', tr._baseCaches.has('0_0'));
+    check('tile-renderer 底图缓存：投机块已丢弃', !tr._baseCaches.has('1_0'));
+    const dCold = draws();
+    vr.x = 512;                       // 1_0 进入视野
+    tr.get_visible_keys();            // 真实可见性扫描刷新近期集合
+    tr._update_base_cache();
+    check('tile-renderer 底图缓存：切走后旧可见块也被丢弃', !tr._baseCaches.has('0_0'));
+    check('tile-renderer 底图缓存：冷回访重建（不是命中旧缓存）', draws() > dCold,
+        `${dCold} -> ${draws()}`);
 }
 {
     // add_stroke：单块直绘、多块离屏复用、超面积回退逐块
@@ -1077,12 +1218,21 @@ function make_wrapper() {
     const creates0 = c.creates;
     tr.add_stroke(s2);
     eq('tile-renderer add_stroke：多块预渲染新建一张离屏画布', c.creates - creates0, 1);
-    eq('tile-renderer add_stroke：离屏画布归还池', tr._offscreen_pool.length, 1);
+    eq('tile-renderer add_stroke：空闲时离屏画布当场归还（不投机保留）',
+        tr._offscreen_pool.length, 0);
+    // 只有「确定的下一轮重建」在跑时才允许池化复用
+    tr._rebuildQueue = [tr.tileInfos[0]];
+    const createsR = c.creates;
+    tr.add_stroke(s2);
+    eq('tile-renderer 有排队重建：离屏画布入池', tr._offscreen_pool.length, 1);
     const pooled = tr._offscreen_pool[0];
     const clears0 = pooled.__rec.clears;
     tr.add_stroke(s2);
-    eq('tile-renderer add_stroke：同尺寸离屏画布复用（不新建）', c.creates - creates0, 1);
-    eq('tile-renderer add_stroke：复用前清空上一笔像素', pooled.__rec.clears - clears0, 1);
+    eq('tile-renderer 有排队重建：同尺寸离屏画布复用（不新建）', c.creates - createsR, 1);
+    eq('tile-renderer 有排队重建：复用前清空上一笔像素', pooled.__rec.clears - clears0, 1);
+    tr._rebuildQueue = null;
+    tr._release_speculative_pools();
+    eq('tile-renderer 空闲后投机池全部归还', tr._offscreen_pool.length + tr._snapshotPool.length, 0);
 
     // 超面积：整笔离屏超过 16M 像素 → 逐瓦片
     tr.set_canvas_size(4000, 4000);
@@ -1163,6 +1313,70 @@ function make_wrapper() {
     check('tile-renderer add_stroke：按实际最大笔宽命中相邻瓦片（0_0）', touched(tile00));
     check('tile-renderer add_stroke：按实际最大笔宽命中相邻瓦片（1_0）', touched(tile10),
         `width=${stroke.lineWidth} stored=${stroke.storedWidths[0]}`);
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// 5b. TileRenderer：硬预算回收顺序与异常倍率的物理钳制
+// ══════════════════════════════════════════════════════════════════════════
+console.log('\n=== 5b. TileRenderer 硬预算 / 物理钳制 ===');
+{
+    const env = make_tile_env({ canvasW: 2048, canvasH: 2048 });
+    const { win } = env;
+    const TR = win.TileRenderer;
+    const wrapper = make_wrapper();
+    const vr = { x: 0, y: 0, width: 1024, height: 1024 };
+    win.state.baseImageObj = { width: 100, height: 100 };
+    win.state.baseImageLoadId = 1;
+    const tr = new TR({
+        canvasW: 2048, canvasH: 2048, strokeHistoryRef: env.hist,
+        getVisibleRect: () => vr, skipBaseCache: false,
+        maxBytes: 1024 * 1024 * 1024,
+    });
+    tr.init_tiles(wrapper, 1);
+    tr._update_base_cache();
+    const retained = () => {
+        let n = 0;
+        const add = (c) => { if (c && c.width > 0 && c.height > 0) n += c.width * c.height * 4; };
+        for (const i of tr.tileInfos) add(i.canvas);
+        for (const e of tr._baseCaches.values()) add(e?.canvas);
+        for (const c of tr._snapshotPool) add(c);
+        for (const c of tr._offscreen_pool) add(c);
+        add(tr._diag_probe);
+        return n + tr._inflightSnapshotBytes + tr._inflightOffscreenBytes;
+    };
+    eq('tile-renderer estimate_bytes = 实际保留画布之和', tr.estimate_bytes(), retained());
+    const baseBefore = tr._baseCaches.size;
+    const sizesBefore = JSON.stringify(tr.tileInfos.filter((i) => i.canvas).map((i) => i.key + ':' + i.canvas.width));
+    tr.set_byte_budget(tr.estimate_bytes() - 1);
+    check('tile-renderer 超预算先丢底图缓存', tr._baseCaches.size < baseBefore,
+        `${baseBefore} -> ${tr._baseCaches.size}`);
+    eq('tile-renderer 丢缓存阶段不动瓦片',
+        JSON.stringify(tr.tileInfos.filter((i) => i.canvas).map((i) => i.key + ':' + i.canvas.width)),
+        sizesBefore);
+    tr.reclaim_to(0, { all: true });
+    eq('tile-renderer reclaim_to(0, all) 零常驻', tr.estimate_bytes(), 0);
+    tr.destroy();
+
+    // 异常倍率（可导入的 dprLimit / 高压模式叠加）必须被物理上限钳制，
+    // 而不是分配一张 Chromium 只会涂黑的超大画布。
+    const env2 = make_tile_env({ canvasW: 1024, canvasH: 1024 });
+    const tr2 = new env2.win.TileRenderer({
+        canvasW: 1024, canvasH: 1024, strokeHistoryRef: env2.hist,
+        getVisibleRect: () => ({ x: 0, y: 0, width: 512, height: 512 }),
+        skipBaseCache: true, lazyCanvasAlloc: true,
+        maxBytes: 2 * 1024 * 1024 * 1024,
+    });
+    const wrapper2 = make_wrapper();
+    tr2.init_tiles(wrapper2, 1);
+    tr2.get_visible_keys();
+    const info2 = tr2._tileMap.get('0_0');
+    tr2._ensure_tile_canvas(info2, 500);
+    check('tile-renderer 异常倍率被物理上限钳制',
+        info2.canvas.width < 16384 && info2.canvas.height < 16384 &&
+        info2.canvas.width * info2.canvas.height <= 268435456,
+        `${info2.canvas.width}x${info2.canvas.height} dpr=${info2.dpr}`);
+    eq('tile-renderer 非法倍率回落到 1x', tr2._safe_tile_dpr(info2.rect, NaN), 1);
+    tr2.destroy();
 }
 
 // ══════════════════════════════════════════════════════════════════════════

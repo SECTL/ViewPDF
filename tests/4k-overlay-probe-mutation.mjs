@@ -63,11 +63,11 @@ const M = [
         expect: 'drawimage_px',
     },
     {
-        label: '快照区域比内容还小（padding 变负）',
+        label: '快照区域比内容还小（padding 变负 → 干脆不取快照）',
         file: 'overlay-manager.js',
         from: 'const pad = 2;',
         to: 'const pad = -60;',
-        expect: 'DPR 变更段每次快照都包含已有内容',
+        expect: '严格预算',
     },
     {
         label: '快照拷贝偏移 100px（区域算错位置）',
@@ -81,7 +81,14 @@ const M = [
         file: 'overlay-manager.js',
         from: '                this.ctx.drawImage(snapshot, 0, 0, snapRect.w, snapRect.h,\n                    snapRect.x * kx, snapRect.y * ky, snapRect.w * kx, snapRect.h * ky);',
         to: '',
-        expect: 'DPR 变更段每次快照都包含已有内容',
+        expect: '每次快照都有且只有一次回写',
+    },
+    {
+        label: '预算装不下也照样取快照（第二块整覆盖层并存）',
+        file: 'overlay-manager.js',
+        from: '                if (newPixelW * newPixelH + needW * needH <= budget) {',
+        to: '                if (true) {',
+        expect: '严格预算',
     },
     {
         label: '快照回写关掉图像平滑（靠降质量省成本）',

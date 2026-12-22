@@ -158,10 +158,18 @@ console.log('\n=== 2. 页数轴（N）：窗口化守卫 ===');
         /_is_page_near_active\(i, this\._tile_keep_distance\)/.test(wd));
 
     // —— 画布面积预算：原本全表收集 + 全表排序 ——
+    // 新口径（严格内存预算）：候选来自 _pages_with_tiles 索引（只装有瓦片的页），
+    // 不再按文档页数 N 扫描；keep 窗口只参与排序（窗口外的先释放），不再是收集边界。
     const eb = methodBody(dr, '_enforce_canvas_budget');
-    ok('面积预算的候选收集限定在 keep 窗口内（不对全文档排序）',
-        /_wrapper_keep_distance/.test(eb) && !/for \(let i = 0; i < pages\.length; i\+\+\) \{\n\s*const pd = pages\[i\];\n\s*if \(!pd \|\| pd\.is_visible \|\| i === this\.active_page_index\) continue;\n\s*if \(!pd\.loaded/.test(eb),
-        '仍在全表收集候选');
+    const ctb = methodBody(dr, '_collect_tile_bytes');
+    ok('面积预算的候选收集走「有瓦片的页」索引（不按文档页数 N 扫描、不排全表）',
+        /const index = this\._pages_with_tiles instanceof Set \? this\._pages_with_tiles : null;/.test(ctb)
+        && /if \(index\) \{\n\s*for \(const i of index\) visit\(i\);/.test(ctb)
+        && /else \{\n\s*for \(let i = 0; i < pages\.length; i\+\+\) visit\(i\);/.test(ctb)
+        && /_wrapper_keep_distance/.test(ctb)
+        && /retained\.sort/.test(eb)
+        && !/pages\.slice\(\)\.sort|pages\.sort/.test(eb),
+        '候选收集未走索引 / 丢失 keep 窗口排序');
 
     // —— 诊断哨兵：O(N) → 只扫有批注的页 ——
     const sen = methodBody(dr, '_dr_diag_sentinel');
@@ -325,6 +333,10 @@ console.log('\n=== 3. 行为仿真：常驻量与页数解耦 ===');
 
     // 单个 TileRenderer 的常驻字节：只与「一页的瓦片网格」有关，与文档页数无关
     const holder = make_canvas();
+    // 先做源码级存在性守卫：estimate_bytes 被删掉后，init_tiles 内部的预算
+    // 调用点会先抛 TypeError，下面的执行型断言根本跑不到（变异测试只会记 CRASH）。
+    ok('TileRenderer 暴露 estimate_bytes（供宿主做像素面积预算）',
+        /^\s*estimate_bytes\(\)\s*\{/m.test(read('canvas/tile-renderer.js')));
     const tr = new win.TileRenderer({
         canvasW: 1568, canvasH: 2218, strokeHistoryRef: [], skipBaseCache: true,
         getVisibleRect: () => ({ x: 0, y: 0, width: 1568, height: 900 }),

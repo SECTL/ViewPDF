@@ -16,6 +16,8 @@
  * 变异后的拼接源码，变异测试靠它证明每条守卫都能失败。
  */
 import { read_reader_source_from_env } from './_reader-source.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const SRC = read_reader_source_from_env();
 
@@ -65,6 +67,7 @@ const renderPageStrokes = compile('_render_page_strokes', ['page_index']);
 const settleLayers = compile('_dr_settle_annotation_layers');
 const onPageVisible = compile('_on_page_visible', ['page_index']);
 const resolveEmpty = compile('_dr_resolve_empty_annotation', ['page_data']);
+const enforceAnnotationBudget = compile('_enforce_annotation_canvas_budget', ['exclude_index']);
 
 for (const [name, fn] of [
   ['_dr_annotation_motion_active', motionActive],
@@ -74,6 +77,7 @@ for (const [name, fn] of [
   ['_dr_settle_annotation_layers', settleLayers],
   ['_on_page_visible', onPageVisible],
   ['_dr_resolve_empty_annotation', resolveEmpty],
+  ['_enforce_annotation_canvas_budget', enforceAnnotationBudget],
 ]) {
   eq('抠出 ' + name + '（是函数）', typeof fn, 'function');
 }
@@ -176,6 +180,7 @@ function attachReal(r, { TileRenderer } = {}) {
   r._dr_settle_annotation_layers = function () { return settleLayers.call(this); };
   r._on_page_visible = function (i) { return onPageVisible.call(this, i); };
   r._dr_resolve_empty_annotation = function (pd) { return resolveEmpty.call(this, pd); };
+  r._enforce_annotation_canvas_budget = function (i) { return enforceAnnotationBudget.call(this, i); };
   return r;
 }
 
@@ -543,6 +548,185 @@ console.log('\n=== 10. 源码接线 ===');
   ok('_on_page_visible 接懒加载闸门', lazyAt >= 0);
   ok('闸门在 _dr_defer_tile_init 之前（运动期不落标记）',
     lazyAt >= 0 && deferAt >= 0 && lazyAt < deferAt);
+
+  // 跨页瓦片预算：单页上限 + 总预算两道闸都必须在真实调用路径上。
+  const renderAt = src.indexOf('_render_page_strokes(page_index) {');
+  ok('_render_page_strokes 可定位', renderAt > 0);
+  const renderBody = src.slice(renderAt, src.indexOf('_render_all_strokes(bounds)', renderAt));
+  eq('_render_page_strokes 两条出口都执行跨页预算',
+    (renderBody.match(/this\._enforce_annotation_canvas_budget\?\.\(/g) || []).length, 2);
+  ok('批注瓦片按档位预算设单页硬上限', /maxBytes:\s*this\._canvas_budget_bytes/.test(src));
+}
+
+// ══════════ 11. 真实 TileRenderer：懒分配的 DPR 意图与空块回收 ══════════
+// 空块没有画布，DPR 只是「下次分配时的意图」：
+//  - 不为意图同步读布局（resize_grid 懒分配分支不得调 get_visible_keys）；
+//  - 不让空块把 _schedule_dpr_update 的 needChange 永远顶成 true（每帧空转）；
+//  - 首次分配直接按目标 DPR，不要 1x 建完立刻重分配重画；
+//  - idle 回收对空块只改字段，不触发 rebuild；空块标脏不排 idle 分片。
+console.log('\n=== 11. 真实 TileRenderer 懒分配 ===');
+{
+  const APP = process.env.VP_APP_SRC || 'src';
+  const TILE_SRC = fs.readFileSync(path.join(APP, 'modules/canvas/tile-renderer.js'), 'utf8');
+  const RC_SRC = fs.readFileSync(path.join(APP, 'modules/canvas/resolution-controller.js'), 'utf8');
+
+  const stats = { visibleRectReads: 0, rafs: 0, idleCallbacks: 0 };
+  const timers = [];
+  const ctxStub = {
+    imageSmoothingEnabled: false, lineCap: 'butt', lineJoin: 'miter',
+    save() {}, restore() {}, setTransform() {}, clearRect() {}, drawImage() {},
+    beginPath() {}, rect() {}, clip() {},
+  };
+  const makeCanvas = () => {
+    let w = 0, h = 0;
+    return {
+      className: '', style: {}, parentNode: null,
+      getContext: () => ctxStub,
+      get width() { return w; }, set width(v) { w = v | 0; },
+      get height() { return h; }, set height(v) { h = v | 0; },
+    };
+  };
+  const vr = { x: 0, y: 0, width: 1024, height: 1024 };
+  const win = {
+    DRAW_CONFIG: { baseDpr: 1, dprMin: 1, dprMax: 4, dprStep: 0.25, dynamicDprEnabled: true, canvasW: 1024, canvasH: 1024 },
+    devicePixelRatio: 1,
+    state: { strokeHistory: [], scale: 1, baseImageObj: null, baseImageLoadId: 0 },
+    main_render_strokes_to_context() {},
+    main_reset_context_state() {},
+    StrokeQuadTree: class {
+      constructor(b) { this.boundary = b; this.items = []; }
+      build(items) { this.items = [...(items || [])]; }
+      insert(s) { this.items.push(s); }
+      query(rect) {
+        return new Set(this.items.filter((s) => s.bounds.minX <= rect.x + rect.width && s.bounds.maxX >= rect.x &&
+          s.bounds.minY <= rect.y + rect.height && s.bounds.maxY >= rect.y));
+      }
+      clear() { this.items = []; }
+    },
+    requestIdleCallback: () => { stats.idleCallbacks++; return 1; },
+    cancelIdleCallback() {},
+  };
+  new Function('window', RC_SRC)(win);
+  const TileRenderer = new Function(
+    'window', 'document', 'performance', 'requestAnimationFrame', 'cancelAnimationFrame',
+    'requestIdleCallback', 'setTimeout', 'clearTimeout',
+    TILE_SRC + '\nreturn TileRenderer;')(
+    win, { createElement: () => makeCanvas() }, { now: () => 0 },
+    () => { stats.rafs++; return 1; }, () => {},
+    (fn) => { stats.idleCallbacks++; return 1; },
+    (fn) => { timers.push(fn); return timers.length; }, () => {});
+
+  const wrapper = {
+    children: [],
+    appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); c.parentNode = null; return c; },
+    querySelectorAll() { return []; },
+  };
+  const tr = new TileRenderer({
+    canvasW: 1024, canvasH: 1024, strokeHistoryRef: [],
+    getVisibleRect: () => { stats.visibleRectReads++; return vr; },
+    skipBaseCache: true,
+    lazyCanvasAlloc: true,
+  });
+  tr.init_tiles(wrapper, 2);
+  eq('懒分配：目标 DPR = 2（scale 2 × 显示 1）', tr._calc_target_dpr(2), 2);
+  eq('懒分配：init 不读页面布局（get_visible_keys 零调用）', stats.visibleRectReads, 0);
+  eq('懒分配：整网格零画布', tr.tileInfos.filter((i) => i.canvas).length, 0);
+  ok('懒分配：每块都记了目标 DPR 意图', tr.tileInfos.every((i) => i.dpr === 2));
+
+  // 空块 dpr 与目标不符时不得排 rAF（排了也是一轮空转）
+  tr.tileInfos[0].dpr = 1;
+  tr._schedule_dpr_update(2, true);
+  eq('空块不触发 DPR 重建 rAF', stats.rafs, 0);
+
+  // 首次分配按目标 DPR（不是 info.dpr 的旧意图，更不是 1x）
+  const first = tr.tileInfos[0];
+  first.dpr = 1;
+  tr._ensure_tile_canvas(first);
+  eq('首次分配按目标 DPR（2x）', first.dpr, 2);
+  eq('首次分配画布像素宽 = 瓦片宽 × 2', first.canvas.width, Math.ceil(first.rect.width * 2));
+
+  // 落笔到空白块：单块路径同样按目标 DPR 建，且只建一次
+  const stroke = {
+    type: 'draw', lineWidth: 2, storedWidths: [2],
+    bounds: { minX: 600, minY: 10, maxX: 640, maxY: 50 },
+    points: [{ fromX: 600, fromY: 10, toX: 640, toY: 50 }],
+  };
+  tr._get_stroke_history().push(stroke);
+  tr.add_stroke(stroke);
+  const hit = tr._tileMap.get('1_0');
+  ok('落笔命中的空白块已补建画布', !!hit?.canvas);
+  eq('落笔补建的画布就是目标 DPR', hit.dpr, 2);
+
+  // idle 回收：空块只改意图，不触发 rebuild / idle 分片
+  win.ResolutionController._lastInteractionAt = -1e9;
+  vr.width = 1024; vr.height = 512;     // 0_0/1_0 可见，第二行不可见
+  let rebuilds = 0;
+  tr.rebuild_visible = () => { rebuilds++; };
+  const spare = tr.tileInfos[2];
+  spare.dpr = 4;
+  tr._schedule_idle_shrink();
+  timers.pop()();
+  eq('空块回收只改意图（dpr → 1）', spare.dpr, 1);
+  eq('空块回收不触发 rebuild', rebuilds, 0);
+
+  // 空块标脏不得排 idle 分片
+  const idleBefore = stats.idleCallbacks;
+  tr.dirty.add(spare.key);
+  tr._drain_dirty_tiles(new Set());
+  eq('空块标脏不排 idle 分片', stats.idleCallbacks, idleBefore);
+}
+
+// ══════════ 12. 跨页瓦片预算：超限时回收最远的不可见页 ══════════
+console.log('\n=== 12. 跨页批注瓦片预算 ===');
+{
+  const makeP = (i, bytes, visible = false) => ({
+    index: i, is_visible: visible,
+    tile_renderer: { estimate_bytes: () => bytes, id: 'tr' + i },
+  });
+  const run = ({ pages, budget, exclude = -1, active = 2 }) => {
+    const destroyed = [];
+    const r = {
+      _canvas_budget_bytes: budget,
+      active_page_index: active,
+      page_manager: { pages_list: pages },
+      _destroy_page_tiles(i) {
+        destroyed.push(i);
+        pages[i].tile_renderer = null;
+      },
+      _dr_diag() {},
+    };
+    const released = enforceAnnotationBudget.call(r, exclude);
+    return { destroyed, released, pages };
+  };
+
+  {
+    const pages = [makeP(0, 5), makeP(1, 5), makeP(2, 100, true), makeP(3, 1)];
+    const { destroyed, released } = run({ pages, budget: 10 });
+    eq('超预算：回收最远的不可见页，直到只剩可见页', destroyed.join(','), '0,1,3');
+    eq('超预算：实际释放字节 = 被回收页之和', released, 11);
+    ok('超预算：可见/活动页永不主动回收', pages[2].tile_renderer !== null);
+  }
+  {
+    const pages = [makeP(0, 5), makeP(1, 5), makeP(2, 100, true), makeP(3, 1)];
+    const { destroyed } = run({ pages, budget: 10, exclude: 0 });
+    eq('排除当前渲染页：不回收它', destroyed.join(','), '1,3');
+  }
+  {
+    const pages = [makeP(0, 5), makeP(1, 5)];
+    const { destroyed, released } = run({ pages, budget: 100 });
+    eq('未超预算：零回收', destroyed.length + released, 0);
+  }
+  {
+    const pages = [makeP(0, 0), makeP(1, 5)];
+    const { destroyed } = run({ pages, budget: 1, active: 5 });
+    eq('零字节页不参与回收（懒分配空网格）', destroyed.join(','), '1');
+  }
+  {
+    const pages = [makeP(0, 50, true), makeP(1, 50, true)];
+    const { destroyed } = run({ pages, budget: 1, active: 0 });
+    eq('只有可见页超预算：一个都不回收（宁可超也不白屏）', destroyed.length, 0);
+  }
 }
 
 console.log('\n==== ' + pass + ' passed, ' + fail + ' failed ====');

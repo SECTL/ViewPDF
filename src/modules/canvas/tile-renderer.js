@@ -24,6 +24,23 @@ const OFFSCREEN_MAX_PIXELS = 16 * 1024 * 1024;
  * 16896×4 只有 6.7 万像素，却是一张不可用的黑画布，blit 出去整笔消失。
  */
 const CANVAS_MAX_SIDE = 16384;
+/** 总面积硬上限（Chromium，2^28）。单边不超但面积超时同样是黑画布。 */
+const CANVAS_MAX_AREA = 268435456;
+/**
+ * 单实例常驻瓦片像素的硬上限（字节）。
+ *
+ * 4K 页（3808×5389 CSS）1x 全网格 = 88 × 512² × 4 ≈ 78.3MiB；8K
+ * （7680×4320）1x 全网格 ≈ 126.6MiB。超过这个量级的只可能是 DPR 过供、
+ * 底图缓存或画布池滞留，而不是内容本身需要。宿主可用 maxBytes 覆盖
+ * （阅读器按档位预算传入，见 layout.js）。
+ */
+const TILE_BYTES_HARD_MAX = 128 * 1024 * 1024;
+
+/** 一张画布真正占用的 backing store 字节（0 尺寸画布不占）。 */
+function canvas_bytes(c) {
+    if (!c || !(c.width > 0) || !(c.height > 0)) return 0;
+    return c.width * c.height * 4;
+}
 
 class TileRenderer {
     /**
@@ -43,8 +60,9 @@ class TileRenderer {
         this._quadtree = null;
         this._baseCaches = new Map();
         this._baseCacheLoadId = 0;
-        // 最近一次整体重算底图缓存时的视图缩放（诊断用，不参与判定）
+        // 最近一次整体重算底图缓存时的视图缩放与「近期集合」（诊断用，不参与判定）
         this._baseCacheDpr = 0;
+        this._baseCacheNear = null;
         this._dprSettleTimerId = null;
         this._DPR_SETTLE_MS = 300;
         this._idleShrinkTimerId = null;
@@ -83,6 +101,20 @@ class TileRenderer {
         this._canvasW = options?.canvasW || null;
         this._canvasH = options?.canvasH || null;
         this._skipBaseCache = options?.skipBaseCache || false;
+        // 常驻像素硬上限（字节，0 = 不限制）。默认 TILE_BYTES_HARD_MAX，
+        // 宿主可传 maxBytes 覆盖或用 set_byte_budget 在运行时调整。
+        this._byteBudget = (Number.isFinite(options?.maxBytes) && options.maxBytes > 0)
+            ? options.maxBytes
+            : TILE_BYTES_HARD_MAX;
+        // 最近一次可见键集合：预算回收用它区分「可见内容」与「可回收」，
+        // 绝不在回收路径里同步读布局（getBoundingClientRect）。
+        this._lastVisibleKeys = null;
+        // 回收重入闩：_recreate_tile / rebuild_tile 内部不得再次触发回收。
+        this._enforcingBudget = false;
+        // 在途临时画布（快照 / 离屏预渲染）的字节。它们已从池中取出，
+        // 若不计入 estimate_bytes，宿主恰好在这一刻采样就会看到偏小的数字。
+        this._inflightSnapshotBytes = 0;
+        this._inflightOffscreenBytes = 0;
         // 懒分配画布（阅读器的透明批注层显式开启，见 _ensure_tile_canvas）：
         // 空块不申请 backing store。主画布路径不开——那里有整页底图，每块都有内容，
         // 懒分配没有收益，还会改变既有 DOM 结构。
@@ -133,6 +165,156 @@ class TileRenderer {
         return Math.max(1, this._canvasH || window.DRAW_CONFIG.canvasH || 1);
     }
 
+    /**
+     * 把瓦片倍率钳到 Chromium 画布物理上限以内（单边 16384 / 面积 2^28）。
+     *
+     * 瓦片矩形本身 ≤ 512，正常倍率（≤ 8）远达不到上限；这道闸只防病态输入：
+     * 动态分辨率关闭时 static_dpr = min(baseDpr, dprLimit)，而 dprLimit 来自
+     * 可导入的配置，一个异常大的值就能让 512 的瓦片变成数万像素的黑画布。
+     * 越界时**降低倍率**而不是照常分配：黑画布既不显示内容，又照样占显存。
+     *
+     * @param {{width:number,height:number}} rect 内容坐标矩形
+     * @param {number} dpr 期望倍率
+     * @returns {number} 实际可用的倍率（> 0）
+     */
+    _safe_tile_dpr(rect, dpr) {
+        let d = Number(dpr);
+        if (!Number.isFinite(d) || d <= 0) d = 1;
+        const w = Math.max(1, Number(rect?.width) || 1);
+        const h = Math.max(1, Number(rect?.height) || 1);
+        d = Math.min(d,
+            (CANVAS_MAX_SIDE - 1) / w,
+            (CANVAS_MAX_SIDE - 1) / h,
+            Math.sqrt(CANVAS_MAX_AREA / (w * h)));
+        const fits = (x) => {
+            const pw = Math.ceil(w * x), ph = Math.ceil(h * x);
+            return pw >= 1 && ph >= 1 && pw < CANVAS_MAX_SIDE && ph < CANVAS_MAX_SIDE &&
+                pw * ph <= CANVAS_MAX_AREA;
+        };
+        // ceil 会让边界处的倍率恰好越界：按 1/64 步长下调（从上限起最多几十轮）。
+        while (d > 0 && !fits(d)) d = Math.floor(d * 64) / 64;
+        return d > 0 ? d : Math.min(1 / w, 1 / h);
+    }
+
+    /**
+     * 设置常驻像素硬上限（字节，0 = 不限制）并立即回收超额部分。
+     * 宿主（阅读器）按渲染档位的画布预算调用；不设置时用 TILE_BYTES_HARD_MAX。
+     */
+    set_byte_budget(bytes) {
+        this._byteBudget = (Number.isFinite(bytes) && bytes > 0) ? bytes : 0;
+        this._enforce_byte_budget();
+    }
+
+    get_byte_budget() {
+        return this._byteBudget;
+    }
+
+    /**
+     * 把本实例的常驻像素压到 max_bytes 以内并返回实际释放的字节。
+     *
+     * 供宿主做**跨页**预算：`all=true` 表示调用方保证该页不可见，全部瓦片
+     * 都可回收（回收不读布局）。阅读器在总字节超预算时对最远的不可见页调用。
+     */
+    reclaim_to(max_bytes, { all = false } = {}) {
+        return this._enforce_byte_budget(max_bytes, all);
+    }
+
+    _key_is_visible(key, visible) {
+        // 可见集未知时按「可见」保守处理：宁可少回收，也不能把用户正在看的内容摘掉。
+        if (!visible) return true;
+        return visible.has(key);
+    }
+
+    /** 整块归还一张瓦片的 backing store（内容可重画，由 dirty 标记驱动重建）。 */
+    _release_tile_pixels(info) {
+        if (!info?.canvas) return;
+        const c = info.canvas;
+        c.width = 0;
+        c.height = 0;
+        if (c.parentNode && typeof c.parentNode.removeChild === 'function') {
+            c.parentNode.removeChild(c);
+        }
+        info.canvas = null;
+        info.ctx = null;
+        this.dirty.add(info.key);
+    }
+
+    /**
+     * 硬预算回收：超出上限时按「代价从低到高」逐层释放，直到 estimate_bytes()
+     * 回到上限以内。
+     *
+     *   1. 底图缓存（纯缓存，按需重建）
+     *   2. 离屏 / 快照画布池（只是复用，下次再分配）
+     *   3. 不可见瓦片：先降 1x，再整块归还（回到视野时补建）
+     *
+     * 可见瓦片不计入回收：它们是显示所必需的像素，总量受视口面积与
+     * _safe_tile_dpr 的物理上限约束，不是「缓存」。跨页回收由宿主整页销毁。
+     *
+     * @returns {number} 实际释放的字节
+     */
+    _enforce_byte_budget(limit = null, evictAll = false) {
+        if (this._enforcingBudget || this._destroyed) return 0;
+        // limit 显式给出时允许 0（= 回收干净）；未给出时用实例预算，0 表示不限制。
+        const explicit = (limit !== null && limit !== undefined);
+        const cap = explicit ? Math.max(0, Number(limit) || 0) : this._byteBudget;
+        if (!explicit && !(cap > 0)) return 0;
+        const before = this.estimate_bytes();
+        if (before <= cap) return 0;
+        this._enforcingBudget = true;
+        try {
+            // 1) 底图缓存
+            for (const key of [...this._baseCaches.keys()]) {
+                if (this.estimate_bytes() <= cap) break;
+                this._drop_base_cache(key);
+            }
+            // 2) 画布池
+            if (this.estimate_bytes() > cap) this._clear_canvas_pool(this._offscreen_pool);
+            if (this.estimate_bytes() > cap) this._clear_canvas_pool(this._snapshotPool);
+            // 诊断探针也是保留的 backing store（48×48），回收到底时一并归还；
+            // diag_content_ratio 下次调用会按需重建。
+            if (this.estimate_bytes() > cap && this._diag_probe) {
+                this._diag_probe.width = 0;
+                this._diag_probe.height = 0;
+                this._diag_probe = null;
+            }
+
+            // 3) 不可见瓦片（渐进重建队列里的块先让路：它们正在被原子重建）
+            const visible = evictAll ? null : this._lastVisibleKeys;
+            const evictable = this.tileInfos.filter((info) => info.canvas &&
+                !this._queuedUpgradeKeys.has(info.key) &&
+                (evictAll || !this._key_is_visible(info.key, visible)));
+            evictable.sort((a, b) => canvas_bytes(b.canvas) - canvas_bytes(a.canvas));
+            for (const info of evictable) {
+                if (this.estimate_bytes() <= cap) break;
+                if (info.dpr > 1) this._recreate_tile(info, 1, false);
+            }
+            // 仍超限：整块归还不可见瓦片（内容可由 dirty 标记在回到视野时重建，
+            // 见 _schedule_dpr_update 的可见脏块补建）。
+            for (const info of evictable) {
+                if (this.estimate_bytes() <= cap) break;
+                this._release_tile_pixels(info);
+            }
+
+            // 可见瓦片**不**在这里回收：它们是当前显示的像素，受视口面积与
+            // 物理上限约束（见 _safe_tile_dpr），不是缓存。对它们动手的代价是
+            // 每次落笔都 shrink→rebuild 一轮，反而把预算回收变成卡顿源。
+            // 跨页 OOM 由宿主整页回收（layout 的 _enforce_annotation_canvas_budget
+            // 对不可见页调 destroy）。
+
+            // 4) 第 3 步的重建可能又按需补了底图缓存：仍超限时再丢一遍
+            //    （缓存层永远排在内容之前）。
+            if (this.estimate_bytes() > cap) {
+                for (const key of [...this._baseCaches.keys()]) {
+                    if (this.estimate_bytes() <= cap) break;
+                    this._drop_base_cache(key);
+                }
+            }
+        } finally {
+            this._enforcingBudget = false;
+        }
+        return before - this.estimate_bytes();
+    }
+
     _cancel_dpr_settle() {
         if (this._dprSettleTimerId !== null) {
             clearTimeout(this._dprSettleTimerId);
@@ -167,6 +349,14 @@ class TileRenderer {
         let needChange = false;
         let invisibleOverSupplied = false;
         for (const info of this.tileInfos) {
+            // 懒分配：没有画布的块没有像素可重建，DPR 只是「下次分配时的意图」。
+            // 记下目标即可，绝不能让它把 needChange 顶成 true：
+            // _apply_dpr_update 只给有画布的块排队，于是每次调用都空转一轮
+            // rAF + rebuild_visible + 全量扫描 + idle 计时器，永远收敛不了。
+            if (!info.canvas) {
+                info.dpr = targetDpr;
+                continue;
+            }
             if (keys.has(info.key)) {
                 if (info.dpr !== targetDpr) { needChange = true; break; }
             } else if (info.dpr > 1) {
@@ -177,6 +367,10 @@ class TileRenderer {
             // 可见区已达标：无需重建。但不可见瓦片若仍占用高分辨率，
             // 交给 idle-shrink 在静止后回收（零交互开销）。
             if (invisibleOverSupplied) this._schedule_idle_shrink();
+            // DPR 达标 ≠ 内容完整：预算回收会把不可见瓦片整块归还并标脏，
+            // 它们回到视野的这一帧必须补建，否则会白到下一次落笔。
+            // 只在确实存在「可见且脏」的块时才进重建（常态零成本）。
+            if (this._has_visible_dirty(keys)) this.rebuild_visible(keys);
             return;
         }
 
@@ -211,16 +405,28 @@ class TileRenderer {
             this._clear_base_caches();
             this._baseCacheLoadId = loadId;
             this._baseCacheDpr = this._lastScale || 0;
+            this._baseCacheNear = null;
             return;
         }
-        // 版本早退：底图源与视图缩放都没变时，整表不可能过期。
+        // 「只缓存确定会用的」：底图缓存是瓦片内容的完整副本，只有近期会被读取的
+        // 块才值得保留。非可见、非脏、不在队列里的块 = 也许下次翻回来才用，
+        // 现在丢弃；真需要时 _ensure_base_cache 会就地重建（冷回访走重建）。
+        const near = this._near_term_keys();
+        if (near) {
+            for (const key of [...this._baseCaches.keys()]) {
+                if (!near.has(key)) this._drop_base_cache(key);
+            }
+        }
+        // 版本早退：底图源与视图缩放都没变、近期集合也没变时，整表不可能过期。
         // 单块 dpr 的变化由 _ensure_base_cache 在重建该块时就地补建，
         // 不需要每帧全表重扫（_pump_rebuild_queue 原先每帧都付这笔钱）。
         if (loadId === this._baseCacheLoadId &&
-            (this._lastScale || 0) === this._baseCacheDpr) {
+            (this._lastScale || 0) === this._baseCacheDpr &&
+            this._same_key_set(this._baseCacheNear, near)) {
             return;
         }
         for (const info of this.tileInfos) {
+            if (near && !near.has(info.key)) continue;
             const dpr = info.dpr || 1;
             const entry = this._baseCaches.get(info.key);
             // 源未换且该块缓存已是本块当前 dpr：无需重画
@@ -229,6 +435,49 @@ class TileRenderer {
         }
         this._baseCacheLoadId = loadId;
         this._baseCacheDpr = this._lastScale || 0;
+        this._baseCacheNear = near;
+        this._enforce_byte_budget();
+    }
+
+    /**
+     * 近期**确定**会被读取的瓦片键：可见块（用户正在看）、脏块（下一帧要重建）、
+     * 渐进重建队列里的块。底图缓存只服务这些块。
+     * @returns {Set<string>|null} null = 可见集未知（从未扫描过），不做推测性丢弃
+     */
+    _near_term_keys() {
+        if (!this._lastVisibleKeys) return null;
+        const keys = new Set(this._lastVisibleKeys);
+        for (const info of this.tileInfos) {
+            if (this.dirty.has(info.key)) keys.add(info.key);
+        }
+        for (const k of this._queuedUpgradeKeys) keys.add(k);
+        return keys;
+    }
+
+    /** 两个键集合内容是否相同（null 只与 null 相同）。 */
+    _same_key_set(a, b) {
+        if (a === b) return true;
+        if (!a || !b || a.size !== b.size) return false;
+        for (const k of a) if (!b.has(k)) return false;
+        return true;
+    }
+
+    /**
+     * 归还「只是也许还会用」的画布池。
+     *
+     * 保留口径（2026-12，用户要求）：内存只在**确定**近期会复用时保留。
+     *   - 离屏池：只有重建队列还在跑时才可能被同一轮取用；空闲时下一笔的
+     *     尺寸未知，当场显式归还 backing store。
+     *   - 快照池：只服务 idle 收缩；没有排定的收缩时没有确定消费者，当场归还。
+     * @returns {number} 实际释放的字节
+     */
+    _release_speculative_pools() {
+        const before = this.estimate_bytes();
+        const rebuilding = (this._rebuildQueue && this._rebuildQueue.length > 0) ||
+            this._rebuildRafId !== null;
+        if (!rebuilding) this._clear_canvas_pool(this._offscreen_pool);
+        if (this._idleShrinkTimerId === null) this._clear_canvas_pool(this._snapshotPool);
+        return before - this.estimate_bytes();
     }
 
     /**
@@ -238,8 +487,10 @@ class TileRenderer {
      */
     _build_base_cache_entry(info, img, dpr, loadId) {
         const rect = info.rect;
-        const w = Math.max(1, Math.ceil(rect.width * dpr));
-        const h = Math.max(1, Math.ceil(rect.height * dpr));
+        // 物理上限守卫：底图缓存与瓦片同 dpr，同样不允许分配黑画布。
+        const safe = this._safe_tile_dpr(rect, dpr);
+        const w = Math.max(1, Math.ceil(rect.width * safe));
+        const h = Math.max(1, Math.ceil(rect.height * safe));
         let entry = this._baseCaches.get(info.key);
         if (!entry) {
             entry = { canvas: document.createElement('canvas'), ctx: null, dpr: 0, loadId: -1 };
@@ -255,12 +506,15 @@ class TileRenderer {
             ctx = canvas.getContext('2d');
             entry.ctx = ctx;
         }
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.setTransform(safe, 0, 0, safe, 0, 0);
         ctx.clearRect(0, 0, rect.width, rect.height);
         ctx.drawImage(img, rect.x, rect.y, rect.width, rect.height, 0, 0, rect.width, rect.height);
         ctx.setTransform(1, 0, 0, 1, 0, 0);
+        // 记录**请求**的 dpr 而不是钳制后的值：缓存的判据是「这个块想要多少」，
+        // 记钳制值会让每次调用都判定过期并重建（钳制是稳定的，重建纯属浪费）。
         entry.dpr = dpr;
         entry.loadId = loadId;
+        entry.appliedDpr = safe;
         return entry;
     }
 
@@ -307,6 +561,7 @@ class TileRenderer {
         // 整表仍是当前代而直接返回，底图再也不重建。
         this._baseCacheLoadId = -1;
         this._baseCacheDpr = -1;
+        this._baseCacheNear = null;
     }
 
     mark_strokes_changed() {
@@ -414,10 +669,12 @@ class TileRenderer {
 
     _create_tile_canvas(info, dpr) {
         const rect = info.rect;
+        // 物理上限守卫：异常倍率在这里被降下来，绝不分配黑画布。
+        const safe = this._safe_tile_dpr(rect, dpr);
         const canvas = document.createElement('canvas');
         canvas.className = 'canvas-tile';
-        canvas.width = Math.ceil(rect.width * dpr);
-        canvas.height = Math.ceil(rect.height * dpr);
+        canvas.width = Math.max(1, Math.ceil(rect.width * safe));
+        canvas.height = Math.max(1, Math.ceil(rect.height * safe));
         canvas.style.width = rect.width + 'px';
         canvas.style.height = rect.height + 'px';
         canvas.style.left = rect.x + 'px';
@@ -433,7 +690,7 @@ class TileRenderer {
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
 
-        return { canvas, ctx };
+        return { canvas, ctx, dpr: safe };
     }
 
     /**
@@ -451,15 +708,23 @@ class TileRenderer {
      */
     _ensure_tile_canvas(info, dpr) {
         if (info.canvas && info.ctx) {
-            if (dpr > 0 && info.dpr !== dpr) this._recreate_tile(info, dpr, false);
+            if (dpr > 0 && info.dpr !== dpr) {
+                // 只有在物理上限允许真正提高分辨率时才重建：钳制后的目标不高于
+                // 当前值时重建只会白重分配一次（且下一次调用又会命中同一条分支）。
+                const safe = this._safe_tile_dpr(info.rect, dpr);
+                if (safe > info.dpr) this._recreate_tile(info, dpr, false);
+            }
             return info;
         }
-        const target = (dpr > 0) ? dpr : (info.dpr || 1);
-        const { canvas, ctx } = this._create_tile_canvas(info, target);
+        // 懒分配：首次分配就按目标 DPR 建，不要先建 1x 再等下一次 DPR 更新。
+        // 1x 画布一建出来就会立刻被 realloc + 重栅格化，同一笔内容画两遍；
+        // 落笔（add_stroke）路径上第一笔必中这一下。
+        const target = (dpr > 0) ? dpr : this._calc_target_dpr(this._lastScale || 1);
+        const { canvas, ctx, dpr: applied } = this._create_tile_canvas(info, target);
         if (this._wrapper?.appendChild) this._wrapper.appendChild(canvas);
         info.canvas = canvas;
         info.ctx = ctx;
-        info.dpr = target;
+        info.dpr = applied;
         return info;
     }
 
@@ -473,6 +738,16 @@ class TileRenderer {
             info.dpr = newDpr;
             return;
         }
+        // 物理上限守卫：异常倍率在这里被降下来，绝不分配黑画布。
+        const safeDpr = this._safe_tile_dpr(info.rect, newDpr);
+        if (!(safeDpr > 0)) return;
+        const nextW = Math.max(1, Math.ceil(info.rect.width * safeDpr));
+        const nextH = Math.max(1, Math.ceil(info.rect.height * safeDpr));
+        if (nextW === canvas.width && nextH === canvas.height) {
+            // 尺寸没变：不重分配（重分配会清空内容），只更新意图。
+            info.dpr = safeDpr;
+            return;
+        }
 
         // 快照作占位，防止 rebuild 未覆盖时 tile 以空白状态滞留。
         // 原子重建（recreate 后同帧立即 rebuild）时跳过：那一次 drawImage
@@ -483,8 +758,8 @@ class TileRenderer {
             snapshot.getContext('2d').drawImage(canvas, 0, 0);
         }
 
-        canvas.width = Math.ceil(info.rect.width * newDpr);
-        canvas.height = Math.ceil(info.rect.height * newDpr);
+        canvas.width = nextW;
+        canvas.height = nextH;
         ctx.imageSmoothingEnabled = false;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
@@ -499,19 +774,23 @@ class TileRenderer {
             this._release_snapshot(snapshot);
         }
 
-        info.dpr = newDpr;
+        info.dpr = safeDpr;
         this.dirty.add(info.key);
-        this.diag_hook?.('recreate', { key: info.key, dpr: newDpr });
+        this.diag_hook?.('recreate', { key: info.key, dpr: safeDpr });
     }
 
     _acquire_snapshot(w, h) {
         const c = this._snapshotPool.pop() || document.createElement('canvas');
         c.width = w;
         c.height = h;
+        // 已从池中取出：由在途计数接管，estimate_bytes 才不会在重建中途
+        // 少算这张整块瓦片大小的临时画布。
+        this._inflightSnapshotBytes = canvas_bytes(c);
         return c;
     }
 
     _release_snapshot(c) {
+        this._inflightSnapshotBytes = 0;
         if (this._snapshotPool.length >= this._SNAPSHOT_POOL_MAX) {
             // 池满时显式释放被淘汰画布的 backing store：只丢引用的话，
             // 最大可达整块瓦片像素的画布要等 GC 才归还显存。
@@ -520,6 +799,8 @@ class TileRenderer {
             old.height = 0;
         }
         this._snapshotPool.push(c);
+        // 入池可能把常驻量顶过预算：池是最先该丢的一层。
+        this._enforce_byte_budget();
     }
 
     /** 清空一个画布池并显式释放每张画布的 backing store（width/height 归零）。 */
@@ -599,12 +880,23 @@ class TileRenderer {
             for (const info of this.tileInfos) {
                 if (!keys.has(info.key)) {
                     if (info.dpr > 1) {
+                        if (!info.canvas) {
+                            // 懒分配：没有画布就没有显存可回收，只把意图降回去。
+                            // 不能让 _recreate_tile 的空操作把 anyShrunk 顶成 true，
+                            // 否则每次都会白跑一轮 rebuild + idle 分片。
+                            info.dpr = 1;
+                            continue;
+                        }
                         // 保留旧内容作占位（等比缩入新画布）：块此后进入视野时
                         // 不会短暂空白，等下次重建刷新为精确内容
                         this._recreate_tile(info, 1, true);
                         anyShrunk = true;
                     }
                 } else if (info.dpr > targetDpr) {
+                    if (!info.canvas) {
+                        info.dpr = targetDpr;
+                        continue;
+                    }
                     this._recreate_tile(info, targetDpr, false);
                     anyShrunk = true;
                 }
@@ -614,6 +906,8 @@ class TileRenderer {
                 // 回收产生的不可见脏块在 idle 分片补齐，不留长期滞留
                 this._drain_dirty_tiles(keys);
             }
+            // 本轮收缩结束：快照池没有下一任确定使用者，归还 backing store。
+            this._release_speculative_pools();
         }, this._IDLE_SHRINK_MS);
     }
 
@@ -663,6 +957,15 @@ class TileRenderer {
         const dx = r.x + r.width / 2 - cx;
         const dy = r.y + r.height / 2 - cy;
         return dx * dx + dy * dy;
+    }
+
+    /** 可见集合里是否存在「脏且没有画布」的块（预算回收/懒分配留下的空白）。 */
+    _has_visible_dirty(keys) {
+        if (!keys || keys.size === 0) return false;
+        for (const info of this.tileInfos) {
+            if (!info.canvas && this.dirty.has(info.key) && keys.has(info.key)) return true;
+        }
+        return false;
     }
 
     _cancel_rebuild_queue() {
@@ -747,6 +1050,7 @@ class TileRenderer {
         }
         this._rebuildQueueCursor = cursor;
 
+        this._enforce_byte_budget();
         if (cursor < q.length && !this._destroyed) {
             this._rebuildRafId = requestAnimationFrame(() => this._pump_rebuild_queue());
         } else {
@@ -761,6 +1065,8 @@ class TileRenderer {
         this._queuedUpgradeKeys.clear();
         // 兜底：仍为 dirty 的不可见 tile 分片惰性补建，防止空白 tile 长期滞留
         this._drain_dirty_tiles(new Set());
+        this._enforce_byte_budget();
+        this._release_speculative_pools();
         this._schedule_idle_shrink();
     }
 
@@ -771,6 +1077,9 @@ class TileRenderer {
     _drain_dirty_tiles(justHandledKeys) {
         const remaining = [];
         for (const info of this.tileInfos) {
+            // 懒分配：没有画布的块没有可重建的像素；把它们收进队列只会让
+            // idle 分片一轮轮空转（每片都跳过，却还要继续排下一片）。
+            if (!info.canvas) continue;
             if (this.dirty.has(info.key) && !justHandledKeys.has(info.key)) {
                 remaining.push(info);
             }
@@ -790,6 +1099,7 @@ class TileRenderer {
                 const info = remaining[ri++];
                 if (this.dirty.has(info.key) && info.ctx && info.canvas) this.rebuild_tile(info);
             }
+            this._enforce_byte_budget();
             if (ri < remaining.length && !this._destroyed) {
                 if (window.requestIdleCallback) {
                     this._dirtyDrainIdleId = window.requestIdleCallback(slice, { timeout: 800 });
@@ -837,12 +1147,19 @@ class TileRenderer {
         const scale = initialScale || (window.state ? (window.state.scale || 1) : 1);
         this._lastScale = scale;
         const existing = wrapper.querySelectorAll('.canvas-tile');
-        for (const el of existing) el.remove();
+        for (const el of existing) {
+            // 摘 DOM 只是丢引用：backing store 必须显式归还，否则换文档/清空时
+            // 整页网格的显存要等 GC。
+            el.remove();
+            el.width = 0;
+            el.height = 0;
+        }
 
         this.tileInfos = [];
         this._tileMap = new Map();
         this._gridCols = 0;
         this._gridRows = 0;
+        this._lastVisibleKeys = null;
         this.dirty.clear();
         this.resize_grid(wrapper);
     }
@@ -908,7 +1225,9 @@ class TileRenderer {
         // 全网格不无条件升到目标档：新块先按 1x 分配，只有可见瓦片立即升级，
         // 其余等滚入视口时由 update_visible_tile_dpr 渐进补齐。
         // 否则 N 页 × 全网格 × 高 DPR 会直接把显存峰值乘以页数。
-        const visibleKeys = this.get_visible_keys();
+        // 可见集按需计算：懒分配路径不建画布，绝不能为了「DPR 意图」同步读布局
+        // （get_visible_keys → _get_page_visible_rect → getBoundingClientRect）。
+        let visibleKeys = null;
         const allocDpr = 1;
         let added = 0, kept = 0, changed = 0;
 
@@ -933,8 +1252,9 @@ class TileRenderer {
                     old.rect = rect;
                     // 懒分配：没有画布的块只更新矩形与 dpr 意图，不在这里凭空分配
                     if (old.canvas) {
-                        old.canvas.width = Math.ceil(rect.width * dpr);
-                        old.canvas.height = Math.ceil(rect.height * dpr);
+                        const safe = this._safe_tile_dpr(rect, dpr);
+                        old.canvas.width = Math.max(1, Math.ceil(rect.width * safe));
+                        old.canvas.height = Math.max(1, Math.ceil(rect.height * safe));
                         old.canvas.style.width = rect.width + 'px';
                         old.canvas.style.height = rect.height + 'px';
                         old.canvas.style.left = rect.x + 'px';
@@ -943,6 +1263,7 @@ class TileRenderer {
                         old.ctx.imageSmoothingEnabled = false;
                         old.ctx.lineCap = 'round';
                         old.ctx.lineJoin = 'round';
+                        old.dpr = safe;
                     }
                     this._drop_base_cache(key);
                     this.dirty.add(key);
@@ -956,22 +1277,26 @@ class TileRenderer {
                 // 而实际有内容的通常只有几块，真正需要时由 _ensure_tile_canvas 补建。
                 // 主画布路径保持原行为（整网格分配，那里每块都有底图内容）。
                 if (this._lazyAlloc) {
-                    // 可见块只记目标 dpr 意图（不分配）；其余块保持 1x，滚入时再补。
+                    // 懒分配：DPR 直接记目标档（没有画布就没有显存成本），
+                    // 不为区分可见/不可见去读布局；也不标脏——空块没有可重建的
+                    // 像素，标脏只会让 idle 分片泵一轮轮空转。
                     const info = {
                         col: c, row: r, key, rect, canvas: null, ctx: null,
-                        dpr: visibleKeys.has(key) ? Math.max(allocDpr, targetDpr) : allocDpr,
+                        dpr: targetDpr,
                     };
-                    this.dirty.add(key);
                     this.tileInfos.push(info);
                     this._tileMap.set(key, info);
                     added++;
                     continue;
                 }
                 const info = { col: c, row: r, key, dpr: allocDpr, rect };
-                const { canvas, ctx } = this._create_tile_canvas(info, allocDpr);
+                const { canvas, ctx, dpr: applied } = this._create_tile_canvas(info, allocDpr);
                 if (wrapper) wrapper.appendChild(canvas);
                 info.canvas = canvas;
                 info.ctx = ctx;
+                info.dpr = applied;
+                // 只有非懒分配会真的建画布，这里才需要可见集（首次读取）。
+                if (!visibleKeys) visibleKeys = this.get_visible_keys();
                 if (targetDpr > allocDpr && visibleKeys.has(key)) {
                     this._recreate_tile(info, targetDpr, false);
                 }
@@ -982,18 +1307,29 @@ class TileRenderer {
             }
         }
 
-        // 移除越界块
+        // 移除越界块：DOM 摘除**还不够**，必须显式归还 backing store。
+        // 只丢引用的话，一整块瓦片的显存要等 GC 才释放；窗口缩放会成批移除。
         for (const [key, info] of prev) {
             if (this._tileMap.has(key)) continue;
-            if (info.canvas && info.canvas.parentNode) {
-                info.canvas.parentNode.removeChild(info.canvas);
+            if (info.canvas) {
+                if (info.canvas.parentNode) {
+                    info.canvas.parentNode.removeChild(info.canvas);
+                }
+                info.canvas.width = 0;
+                info.canvas.height = 0;
             }
+            info.canvas = null;
+            info.ctx = null;
             this._drop_base_cache(key);
             this.dirty.delete(key);
         }
 
         // 画布边界变化：四叉树 boundary 随之变化，强制下次全量重建
         this._builtStrokeVersion = -1;
+
+        // 可见集是预算回收区分「可见内容 / 可回收」的依据：有就记下，没有就保持未知。
+        if (visibleKeys) this._lastVisibleKeys = visibleKeys;
+        this._enforce_byte_budget();
 
         this.diag_hook?.('resize-grid', { cols, rows, added, removed: prev.size - kept - changed, changed });
         return { added, removed: prev.size - kept - changed, kept };
@@ -1020,17 +1356,27 @@ class TileRenderer {
     /**
      * 本页瓦片层的常驻像素字节估算（供宿主做像素面积预算）。
      * 只统计本实例持有的画布，不引用全局页表 —— 与文档页数 N 无关。
+     *
+     * 必须覆盖**所有**保留下来的像素缓冲，任何一项漏记都会让宿主的
+     * LRU/预算误以为显存比实际小：
+     *   - 瓦片画布（含边缘块的实际像素尺寸）
+     *   - 底图缓存条目（与瓦片同 dpr，整整一页的量级）
+     *   - 快照池 / 离屏池（整块瓦片 / 整笔尺寸）
+     *   - 诊断探针 48×48
+     *   - 正在重建中的临时快照 / 离屏画布（已出池、未归还）
      */
     estimate_bytes() {
         let bytes = 0;
         for (const info of this.tileInfos) {
-            if (info.canvas) bytes += info.canvas.width * info.canvas.height * 4;
+            bytes += canvas_bytes(info.canvas);
         }
         for (const entry of this._baseCaches.values()) {
-            if (entry?.canvas) bytes += entry.canvas.width * entry.canvas.height * 4;
+            bytes += canvas_bytes(entry?.canvas);
         }
-        for (const c of this._snapshotPool) bytes += c.width * c.height * 4;
-        for (const c of this._offscreen_pool) bytes += c.width * c.height * 4;
+        for (const c of this._snapshotPool) bytes += canvas_bytes(c);
+        for (const c of this._offscreen_pool) bytes += canvas_bytes(c);
+        bytes += canvas_bytes(this._diag_probe);
+        bytes += this._inflightSnapshotBytes + this._inflightOffscreenBytes;
         return bytes;
     }
 
@@ -1038,7 +1384,10 @@ class TileRenderer {
         const vr = this._getVisibleRectFn ? this._getVisibleRectFn() : window.main_fetch_visible_rect();
         const { w, h } = this.get_tile_dimensions();
         const keys = new Set();
-        if (!this._gridCols || !this._gridRows) return keys;
+        if (!this._gridCols || !this._gridRows) {
+            this._lastVisibleKeys = keys;
+            return keys;
+        }
         const sc = Math.max(0, Math.floor(vr.x / w));
         const ec = Math.min(this._gridCols - 1, Math.floor((vr.x + vr.width - 1) / w));
         const sr = Math.max(0, Math.floor(vr.y / h));
@@ -1048,6 +1397,7 @@ class TileRenderer {
                 keys.add(this.tile_key(c, r));
             }
         }
+        this._lastVisibleKeys = keys;
         return keys;
     }
 
@@ -1176,6 +1526,7 @@ class TileRenderer {
 
     rebuild_visible(keys) {
         if (!keys) keys = this.get_visible_keys();
+        this._lastVisibleKeys = keys;
         this._build_quadtree();
         // 底图缓存由 rebuild_tile 内的 _ensure_base_cache 按块补建
         for (const info of this.tileInfos) {
@@ -1183,6 +1534,7 @@ class TileRenderer {
                 this.rebuild_tile(info);
             }
         }
+        this._enforce_byte_budget();
     }
 
     rebuild_all() {
@@ -1193,6 +1545,7 @@ class TileRenderer {
                 this.rebuild_tile(info);
             }
         }
+        this._enforce_byte_budget();
     }
 
     /**
@@ -1215,6 +1568,7 @@ class TileRenderer {
                 this.rebuild_tile(info);
             }
         }
+        this._enforce_byte_budget();
         this._drain_dirty_tiles(keys);
     }
 
@@ -1266,6 +1620,9 @@ class TileRenderer {
         this._strokeIndex = null;
         this._strokeIndexVersion = -1;
         this.dirty.clear();
+        this._lastVisibleKeys = null;
+        this._inflightSnapshotBytes = 0;
+        this._inflightOffscreenBytes = 0;
         // 两个池都持有整块瓦片/整笔尺寸的 backing store，destroy 必须显式
         // 归还（原先漏了 _snapshotPool：实例销毁后几十 MB 仍被池引用）。
         this._clear_canvas_pool(this._offscreen_pool);
@@ -1346,7 +1703,10 @@ class TileRenderer {
 
         /* 单 tile —— 直接渲染，无需 offscreen 中间层 */
         if (infos.length === 1) {
-            const info = this._ensure_tile_canvas(infos[0]);
+            // 首次分配必须一开始就是目标 DPR（理由见 _ensure_tile_canvas）；
+            // 已有画布时传 0，避免在落笔热路径上 realloc 丢旧内容。
+            const info = this._ensure_tile_canvas(infos[0],
+                infos[0].canvas ? 0 : this._calc_target_dpr(this._lastScale || 1));
             const ctx = info.ctx;
             const rect = info.rect;
             const dpr = info.dpr;
@@ -1355,6 +1715,8 @@ class TileRenderer {
             window.main_render_strokes_to_context(ctx, [stroke]);
             ctx.restore();
             this.dirty.delete(info.key);
+            this._enforce_byte_budget();
+            this._release_speculative_pools();
             return;
         }
 
@@ -1363,6 +1725,7 @@ class TileRenderer {
         const mainDpr = infos[0].dpr;
         if (infos.some(i => i.dpr !== mainDpr)) {
             this._render_stroke_per_tile(stroke, infos);
+            this._enforce_byte_budget();
             return;
         }
 
@@ -1387,7 +1750,7 @@ class TileRenderer {
         // 从池中获取或创建 offscreen canvas
         const offscreen_w = Math.ceil(sw * mainDpr);
         const offscreen_h = Math.ceil(sh * mainDpr);
-        if (offscreen_w > CANVAS_MAX_SIDE || offscreen_h > CANVAS_MAX_SIDE ||
+        if (offscreen_w >= CANVAS_MAX_SIDE || offscreen_h >= CANVAS_MAX_SIDE ||
             offscreen_w * offscreen_h > OFFSCREEN_MAX_PIXELS) {
             // 面积超限：整笔预渲染省下的只是 blit，却要一张上百 MB 的临时画布
             this._render_stroke_per_tile(stroke, infos);
@@ -1410,6 +1773,8 @@ class TileRenderer {
             offscreen.width = offscreen_w;
             offscreen.height = offscreen_h;
         }
+        // 已出池、未归还：计入在途字节（estimate_bytes 在重建/落笔中途也准确）。
+        this._inflightOffscreenBytes = canvas_bytes(offscreen);
         const offCtx = offscreen.getContext('2d');
         if (reused) {
             // 复用节点要清掉上一笔的像素；clearRect 不重分配 backing store。
@@ -1433,9 +1798,13 @@ class TileRenderer {
             if (clipW <= 0 || clipH <= 0) continue;
             this._ensure_tile_canvas(info);
             const ctx = info.ctx;
+            // 变换必须用**补齐后**这块自己的 dpr：懒分配块可能刚按目标档建出来，
+            // 而 mainDpr 是分配前分组时读到的旧值，拿它做变换会把笔迹画小/画偏。
+            // 离屏源矩形仍按 mainDpr 换算（离屏画布就是按它渲染的）。
+            const dpr = info.dpr;
 
             ctx.save();
-            ctx.setTransform(mainDpr, 0, 0, mainDpr, -rect.x * mainDpr, -rect.y * mainDpr);
+            ctx.setTransform(dpr, 0, 0, dpr, -rect.x * dpr, -rect.y * dpr);
             ctx.drawImage(
                 offscreen,
                 Math.round((clipX - sx) * mainDpr), Math.round((clipY - sy) * mainDpr),
@@ -1447,9 +1816,13 @@ class TileRenderer {
         }
 
         this._release_offscreen(offscreen);
+        this._release_speculative_pools();
     }
 
     _release_offscreen(c) {
+        this._inflightOffscreenBytes = 0;
+        // 池化本身只是有界复用（≤2）：是否保留由操作边界的
+        // _release_speculative_pools 决定（没有排队重建时立即归还）。
         if (this._offscreen_pool.length >= this._OFFSCREEN_POOL_MAX) {
             // 与快照池同口径：淘汰最旧的一张并立即释放其 backing store。
             const old = this._offscreen_pool.shift();
@@ -1457,6 +1830,8 @@ class TileRenderer {
             old.height = 0;
         }
         this._offscreen_pool.push(c);
+        // 入池可能把常驻量顶过预算：池是最先该丢的一层。
+        this._enforce_byte_budget();
     }
 }
 

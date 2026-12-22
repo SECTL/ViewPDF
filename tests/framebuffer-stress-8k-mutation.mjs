@@ -25,25 +25,32 @@ const APP = path.join(tmpDir, 'src');
 const M = [
     // ── 物理上限：黑画布不抛异常 ─────────────────────────────────────
     {
-        label: '物理上限闸门被跳过（8K@DPR3 分到 23040×12960 的黑画布）',
+        label: '物理上限常量被放大（黑画布判定失真）',
         file: 'modules/canvas/resolution-controller.js',
-        from: '        if (hardMax < out) {',
-        to: '        if (false) {',
-        expect: '物理上限',
+        from: 'this.MAX_CANVAS_AREA = 268435456;',
+        to: 'this.MAX_CANVAS_AREA = 268435456 * 4;',
+        expect: '控制器常量与真实上限一致',
     },
     {
-        label: '软预算被跳过（8K 上显式 6x 直接分配）',
+        label: '像素预算按 100 倍放开（8K 上按显示 DPR 分配）',
         file: 'modules/canvas/resolution-controller.js',
-        from: '        if (maxDpr < out) {',
-        to: '        if (false) {',
-        expect: '像素预算',
+        from: 'return this.MAX_OVERLAY_PIXELS * this.device_pixel_factor();',
+        to: 'return this.MAX_OVERLAY_PIXELS * this.device_pixel_factor() * 100;',
+        expect: '8K 视口下像素预算允许的最大倍率',
     },
     {
-        label: '清晰度下限丢失（8K@DPR2 被压到 1.5x）',
-        file: 'modules/canvas/resolution-controller.js',
-        from: '            const sharp_floor = Math.min(out, this.display_dpr());',
-        to: '            const sharp_floor = 0;',
-        expect: 'attach DPR = 显示 DPR',
+        label: '放大后旧 scratch 不先归还（主画布 + 旧 scratch 峰值越预算）',
+        file: 'modules/canvas/overlay-manager.js',
+        from: 'if (scratchPx > 0 && newPixelW * newPixelH + scratchPx > budget) {',
+        to: 'if (false) {',
+        expect: '严格段峰值不超过像素预算',
+    },
+    {
+        label: '预算装不下也照样取快照（第二块整覆盖层并存）',
+        file: 'modules/canvas/overlay-manager.js',
+        from: '                if (newPixelW * newPixelH + needW * needH <= budget) {',
+        to: '                if (true) {',
+        expect: '严格段峰值不超过像素预算',
     },
 
     // ── 覆盖层快照 scratch ─────────────────────────────────────────
@@ -66,8 +73,8 @@ const M = [
     {
         label: '离屏预渲染只看面积不看单边（17412×4 的黑画布）',
         file: 'modules/canvas/tile-renderer.js',
-        from: 'offscreen_w > CANVAS_MAX_SIDE || offscreen_h > CANVAS_MAX_SIDE ||',
-        to: '',
+        from: 'if (offscreen_w >= CANVAS_MAX_SIDE || offscreen_h >= CANVAS_MAX_SIDE ||',
+        to: 'if (false ||',
         expect: '离屏预渲染单边超限',
     },
     {
@@ -87,8 +94,8 @@ const M = [
     {
         label: 'destroy 不归还瓦片 backing store（等 GC）',
         file: 'modules/canvas/tile-renderer.js',
-        from: '                info.canvas.width = 0;\n                info.canvas.height = 0;',
-        to: '                // mutated: 不释放',
+        from: '        for (const info of this.tileInfos) {\n            if (info.canvas) {\n                if (info.canvas.parentNode) {\n                    info.canvas.parentNode.removeChild(info.canvas);\n                }\n                // 与两个池同口径：摘掉 DOM 只是一半，backing store 必须显式归还，\n                // 否则整页网格的显存要等 GC 才释放（多标签/大文档下就是纹理堆积）。\n                info.canvas.width = 0;\n                info.canvas.height = 0;',
+        to: '        for (const info of this.tileInfos) {\n            if (info.canvas) {\n                if (info.canvas.parentNode) {\n                    info.canvas.parentNode.removeChild(info.canvas);\n                }\n                // mutated: 不释放',
         expect: '清理后所有画布归零',
     },
     {

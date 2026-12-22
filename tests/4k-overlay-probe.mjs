@@ -17,9 +17,11 @@
  *       → 3 笔预览（batch_draw_create_command × 4 段 → handle_flush → handle_end）
  *     外加 1 次平移（锚点矩形位移但**不**调 invalidate_transform），平移后再画 2 笔，
  *     验证「清除时失效锚点 → 下一帧 sync 用新原点」这条兜底仍然成立。
- *   - DPR 变更段（4 次，2↔3）：有内容时 sync_dpr_now 走 _apply_geometry 的
- *     「快照 → 重设像素尺寸 → 回写」。4K 下这一步的字节数正比于 视口×DPR²，
- *     是全探针唯一产生离屏画布与 drawImage 的来源（指标表里有它们，轨迹里就必须有）。
+ *   - DPR 变更段（4 次，2↔3）：sync_dpr_now 走 _apply_geometry 的
+ *     「快照 → 重设像素尺寸 → 回写」，但快照 scratch 只在 新画布 + 内容快照
+ *     ≤ 像素预算 时取用。4K@3 的主画布本身已等于预算（3840×2160×9 =
+ *     74.6M），故只有 2x 的步骤产生离屏画布与 drawImage；这是全探针唯一
+ *     产生离屏画布与 drawImage 的来源（指标表里有它们，轨迹里就必须有）。
  *   - 批注重绘：2 个可见页（另加 1 个不可见页，断言重绘数为 0）× 每页 6 瓦片 × 12 帧，
  *     每页 16 条常量宽 + 8 条变宽笔画（每笔 160 点、每 10 点换一次线宽 → 16 段 run）。
  *     瓦片是 512px 的内容网格，属于页面而不是视口，故网格数与 1080p 探针一致；
@@ -480,13 +482,47 @@ function run_overlay_4k() {
     previewStroke(0);
 
     // DPR 变更段：笔画进行中（flush 后、end 前）改 DPR，走
-    // 「快照 → 重设像素尺寸 → 回写」。有内容才会真的分配离屏快照。
+    // 「快照 → 重设像素尺寸 → 回写」。快照 scratch 只在
+    // 「新画布 + 按内容盒 64px 取整的 scratch ≤ 像素预算」时取用：
+    // 4K@3 的主画布本身已等于预算，那几步一次快照都不会有。
     previewStroke(1, false);
     const snapshotStart = maintenance.length;
     const contentBeforeChanges = boxAtClear();
+    const budget = win.ResolutionController.overlay_pixel_budget();
+
+    // 每一步记录：请求/实际夹取后的 overlay DPR、旧画布尺寸、新画布像素数、
+    // 该步产生的快照/回写操作，以及进入该步时画布上真实存在的设备内容盒
+    // （快照语义的判据；没有快照 = 内容确实丢了，之后不再承载这份内容）。
+    const dprSteps = [];
+    let stepBox = { ...contentBeforeChanges };
+    const recordStep = (want, apply) => {
+        const from = maintenance.length;
+        const oldW = ovCanvas.width, oldH = ovCanvas.height;
+        const boxBefore = { ...stepBox };
+        apply();
+        const ops = maintenance.slice(from);
+        const snaps = ops.filter((m) => m.role === 'snapshot' && m.kind === 'image');
+        const restores = ops.filter((m) => m.role === 'overlay' && m.kind === 'image');
+        dprSteps.push({
+            want, dpr: ov.dpr, oldW, oldH,
+            canvasPx: ovCanvas.width * ovCanvas.height, snaps, restores, boxBefore,
+        });
+        for (const op of restores) {
+            const k = op.src.w > 0 ? op.dest.w / op.src.w : 1;
+            stepBox = box_scale(stepBox, k);
+        }
+        if (!snaps.length) stepBox = make_box();
+    };
+
+    // 语义锚点：先在当前 DPR 上强制走一次几何路径（尺寸与 DPR 都不变），
+    // 保证至少一次快照带着真实内容发生；否则内容一丢，后面的语义断言
+    // （源包含内容、回写 = 源 × k）全都成了空断言。
+    recordStep('anchor', () => ov._apply_geometry(VIEW.w, VIEW.h, ov.dpr, true));
     for (const v of DPR_STEPS) {
-        win.DRAW_CONFIG.overlayDpr = v;
-        ov.sync_dpr_now(frame.scale);
+        recordStep(v, () => {
+            win.DRAW_CONFIG.overlayDpr = v;
+            ov.sync_dpr_now(frame.scale);
+        });
     }
     delete win.DRAW_CONFIG.overlayDpr;
     ov.show();
@@ -500,6 +536,7 @@ function run_overlay_4k() {
 
     return {
         c, traceA, widthsA, maintenance, coverage, dprSection, contentBeforeChanges,
+        dprSteps, budget,
         clarity: {
             ...clarity,
             dpr_after_change: ov.dpr,
@@ -623,41 +660,79 @@ globalThis.Path2D = CountingPath2D;
 
 const A = run_overlay_4k();
 
-// ── A 的语义覆盖断言：清除 ⊇ 内容；快照源 ⊇ 内容；回写目标 = 源 × 缩放比 ──
+// ── A 的语义覆盖 + 严格预算策略断言 ─────────────────────────────────────
+// 策略口径（与源码解耦地重述产品规则）：内容盒 ∩ 旧画布、外放 2px 后按
+// 64px 取整（最小 64）就是需要的 scratch；新画布 + 它 ≤ 预算才允许取快照。
+// 空内容给最小 64×64：即便什么都没有，一块 scratch 也得占这么多。
+function box_need(box, oldW, oldH) {
+    if (box_empty(box)) return { w: 64, h: 64 };
+    const x = Math.max(0, Math.floor(box.x0) - 2);
+    const y = Math.max(0, Math.floor(box.y0) - 2);
+    const x2 = Math.min(oldW, Math.ceil(box.x1) + 2);
+    const y2 = Math.min(oldH, Math.ceil(box.y1) + 2);
+    if (!(x2 > x) || !(y2 > y)) return null;
+    const maxSide = 16384 - 1;   // 物理单边上限：取整不得越过
+    return {
+        w: Math.min(maxSide, Math.max(64, Math.ceil((x2 - x) / 64) * 64)),
+        h: Math.min(maxSide, Math.max(64, Math.ceil((y2 - y) / 64) * 64)),
+    };
+}
+
 function check_overlay_coverage(A) {
     const m = A.maintenance;
-    let badClear = 0, badSrc = 0, badMap = 0, nClear = 0, nImg = 0;
-    // 内容包围盒按时间顺序重放：清除后归零；快照回写后按 k 缩放。
-    // run_overlay_4k 已经记录了每次清除前的内容盒，这里只处理快照段。
+    let badClear = 0, nClear = 0;
+    // 清除 ⊇ 当时的内容盒（run_overlay_4k 已按时间顺序记下每次清除前的盒子）
     for (const item of A.coverage) {
         const op = m[item.at];
         if (!op || op.kind !== 'clear') continue;
         nClear++;
         if (!box_contains(rect_box(op.dev), item.box)) badClear++;
     }
-    let box = { ...A.contentBeforeChanges };
-    for (const op of A.dprSection) {
-        if (op.kind === 'image' && op.role === 'snapshot') {
-            // 快照拷贝：源区域必须包含内容（否则回写时内容已经丢了）
-            if (!box_contains(rect_box(op.src), box)) badSrc++;
-        } else if (op.kind === 'image' && op.role === 'overlay') {
-            nImg++;
-            // 回写：src 是快照的源区域（显式 9 参）或整张快照（隐式 5 参，坐标
-            // 是快照本地的，故不在这里比对）；目标区域必须包含内容按 k 缩放后
-            // 的落点，否则就是区域快照算错偏移（内容被画到别处）。
-            const k = op.src.w > 0 ? op.dest.w / op.src.w : 1;
-            if (!box_contains(rect_box(op.dest), box_scale(box, k))) badMap++;
-            box = box_scale(box, k);
-        }
-    }
     check('每次清除都覆盖此前画出的内容（没有少清/错位清）', badClear === 0 && nClear > 0,
         `(${nClear} 次清除, ${badClear} 次不覆盖)`);
-    check('DPR 变更段每次快照都包含已有内容', badSrc === 0 && nImg === DPR_STEPS.length,
-        `(${nImg} 次回写, ${badSrc} 次漏内容)`);
+
+    // 逐步骤：策略（取/不取）必须与「装不装得下」一致；每次真正发生的
+    // 快照/回写再核对语义（源 ⊇ 内容；目标 = 源 × 缩放比；平滑开启）。
+    let badPolicy = 0, badPair = 0, badSrc = 0, badMap = 0, badSmooth = 0;
+    let taken = 0, skipped = 0, takenWithContent = 0;
+    const policyLog = [];
+    for (const st of A.dprSteps) {
+        const need = box_need(st.boxBefore, st.oldW, st.oldH);
+        const fits = !!need && st.canvasPx + need.w * need.h <= A.budget;
+        const got = st.snaps.length > 0;
+        if (got !== fits) badPolicy++;
+        policyLog.push(`DPR ${st.dpr}: canvas=${st.canvasPx}` +
+            (need ? ` need=${need.w}x${need.h}` : ' need=null') +
+            ` fits=${fits} snapshot=${got}`);
+        if (got) taken++; else skipped++;
+        if (got && !box_empty(st.boxBefore)) takenWithContent++;
+        // 一次快照恰好配一次回写：少了就是未提交笔迹被丢，多了就是重复拷贝。
+        if (st.snaps.length !== st.restores.length) badPair++;
+        for (const op of st.snaps) {
+            // 快照拷贝：源区域必须包含内容（否则回写时内容已经丢了）
+            if (!box_contains(rect_box(op.src), st.boxBefore)) badSrc++;
+        }
+        for (const op of st.restores) {
+            // 回写：目标区域必须包含内容按 k 缩放后的落点，
+            // 否则就是区域快照算错偏移（内容被画到别处）。
+            const k = op.src.w > 0 ? op.dest.w / op.src.w : 1;
+            if (!box_contains(rect_box(op.dest), box_scale(st.boxBefore, k))) badMap++;
+            if (op.smoothing !== true) badSmooth++;
+        }
+    }
+    check('严格预算：快照只在 新画布 + 64px 取整的内容快照 装得下时发生，装不下时一次都不取',
+        badPolicy === 0, `(${badPolicy} 步不符: ${policyLog.join(' | ')})`);
+    check('每次快照都有且只有一次回写', badPair === 0, `(${badPair} 步不成对)`);
+    check('DPR 变更段每次快照都包含已有内容', badSrc === 0, `(${badSrc} 次漏内容)`);
     check('快照回写目标 = 源区域 × 缩放比（区域快照不得错位）', badMap === 0,
         `(${badMap} 次错位)`);
-    check('快照回写保持图像平滑开启（不靠降质量省成本）',
-        A.dprSection.filter((x) => x.role === 'overlay' && x.kind === 'image').every((x) => x.smoothing === true));
+    check('快照回写保持图像平滑开启（不靠降质量省成本）', badSmooth === 0,
+        `(${badSmooth} 次关平滑)`);
+    // 两条方向都要有，否则策略或语义有一半没被测：
+    // 4K@3 主画布 = 预算，必须跳过；DPR 2 与锚点必须真的取快照。
+    check('严格预算确实跳过了至少一步（策略真的被测）', skipped > 0, `(skipped=${skipped})`);
+    check('至少一次快照带着真实内容（语义真的被测）', takenWithContent > 0,
+        `(taken=${taken}, 带内容=${takenWithContent})`);
 }
 
 check_overlay_coverage(A);

@@ -120,7 +120,7 @@ const M = [
   {
     label: '收尾解析什么都不做（可见页永远等下一次交互）',
     expect: '收尾：可见空页 0 已解析',
-    from: '        for (const i of [...pending]) {',
+    from: '        for (const i of pending) {',
     to: '        for (const i of []) {',
   },
   {
@@ -140,6 +140,39 @@ const M = [
     expect: '第一次加载的笔迹',
     from: '        page_data.tile_renderer._strokeHistoryRef = page_data.stroke_history;',
     to: '        page_data.tile_renderer._strokeHistoryRef = [];',
+  },
+  // ── 跨页瓦片预算（layout.js） ──
+  {
+    label: '空笔迹出口不执行跨页预算（漏掉一半增长点）',
+    expect: '两条出口都执行跨页预算',
+    from: '            this._enforce_annotation_canvas_budget?.(page_index);\n'
+      + '            this._enforce_canvas_budget?.();\n'
+      + '            return;',
+    to: '            return;',
+  },
+  {
+    label: '批注瓦片不按档位预算设单页上限',
+    expect: '批注瓦片按档位预算设单页硬上限',
+    from: '            maxBytes: this._canvas_budget_bytes,\n',
+    to: '',
+  },
+  {
+    label: '跨页预算不排除当前正在渲染的页',
+    expect: '排除当前渲染页：不回收它',
+    from: '            if (h.pd.is_visible || h.i === center || h.i === exclude_index) continue;',
+    to: '            if (h.pd.is_visible || h.i === center) continue;',
+  },
+  {
+    label: '跨页预算连可见/活动页也回收（白屏）',
+    expect: '可见/活动页永不主动回收',
+    from: '            if (h.pd.is_visible || h.i === center || h.i === exclude_index) continue;',
+    to: '            if (h.i === exclude_index) continue;',
+  },
+  {
+    label: '跨页预算把零字节页也当候选（懒分配空网格白跑）',
+    expect: '零字节页不参与回收',
+    from: '            if (bytes <= 0) continue;',
+    to: '',
   },
 ];
 
@@ -177,6 +210,94 @@ for (const m of M) {
     console.log(out.split('\n').filter((l) => l.startsWith('FAIL')).slice(0, 3)
       .map((l) => '        ' + l).join('\n'));
   }
+}
+
+// ===== 真实 TileRenderer 的懒分配变异（VP_APP_SRC 指向临时副本） =====
+// 与上面同理：只在 os.tmpdir() 的副本上改文件，仓库源码只读。
+const APP_TMP = path.join(tmpDir, 'app');
+fs.mkdirSync(path.join(APP_TMP, 'modules/canvas'), { recursive: true });
+for (const rel of ['modules/canvas/tile-renderer.js', 'modules/canvas/resolution-controller.js']) {
+  fs.copyFileSync(path.join('src', rel), path.join(APP_TMP, rel));
+}
+const TILE_PATH = path.join(APP_TMP, 'modules/canvas/tile-renderer.js');
+const TILE_ORIG = fs.readFileSync(TILE_PATH, 'utf8');
+const READER_CLEAN = path.join(tmpDir, 'reader-clean.js');
+fs.writeFileSync(READER_CLEAN, ORIG, 'utf8');
+
+const TILE_M = [
+  {
+    label: '懒分配 resize_grid 仍同步读可见集（强制布局）',
+    expect: '懒分配：init 不读页面布局',
+    from: '        let visibleKeys = null;',
+    to: '        let visibleKeys = this.get_visible_keys();',
+  },
+  {
+    label: '空块的 dpr 不符仍把 needChange 顶成 true（每帧空转 rAF）',
+    expect: '空块不触发 DPR 重建 rAF',
+    from: `            if (!info.canvas) {
+                info.dpr = targetDpr;
+                continue;
+            }`,
+    to: `            if (false) {
+                info.dpr = targetDpr;
+                continue;
+            }`,
+  },
+  {
+    label: '首次分配仍用旧意图（1x 建完立刻重分配重画）',
+    expect: '首次分配按目标 DPR',
+    from: '        const target = (dpr > 0) ? dpr : this._calc_target_dpr(this._lastScale || 1);',
+    to: '        const target = (dpr > 0) ? dpr : (info.dpr || 1);',
+  },
+  {
+    label: '空块 idle 回收也算「回收成功」（白跑 rebuild + 分片）',
+    expect: '空块回收不触发 rebuild',
+    from: `                            info.dpr = 1;
+                            continue;`,
+    to: `                            this._recreate_tile(info, 1, true);
+                            anyShrunk = true;
+                            continue;`,
+  },
+  {
+    label: '空块标脏仍排 idle 分片（每片都空转）',
+    expect: '空块标脏不排 idle 分片',
+    from: `            if (!info.canvas) continue;
+            if (this.dirty.has(info.key) && !justHandledKeys.has(info.key)) {`,
+    to: `            if (this.dirty.has(info.key) && !justHandledKeys.has(info.key)) {`,
+  },
+];
+
+for (const m of TILE_M) {
+  const hits = TILE_ORIG.split(m.from).length - 1;
+  if (hits !== 1) {
+    fail++;
+    console.log('FAIL  [' + m.label + '] 锚点出现 ' + hits + ' 次（必须恰好 1 次）');
+    continue;
+  }
+  const mutated = TILE_ORIG.replace(m.from, m.to);
+  if (mutated === TILE_ORIG) { fail++; console.log('FAIL  [' + m.label + '] 空操作变异'); continue; }
+  fs.writeFileSync(TILE_PATH, mutated, 'utf8');
+
+  let out = '';
+  try {
+    out = execFileSync(process.execPath, [HARNESS], {
+      cwd: process.cwd(), encoding: 'utf8', timeout: 120000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, READER_SRC: READER_CLEAN, VP_APP_SRC: APP_TMP },
+    });
+  } catch (e) {
+    out = (e.stdout || '') + (e.stderr || '');
+  }
+
+  const caught = out.split('\n').some((l) => l.startsWith('FAIL') && l.includes(m.expect));
+  if (caught) { pass++; console.log('PASS  ' + m.label + '   → ' + m.expect); }
+  else {
+    fail++;
+    console.log('FAIL  [' + m.label + '] 没抓到（预期 ' + m.expect + '）');
+    console.log(out.split('\n').filter((l) => l.startsWith('FAIL')).slice(0, 3)
+      .map((l) => '        ' + l).join('\n'));
+  }
+  fs.writeFileSync(TILE_PATH, TILE_ORIG, 'utf8');
 }
 
 fs.rmSync(tmpDir, { recursive: true, force: true });

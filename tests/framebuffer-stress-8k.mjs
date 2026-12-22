@@ -21,10 +21,12 @@
  *
  * 场景（每个 DPR 档位一个独立的 world，峰值字节在该 world 内统计）：
  *   A. 8K 覆盖层：attach 到 7680×4320，先画角落一小簇再画满全视口，DPR 反复变更。
- *      角落阶段快照 scratch 必须只按内容包围盒分配；满幅阶段 scratch 不得超过
- *      画布尺寸（+64px 取整）与物理上限；scratch 全程只有一张。
- *      另断言：8K 下 overlayDpr=6 会被像素预算压回，8K@DPR3/2.5 会被物理上限压住
- *      而不是拿到黑画布。
+ *      角落阶段在装得下的 DPR（1x）上快照 scratch 必须只按内容包围盒分配；
+ *      满幅阶段 scratch 不得超过画布尺寸（+64px 取整）与物理上限；scratch 全程
+ *      只有一张。预算填满的 DPR（8K 上是 1.5x，主画布本身 = 预算）必须严格跳过
+ *      快照并归还 scratch，峰值不得超过预算。
+ *      另断言：8K 下 overlayDpr=6 会被像素预算压回，8K@DPR3/2.5 会被像素预算
+ *      （1.5x，比物理上限更紧）压住而不是拿到黑画布。
  *   B. 1000 笔混合笔画（常量宽 / 变宽 16 段 run / 擦除 / 单点 / 2000 点超长）
  *      分布在 3 个页面实例上：
  *        - 每页整页光栅化一遍：每笔恰好被渲染一次（变宽笔 = 16 个 run）；
@@ -134,7 +136,21 @@ function make_world() {
                 const next = rec.w * rec.h * 4;
                 world.liveBytes += next - rec.bytes;
                 rec.bytes = next;
+                // 历史峰值尺寸：scratch 可能在预算检查里被归还（宽高置 0），
+                // 只看当前值会让「是否曾按内容包围盒分配」变成永真断言。
+                if (rec.w > (rec.maxW || 0)) rec.maxW = rec.w;
+                if (rec.h > (rec.maxH || 0)) rec.maxH = rec.h;
                 if (world.liveBytes > world.peakBytes) world.peakBytes = world.liveBytes;
+                // 覆盖层 + 快照 scratch 的**峰值**：scratch 只是复用优化，源码允许它
+                // 在几何变更期间短暂存在、稳态超预算即归还。预算公式必须按峰值推导，
+                // 否则一次合法的满幅快照就会顶穿按结束时快照算出来的上限。
+                if (rec.kind === 'overlay' || rec.kind === 'overlay-snapshot') {
+                    let sum = 0;
+                    for (const x of world.canvases) {
+                        if (x.kind === 'overlay' || x.kind === 'overlay-snapshot') sum += x.w * x.h;
+                    }
+                    if (sum > (world.peakOverlayScratchPx || 0)) world.peakOverlayScratchPx = sum;
+                }
             };
             const canvas = {
                 __rec: rec,
@@ -436,49 +452,86 @@ function run_overlay_stress(world, clock, displayDpr) {
         bd.batch_draw_handle_flush();
     };
 
-    eq(`8K@${displayDpr}: 覆盖层 attach DPR = 显示 DPR`, ov.dpr, displayDpr);
-    eq(`8K@${displayDpr}: 覆盖层 backing = 视口 × DPR`,
+    // 覆盖层像素预算（2026-12）是**硬上限**：DPR = min(显示 DPR, 预算允许的最大
+    // 倍率)，不再有「不压到显示 DPR 以下」的清晰度下限。8K 视口（7680×4320）
+    // 下预算只允许 1.5x（11520×6480 = 74,649,600 px）——这是产品口径，写死在此，
+    // 从源码常量推导会让预算被放大时探针跟着放大（自我实现）。
+    const POLICY_8K_OVERLAY_DPR = 1.5;
+    const budgetMax0 = Math.sqrt(RC.overlay_pixel_budget() / (VIEW.w * VIEW.h));
+    eq('8K 视口下像素预算允许的最大倍率', budgetMax0, POLICY_8K_OVERLAY_DPR);
+    const expectedAttachDpr = Math.min(displayDpr, POLICY_8K_OVERLAY_DPR);
+    eq(`8K@${displayDpr}: 覆盖层 attach DPR = min(显示 DPR, 像素预算)`, ov.dpr, expectedAttachDpr);
+    eq(`8K@${displayDpr}: 覆盖层 backing = 视口 × 该 DPR`,
         canvas.width + 'x' + canvas.height,
-        Math.ceil(VIEW.w * displayDpr) + 'x' + Math.ceil(VIEW.h * displayDpr));
+        Math.ceil(VIEW.w * expectedAttachDpr) + 'x' + Math.ceil(VIEW.h * expectedAttachDpr));
 
-    // A1. 角落一小簇 → 快照 scratch 必须只按内容包围盒分配
+    // A1. 角落一小簇 → 在装得下的 DPR 上快照 scratch 必须只按内容包围盒分配
     world.set_kind('overlay-snapshot');   // 此环境里之后新建的画布只有快照 scratch
     const snapshots0 = world.canvases.filter((r) => r.kind === 'overlay-snapshot').length;
+    const snapCount = () => world.canvases.filter((r) => r.kind === 'overlay-snapshot').length;
     flush(20, (t) => 30 + t * 60, (t) => 40 + t * 40);
     const bbox = ov._contentDevice ? { ...ov._contentDevice } : null;
-    win.DRAW_CONFIG.overlayDpr = displayDpr === 1 ? 2 : 1;   // 保证真的变一次 DPR
-    ov.sync_dpr_now(1);
-    const scratch = ov._snapshotCanvas;
+    // 先在装得下的 DPR（1x）上强制走一次几何路径：8K 上预算只允许 1.5x，
+    // attach 时可能已经站在 1.5x（主画布 = 预算），那里不可能取快照。
+    ov._apply_geometry(VIEW.w, VIEW.h, 1, true);
+    // 稳态预算检查可能已归还 scratch，所以看它**历史峰值**尺寸：
+    // 它证明 scratch 曾经只按内容包围盒分配。
+    const snapRec = world.canvases.filter((r) => r.kind === 'overlay-snapshot').at(-1);
     check(`8K@${displayDpr}: 覆盖层快照 scratch 只按内容包围盒分配`,
-        !!scratch && !!bbox &&
-        scratch.width < canvas.width / 4 && scratch.height < canvas.height / 4,
-        scratch ? `scratch=${scratch.width}x${scratch.height} canvas=${canvas.width}x${canvas.height}` : '无 scratch');
+        !!snapRec && (snapRec.maxW || 0) > 0 && (snapRec.maxH || 0) > 0 && !!bbox &&
+        snapRec.maxW < canvas.width / 4 && snapRec.maxH < canvas.height / 4,
+        snapRec ? `scratch=${snapRec.maxW}x${snapRec.maxH} canvas=${canvas.width}x${canvas.height}` : '无 scratch');
     check(`8K@${displayDpr}: 快照 scratch 全程只有一张（按实例复用）`,
-        world.canvases.filter((r) => r.kind === 'overlay-snapshot').length === snapshots0 + 1,
-        `created=${world.canvases.filter((r) => r.kind === 'overlay-snapshot').length - snapshots0}`);
+        snapCount() === snapshots0 + 1, `created=${snapCount() - snapshots0}`);
 
-    // A2. 画满整个视口 → 快照区域可达整张画布，但必须仍在物理上限内且不新建 scratch
+    // A1b. 预算填满的 DPR（8K 上 = 1.5x）：主画布本身已等于预算，
+    // 任何 scratch 都会越界 → 必须严格跳过快照，并归还已有 scratch。
+    const snapsBeforeStrict = snapCount();
+    world.peakOverlayScratchPx = 0;   // 严格段从零计峰
+    ov._apply_geometry(VIEW.w, VIEW.h, POLICY_8K_OVERLAY_DPR, true);
+    check(`8K@${displayDpr}: 预算填满的 DPR 下主画布单独等于预算`,
+        canvas.width * canvas.height === RC.overlay_pixel_budget(),
+        `canvas=${canvas.width}x${canvas.height} budget=${RC.overlay_pixel_budget()}`);
+    check(`8K@${displayDpr}: 预算填满的 DPR 不新建快照画布`,
+        snapCount() === snapsBeforeStrict, `created=${snapCount() - snapsBeforeStrict}`);
+    check(`8K@${displayDpr}: 预算填满的 DPR 归还 scratch（_snapshotCanvas 为 null 或 0×0）`,
+        !ov._snapshotCanvas || ov._snapshotCanvas.width * ov._snapshotCanvas.height === 0,
+        ov._snapshotCanvas ? `scratch=${ov._snapshotCanvas.width}x${ov._snapshotCanvas.height}` : 'null');
+    // 峰值口径：这一步之前主画布已经占满预算，若还并存一块 scratch，
+    // 峰值必然越界（稳态检查可能在之后才归还，掩盖不了峰值）。
+    check(`8K@${displayDpr}: 严格段峰值不超过像素预算（没有再并存一块 scratch）`,
+        (world.peakOverlayScratchPx || 0) <= RC.overlay_pixel_budget(),
+        `peak=${world.peakOverlayScratchPx} budget=${RC.overlay_pixel_budget()}`);
+
+    // A2. 画满整个视口 → 在装得下的 DPR（1x）上快照区域可达整张画布，
+    // 但必须仍在物理上限内；随后切到预算填满的 DPR，必须严格跳过。
+    ov._apply_geometry(VIEW.w, VIEW.h, 1, true);   // 先回 1x，内容才按 1x 记账
     flush(400, (t) => t * VIEW.w, (t) => (t * 7 % 1) * VIEW.h);
-    win.DRAW_CONFIG.overlayDpr = displayDpr;
-    ov.sync_dpr_now(1);
-    win.DRAW_CONFIG.overlayDpr = displayDpr === 1 ? 2 : 1;
-    ov.sync_dpr_now(1);
+    ov._apply_geometry(VIEW.w, VIEW.h, 1, true);   // 满幅内容 → 满幅快照
     const scratch2 = ov._snapshotCanvas;
-    // 覆盖层 DPR 的上界：显示 DPR 与软预算（8K 上是 1.5）取大，物理上限另算。
-    const dprCap = Math.min(
-        Math.max(displayDpr, Math.sqrt(RC.MAX_OVERLAY_PIXELS / (VIEW.w * VIEW.h))),
-        Math.min((HARD_MAX_SIDE - 1) / VIEW.w, Math.sqrt(HARD_MAX_AREA / (VIEW.w * VIEW.h))));
     check(`8K@${displayDpr}: 满幅快照 scratch 不越过物理上限`,
         !!scratch2 && scratch2.width <= HARD_MAX_SIDE && scratch2.height <= HARD_MAX_SIDE &&
         scratch2.width * scratch2.height <= HARD_MAX_AREA,
         scratch2 ? `scratch=${scratch2.width}x${scratch2.height}` : '无 scratch');
     check(`8K@${displayDpr}: 满幅快照 scratch 不超过覆盖层尺寸 + 64px 取整`,
-        !!scratch2 && scratch2.width <= Math.ceil(VIEW.w * dprCap) + 64 &&
-        scratch2.height <= Math.ceil(VIEW.h * dprCap) + 64,
-        scratch2 ? `scratch=${scratch2.width}x${scratch2.height} cap=${dprCap}` : '');
+        !!scratch2 && scratch2.width <= Math.ceil(VIEW.w * 1) + 64 &&
+        scratch2.height <= Math.ceil(VIEW.h * 1) + 64,
+        scratch2 ? `scratch=${scratch2.width}x${scratch2.height}` : '');
     check(`8K@${displayDpr}: 快照 scratch 全程只有一张（按实例复用）`,
-        world.canvases.filter((r) => r.kind === 'overlay-snapshot').length === snapshots0 + 1,
-        `created=${world.canvases.filter((r) => r.kind === 'overlay-snapshot').length - snapshots0}`);
+        snapCount() === snapshots0 + 1, `created=${snapCount() - snapshots0}`);
+
+    // 再切到预算填满的 DPR：满幅 scratch 必须被归还，且不新建。
+    const snapsBeforeFill = snapCount();
+    world.peakOverlayScratchPx = 0;
+    ov._apply_geometry(VIEW.w, VIEW.h, POLICY_8K_OVERLAY_DPR, true);
+    check(`8K@${displayDpr}: 满幅 scratch 在预算填满时归零`,
+        !ov._snapshotCanvas || ov._snapshotCanvas.width * ov._snapshotCanvas.height === 0,
+        ov._snapshotCanvas ? `scratch=${ov._snapshotCanvas.width}x${ov._snapshotCanvas.height}` : 'null');
+    check(`8K@${displayDpr}: 预算填满的 DPR 不再新建快照画布（满幅后）`,
+        snapCount() === snapsBeforeFill, `created=${snapCount() - snapsBeforeFill}`);
+    check(`8K@${displayDpr}: 满幅后严格段峰值不超过像素预算`,
+        (world.peakOverlayScratchPx || 0) <= RC.overlay_pixel_budget(),
+        `peak=${world.peakOverlayScratchPx} budget=${RC.overlay_pixel_budget()}`);
 
     // A3. 像素预算：显式 6x 在 8K 上必须被压回，而不是真的按 6x 分配
     win.DRAW_CONFIG.overlayDpr = 6;
@@ -488,6 +541,12 @@ function run_overlay_stress(world, clock, displayDpr) {
     check(`8K@${displayDpr}: 覆盖层像素预算生效（6x 被压回）`,
         clamped < raw && clamped <= Math.max(displayDpr, budgetMax) + 1e-9,
         `raw=${raw} clamped=${clamped} budgetMax=${budgetMax}`);
+    // 稳态硬上限：主画布 + 快照 scratch 不得超过预算（源码在 _apply_geometry
+    // 末尾归还超预算的 scratch）。峰值另计，见 make_world 的记账。
+    const steadyPx = canvas.width * canvas.height +
+        (ov._snapshotCanvas ? ov._snapshotCanvas.width * ov._snapshotCanvas.height : 0);
+    check(`8K@${displayDpr}: 稳态覆盖层 + scratch ≤ 像素预算`,
+        steadyPx <= RC.overlay_pixel_budget(), `${steadyPx} > ${RC.overlay_pixel_budget()}`);
     delete win.DRAW_CONFIG.overlayDpr;
     // 刻意不在这里 destroy：覆盖层要与后面的 1000 笔 / 多图**同时**常驻，
     // 峰值字节才是同一时刻的总和，而不是各阶段的最大值。
@@ -497,15 +556,18 @@ function run_overlay_stress(world, clock, displayDpr) {
 function finish_overlay(world, run, displayDpr) {
     run.ov.destroy();
     const snaps = world.canvases.filter((r) => r.kind === 'overlay-snapshot');
+    // _snapshotCanvas 在构造器里显式初始化为 null，destroy 后必须回到 null
+    // （不是留一个 0×0 的对象）：下一次 attach 会把残留对象当成可复用 scratch。
+    // estimate_bytes 是公开口径，它归零同时证明主画布与 scratch 都没漏。
     check(`8K@${displayDpr}: 覆盖层 destroy 后画布与快照 scratch 都归零`,
         run.canvas.width === 0 && run.canvas.height === 0 && run.ov._snapshotCanvas === null &&
-        snaps.every((r) => r.w * r.h === 0),
+        run.ov.estimate_bytes() === 0 && snaps.every((r) => r.w * r.h === 0),
         `canvas=${run.canvas.width}x${run.canvas.height} scratch=${run.ov._snapshotCanvas} ` +
-        `snaps=${snaps.map((r) => r.w + 'x' + r.h).join(',')}`);
+        `estimate=${run.ov.estimate_bytes()} snaps=${snaps.map((r) => r.w + 'x' + r.h).join(',')}`);
 }
 
 /**
- * 8K@DPR3（以及 2.5）在物理上放不下：必须被压到上限以下，
+ * 8K@DPR3（以及 2.5）放不下：像素预算（1.5x）比物理上限还紧，必须被压到预算以下，
  * 宁可低于显示 DPR 也不能拿一张黑画布。
  */
 function run_overlay_hard_limit(world, clock, displayDpr) {
@@ -524,9 +586,15 @@ function run_overlay_hard_limit(world, clock, displayDpr) {
     check(`8K@${displayDpr}: 覆盖层 DPR 落在步进网格上`,
         Math.abs(ov.dpr / step - Math.round(ov.dpr / step)) < 1e-6, `dpr=${ov.dpr} step=${step}`);
     check(`8K@${displayDpr}: 覆盖层不因物理上限退化为 0/黑画布`, ov.dpr >= 1, `dpr=${ov.dpr}`);
-    check(`8K@${displayDpr}: 取到上限下最大的步进档（不是无谓地更低）`,
-        ov.dpr === Number((Math.floor((hardMax + 1e-6) / step) * step).toFixed(3)),
-        `dpr=${ov.dpr} want=${Math.floor((hardMax + 1e-6) / step) * step}`);
+    // 有效上限 = min(物理上限, 像素预算)。8K 上预算硬上限是 1.5x（产品口径，
+    // 见 run_overlay_stress），比物理上限（单边决定 ≈2.13x）更紧，所以必须落在
+    // 1.5，而不是按物理上限取 2.0。
+    const budgetMax = Math.sqrt(RC.overlay_pixel_budget() / (VIEW.w * VIEW.h));
+    const capMax = Math.min(hardMax, 1.5);
+    const wantDpr = Number((Math.floor((capMax + 1e-6) / step) * step).toFixed(3));
+    check(`8K@${displayDpr}: 取到（像素预算 ∩ 物理上限）下最大的步进档（不是无谓地更低）`,
+        ov.dpr === wantDpr,
+        `dpr=${ov.dpr} want=${wantDpr} hardMax=${hardMax.toFixed(4)} budgetMax=${budgetMax.toFixed(4)}`);
     check(`8K@${displayDpr}: 画布尺寸在单边与面积上限内`,
         canvas.width <= HARD_MAX_SIDE && canvas.height <= HARD_MAX_SIDE &&
         canvas.width * canvas.height <= HARD_MAX_AREA,
@@ -894,7 +962,8 @@ async function run_run_quota(world, clock) {
 // ══════════════════════════════════════════════════════════════════════════
 function budget_px(tier, overlayAndScratchPx) {
     // 场景里同时常驻的组件各自的上限（按源码里的常量推导，不是实测值）：
-    //   - 覆盖层 + 快照 scratch（实测值，单张 scratch、已断言不越物理上限）
+    //   - 覆盖层 + 快照 scratch 的**峰值**（实测值；scratch 是临时缓冲，源码允许
+    //     它在几何变更期间短暂存在，稳态超预算即归还。按结束时的快照算会低估）
     //   - 3 页 × 12 瓦片 × (512 × tier)² 的瓦片层
     //   - 3 页 × 12 瓦片 × (512 × tier)² 的底图缓存
     //   - 3 张页面位图（整页 raster）
@@ -915,7 +984,8 @@ async function main() {
         const orderLog = [];
 
         const overlayRun = run_overlay_stress(world, clock, tier);
-        const overlayAndScratchPx = world.liveBytes / 4;   // 覆盖层 + scratch 已入账
+        // 覆盖层 + 快照 scratch 的峰值（单位：像素；scratch 是临时缓冲，见 make_world 的记账）。
+        const overlayAndScratchPx = world.peakOverlayScratchPx || 0;
 
         const pages = make_pages();
         const pageRuns = [];

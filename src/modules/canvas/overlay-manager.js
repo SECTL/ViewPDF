@@ -55,6 +55,10 @@ class OverlayManager {
         // 4K 下整张覆盖层是 33~75M 像素（132~298MB），而一笔预览只有几万像素，
         // 全画布拷贝与回写纯属把最大的一张纹理来回搬。
         this._contentDevice = null;
+        // 快照 scratch：只在「主画布 + 快照 ≤ 像素预算」时取用；装不下时宁可
+        // 这一帧不保留预览内容（batch-draw 下一帧按脏区重画），也不让两块整
+        // 覆盖层同时常驻。显式初始化为 null，判断与 destroy 断言才有稳定语义。
+        this._snapshotCanvas = null;
 
         // sync_transform 写下的设备空间变换（scale*dpr 与原点），
         // 供 clear / 内容包围盒折算复用，避免每帧重读覆盖层自身矩形。
@@ -188,6 +192,25 @@ class OverlayManager {
     }
 
     /**
+     * 展示尺寸的健壮化：非有限 / 非正数一律回落到 1，荒谬巨大值钳到 1e6。
+     * 曾经 NaN 会一路写进 canvas.width（赋 NaN 得到 0），整张覆盖层静默失效。
+     */
+    _sanitize_dim(v) {
+        const n = Math.round(Number(v));
+        if (!Number.isFinite(n) || n <= 0) return 1;
+        return Math.min(n, 1e6);
+    }
+
+    /**
+     * 本实例常驻的全部像素缓冲字节（覆盖层画布 + 快照 scratch）。
+     * 快照 scratch 是第二张整覆盖层量级的画布，只算主画布会低估一倍。
+     */
+    estimate_bytes() {
+        const px = (c) => (c && c.width > 0 && c.height > 0 ? c.width * c.height * 4 : 0);
+        return px(this.canvas) + px(this._snapshotCanvas);
+    }
+
+    /**
      * 应用展示尺寸与 DPR —— **改写画布像素尺寸的唯一实现**。
      *
      * canvas.width/height 一经赋值内容即被清空，故先把旧内容转成快照、改完
@@ -196,54 +219,85 @@ class OverlayManager {
      *   - 逻辑尺寸也变了：按 1:1 回写。此时平移量（锚点）与缩放都已不同，
      *     拉伸只会让未提交的笔迹先变形一次；等比原样保留至少形状是对的，
      *     下一帧的增量绘制会补齐。
+     *
+     * 像素尺寸在这里再做一次最终夹取（controller.clamp_overlay_dpr）：
+     * 预算是硬上限，任何调用方绕过 calc_overlay_dpr 也不能让它溢出。
      * @param {number} displayW/displayH 展示尺寸（CSS 像素）
      * @param {number} newDpr 目标 DPR
      * @param {boolean} [force] 同尺寸同 DPR 时是否仍然重设（attach 用）
      * @returns {boolean} 是否真的改动了画布
      */
     _apply_geometry(displayW, displayH, newDpr, force = false) {
-        const w = Math.max(1, Math.round(displayW));
-        const h = Math.max(1, Math.round(displayH));
+        const w = this._sanitize_dim(displayW);
+        const h = this._sanitize_dim(displayH);
+        const res = this._res();
+        let dpr = (Number.isFinite(newDpr) && newDpr > 0) ? newDpr : 1;
+        if (res && typeof res.clamp_overlay_dpr === 'function') {
+            dpr = res.clamp_overlay_dpr(dpr, w, h);
+        }
         const prevW = this._displayW;
         const prevH = this._displayH;
-        const unchanged = !force && w === prevW && h === prevH && newDpr === this.dpr;
+        const unchanged = !force && w === prevW && h === prevH && dpr === this.dpr;
         this._displayW = w;
         this._displayH = h;
         if (unchanged) return false;      // 无变化：resize 只会白清空一次
-        if (!this.canvas) { this.dpr = newDpr; return false; }
+        if (!this.canvas) { this.dpr = dpr; return false; }
 
         const sizeChanged = (w !== prevW || h !== prevH);
         const oldPixelW = this.canvas.width;
         const oldPixelH = this.canvas.height;
+
+        // 目标画布像素数（严格口径）：预算由控制器给，物理上限控制器也夹过。
+        const newPixelW = Math.max(1, Math.ceil(w * dpr));
+        const newPixelH = Math.max(1, Math.ceil(h * dpr));
+        const budget = (res && typeof res.overlay_pixel_budget === 'function')
+            ? res.overlay_pixel_budget() : Infinity;
+        // 硬预算在任何**时刻**都成立，不只稳态：放大后的主画布与旧快照 scratch
+        // 不得同时越过预算。旧 scratch 装不下就先归还，再决定要不要新快照。
+        if (this._snapshotCanvas) {
+            const scratchPx = this._snapshotCanvas.width * this._snapshotCanvas.height;
+            if (scratchPx > 0 && newPixelW * newPixelH + scratchPx > budget) {
+                this._snapshotCanvas.width = 0;
+                this._snapshotCanvas.height = 0;
+            }
+        }
 
         // 快照只取「已画内容」所在区域，而不是整张覆盖层：
         // 4K 下整张是 33~75M 像素，一笔预览只有几万像素；全画布快照等于把
         // 最大的一张纹理再分配一遍、再拷贝一遍、再回写一遍。
         // 快照画布按区域尺寸复用同一张 scratch（_snapshotCanvas），区域不变时
         // 连 width/height 都不写（写一次就是一次 backing store 重分配）。
+        // 内存硬上限：快照是本操作内的临时缓冲，允许短暂存在（内容不闪断），
+        // 但稳态是否保留由方法末尾的预算检查决定（超预算立刻归还）。
         let snapshot = null;
         let snapRect = null;
         if (this.ctx && !this._idleHidden && oldPixelW > 0 && oldPixelH > 0) {
             snapRect = this._snapshot_rect(oldPixelW, oldPixelH);
             if (snapRect) {
-                if (!this._snapshotCanvas) this._snapshotCanvas = document.createElement('canvas');
-                snapshot = this._snapshotCanvas;
                 // 只增不减：区域在一笔之内会逐帧变大，按 64px 取整后一张 scratch
                 // 通常只分配一次；写 width/height 就是一次 backing store 重分配。
-                const needW = Math.max(64, Math.ceil(snapRect.w / 64) * 64);
-                const needH = Math.max(64, Math.ceil(snapRect.h / 64) * 64);
-                if (snapshot.width < needW) snapshot.width = needW;
-                if (snapshot.height < needH) snapshot.height = needH;
-                const snapCtx = snapshot.getContext('2d');
-                snapCtx.clearRect(0, 0, snapRect.w, snapRect.h);
-                snapCtx.drawImage(this.canvas, snapRect.x, snapRect.y, snapRect.w, snapRect.h,
-                    0, 0, snapRect.w, snapRect.h);
+                // 取整不得越过物理单边上限（16384 是黑画布）：宁可少取整几像素。
+                const maxSide = ((res && res.MAX_CANVAS_SIDE) || 16384) - 1;
+                const needW = Math.min(maxSide, Math.max(64, Math.ceil(snapRect.w / 64) * 64));
+                const needH = Math.min(maxSide, Math.max(64, Math.ceil(snapRect.h / 64) * 64));
+                // 主画布 + 快照会超预算：不取快照。宁可让预览笔迹闪一帧
+                // （batch-draw 下一帧按脏包围盒重画），也不让两块整覆盖层并存。
+                if (newPixelW * newPixelH + needW * needH <= budget) {
+                    if (!this._snapshotCanvas) this._snapshotCanvas = document.createElement('canvas');
+                    snapshot = this._snapshotCanvas;
+                    if (snapshot.width < needW) snapshot.width = needW;
+                    if (snapshot.height < needH) snapshot.height = needH;
+                    const snapCtx = snapshot.getContext('2d');
+                    snapCtx.clearRect(0, 0, snapRect.w, snapRect.h);
+                    snapCtx.drawImage(this.canvas, snapRect.x, snapRect.y, snapRect.w, snapRect.h,
+                        0, 0, snapRect.w, snapRect.h);
+                }
             }
         }
 
-        this.dpr = newDpr;
-        this.canvas.width = Math.ceil(w * newDpr);
-        this.canvas.height = Math.ceil(h * newDpr);
+        this.dpr = dpr;
+        this.canvas.width = newPixelW;
+        this.canvas.height = newPixelH;
         this.canvas.style.width = w + 'px';
         this.canvas.style.height = h + 'px';
         // 几何（含像素尺寸/位置）已变，覆盖层自身视口矩形缓存立即失效，
@@ -286,6 +340,16 @@ class OverlayManager {
                     x0: this._contentDevice.x0 * kx, y0: this._contentDevice.y0 * ky,
                     x1: this._contentDevice.x1 * kx, y1: this._contentDevice.y1 * ky,
                 };
+            }
+        }
+
+        // 稳态硬上限：主画布 + 快照 scratch 不得超过预算。scratch 只是复用优化，
+        // 放不下就显式归还（下次需要时再分配），绝不让它把覆盖层总量顶出预算。
+        if (this._snapshotCanvas) {
+            const scratchPx = this._snapshotCanvas.width * this._snapshotCanvas.height;
+            if (this.canvas.width * this.canvas.height + scratchPx > budget) {
+                this._snapshotCanvas.width = 0;
+                this._snapshotCanvas.height = 0;
             }
         }
 

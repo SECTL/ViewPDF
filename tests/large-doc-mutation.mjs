@@ -198,14 +198,14 @@ const MUTATIONS = [
 
     // ────────── 3. 画布面积预算 ──────────
     {
-        label: '面积预算候选收集从 keep 窗口改成全表',
+        label: '面积预算候选收集退回全表扫描（不再走有瓦片的页索引）',
         file: 'modules/pdf/document_reader.js',
-        anchor: 'const lo = Math.max(0, center - this._wrapper_keep_distance);\n        const hi = Math.min(pages.length - 1, center + this._wrapper_keep_distance);\n        const max_bytes = this._canvas_budget_bytes || 192 * 1024 * 1024;\n        let total = 0;\n        const candidates = [];\n        for (let i = lo; i <= hi; i++) {',
+        anchor: 'const index = this._pages_with_tiles instanceof Set ? this._pages_with_tiles : null;',
         edits: [{
-            from: 'const lo = Math.max(0, center - this._wrapper_keep_distance);\n        const hi = Math.min(pages.length - 1, center + this._wrapper_keep_distance);\n        const max_bytes = this._canvas_budget_bytes || 192 * 1024 * 1024;\n        let total = 0;\n        const candidates = [];\n        for (let i = lo; i <= hi; i++) {',
-            to: 'const lo = 0;\n        const hi = pages.length - 1;\n        const max_bytes = this._canvas_budget_bytes || 192 * 1024 * 1024;\n        let total = 0;\n        const candidates = [];\n        for (let i = lo; i <= hi; i++) {',
+            from: 'const index = this._pages_with_tiles instanceof Set ? this._pages_with_tiles : null;',
+            to: 'const index = null;',
         }],
-        expect: /面积预算的候选收集限定在 keep 窗口内/,
+        expect: /面积预算的候选收集走「有瓦片的页」索引/,
     },
 
     // ────────── 4. 诊断哨兵 ──────────
@@ -285,8 +285,8 @@ const MUTATIONS = [
         anchor: 'if (this._inflight.size === 0 && this._queue.length === 0 && this._thumb_queue.length === 0) {',
         edits: [
             { from: 'if (this._inflight.size === 0 && this._queue.length === 0 && this._thumb_queue.length === 0) {', to: 'if (true) {' },
-            { from: '_measure_queue', to: '_mq', count: 5 },
-            { from: '_measure_pending', to: '_mp', count: 11 },
+            { from: '_measure_queue', to: '_mq', count: 10 },
+            { from: '_measure_pending', to: '_mp', count: 17 },
         ],
         expect: /渲染宿主暴露 measure 并走低优先级队列/,
     },
@@ -367,12 +367,70 @@ const MUTATIONS = [
     {
         label: 'estimate_bytes() 返回常数 0（面积预算永远不触发）',
         file: 'modules/canvas/tile-renderer.js',
-        anchor: 'for (const c of this._offscreen_pool) bytes += c.width * c.height * 4;\n        return bytes;',
+        anchor: 'bytes += this._inflightSnapshotBytes + this._inflightOffscreenBytes;\n        return bytes;',
         edits: [{
-            from: 'for (const c of this._offscreen_pool) bytes += c.width * c.height * 4;\n        return bytes;',
-            to: 'for (const c of this._offscreen_pool) bytes += c.width * c.height * 4;\n        return 0;',
+            from: 'bytes += this._inflightSnapshotBytes + this._inflightOffscreenBytes;\n        return bytes;',
+            to: 'bytes += this._inflightSnapshotBytes + this._inflightOffscreenBytes;\n        return 0;',
         }],
         expect: /单页瓦片常驻与页数无关/,
+    },
+    {
+        label: 'estimate_bytes() 漏掉诊断探针（估算永远小于实际保留）',
+        file: 'modules/canvas/tile-renderer.js',
+        anchor: 'bytes += canvas_bytes(this._diag_probe);',
+        edits: [{ from: '        bytes += canvas_bytes(this._diag_probe);\n', to: '' }],
+        expect: /estimate 含诊断探针/,
+    },
+    {
+        label: '硬预算不回收底图缓存（纯缓存占着不放）',
+        file: 'modules/canvas/tile-renderer.js',
+        anchor: 'for (const key of [...this._baseCaches.keys()]) {\n                if (this.estimate_bytes() <= cap) break;\n                this._drop_base_cache(key);\n            }',
+        edits: [{
+            from: 'for (const key of [...this._baseCaches.keys()]) {\n                if (this.estimate_bytes() <= cap) break;\n                this._drop_base_cache(key);\n            }',
+            to: 'for (const key of []) {\n                if (this.estimate_bytes() <= cap) break;\n                this._drop_base_cache(key);\n            }',
+        }],
+        expect: /超预算先丢底图缓存/,
+    },
+    {
+        label: '瓦片分配不做物理上限钳制（异常倍率 → 黑画布）',
+        file: 'modules/canvas/tile-renderer.js',
+        anchor: 'const safe = this._safe_tile_dpr(rect, dpr);\n        const canvas = document.createElement(\'canvas\');',
+        edits: [{
+            from: 'const safe = this._safe_tile_dpr(rect, dpr);\n        const canvas = document.createElement(\'canvas\');',
+            to: 'const safe = dpr;\n        const canvas = document.createElement(\'canvas\');',
+        }],
+        expect: /异常倍率被钳制到物理上限内/,
+    },
+    {
+        label: '网格移除块只摘 DOM 不归还 backing store',
+        file: 'modules/canvas/tile-renderer.js',
+        anchor: 'if (info.canvas.parentNode) {\n                    info.canvas.parentNode.removeChild(info.canvas);\n                }\n                info.canvas.width = 0;\n                info.canvas.height = 0;',
+        edits: [{
+            from: 'if (info.canvas.parentNode) {\n                    info.canvas.parentNode.removeChild(info.canvas);\n                }\n                info.canvas.width = 0;\n                info.canvas.height = 0;',
+            to: 'if (info.canvas.parentNode) {\n                    info.canvas.parentNode.removeChild(info.canvas);\n                }',
+        }],
+        expect: /网格收缩后被移除块的 backing store 归零/,
+    },
+    {
+        label: 'init_tiles 换文档时不归还旧画布',
+        file: 'modules/canvas/tile-renderer.js',
+        anchor: 'el.remove();\n            el.width = 0;\n            el.height = 0;',
+        edits: [{ from: 'el.remove();\n            el.width = 0;\n            el.height = 0;', to: 'el.remove();' }],
+        expect: /init_tiles 重建时旧画布 backing store 已归还/,
+    },
+    {
+        label: '可见脏块不再在 DPR 检查时补建（回收后白屏到下一次落笔）',
+        file: 'modules/canvas/tile-renderer.js',
+        anchor: 'if (this._has_visible_dirty(keys)) this.rebuild_visible(keys);',
+        edits: [{ from: 'if (this._has_visible_dirty(keys)) this.rebuild_visible(keys);', to: '' }],
+        expect: /可见脏块在 DPR 检查时被补建/,
+    },
+    {
+        label: '预算归还块不标脏（内容永远不会回来）',
+        file: 'modules/canvas/tile-renderer.js',
+        anchor: 'info.canvas = null;\n        info.ctx = null;\n        this.dirty.add(info.key);',
+        edits: [{ from: 'info.canvas = null;\n        info.ctx = null;\n        this.dirty.add(info.key);', to: 'info.canvas = null;\n        info.ctx = null;' }],
+        expect: /可见脏块在 DPR 检查时被补建/,
     },
 ];
 

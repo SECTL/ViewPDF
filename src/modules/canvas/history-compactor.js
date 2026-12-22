@@ -107,13 +107,14 @@ export function createHistoryCompactor(deps) {
                 tempCtx.drawImage(state.baseImageObj, 0, 0, DRAW_CONFIG.canvasW, DRAW_CONFIG.canvasH);
             }
 
-            await renderStrokesToContext(tempCtx, strokesToCompact, {
-                penManager: deps.penManager()
-            });
-
-            // 异步编码：把整画布 PNG 编码移出同步块（见 _canvas_to_data_url）
+            // 渲染 + 异步编码都在同一个 try 里：任何一步抛错都必须归还离屏画布，
+            // 否则它会永远被这个闭包引用（池也就少一张整页画布）。
             let afterImageURL;
             try {
+                await renderStrokesToContext(tempCtx, strokesToCompact, {
+                    penManager: deps.penManager()
+                });
+                // 异步编码：把整画布 PNG 编码移出同步块（见 _canvas_to_data_url）
                 afterImageURL = await _canvas_to_data_url(offscreen.canvas);
             } catch (err) {
                 deps.releaseOffscreenCanvas(offscreen);

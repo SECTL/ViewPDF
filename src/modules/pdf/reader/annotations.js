@@ -256,6 +256,8 @@ const annotations_methods = {
             }
             // parse 在维护线程执行（大缓存文件 JS 级 parse 会阻塞打开流程的主线程）
             const cache_data = await this._maint_parse(json_str);
+            // 原始字符串不再需要：大缓存下它与解析结果同时常驻 = 两份整份缓存。
+            json_str = null;
             if (!cache_data || !cache_data.pages) return null;
 
             const pages = this.page_manager.pages_list;
