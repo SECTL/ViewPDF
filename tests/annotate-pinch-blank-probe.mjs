@@ -899,6 +899,46 @@ console.log('\n=== S6. 手势结束后释放 smooth-transform ===');
     await flush();
     eq('S6 松手后 will-change 已释放', r._zoom_wrapper.classList.contains('smooth-transform'), false);
 }
+
+/* ═══════════════════════════════════════════════════════════════════
+ * S7. 捏合风暴：识别器内部状态有界、每次抬手后无残留 rAF
+ * ═══════════════════════════════════════════════════════════════════ */
+console.log('\n=== S7. 捏合风暴（状态有界） ===');
+{
+    const r = makeReader();
+    contentPage(r, 0, 1);
+    r._check_page_visibility();
+    await flush();
+    const target = r.page_manager.pages_list[0].page_element;
+    let maxIds = 0, maxPending = 0, maxEligible = 0, leftoverRaf = 0, leftoverPinch = 0;
+    for (let round = 0; round < 20; round++) {
+        pdown(r, 1, 300, 300, target);
+        pdown(r, 2, 500, 300, target);
+        await flush();
+        for (let k = 0; k < 10; k++) {
+            pmove(r, 1, 300 + (k % 3), 300);
+            pmove(r, 2, 500 - (k % 3), 300);
+            await frame();
+        }
+        pup(r, 1, 300, 300);
+        pup(r, 2, 500, 300);
+        await flush();
+        const p = r._pinch_source;
+        maxIds = Math.max(maxIds, p._pinchIds.length);
+        maxPending = Math.max(maxPending, p._pendingPinchIds.length);
+        maxEligible = Math.max(maxEligible, p._eligibleCache.length);
+        if (p._emitRafId !== null) leftoverRaf++;
+        if (p._isPinching) leftoverPinch++;
+    }
+    ok('S7 pinchIds 恒有界（≤2）', maxIds <= 2, `max=${maxIds}`);
+    ok('S7 pendingIds 恒有界（≤2）', maxPending <= 2, `max=${maxPending}`);
+    ok('S7 过滤缓存不随轮数增长（≤ 在屏手指数）', maxEligible <= 2, `max=${maxEligible}`);
+    eq('S7 每轮抬手后无残留 rAF', leftoverRaf, 0);
+    eq('S7 每轮抬手后不残留 pinch', leftoverPinch, 0);
+    r._teardown_gesture(); // 与真实关文档同一路径：必须能把手势资源收干净
+    eq('S7 teardown 后 pinch 源已销毁', r._pinch_source, null);
+    eq('S7 teardown 后输入源已销毁', r._input_source, null);
+}
 }
 
 // 整段探针与真实超时竞速：任何永挂 promise 都以 TIMEOUT FAIL 结束，

@@ -232,51 +232,59 @@ export class DrawingEngine {
     }
 
     async _submit_stroke() {
-        if (this.current_stroke && this.current_stroke.points.length > 0) {
-            if (this.batch_draw) {
-                this.batch_draw.batch_draw_handle_flush();
-                const penMode = window.get_pen_effect_mode ? window.get_pen_effect_mode() : 'off';
-                if (penMode === 'limited' && this.batch_draw._storedWidths.length > 0) {
-                    const baseW = this.current_stroke.lineWidth || 5;
-                    this.batch_draw._apply_speed_taper(this.batch_draw._storedWidths, this.current_stroke.points, baseW);
-                }
-                const stored_widths = this.batch_draw._storedWidths;
-                if (stored_widths &&
-                    stored_widths.length === this.current_stroke.points.length) {
-                    // _storedWidths 在 batch_draw_handle_end() 里整体换成新数组
-                    // （不是原地清空），此后不会再被写入，直接接管即可；
-                    // 再复制一份只会让同一组宽度长期驻留两份内存。
-                    this.current_stroke.storedWidths = stored_widths;
-                }
-            }
-
-            const stroke_history = this.coord.get_stroke_history();
-            if (stroke_history) {
-                const hw = Math.max(
-                    this.current_stroke.lineWidth || 5,
-                    this.current_stroke.eraserSize || 5
-                ) / 2;
-                const raw = this.current_stroke.bounds;
-                const stroke_bounds = raw ? {
-                    minX: raw.minX - hw, minY: raw.minY - hw,
-                    maxX: raw.maxX + hw, maxY: raw.maxY + hw
-                } : null;
-                const cmd = new DrawCommand({
-                    stroke: this.current_stroke,
-                    strokeHistoryRef: stroke_history,
-                    redrawFn: () => this.coord.render_all_strokes(stroke_bounds)
-                });
-                await history_execute_command(cmd, false);
-
-                // 通知消费者笔画已提交
-                this.coord.on_stroke_finalized?.(this.current_stroke, stroke_bounds);
-            }
-        }
-
+        // 先认领再 await：history_execute_command 期间可能已有新笔画起手
+        // （抬笔时 is_drawing 已置 false），若继续按 this.current_stroke 收尾，
+        // 就会把新笔画当旧笔画提交、再把它清掉。认领后旧提交只碰旧对象。
+        const stroke = this.current_stroke;
         this.current_stroke = null;
-        if (this.batch_draw) {
-            await this.batch_draw.batch_draw_handle_end();
-            this.batch_draw.batch_draw_delete_all();
+        try {
+            if (stroke && stroke.points.length > 0) {
+                if (this.batch_draw) {
+                    this.batch_draw.batch_draw_handle_flush();
+                    const penMode = window.get_pen_effect_mode ? window.get_pen_effect_mode() : 'off';
+                    if (penMode === 'limited' && this.batch_draw._storedWidths.length > 0) {
+                        const baseW = stroke.lineWidth || 5;
+                        this.batch_draw._apply_speed_taper(this.batch_draw._storedWidths, stroke.points, baseW);
+                    }
+                    const stored_widths = this.batch_draw._storedWidths;
+                    if (stored_widths &&
+                        stored_widths.length === stroke.points.length) {
+                        // _storedWidths 在 batch_draw_handle_end() 里整体换成新数组
+                        // （不是原地清空），此后不会再被写入，直接接管即可；
+                        // 再复制一份只会让同一组宽度长期驻留两份内存。
+                        stroke.storedWidths = stored_widths;
+                    }
+                }
+
+                const stroke_history = this.coord.get_stroke_history();
+                if (stroke_history) {
+                    const hw = Math.max(
+                        stroke.lineWidth || 5,
+                        stroke.eraserSize || 5
+                    ) / 2;
+                    const raw = stroke.bounds;
+                    const stroke_bounds = raw ? {
+                        minX: raw.minX - hw, minY: raw.minY - hw,
+                        maxX: raw.maxX + hw, maxY: raw.maxY + hw
+                    } : null;
+                    const cmd = new DrawCommand({
+                        stroke,
+                        strokeHistoryRef: stroke_history,
+                        redrawFn: () => this.coord.render_all_strokes(stroke_bounds)
+                    });
+                    await history_execute_command(cmd, false);
+
+                    // 通知消费者笔画已提交
+                    this.coord.on_stroke_finalized?.(stroke, stroke_bounds);
+                }
+            }
+        } finally {
+            // 异常安全：历史命令抛错时也必须收掉预览与批绘状态。
+            // 若已有新笔画认领 batch_draw（current_stroke 非空），不能替它收尾。
+            if (this.batch_draw && this.current_stroke === null) {
+                await this.batch_draw.batch_draw_handle_end();
+                this.batch_draw.batch_draw_delete_all();
+            }
         }
     }
 
@@ -621,6 +629,14 @@ export class DrawingEngine {
         this._eraser_hint_pending_y = 0;
         this._eraser_hint_last_size = null;
         this._eraser_hint_rect_cache = null;
+        // 笔画/平移归属状态清零：残留引用会让已销毁的引擎继续占着一整笔点集，
+        // 也会让下一次起手被当作「第二指」
+        this.is_drawing = false;
+        this.current_stroke = null;
+        this._stroke_pointer_id = null;
+        this._move_state = null;
+        this._move_pointer_id = null;
+        this.draw_canvas_rect = null;
         // 覆盖层像素释放 + DOM 摘除统一走 OverlayManager.destroy；
         // 直接置 null 只是丢引用，backing store 要等 GC，长会话反复开关会驻留显存
         this.batch_draw?.overlay?.destroy();

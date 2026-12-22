@@ -61,6 +61,23 @@ const M = [
     from: `if (event.button === 2) return DeviceButton.Right;`,
     to: `if (event.button === 1) return DeviceButton.Right;`,
   },
+  {
+    label: '手势收尾后仍持有最后一个事件对象',
+    expect: 'inputCompleted 后不再持有最后一个事件对象',
+    file: 'drag-tap-source.js',
+    from: `            this._deviceId = null;
+            // 最后一个事件对象（含 originEvent DOM 节点）不再持有：
+            // DragTapSource 生命周期与文档相同，留着就是常驻一个事件节点。
+            this._lastInput = null;`,
+    to: `            this._deviceId = null;`,
+  },
+  {
+    label: 'detach 后事件缓存仍持有 DOM 事件',
+    expect: 'detach 同步清空事件缓存',
+    file: 'input-source.js',
+    from: `        this._activeEventsCache.length = 0;`,
+    to: `        /* cache kept */ ;`,
+  },
 ];
 
 let pass = 0, fail = 0, skip = 0;

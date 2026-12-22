@@ -71,9 +71,10 @@ const M = [
     {
         label: '收尾时不释放 will-change',
         expect: 'S6 松手后 will-change 已释放',
-        from: `        // 手势已结束：will-change 也该释放（否则这个合成层提示会一直留到下一次手势）
-        this._dr_schedule_disable_smooth_transform();`,
-        to: `        // 手势已结束：will-change 也该释放（否则这个合成层提示会一直留到下一次手势）`,
+        // 翻页动画进行中会刻意保留合成层（摘掉会让动画跳到终点），
+        // 非动画期必须释放；这里删掉释放调用，S6 必须变红。
+        from: `        if (this._dr_flip_anim_timer === null) this._dr_schedule_disable_smooth_transform();`,
+        to: ``,
     },
     {
         label: '立即收尾不强制重测容器矩形（落点补扫用旧位移）',

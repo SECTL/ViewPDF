@@ -63,6 +63,30 @@ const M = [
         to: 'const MAX_TEXT_DIVS = 100000;',
     },
     {
+        label: '字符上限放大到无效（单个超长 item 放行）',
+        expect: '超长文本页不建文字层',
+        from: 'const MAX_TEXT_CHARS = 500000;',
+        to: 'const MAX_TEXT_CHARS = Number.MAX_SAFE_INTEGER;',
+    },
+    {
+        label: '文本流读失败不取消（流常驻内存）',
+        expect: '读失败：取消底层文本流',
+        from: '        try { await reader.cancel(); } catch (_) {}\n        throw err;',
+        to: '        throw err;',
+    },
+    {
+        label: '提交前不复核实际 span 数',
+        expect: '实际 span 超限：不提交选择层',
+        from: '            if ((layer.textDivs?.length || 0) > MAX_TEXT_DIVS) {',
+        to: '            if (false) {',
+    },
+    {
+        label: 'release 不松开 span 引用',
+        expect: '切标签后：TextLayer 的 span 引用被松开',
+        from: '        try { if (Array.isArray(layer?.textDivs)) layer.textDivs.length = 0; } catch (_) {}',
+        to: '        /* spans kept */',
+    },
+    {
         label: '尺寸变化不释放旧层',
         expect: '尺寸变化后旧容器已移除',
         from: '            if (st || pending) this.release(page_data);',
@@ -73,6 +97,18 @@ const M = [
         expect: '关闭开关且无人再 render',
         from: '            const alive = () => page_data.__hybrid_pending === token &&\n                d.enabled() && d.is_open() && d.page_element(page_data) === el;',
         to: '            const alive = () => page_data.__hybrid_pending === token &&\n                d.is_open() && d.page_element(page_data) === el;',
+    },
+    {
+        label: '每页重新取模块表（不缓存）',
+        expect: '同一管线两次建层只取一次模块表',
+        from: '            if (!this._mod) this._mod = await d.modules();\n            const mod = this._mod;',
+        to: '            const mod = await d.modules();',
+    },
+    {
+        label: '缓存失败的模块表（一次失败永久禁用）',
+        expect: '模块表失败不缓存：第二次重试并成功',
+        from: '            if (!this._mod) this._mod = await d.modules();\n            const mod = this._mod;',
+        to: '            this._mod = this._mod || d.modules();\n            const mod = await this._mod;',
     },
 ];
 

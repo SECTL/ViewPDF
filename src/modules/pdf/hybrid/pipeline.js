@@ -21,6 +21,16 @@
 const MAX_TEXT_DIVS = 4000;
 
 /**
+ * 单页累计文本字符上限。
+ *
+ * MAX_TEXT_DIVS 只数文本项个数，而一个 item 的 str 可以是任意长的字符串
+ * （退化/恶意 PDF 里单个 item 就能带几 MB 文本）。span 的文本节点内存由字符数
+ * 决定，所以字符数才是文本层内存的真实上界：超限同样整页不建选择层。
+ * 正常页远达不到：4000 项 × 平均 20 字 ≈ 8 万字符。
+ */
+const MAX_TEXT_CHARS = 500000;
+
+/**
  * 文字选择层的几何安全上限（CSS px，单边 + 面积）。
  *
  * viewport 的 scale = css_w / base.width，而 base.width 是 PDF 页的原始宽度。
@@ -56,25 +66,39 @@ function _layer_viewport_ok(viewport) {
  */
 async function _collect_text_content(source, limit) {
     if (!source || typeof source.getReader !== 'function') {
-        return (source?.items?.length || 0) > limit ? null : source;
+        if ((source?.items?.length || 0) > limit) return null;
+        let chars = 0;
+        for (const item of source?.items || []) chars += item?.str?.length || 0;
+        return chars > MAX_TEXT_CHARS ? null : source;
     }
     const reader = source.getReader();
     const items = [];
     const styles = Object.create(null);
     let lang = null;
+    let chars = 0;
     try {
         for (;;) {
             const { value, done } = await reader.read();
             if (done) break;
             const chunk_items = value?.items || [];
-            if (items.length + chunk_items.length > limit) {
+            // 计数与收集同一趟完成：旧写法先整块数一遍字符、再整块 push 一遍，
+            // 每块多走一次循环。超限时这一块本来就要整体丢弃，先 push 不影响结果。
+            for (const item of chunk_items) {
+                items.push(item);
+                chars += item?.str?.length || 0;
+            }
+            if (items.length > limit || chars > MAX_TEXT_CHARS) {
                 try { await reader.cancel(); } catch (_) {}
                 return null;
             }
-            for (const item of chunk_items) items.push(item);
             if (value?.styles) Object.assign(styles, value.styles);
             if (lang == null) lang = value?.lang ?? null;
         }
+    } catch (err) {
+        // 读失败同样要取消：只 releaseLock 的话 pdf.js 的文本流还在后台产出，
+        // 一页打不开就会把整条流挂在内存里直到文档关闭。
+        try { await reader.cancel(); } catch (_) {}
+        throw err;
     } finally {
         try { reader.releaseLock(); } catch (_) {}
     }
@@ -88,6 +112,10 @@ export function create_hybrid_pipeline(deps) {
 class HybridPagePipeline {
     constructor(deps) {
         this.deps = deps;
+        // 成功的模块表（pdf.min.mjs 的 { OPS, TextLayer }）。真实依赖每次调用都会
+        // 重新构造一个对象：import() 本身有模块缓存，但 .then(...) 的回调与对象
+        // 分配是每页一次。失败不缓存，下一页照常重试。
+        this._mod = null;
     }
 
     is_active(page_data) {
@@ -141,7 +169,8 @@ class HybridPagePipeline {
             const alive = () => page_data.__hybrid_pending === token &&
                 d.enabled() && d.is_open() && d.page_element(page_data) === el;
 
-            const mod = await d.modules();
+            if (!this._mod) this._mod = await d.modules();
+            const mod = this._mod;
             if (!alive()) { this._settle(page_data, token); return false; }
 
             let pdf_page = d.get_pdf_page(page_index);
@@ -196,6 +225,14 @@ class HybridPagePipeline {
                 this._settle(page_data, token);
                 return false;
             }
+            // 兜底：MAX_TEXT_DIVS 的预判假设「一个文本项最多建一个 span」。
+            // pdf.js 将来若拆分文本项，预判就不再是上界；按实际 textDivs 再验
+            // 一次，超限宁可不要选择层，也不能把上万个 span 留在 DOM。
+            if ((layer.textDivs?.length || 0) > MAX_TEXT_DIVS) {
+                this._cleanup(container, layer);
+                this._settle(page_data, token);
+                return false;
+            }
 
             // 不重写 font-family、不隐藏 span —— 透明层不需要字体正确，
             // 也不参与视觉，任何字体处理只会引入与栅格不一致的风险。
@@ -233,13 +270,14 @@ class HybridPagePipeline {
         page_data.__hybrid_pending = null;
         if (pending) this._cleanup(pending.container, pending.layer);
         if (!st) return;
-        try { st.layer?.cancel?.(); } catch (_) {}
-        try { st.container?.remove?.(); } catch (_) {}
+        this._cleanup(st.container, st.layer);
         page_data.__hybrid = null;
     }
 
     close() {
-        for (const pd of (this.deps.pages() || [])) this.release(pd);
+        let pages = [];
+        try { pages = this.deps.pages() || []; } catch (_) { pages = []; }
+        for (const pd of pages) this.release(pd);
     }
 
     /** 只清理仍属于本次构建的 pending 记号（更新的构建已认领时不能误清）。 */
@@ -249,6 +287,9 @@ class HybridPagePipeline {
 
     _cleanup(container, layer) {
         try { layer?.cancel?.(); } catch (_) {}
+        // 主动松开 span 引用：TextLayer 对象可能被在途的 render 帧继续持有，
+        // 只摘容器的话这些 span 要等那一帧结束才可回收。
+        try { if (Array.isArray(layer?.textDivs)) layer.textDivs.length = 0; } catch (_) {}
         try { container?.remove?.(); } catch (_) {}
     }
 }

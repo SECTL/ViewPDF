@@ -172,6 +172,62 @@ const M = [
     from: 'pinch.setPointerFilter((id) => !this._ignoredFingerIds.has(id));',
     to: 'pinch.setPointerFilter(null);',
   },
+  {
+    label: 'destroy 不再摘除键盘监听（闭包永生）',
+    expect: 'destroy 摘除键盘监听',
+    from: "        if (this._on_keydown) {\n            document.removeEventListener('keydown', this._on_keydown);\n            this._on_keydown = null;\n        }\n",
+    to: '',
+  },
+  {
+    label: '统一清理漏掉动画定时器',
+    expect: '取消后 _animate_timer_id 归零',
+    from: "        if (this._animate_timer_id !== null) {\n            clearTimeout(this._animate_timer_id);\n            this._animate_timer_id = null;\n        }\n        this._cancel_pending_wheel_zoom();",
+    to: "        this._cancel_pending_wheel_zoom();",
+  },
+  {
+    label: 'destroy 不调用统一定时器清理',
+    expect: 'destroy 调用统一的定时器清理',
+    from: "        this._teardown_panel_resize_observer();\n        // 取消所有待执行的 rAF / 定时器（动量、缩放补绘、滚轮、平滑过渡…），\n        // 否则 destroy 后它们仍会触发并写到已置 null 的画布/包装器上\n        this._cancel_pending_timers();",
+    to: "        this._teardown_panel_resize_observer();",
+  },
+  {
+    label: 'destroy 不清空按文档快照',
+    expect: 'destroy 清空按文档快照',
+    from: '        this._per_doc_bb.clear();\n',
+    to: '',
+  },
+  {
+    label: '关板直接改 _isPinching（留下排队的 rAF）',
+    expect: '关板走 cancelPinch',
+    from: '            if (this._pinch_source) {\n                this._pinch_source.cancelPinch();\n            }',
+    to: '            if (this._pinch_source) {\n                this._pinch_source._isPinching = false;\n            }',
+  },
+  {
+    label: '关板不清误触手指集合',
+    expect: '关板清空误触手指集合',
+    from: '            this._ignoredFingerIds.clear();\n            this._multi_touch_active = false;',
+    to: '            this._multi_touch_active = false;',
+  },
+  {
+    label: 'destroy 后 open 不再拦截',
+    expect: 'destroy 后 open 直接返回',
+    from: '        if (!this._el?.panel || !this.bb_wrapper) return;\n',
+    to: '',
+  },
+  {
+    label: '_submit_stroke 不先认领笔画',
+    expect: '正常提交：批绘收尾一次',
+    file: 'src/modules/blackboard/drawing-engine.js',
+    from: '        const stroke = this.current_stroke;\n        this.current_stroke = null;\n        try {',
+    to: '        const stroke = this.current_stroke;\n        try {',
+  },
+  {
+    label: '_submit_stroke 收尾不检查新手认领',
+    expect: '并发起手：不替新笔画收尾批绘',
+    file: 'src/modules/blackboard/drawing-engine.js',
+    from: '            if (this.batch_draw && this.current_stroke === null) {',
+    to: '            if (this.batch_draw) {',
+  },
 ];
 
 let pass = 0, fail = 0;

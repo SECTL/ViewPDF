@@ -121,7 +121,7 @@ function check_canvas_bounds(label) {
 
 // ===== mock pdf.js TextLayer（贴合 6.5.438 的真实行为） =====
 let stats;
-function reset_stats() { stats = { constructed: 0, spans: 0, cancelled: 0 }; }
+function reset_stats() { stats = { constructed: 0, spans: 0, cancelled: 0, lastLayer: null }; }
 reset_stats();
 let renderGate = null;                 // 挂住 layer.render()，用于制造并发窗口
 const measureCanvases = new Map();      // pdf.js 的静态度量画布表（按 lang 复用）
@@ -129,6 +129,7 @@ const measureCanvases = new Map();      // pdf.js 的静态度量画布表（按
 class MockTextLayer {
     constructor(args) {
         stats.constructed++;
+        stats.lastLayer = this;
         this.args = args;
         this.textDivs = [];
         this._cancelled = false;
@@ -553,11 +554,175 @@ console.log('\n=== 8. 密集页上限 ===');
     eq('密集页不留容器', find_containers(pd.page_element).length, 0);
 }
 
-/* ══════════ 9. 源码契约（静态，剥离注释） ══════════ */
-console.log('\n=== 9. 源码契约 ===');
+/* ══════════ 9. 字符预算：单个文本项可以携带超长字符串 ══════════ */
+console.log('\n=== 9. 字符预算 ===');
+{
+    reset_world();
+    const pd = make_page_data();
+    // 10 个 item（远小于 4000）× 每个 6 万字符 = 60 万 > 50 万上限。
+    // 只数 item 的旧逻辑会放行，并把 60 万字符的 span 文本留在 DOM。
+    const heavy = Array.from({ length: 10 }, () => ({
+        str: 'x'.repeat(60000), transform: [1, 0, 0, 1, 0, 0], width: 1, height: 10, fontName: 'F1',
+    }));
+    const text = make_text_stream(heavy);
+    const { deps } = make_deps(make_page({ stream_factory: () => text.stream }));
+    const pipe = create_hybrid_pipeline(deps);
+    await pipe.render(0, pd);
+    eq('超长文本页不建文字层', stats.constructed, 0);
+    ok('超长文本流已被取消', text.is_cancelled());
+    eq('超长文本页不留容器', find_containers(pd.page_element).length, 0);
+}
+
+/* ══════════ 10. 实际 span 数复核（预判只是上界假设） ══════════ */
+console.log('\n=== 10. 实际 span 数复核 ===');
+{
+    reset_world();
+    const pd = make_page_data();
+    // 2500 个 item 在预判上限内，但每项建两个 span → 实际 5000 > 4000。
+    class DoubleSpanLayer {
+        constructor(args) { this.args = args; this.textDivs = []; }
+        async render() {
+            for (const it of this.args.textContentSource.items || []) {
+                for (let k = 0; k < 2; k++) {
+                    const s = document.createElement('span');
+                    s.textContent = it.str;
+                    this.args.container.appendChild(s);
+                    this.textDivs.push(s);
+                }
+            }
+        }
+        cancel() { stats.cancelled++; }
+    }
+    const { deps } = make_deps(make_page({ items: 2500 }), {
+        modules: async () => ({ TextLayer: DoubleSpanLayer }),
+    });
+    const pipe = create_hybrid_pipeline(deps);
+    await pipe.render(0, pd);
+    eq('实际 span 超限：不提交选择层', find_containers(pd.page_element).length, 0);
+    eq('实际 span 超限：DOM 里一个 span 都不剩', count_spans(pd.page_element), 0);
+    ok('实际 span 超限：无 hybrid 状态', !pd.__hybrid && pd.__hybrid_pending == null);
+}
+
+/* ══════════ 11. 文本流读失败：必须取消并释放 reader ══════════ */
+console.log('\n=== 11. 文本流读失败 ===');
+{
+    reset_world();
+    const pd = make_page_data();
+    let cancelled = false, released = false;
+    const bad_source = {
+        getReader: () => ({
+            read: async () => { throw new Error('read boom'); },
+            cancel: async () => { cancelled = true; },
+            releaseLock: () => { released = true; },
+        }),
+    };
+    const page = make_page({ items: 10 });
+    page.streamTextContent = () => bad_source;
+    const { deps } = make_deps(page);
+    const pipe = create_hybrid_pipeline(deps);
+    eq('读失败：render 仍交回 false', await pipe.render(0, pd), false);
+    ok('读失败：取消底层文本流', cancelled);
+    ok('读失败：释放 reader 锁', released);
+    eq('读失败：不留容器', find_containers(pd.page_element).length, 0);
+}
+
+/* ══════════ 12. 切标签 / 关文档：在 layer.render 中途同步回收 ══════════ */
+console.log('\n=== 12. 构建中途切标签 ===');
+{
+    reset_world();
+    const pd = make_page_data();
+    let openGate;
+    renderGate = new Promise(r => { openGate = r; });
+    const { deps } = make_deps(make_page({ items: 50 }));
+    deps.pages = () => [pd];
+    const pipe = create_hybrid_pipeline(deps);
+    const p = pipe.render(0, pd);
+    await tick(20); // span 已全部建好并挂在 render 的 gate 上
+    const inFlight = stats.lastLayer;
+    eq('构建中：容器里已有 50 个 span', count_spans(pd.page_element), 50);
+    pipe.release(pd); // 切标签 / 关文档：同步作废在途构建
+    eq('切标签后：容器立即移除', find_containers(pd.page_element).length, 0);
+    eq('切标签后：TextLayer 的 span 引用被松开', inFlight.textDivs.length, 0);
+    openGate();
+    renderGate = null;
+    await p;
+    eq('切标签后：在途构建结束也不回填', find_containers(pd.page_element).length, 0);
+    eq('切标签后：DOM 无残留 span', count_spans(pd.page_element), 0);
+    ok('切标签后：无 pending 记号', pd.__hybrid_pending == null);
+    ok('切标签后：无 hybrid 状态', !pd.__hybrid);
+}
+
+/* ══════════ 13. 高压循环：并发 render + 尺寸抖动 + 隐藏交错 ══════════ */
+console.log('\n=== 13. 高压循环 ===');
+{
+    reset_world();
+    const pd = make_page_data(800);
+    const { deps } = make_deps(make_page({ items: 300 }));
+    deps.pages = () => [pd];
+    const pipe = create_hybrid_pipeline(deps);
+    let overContainer = -1, overSpan = -1;
+    for (let i = 0; i < 50; i++) {
+        pd.page_element.style.width = 800 + (i % 5);
+        await Promise.all([pipe.render(0, pd), pipe.render(0, pd), pipe.render(0, pd)]);
+        if (i % 3 === 0) pipe.on_hidden(pd);
+        if (overContainer < 0 && find_containers(pd.page_element).length > 1) overContainer = i;
+        if (overSpan < 0 && count_spans(pd.page_element) > 300) overSpan = i;
+    }
+    eq('高压循环：从未出现第二个容器', overContainer, -1);
+    eq('高压循环：span 从未翻倍', overSpan, -1);
+    pipe.on_hidden(pd);
+    eq('高压循环结束：容器归零', find_containers(pd.page_element).length, 0);
+    eq('高压循环结束：span 归零', count_spans(pd.page_element), 0);
+    ok('高压循环结束：无 pending 记号', pd.__hybrid_pending == null);
+    ok('高压循环结束：无 hybrid 状态', !pd.__hybrid);
+    ok('高压循环：构建次数有界（≤ 轮数×尺寸数）', stats.constructed <= 50 * 2 + 5,
+        `constructed=${stats.constructed}`);
+}
+
+/* ══════════ 13b. 模块表只成功取一次（失败不缓存） ══════════ */
+console.log('\n=== 13b. 模块表缓存 ===');
+{
+    reset_world();
+    const pd = make_page_data();
+    let moduleCalls = 0;
+    const { deps } = make_deps(make_page({ items: 10 }), {
+        modules: async () => { moduleCalls++; return { TextLayer: MockTextLayer }; },
+    });
+    deps.pages = () => [pd];
+    const pipe = create_hybrid_pipeline(deps);
+    await pipe.render(0, pd);
+    pipe.on_hidden(pd);
+    await pipe.render(0, pd);
+    eq('同一管线两次建层只取一次模块表', moduleCalls, 1);
+    pipe.on_hidden(pd);
+}
+{
+    // 失败不能缓存：一次 import 抖动就永久禁用本次会话的选择层。
+    reset_world();
+    const pd = make_page_data();
+    let moduleCalls = 0;
+    const { deps } = make_deps(make_page({ items: 10 }), {
+        modules: async () => {
+            moduleCalls++;
+            if (moduleCalls === 1) throw new Error('transient');
+            return { TextLayer: MockTextLayer };
+        },
+    });
+    const pipe = create_hybrid_pipeline(deps);
+    eq('模块表首次失败：render 仍交回 false', await pipe.render(0, pd), false);
+    eq('模块表首次失败：不留容器', find_containers(pd.page_element).length, 0);
+    await pipe.render(0, pd);
+    eq('模块表失败不缓存：第二次重试并成功', moduleCalls, 2);
+    ok('模块表重试后建立选择层', !!pd.__hybrid);
+}
+
+/* ══════════ 14. 源码契约（静态，剥离注释） ══════════ */
+console.log('\n=== 14. 源码契约 ===');
 {
     const pipe = strip(read('src/modules/pdf/hybrid/pipeline.js'));
     ok('span 上限仍是 4000', /const MAX_TEXT_DIVS = 4000;/.test(pipe));
+    ok('字符上限有唯一定义', /const MAX_TEXT_CHARS = 500000;/.test(pipe));
+    ok('字符上限真正参与判定', /chars > MAX_TEXT_CHARS/.test(pipe));
     ok('几何上限有唯一定义', /const MAX_TEXT_LAYER_PX = 16384;/.test(pipe) &&
         /const MAX_TEXT_LAYER_AREA = 268435456;/.test(pipe));
     ok('几何上限真正参与判定', /w > MAX_TEXT_LAYER_PX/.test(pipe) && /w \* h <= MAX_TEXT_LAYER_AREA/.test(pipe));
@@ -565,6 +730,9 @@ console.log('\n=== 9. 源码契约 ===');
         pipe.indexOf('page_data.__hybrid_pending = token;') >= 0 &&
         pipe.indexOf('page_data.__hybrid_pending = token;') < pipe.indexOf('await d.modules()'));
     ok('release 会作废在途记号', /page_data\.__hybrid_pending = null;/.test(pipe));
+    ok('提交前复核实际 span 数', /layer\.textDivs\?\.length/.test(pipe));
+    ok('release 主动松开 span 引用', /layer\.textDivs\.length = 0;/.test(pipe));
+    ok('读失败也会取消文本流', /catch \(err\)[\s\S]{0,240}?reader\.cancel\(\)/.test(pipe));
     ok('管线不申请显示画布', !/acquire_canvas\s*\(/.test(pipe));
     ok('管线不写画布 backing store', !/\.width\s*=/.test(pipe) && !/\.height\s*=/.test(pipe));
 }

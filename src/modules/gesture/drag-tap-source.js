@@ -147,6 +147,9 @@ export class DragTapSource {
                 this._converter.up(lastPos.x, lastPos.y);
             }
             this._deviceId = null;
+            // 最后一个事件对象（含 originEvent DOM 节点）不再持有：
+            // DragTapSource 生命周期与文档相同，留着就是常驻一个事件节点。
+            this._lastInput = null;
         };
 
         inputSource.on('inputStarting', this._onInputStarting);

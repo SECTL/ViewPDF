@@ -15,6 +15,7 @@
  */
 import fs from 'node:fs';
 import { read_reader_source } from './_reader-source.mjs';
+import { count_outline, MAX_OUTLINE_DEPTH } from '../src/modules/pdf/outline.js';
 
 const read = (p) => fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
 const DR = read_reader_source();
@@ -71,7 +72,11 @@ ok('md5 缺失时用稳定路径 id', /ids\.push\('path_' \+ h\.toString\(16\)/.
 ok('index 只在没有稳定 id 时兜底，且排在 path 之后',
   /if \(ids\.length === 0\)/.test(cacheIdBody)
   && cacheIdBody.indexOf('ids.push(`index_') > cacheIdBody.indexOf("ids.push('path_'"));
-ok('哈希失败时前端再试一次', (MAIN.match(/invoke\('file_hash_compute', \{ path: filePath \}\)/g) || []).length >= 2);
+// 只看 computeHash 函数体：全局计数会被 main.js 里别的 file_hash_compute 调用点
+// （打开路径的前台哈希）满足，重试被删掉也仍然是绿的。
+const computeHashBody = extract(MAIN, 'const computeHash = async () => {');
+ok('哈希失败时前端再试一次',
+  (computeHashBody.match(/invoke\('file_hash_compute', \{ path: filePath \}\)/g) || []).length >= 2);
 ok('打开时并行启动采样指纹命令',
   /invoke\('file_fingerprint', \{ path: filePath \}\)/.test(MAIN)
   && /fingerprintPromise/.test(MAIN));
@@ -343,6 +348,45 @@ console.log('--- 执行：main_get_pdf_source 的哈希重试 ---');
   const r2 = await run(2);
   eq('两次都失败才返回 null', r2.hash, null);
   eq('最多只试两次', r2.calls, 2);
+}
+
+console.log('--- 执行：会话密码缓存上限 ---');
+{
+  const { create_password_cache } = await import('../src/modules/pdf/pdf-password.js');
+  // 正常由关标签 clear(path) 回收；漏掉的关闭路径不能让它无界增长。
+  // 淘汰只意味着重开文档时再问一次密码，所以上限可以远小于标签数上限。
+  const cap = 32;
+  const cache = create_password_cache(cap);
+  for (let i = 0; i < cap + 10; i++) cache.set('doc-' + i + '.pdf', 'p' + i);
+  eq('密码缓存不超过上限', cache.size, cap);
+  eq('最旧的条目被淘汰', cache.has('doc-0.pdf'), false);
+  eq('最新的条目仍在', cache.get('doc-' + (cap + 9) + '.pdf'), 'p' + (cap + 9));
+  cache.set('doc-10.pdf', 'p10'); // 重新写入 = 最近使用
+  cache.set('doc-new.pdf', 'pn');
+  eq('最近使用的不先被淘汰', cache.has('doc-10.pdf'), true);
+  eq('淘汰的是更旧的', cache.has('doc-11.pdf'), false);
+  cache.clear('doc-10.pdf');
+  eq('clear(path) 精确删除', cache.has('doc-10.pdf'), false);
+  cache.clear_all();
+  eq('clear_all 清空', cache.size, 0);
+}
+
+console.log('--- 执行：大纲递归深度上限 ---');
+{
+  // 恶意/损坏 PDF 的大纲可以任意深地嵌套：递归必须先撞深度上限，
+  // 而不是先撞调用栈（RangeError 会让整份文档打不开）。
+  const deep = (n) => {
+    let t = [{ title: 'leaf' }];
+    for (let i = 0; i < n; i++) t = [{ title: 'n' + i, items: t }];
+    return t;
+  };
+  let count = -1, err = null;
+  try { count = count_outline(deep(5000)); } catch (e) { err = e; }
+  ok('超深大纲不爆栈', err === null);
+  eq('深树计数在同一边界截断', count, MAX_OUTLINE_DEPTH + 1);
+  const outlineSrc = strip(read('src/modules/pdf/outline.js'));
+  ok('渲染层用同一个深度边界',
+    /const has_children = _outline_can_nest\(depth\) &&/.test(outlineSrc));
 }
 
 console.log(`\n==== ${pass} passed, ${fail} failed ====`);

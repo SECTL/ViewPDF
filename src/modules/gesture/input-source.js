@@ -325,6 +325,9 @@ export class InputSource {
         }
         this._activePointers.clear();
         this._activeVersion++;
+        // 事件对象缓存同步清空：否则最后一批 DeviceInputEvent（连同它们的
+        // originEvent DOM 节点）会一直挂在缓存数组里，直到下次访问 activeEvents。
+        this._activeEventsCache.length = 0;
 
         if (this._started) {
             this._started = false;

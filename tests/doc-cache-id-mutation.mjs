@@ -17,12 +17,14 @@ const FILES = [
   'src-tauri/src/lib.rs',
   'src-tauri/src/md5.rs',
   'src/locales/zh-CN.json',
+  'src/modules/pdf/outline.js',
+  'src/modules/pdf/document_loader.js',
 ];
 const ORIG = Object.fromEntries(FILES.map(f => [f, fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n')]));
 // 阅读器源码已拆分：document_reader.js 这一项换成全部 reader 模块的拼接源码，
 // 变异锚点照旧在拼接文本上唯一匹配；harness 在临时目录里只读到这份拼接文件。
 ORIG['src/modules/pdf/document_reader.js'] = read_reader_source();
-const DR = FILES[0], PWD = FILES[1], MAIN = FILES[2], LIB = FILES[3], MD5 = FILES[4], ZH = FILES[5];
+const DR = FILES[0], PWD = FILES[1], MAIN = FILES[2], LIB = FILES[3], MD5 = FILES[4], ZH = FILES[5], OUTL = FILES[6];
 const H = 'tests/doc-cache-id.mjs';
 
 const MUT = [
@@ -119,6 +121,24 @@ const MUT = [
     label: 'Rust 增量 Md5 结构被改名',
     expect: 'Rust 提供增量 Md5', file: MD5,
     from: 'pub struct Md5 {', to: 'pub struct Md5Renamed {',
+  },
+  {
+    label: '大纲递归不再限深（深树爆栈）',
+    expect: '超深大纲不爆栈', file: OUTL,
+    from: 'function _outline_can_nest(depth) {\n    return depth < MAX_OUTLINE_DEPTH;\n}',
+    to: 'function _outline_can_nest(depth) {\n    return true;\n}',
+  },
+  {
+    label: '大纲渲染层不再限深',
+    expect: '渲染层用同一个深度边界', file: OUTL,
+    from: 'const has_children = _outline_can_nest(depth) && Array.isArray(item.items) && item.items.length > 0;',
+    to: 'const has_children = Array.isArray(item.items) && item.items.length > 0;',
+  },
+  {
+    label: '会话密码缓存不再设上限',
+    expect: '密码缓存不超过上限', file: PWD,
+    from: '            while (map.size > cap) map.delete(map.keys().next().value);',
+    to: '',
   },
 ];
 

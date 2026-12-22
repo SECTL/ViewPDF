@@ -16,6 +16,13 @@
  */
 
 /**
+ * 字体判定缓存上限。font 字符串来自 PDF 内容流，种类与长度都由文档决定；
+ * 不设上限时这个 Map 会随页面里出现的不同字体无界增长。超限后只做一次性
+ * 判定、不再缓存（同一页的字体种类实际远小于该值）。
+ */
+const FONT_DECISION_CACHE_MAX = 256;
+
+/**
  * @param {CanvasRenderingContext2D} ctx - 真实 2D context
  * @param {(font:string)=>boolean} shouldSuppress
  * @returns {{calls:{fillText:number,strokeText:number,suppressed:number}, restore:()=>void}}
@@ -31,7 +38,7 @@ export function suppress_text_on_ctx(ctx, shouldSuppress) {
         if (cache.has(font)) return cache.get(font);
         let v = false;
         try { v = !!shouldSuppress(font); } catch (_) { /* 保守：不吞 */ }
-        cache.set(font, v);
+        if (cache.size < FONT_DECISION_CACHE_MAX) cache.set(font, v);
         return v;
     };
 
@@ -47,6 +54,8 @@ export function suppress_text_on_ctx(ctx, shouldSuppress) {
     return {
         calls,
         restore() {
+            // 释放缓存的字体字符串：调用方可能长期持有返回句柄
+            cache.clear();
             // 删掉实例自有属性，恢复原型上的原生方法
             try { delete ctx.fillText; } catch (_) {}
             try { delete ctx.strokeText; } catch (_) {}

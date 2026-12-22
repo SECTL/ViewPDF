@@ -103,6 +103,10 @@ export class PinchZoomSourceV2 {
     }
 
     cancelPinch() {
+        // pending 也要一起清：它会让下一次 _onInputDown 直接 return，
+        // 重开文档后的第一次捏合被静默忽略，直到一次 move 把它清掉。
+        this._isPending = false;
+        this._pendingPinchIds = [];
         if (this._isPinching) {
             this._finishPinch(VirtualDeviceType.LostCapture);
         }
@@ -183,6 +187,11 @@ export class PinchZoomSourceV2 {
         this._isPinching = false;
         this._isPending = false;
         this._pendingPinchIds = [];
+        this._pinchIds = [];
+        // 过滤缓存持有 DeviceInputEvent 引用（含 originEvent DOM 节点）：
+        // destroy 后 source 可能被长期引用，主动松开。
+        this._eligibleCache.length = 0;
+        this._eligibleVersion = -1;
         this._pointerFilter = null;
         this.blockStart = null;
     }

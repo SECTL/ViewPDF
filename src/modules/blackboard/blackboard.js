@@ -100,6 +100,7 @@ class BlackboardManager {
         // 面板几何响应（ResizeObserver 双通道，见 _setup_panel_resize_observer）
         this._panel_resize_observer = null;   // 面板几何观测器
         this._legacy_resize_handler = null;   // 无 ResizeObserver 环境的 window resize 回退
+        this._on_keydown = null;              // document 级键盘监听（destroy 时必须摘除）
         this._bb_resize_timer = null;         // 重量通道防抖（resize() 全量对齐）
         this._bb_resize_retry_timer = null;   // 最大化/最小化过渡期的延后重试定时器
         // 变换停止后确定性补绘当前可视区脏块的 debounce 定时器
@@ -849,7 +850,10 @@ class BlackboardManager {
     }
 
     _setup_keyboard_events() {
-        document.addEventListener('keydown', (e) => {
+        // 监听挂在 document 上，面板销毁不会带走它：重复 init 前先摘旧的，
+        // 否则每 init 一次就多一个永生的闭包（destroy 里也按这个引用摘除）。
+        if (this._on_keydown) document.removeEventListener('keydown', this._on_keydown);
+        this._on_keydown = (e) => {
             if (!this.is_open) return;
             // 正在关闭（面板动画中）时不再响应，避免与收尾竞争
             if (this._closing) return;
@@ -886,7 +890,8 @@ class BlackboardManager {
                 this.handle_page_nav_next();
                 return;
             }
-        });
+        };
+        document.addEventListener('keydown', this._on_keydown);
     }
 
     /** 同步捏合起手延迟：非平移模式下需要手掌搭扶容错（与阅读器规则一致）。 */
@@ -1073,6 +1078,8 @@ class BlackboardManager {
             try { await this._close_promise; } catch (_) { /* close 内部已兜底 */ }
         }
         if (this.is_open) return;
+        // destroy() 之后面板/画布层已不存在：再 open 只会在 null 上写样式
+        if (!this._el?.panel || !this.bb_wrapper) return;
 
         // ---- 阶段 1：按文档隔离切板 + 主画布收尾 + 历史隔离
         if (this._bb_per_doc()) {
@@ -1253,16 +1260,33 @@ class BlackboardManager {
                 this._input_source.detach();
                 this._input_source.attach();
             }
-            // 重置捏合缩放内部状态（不移除监听）
+            // 重置捏合缩放内部状态：cancelPinch 会补射最后一帧、取消排队的 rAF，
+            // 直接写 _isPinching 会留下已排队的 rAF 和未结算的手势。
             if (this._pinch_source) {
-                this._pinch_source._isPinching = false;
+                this._pinch_source.cancelPinch();
+            }
+            // 误触手指集合只在手势内有效：抬起事件可能在关板之后才到，
+            // 不清空会带着旧 id 进入下一次打开。
+            this._ignoredFingerIds.clear();
+            this._multi_touch_active = false;
+            this._dragFingerId = null;
+            // 拖动/笔画归属状态随关闭收尾：残留的 _move_state 会让下次打开
+            // 把新的指针当成「第二指」拒掉。
+            if (this.drawing_engine) {
+                this.drawing_engine._move_state = null;
+                this.drawing_engine._move_pointer_id = null;
             }
             this.bb_state.is_scaling = false;
             this.bb_state.is_dragging = false;
 
             // 通过 DrawingEngine 提交未完成的笔画
             if (this.drawing_engine.is_drawing || this.drawing_engine.current_stroke) {
-                await this.drawing_engine._submit_stroke();
+                // 提交失败不能让下面的历史保存/隔离恢复被跳过
+                try {
+                    await this.drawing_engine._submit_stroke();
+                } catch (err) {
+                    console.error('[blackboard] 关闭时提交笔画失败:', err);
+                }
             }
             // 归属状态必须随笔画一起收尾：残留的 _stroke_pointer_id 会让下一次
             // 打开时新的指针被 handle_pointer_down 当成「第二指」拒掉。
@@ -1311,6 +1335,10 @@ class BlackboardManager {
             this._zoom_complete_timer_id = null;
         }
         this._zoom_complete_deadline = 0;
+        if (this._animate_timer_id !== null) {
+            clearTimeout(this._animate_timer_id);
+            this._animate_timer_id = null;
+        }
         this._cancel_pending_wheel_zoom();
         if (this._smooth_transform_timeout_id !== null) {
             clearTimeout(this._smooth_transform_timeout_id);
@@ -2172,8 +2200,17 @@ class BlackboardManager {
     }
 
     async destroy() {
+        // document 级键盘监听不随面板销毁：显式摘除（否则 destroy 后每按一次键
+        // 仍会跑进一个引用着整个黑板闭包的回调）
+        if (this._on_keydown) {
+            document.removeEventListener('keydown', this._on_keydown);
+            this._on_keydown = null;
+        }
         // 清理面板几何响应管线（观测器 + 回退监听 + 防抖/重试定时器）
         this._teardown_panel_resize_observer();
+        // 取消所有待执行的 rAF / 定时器（动量、缩放补绘、滚轮、平滑过渡…），
+        // 否则 destroy 后它们仍会触发并写到已置 null 的画布/包装器上
+        this._cancel_pending_timers();
         if (this._bb_dirty_refresh_timer !== null) {
             clearTimeout(this._bb_dirty_refresh_timer);
             this._bb_dirty_refresh_timer = null;
@@ -2187,8 +2224,11 @@ class BlackboardManager {
 
         if (this.drawing_engine) {
             if (this.drawing_engine.is_drawing || this.drawing_engine.current_stroke) {
-                await this.drawing_engine._submit_stroke();
+                try { await this.drawing_engine._submit_stroke(); } catch (_) {}
             }
+            // destroy 不经过 close()：历史隔离快照必须在这里恢复，
+            // 否则全局撤销/重做历史被黑板栈永久替换
+            try { this.drawing_engine.pop_history_isolate(); } catch (_) {}
             this.drawing_engine.destroy();
         }
         // 注销分辨率上下文，避免控制器继续刷新已销毁的黑板
@@ -2198,6 +2238,11 @@ class BlackboardManager {
         }
         window.__HISTORY_ISOLATED = false;
         this._last_loaded_index = -1;
+        // 按文档快照是 LRU 有界的缓存，但 destroy 之后它不会再被用到：
+        // 主动清空，别让 8 份完整笔画历史跟着单例活到进程结束
+        this._per_doc_bb.clear();
+        this._bb_current_md5 = null;
+        this._bb_pending_md5 = undefined;
         this.page_manager.destroy();
 
         if (this.tile_renderer) {

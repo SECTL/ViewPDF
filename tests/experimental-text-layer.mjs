@@ -9,10 +9,11 @@
  */
 import fs from 'node:fs';
 import { create_hybrid_pipeline } from '../src/modules/pdf/hybrid/pipeline.js';
-import { read_reader_source } from './_reader-source.mjs';
+import { read_reader_source, read_loadable_reader_source } from './_reader-source.mjs';
 
 const read = p => fs.readFileSync(p, 'utf8');
 const strip = t => t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 let pass = 0, fail = 0;
 const failures = [];
 function ok(label, cond, extra = '') {
@@ -202,8 +203,11 @@ console.log('\n=== 2. 关闭开关 / 生命周期 ===');
     deps.get_pdf_page = () => makePage();
     const pipe = create_hybrid_pipeline(deps);
     await pipe.render(0, pd);
+    const released_layer = pd.__hybrid.layer;
     pipe.release(pd);
     ok('release 拆层并递增代次', !pd.__hybrid && pd.__hybrid_gen === 1);
+    ok('release 后容器已从 DOM 移除', !el.children.some(c => c.className === 'doc-reader-hybrid-text'));
+    eq('release 松开 TextLayer 的 span 引用', released_layer.textDivs.length, 0);
     deps.pages = () => [pd];
     await pipe.render(0, pd);
     pipe.close();
@@ -238,6 +242,145 @@ console.log('\n=== 2. 关闭开关 / 生命周期 ===');
     ok('隐藏后拆层', !pd.__hybrid && !el.children.some(c => c.className === 'doc-reader-hybrid-text'));
 }
 
+/* ══════════ 2b. 慢文字层不阻塞栅格派发（执行真实 _render_pdf_page_direct） ══════════ */
+console.log('\n=== 2b. 慢文字层不阻塞栅格派发 ===');
+{
+    // 装载真实阅读器类（与 flip-perf / gesture-page-state-reset 同一方法）。
+    const SRC = read_loadable_reader_source();
+    const start = SRC.indexOf('const PDF_DPR_LADDER');
+    const end = SRC.indexOf('\nconst documentReaderManager = new DocumentReaderManager();');
+    if (start < 0 || end < 0) throw new Error('找不到阅读器类边界');
+    const stubs = `
+const InputSource = class {}, PinchZoomSourceV2 = class {}, ZoomWallDamper = class {};
+const DocumentReaderPageManager = class {};
+const history_execute_command = () => Promise.resolve(), history_init_manager = () => {};
+const history_validate_undo = () => false, history_validate_redo = () => false;
+const history_handle_undo = () => {}, history_handle_redo = () => {};
+const history_handle_state_change = () => {}, history_trim_undo_front = () => {};
+const history_peek_undo = () => null, history_peek_redo = () => null;
+const DrawCommand = class {}, ClearCommand = class {};
+const history_state = { undo_list: [], redo_list: [], on_state_change: null };
+`;
+    const win = { state: {}, DRAW_CONFIG: {}, innerWidth: 1600, innerHeight: 900 };
+    const doc = {
+        getElementById: () => null,
+        createElement: (tag) => makeEl(tag),
+        addEventListener() {}, body: makeEl('body'), activeElement: null,
+    };
+    const Reader = new Function('window', 'document', 'performance', 'requestAnimationFrame',
+        'cancelAnimationFrame', 'requestIdleCallback', 'setTimeout', 'clearTimeout',
+        'ImageBitmap', 'createImageBitmap', 'localStorage', 'getComputedStyle',
+        'ResizeObserver', 'IntersectionObserver', 'console', 'Worker',
+        stubs + SRC.slice(start, end) + '\nreturn DocumentReaderManager;'
+    )(win, doc, { now: () => 1000 }, () => 1, () => {}, undefined, () => 0, () => {},
+      class ImageBitmap { constructor(w, h) { this.width = w; this.height = h; } close() {} },
+      async () => ({}), { getItem: () => null }, () => ({}),
+      function RO() {}, function IO() {}, console, function W() {});
+
+    // 走进真实 _render_pdf_page_direct，在 hybrid 之后的第一个真实步骤
+    // （_create_pdf_page_layers）记数，再用哨兵停在 _pdf_desired_render_params。
+    const makeReader = () => {
+        const r = new Reader();
+        const pd = {
+            render_mode: 'pdfjs', is_visible: true,
+            page_element: { style: { width: '800px' } },
+            pdf_render_promise: null,
+        };
+        r.page_manager = { pages_list: [pd] };
+        r.is_open = true;
+        r.active_page_index = 0;
+        r._pending_first_render = false;
+        r._idle_canvas_swaps = new Set();
+        r._dr_renders_paused = () => false;
+        r._dr_has_pending_commit = () => false;
+        r._get_active_folder = () => ({ pdfDoc: {} });
+        r.rasterStarted = 0;
+        r._create_pdf_page_layers = () => { r.rasterStarted++; };
+        r._pdf_desired_render_params = () => { throw new Error('stop-after-hybrid'); };
+        return r;
+    };
+
+    // ① 慢文字层不得推迟栅格派发
+    {
+        const r = makeReader();
+        let release;
+        r._hybrid = { render: () => new Promise((res) => { release = res; }) };
+        const p = r._render_pdf_page_direct(0, false).catch(() => {});
+        await tick(10);
+        eq('慢文字层未完成时栅格已开始', r.rasterStarted, 1);
+        release?.(false);
+        await p;
+    }
+
+    // ② 文字层拒绝必须被 catch 兜住（不许 Uncaught (in promise)）
+    {
+        const r = makeReader();
+        r._hybrid = { render: () => Promise.reject(new Error('hybrid boom')) };
+        const unhandled = [];
+        const onUnhandled = (e) => unhandled.push(e);
+        process.on('unhandledRejection', onUnhandled);
+        await r._render_pdf_page_direct(0, false).catch(() => {});
+        await tick(10);
+        process.off('unhandledRejection', onUnhandled);
+        eq('文字层拒绝被 catch 兜住（无 unhandledRejection）', unhandled.length, 0);
+    }
+}
+
+/* ══════════ 2c. 在途构建在切标签 / 关文档后仍被回收 ══════════ */
+console.log('\n=== 2c. 在途构建的同步回收 ===');
+{
+    const makeSlow = () => {
+        let open;
+        const gate = new Promise((r) => { open = r; });
+        class SlowLayer extends MockTextLayer {
+            async render() { await super.render(); await gate; }
+        }
+        return { SlowLayer, open };
+    };
+    const containerCount = (el) =>
+        el.children.filter((c) => c.className === 'doc-reader-hybrid-text').length;
+
+    // 切标签：cache.js 调 release()
+    {
+        const el = makeEl('div');
+        el.style.width = 800;
+        const pd = { page_element: el, render_mode: 'pdfjs' };
+        const { SlowLayer, open } = makeSlow();
+        const { deps } = makeDeps({ modules: async () => ({ TextLayer: SlowLayer }) });
+        deps.get_pdf_page = () => makePage();
+        const pipe = create_hybrid_pipeline(deps);
+        const p = pipe.render(0, pd);
+        await tick(10);
+        eq('在途构建已插入容器', containerCount(el), 1);
+        pipe.release(pd);
+        eq('切标签后在途容器立即移除', containerCount(el), 0);
+        open();
+        await p;
+        eq('在途构建结束后不提交', containerCount(el), 0);
+        ok('在途记号已清', pd.__hybrid_pending == null);
+    }
+
+    // 关文档：close() 遍历 pages()
+    {
+        const el = makeEl('div');
+        el.style.width = 800;
+        const pd = { page_element: el, render_mode: 'pdfjs' };
+        const { SlowLayer, open } = makeSlow();
+        const { deps } = makeDeps({ modules: async () => ({ TextLayer: SlowLayer }) });
+        deps.get_pdf_page = () => makePage();
+        deps.pages = () => [pd];
+        const pipe = create_hybrid_pipeline(deps);
+        const p = pipe.render(0, pd);
+        await tick(10);
+        eq('关文档前在途容器存在', containerCount(el), 1);
+        pipe.close();
+        eq('close 后在途容器立即移除', containerCount(el), 0);
+        open();
+        await p;
+        eq('close 后在途构建不提交', containerCount(el), 0);
+    }
+}
+
 /* ══════════ 3. 隔离边界（静态） ══════════ */
 console.log('\n=== 3. 隔离边界 ===');
 {
@@ -249,6 +392,9 @@ console.log('\n=== 3. 隔离边界 ===');
     const method = reader.slice(methodStart, reader.indexOf('\n    async ', methodStart + 10));
     ok('总入口在手势暂停之前（仅看渲染方法体）',
         method.indexOf(ENTRY) >= 0 && method.indexOf(ENTRY) < method.indexOf('_dr_renders_paused()'));
+    ok('总入口不 await 文字层（栅格不被文本流串行拖住）',
+        !/await\s+this\._hybrid/.test(method));
+    ok('文字层 promise 挂了 catch 兜底', /hybrid_task\?\.catch\?\./.test(method));
     ok('管线恒返回 false（视觉不接管）',
         /return false; \/\/ ← 视觉完全交给旧栅格路径/.test(read('src/modules/pdf/hybrid/pipeline.js')));
     ok('离屏预渲染不建文字层',

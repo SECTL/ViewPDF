@@ -28,12 +28,26 @@ export async function resolve_outline_dest(pdfDoc, dest) {
     }
 }
 
+/**
+ * 大纲树的最大嵌套深度（同时也是渲染深度）。
+ *
+ * 大纲来自 PDF 的 Outlines 字典，可以任意深地自引用/嵌套；递归的 count 与
+ * build_list 会先爆栈，深树渲染出来的 DOM 也没有意义。超过该深度时不再
+ * 下钻：计数与渲染用同一个限制，保证「N 项」提示与树内容一致。
+ */
+export const MAX_OUTLINE_DEPTH = 64;
+
+/** 是否还允许向下一层（计数与渲染共用，两者才不会给出不同的大纲）。 */
+function _outline_can_nest(depth) {
+    return depth < MAX_OUTLINE_DEPTH;
+}
+
 /** 递归统计节点数（用于「大纲 N 项」提示，也便于测试）。 */
-export function count_outline(items) {
+export function count_outline(items, depth = 0) {
     let n = 0;
     for (const it of items || []) {
         n++;
-        if (Array.isArray(it?.items)) n += count_outline(it.items);
+        if (_outline_can_nest(depth) && Array.isArray(it?.items)) n += count_outline(it.items, depth + 1);
     }
     return n;
 }
@@ -53,16 +67,23 @@ export function create_outline_controller(deps = {}) {
     let pdfDoc = null;
     let items = [];
     let rendered = false;
+    // 加载代次：load / clear 都会 +1。异步 getOutline 返回时若已被更新的
+    // 加载取代（切文档、关文档），旧结果绝不能写回 items —— 否则关掉文档后
+    // 整棵大纲树（及其 dest 引用）仍被控制器持有。
+    let load_gen = 0;
 
     async function load(nextPdfDoc) {
+        const gen = ++load_gen;
         pdfDoc = nextPdfDoc || null;
         rendered = false;
         if (!pdfDoc || typeof pdfDoc.getOutline !== 'function') { items = []; return items; }
         try {
             const run = deps.get_outline || ((d) => d.getOutline());
-            items = (await run(pdfDoc)) || [];
+            const next = (await run(pdfDoc)) || [];
+            if (gen !== load_gen) return items; // 已被更新的 load / clear 取代
+            items = next;
         } catch (_) {
-            items = [];
+            if (gen === load_gen) items = [];
         }
         return items;
     }
@@ -82,7 +103,7 @@ export function create_outline_controller(deps = {}) {
             const row = doc.createElement('div');
             row.className = 'dr-outline-row';
 
-            const has_children = Array.isArray(item.items) && item.items.length > 0;
+            const has_children = _outline_can_nest(depth) && Array.isArray(item.items) && item.items.length > 0;
             if (has_children) {
                 const toggle = doc.createElement('button');
                 toggle.type = 'button';
@@ -131,8 +152,11 @@ export function create_outline_controller(deps = {}) {
             return;
         }
         if (action === 'navigate') {
+            const gen = load_gen;
             const resolve = deps.resolve_dest || ((dest) => resolve_outline_dest(pdfDoc, dest));
             const page = await resolve(btn._vpDest);
+            // 解析期间文档已切换/关闭：旧 dest 的页码在新文档里毫无意义
+            if (gen !== load_gen) return;
             if (page >= 0) onNavigate?.(page);
         }
     }
@@ -158,6 +182,7 @@ export function create_outline_controller(deps = {}) {
     }
 
     function clear(container) {
+        load_gen++; // 作废在途 getOutline，防止关闭后结果回填
         if (container) container.textContent = '';
         items = [];
         rendered = false;

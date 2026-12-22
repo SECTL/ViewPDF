@@ -22,13 +22,30 @@ export function is_password_error(err) {
     return c === PASSWORD_CODE.NEEDS_PASSWORD || c === PASSWORD_CODE.INCORRECT_PASSWORD;
 }
 
-export function create_password_cache() {
+/**
+ * 会话密码缓存上限。
+ *
+ * 缓存以文档路径为 key，正常由关标签时的 clear(path) 回收；任何漏掉的关闭/重载
+ * 路径都会让它随会话无界增长，而一个密码字符串本身不大、数量却没有上界。
+ * 淘汰只意味着该文档下次打开时重新询问一次密码，没有正确性代价。
+ * Map 保序：set 时先删再插即最近使用，超限淘汰最旧。
+ */
+const PASSWORD_CACHE_MAX = 32;
+
+export function create_password_cache(limit = PASSWORD_CACHE_MAX) {
     const map = new Map();
+    const cap = Math.max(1, limit | 0);
     return {
         get(key) { return map.get(key) ?? null; },
-        set(key, pwd) { map.set(key, pwd); },
+        set(key, pwd) {
+            map.delete(key);
+            map.set(key, pwd);
+            while (map.size > cap) map.delete(map.keys().next().value);
+        },
         clear(key) { map.delete(key); },
         has(key) { return map.has(key); },
+        clear_all() { map.clear(); },
+        get size() { return map.size; },
     };
 }
 

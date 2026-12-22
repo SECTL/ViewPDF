@@ -112,6 +112,51 @@ const M = [
     to: `        this._beyondTolerance = false;
         this._scaleArmed = true;`,
   },
+  {
+    label: 'rAF 调度不再单飞（每帧排一个回调）',
+    expect: '风暴中只排了一个 rAF',
+    file: 'pinch-zoom-v2.js',
+    from: `        if (this._emitRafId !== null) return;`,
+    to: `        /* no single-flight */ ;`,
+  },
+  {
+    label: 'destroy 不释放过滤缓存',
+    expect: 'destroy 释放过滤缓存',
+    file: 'pinch-zoom-v2.js',
+    from: `        this._eligibleCache.length = 0;`,
+    to: `        /* cache kept */ ;`,
+  },
+  {
+    label: 'destroy 不复位缓存版本',
+    expect: 'destroy 复位缓存版本',
+    file: 'pinch-zoom-v2.js',
+    from: `        this._eligibleVersion = -1;
+        this._pointerFilter = null;`,
+    to: `        this._pointerFilter = null;`,
+  },
+  {
+    label: 'destroy 不清空 pinchIds',
+    expect: 'destroy 清空 pinchIds',
+    file: 'pinch-zoom-v2.js',
+    from: `        this._pendingPinchIds = [];
+        this._pinchIds = [];
+        // 过滤缓存持有`,
+    to: `        this._pendingPinchIds = [];
+        // 过滤缓存持有`,
+  },
+  {
+    label: 'cancelPinch 不清 pending（重开后首捏被忽略）',
+    expect: 'cancelPinch 清 pending 标志',
+    file: 'pinch-zoom-v2.js',
+    from: `        this._isPending = false;
+        this._pendingPinchIds = [];
+        if (this._isPinching) {
+            this._finishPinch(VirtualDeviceType.LostCapture);
+        }`,
+    to: `        if (this._isPinching) {
+            this._finishPinch(VirtualDeviceType.LostCapture);
+        }`,
+  },
 ];
 
 let pass = 0, fail = 0, skip = 0;

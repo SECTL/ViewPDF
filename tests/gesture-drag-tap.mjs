@@ -118,6 +118,9 @@ function fakeInput() {
   eq('touch 12px 移动仍是 tap（tol=16）', taps.length, 1);
   eq('  无 dragStarted', dragStarted, 0);
   eq('  tap 事件包装 position', taps[0] ? [taps[0].position.x, taps[0].position.y].join(',') : 'null', '12,0');
+  ok('  抬手事件仍被持有（供 inputCompleted 补收尾）', src._lastInput !== null);
+  input.emit('inputCompleted', { virtualType: VirtualDeviceType.Device });
+  eq('  inputCompleted 后不再持有最后一个事件对象', src._lastInput, null);
 }
 {
   const input = fakeInput();
@@ -162,6 +165,11 @@ function fakeInput() {
   fire('pointerup', mk(1, 30));
   eq('pointerup 后 activeCount=1', src.activeCount, 1);
   eq('  剩余指针正确', src.activeEvents[0].id, 2);
+  // detach 走 _emitAllUp：缓存的事件对象（含 originEvent DOM 节点）必须同步松开
+  void src.activeEvents;
+  src.detach();
+  eq('detach 后 activeCount=0', src.activeCount, 0);
+  eq('detach 同步清空事件缓存（不持有 DOM 事件）', src._activeEventsCache.length, 0);
 }
 
 console.log('');

@@ -23,9 +23,11 @@ function stripESM(src) {
 
 let NOW = 1000;
 const perf = { now: () => NOW };
+// 记录 rAF 申请次数：用于验证同一时刻只会排一个帧回调（不累计）
+let RAF_CALLS = 0;
 const ctx = vm.createContext({
   performance: perf,
-  requestAnimationFrame: () => 1,
+  requestAnimationFrame: () => ++RAF_CALLS,
   cancelAnimationFrame: () => {},
   window: { TouchEvent: class {} },
   console,
@@ -306,6 +308,53 @@ function begin(ctxPinch) {
   c.p._emit_pinch_frame();
   ok('移动模式（0）：立即缩放', c.deltas.length === 1 && Math.abs(c.deltas[0].scale - 160 / 120) < 1e-9,
     'n=' + c.deltas.length + ' scale=' + (c.deltas[0] && c.deltas[0].scale));
+}
+
+/* ══════════ 10. 捏合风暴：状态有界、调度单飞、destroy 释放 ══════════ */
+{
+  const c = makePinch();
+  begin(c);
+  RAF_CALLS = 0;
+  // 1000 帧狂抖（含并拢、交叉、超长距离）
+  for (let i = 0; i < 1000; i++) {
+    const d = (i % 7 === 0) ? -20 : (i % 400);
+    c.input.set([{ id: 1, x: 0, y: 0 }, { id: 2, x: d, y: (i % 3) }]);
+    c.p._onInputMove({});
+  }
+  eq('风暴中只排了一个 rAF（调度单飞）', RAF_CALLS, 1);
+  ok('风暴中 pinchIds 恒为 2', c.p._pinchIds.length === 2, 'len=' + c.p._pinchIds.length);
+  ok('风暴中 pendingIds 有界', c.p._pendingPinchIds.length <= 2);
+  ok('风暴中过滤缓存有界', c.p._eligibleCache.length <= c.input.activeCount);
+
+  c.p._finishPinch(VirtualDeviceType.Device);
+  eq('风暴结束：rAF 清空', c.p._emitRafId, null);
+  eq('风暴结束：pinchIds 清空', c.p._pinchIds.length, 0);
+
+  // destroy 必须主动松开缓存与配对状态（source 可能被长期引用）
+  c.input.set([{ id: 1, x: 0, y: 0 }, { id: 2, x: 100, y: 0 }]);
+  c.p.setPointerFilter(() => true);
+  c.p._eligibleEvents();
+  eq('destroy 前过滤缓存非空', c.p._eligibleCache.length, 2);
+  c.p._pinchIds = [1, 2];
+  c.p.destroy();
+  eq('destroy 释放过滤缓存', c.p._eligibleCache.length, 0);
+  eq('destroy 复位缓存版本', c.p._eligibleVersion, -1);
+  eq('destroy 清空 pinchIds', c.p._pinchIds.length, 0);
+}
+
+/* ══════════ 11. cancelPinch：在途与 pending 一起清 ══════════ */
+{
+  const c = makePinch();
+  c.p._isPending = true;
+  c.p._pendingPinchIds = [1, 2];
+  c.p.cancelPinch();
+  eq('cancelPinch 清 pending 标志', c.p._isPending, false);
+  eq('cancelPinch 清 pending ids', c.p._pendingPinchIds.length, 0);
+  eq('cancelPinch 未在 pinch 时不发完成事件', c.completes.length, 0);
+  begin(c);
+  c.p.cancelPinch();
+  eq('cancelPinch 结束在途 pinch', c.p.isPinching, false);
+  eq('cancelPinch 发一次 LostCapture 完成', c.completes[0]?.virtualType, VirtualDeviceType.LostCapture);
 }
 
 console.log('');

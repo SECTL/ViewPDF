@@ -100,14 +100,14 @@ const M = [
   {
     label: '嵌套计数失效',
     harness: HO, expect: '嵌套', file: OUTL,
-    edits: [{ from: 'if (Array.isArray(it?.items)) n += count_outline(it.items);', to: '' }],
+    edits: [{ from: 'if (_outline_can_nest(depth) && Array.isArray(it?.items)) n += count_outline(it.items, depth + 1);', to: '' }],
   },
   {
     label: 'getOutline 异常不吞（整份文档打不开）',
     harness: HO, expect: 'getOutline 异常', file: OUTL,
     edits: [{
       from: `} catch (_) {
-            items = [];`, to: `} catch (_) {
+            if (gen === load_gen) items = [];`, to: `} catch (_) {
             throw new Error('boom');`,
     }],
   },

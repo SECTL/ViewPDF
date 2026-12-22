@@ -207,14 +207,16 @@ export function show_error_dialog(title, message, retry_callback = null) {
 export function revoke_all_document_blob_urls() {
     if (!window.state?.fileList) return;
     window.state.fileList.forEach(folder => {
-        folder.pages.forEach(page => {
-            if (page.full && page.full.startsWith('blob:')) {
+        // pages 在文档尚未构建完 / 已被释放时可能缺失，单个坏条目不能
+        // 让整轮回收中断（否则其余文档的 blob URL 全部泄漏）。
+        for (const page of (folder?.pages || [])) {
+            if (typeof page?.full === 'string' && page.full.startsWith('blob:')) {
                 URL.revokeObjectURL(page.full);
             }
-            if (page.thumbnail && page.thumbnail.startsWith('blob:') && page.thumbnail !== page.full) {
+            if (typeof page?.thumbnail === 'string' && page.thumbnail.startsWith('blob:') && page.thumbnail !== page.full) {
                 URL.revokeObjectURL(page.thumbnail);
             }
-        });
+        }
     });
 }
 
