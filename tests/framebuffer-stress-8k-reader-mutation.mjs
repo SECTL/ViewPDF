@@ -25,6 +25,8 @@ const COPY = [
     'src/modules/pdf/document_loader.js',
     'src/modules/pdf/render-lanes.js',
     'src/modules/pdf/render-worker-host.js',
+    // render-worker-host.js 打开链路探针的静态 import（默认关闭时零开销）
+    'src/modules/perf/open-trace.js',
     'src/modules/canvas/resolution-controller.js',
     'src/modules/canvas/overlay-manager.js',
     'tests/_reader-source.mjs',

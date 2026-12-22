@@ -1151,6 +1151,10 @@ async function main() {
             'available', 'ensure_document', 'render', 'measure', 'cancel_render',
             'cancel_thumb', 'cancel_queued_prerenders', 'set_throttled',
             'set_inflight_byte_cap', 'inflight_memory_report', 'is_restarting',
+            // Beta6 新增的同步查询：阅读器用它决定首帧是否等 worker
+            // （has_document）与空白页补扫能否 force 接管（has_page_request）。
+            // 车道管理器已同义转发（render-lanes.js），不是绕过门面。
+            'has_document', 'has_page_request',
             'close_document', 'destroy', '_open_failed_doc',
         ]);
         const used = new Map();
@@ -1179,6 +1183,29 @@ async function main() {
         const want = w2.reader._pdf_apply_main_thread_cap(pd, { css_w: BASE_W, target_dpr: 2 });
         ok('DL3 门面不可用时主线程 24M px 安全上限仍生效', want.target_dpr < 2,
             'dpr=' + want.target_dpr);
+
+        // DL4. Beta6 的同步查询必须由门面同义转发，而不是阅读器直接摸车道：
+        // has_document 只看显示车道；has_page_request 两车道任一有真实任务即为 true。
+        {
+            const calls = [];
+            const display = {
+                available: true,
+                has_document: (d) => { calls.push(['d', d]); return d === 'doc'; },
+                has_page_request: (n) => n === 3,
+            };
+            const prefetch = { available: true, has_page_request: (n) => n === 4 };
+            const mgr2 = new PdfRenderLaneManager({ create_host: () => ({ available: true }) });
+            mgr2._display = display;
+            mgr2._prefetch = prefetch;
+            ok('DL4 门面转发 has_document/has_page_request（不摸车道内部）',
+                mgr2.has_document('doc') === true
+                && mgr2.has_document('other') === false
+                && mgr2.has_page_request(3) === true
+                && mgr2.has_page_request(4) === true
+                && mgr2.has_page_request(5) === false,
+                'doc=' + mgr2.has_document('doc') + ' p3=' + mgr2.has_page_request(3)
+                + ' p4=' + mgr2.has_page_request(4) + ' p5=' + mgr2.has_page_request(5));
+        }
     }
 
     // ── 汇总 ────────────────────────────────────────────────────────────

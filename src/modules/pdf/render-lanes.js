@@ -452,6 +452,24 @@ export class PdfRenderLaneManager {
         return this._display.is_restarting();
     }
 
+    /**
+     * 同步查询：显示车道是否已装载该文档（首帧据此决定等 worker 还是先主线程画）。
+     * 只看显示车道：预取车道是投机渲染，它的打开状态不决定可见页走哪条路。
+     */
+    has_document(pdfDoc) {
+        return this._display.has_document(pdfDoc) === true;
+    }
+
+    /**
+     * 同步查询：该页是否还有真实请求（排队或在途）。空白页补扫据此区分
+     * 「正在慢慢画」与「承诺卡死、其实没有任何任务」。两条车道都算：预取车道
+     * 对同一页的在途栅格化同样是真实任务，force 接管只会把成果作废重来。
+     */
+    has_page_request(pageNum) {
+        if (this._display.has_page_request(pageNum) === true) return true;
+        return this._prefetch?.has_page_request(pageNum) === true;
+    }
+
     close_document() {
         this._display.close_document();
         this._prefetch?.close_document();
