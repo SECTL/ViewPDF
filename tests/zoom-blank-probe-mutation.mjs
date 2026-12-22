@@ -20,6 +20,12 @@ const srcFile = path.join(tmpDir, 'reader-src.js');
 
 const M = [
     {
+        label: '暂停期已渲染过的空白页不再发预览（页面无写入者）',
+        expect: 'S10 24×140 步随机序列无',
+        from: `                (!prior_render || real_path_blocked) &&`,
+        to: `                !prior_render &&`,
+    },
+    {
         label: '缩放补扫退回「全量扫描」（运动中提前回收离场页）',
         expect: 'S11 捏合中离场的页仍标记可见',
         from: `        this._check_page_visibility({ visible_only: this._dr_is_zooming });

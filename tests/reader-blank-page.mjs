@@ -280,7 +280,7 @@ function assertFlipShowsQuickPreview() {
     };
     r._on_page_visible(0);
     eq('翻页到未渲染页先发低清占位', r.render_calls.length, 1);
-    eq('占位渲染带 is_placeholder', r.render_calls[0].ph, true);
+    eq('占位渲染带 is_placeholder', r.render_calls[0]?.ph, true);
     r._on_page_visible(0);
     eq('占位只发一次（在途承诺挡住重复）', r.render_calls.length, 1);
 }
@@ -295,7 +295,7 @@ function assertNoPlaceholderWhenIdle() {
     r._dr_has_pending_commit = () => false;
     r._on_page_visible(0);
     eq('非翻页非手势不发占位', r.render_calls.length, 1);
-    eq('直接请求真实渲染', r.render_calls[0].ph, undefined);
+    eq('直接请求真实渲染', r.render_calls[0]?.ph, undefined);
 }
 
 /** 停手后空白页补扫：空白可见页强制重渲一次，有在途承诺后不重复 */
@@ -316,7 +316,7 @@ function assertBlankSweepRecoversVisiblePage() {
     eq('补扫已排程', timers.length, 1);
     timers.shift().fn();
     eq('空白可见页被强制重渲', r.render_calls.length, 1);
-    eq('补扫用 force', r.render_calls[0].force, true);
+    eq('补扫用 force', r.render_calls[0]?.force, true);
     timers.shift()?.fn();
     eq('有在途承诺后不重复强渲', r.render_calls.length, 1);
 }
@@ -407,7 +407,10 @@ function assertBlankSweepForceCapped() {
     r._dr_arm_blank_sweep();
     while (timers.length) timers.shift().fn();
     eq('30 秒后软接管再试一次', r.render_calls.length, 7);
-    eq('软接管不 force（不取消旧任务）', r.render_calls[6].force, false);
+    // 显式断言调用存在后再取字段：上一条若不足 7 次，这里给出清楚的失败，
+    // 而不是 TypeError 把整个 harness 打断在半个状态里。
+    ok('软接管确实发起了一次渲染', r.render_calls.length >= 7, `calls=${r.render_calls.length}`);
+    eq('软接管不 force（不取消旧任务）', r.render_calls[6]?.force, false);
     NOW = 1000;
 }
 
@@ -837,15 +840,22 @@ const tickMicrotasks = async (n = 10) => { for (let i = 0; i < n; i++) await Pro
     const p = r._render_pdf_page_direct(0);
     await tickMicrotasks(40);
     eq('等待期间登记了阶段', pd._dr_render_stage, 'worker-render');
+    // 先把结算处理器挂上，再触发超时定时器：定时器回调若同步抛错，p 也不会
+    // 变成无人认领的拒绝（Node 会把它升级成进程级 uncaught，堆栈指到下一个 await）。
+    // 同时保留拒绝原因，失败时把诊断打出来，而不是只看到 pending/rejected 两个字。
+    let outcome = 'pending';
+    let outcomeErr = null;
+    p.then(() => { outcome = 'done'; }, (e) => { outcome = 'rejected'; outcomeErr = e; });
     const t = timers.find((x) => x.ms === 20);
     ok('等待注册了超时定时器', !!t);
-    clearTimeoutFn(t.id);
-    t.fn();                                            // 触发超时
+    if (t) {
+        clearTimeoutFn(t.id);
+        t.fn();                                        // 触发超时
+    }
     // 之后全是微任务：多推进几轮即可确定性地看到结局（不依赖真实定时器）。
-    let state = 'pending';
-    p.then(() => { state = 'done'; }, () => { state = 'rejected'; });
     await tickMicrotasks(40);
-    ok('永不落地的请求最终被放弃', state !== 'pending');
+    ok('永不落地的请求最终被放弃', outcome !== 'pending',
+        `outcome=${outcome} err=${outcomeErr?.name || ''}:${outcomeErr?.message || ''}`);
     eq('超时后并发计数归还', r._render_in_flight, 0);
     eq('超时后承诺清零', pd.pdf_render_promise, null);
     ok('超时后尽力取消宿主请求', cancelled >= 1);

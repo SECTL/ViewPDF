@@ -1603,12 +1603,18 @@ const pages_render_methods = {
             // 预览只服务「从未渲染过」的页：已经渲染过的页直接走下面的真实入口，
             // 它要么回贴缓存位图（精确命中/旧位图先上屏），要么当场按目标 DPR
             // 栅格化一次。再发一次 0.5x 预览只是同一页多栅格化一遍（翻页探针
-            // 实测整页栅格化 66→50、同参重复 33→20）。pdf_render_dpr 在离场
-            // 释放画布后仍保留，正是「这页曾经渲染过」的印记。
+            // 实测整页栅格化 66→50、同参重复 33→20）。
+            // 例外：手势暂停期真实入口会被入口门控整段挂起（连 force 也不例外），
+            // 此时预览是唯一能创建写入者的路径。prior_render 只说明「曾经渲染过」：
+            // 离场释放后画布可以是 0x0、css 宽为 0（既无像素也无在途），跳过预览
+            // 就留下「标记可见、无像素、无写入者」的页，而补扫在运动期不跑。
+            // 判据与 _render_pdf_page_direct 的暂停门逐字同源（含首屏豁免）。
             const prior_render = (page_data.pdf_render_dpr || 0) > 0;
+            const real_path_blocked = this._dr_renders_paused() &&
+                !(this._pending_first_render && page_index === this.active_page_index);
             if (need_sharp &&
                 wants_quick_preview &&
-                !prior_render &&
+                (!prior_render || real_path_blocked) &&
                 !page_data.pdf_render_promise &&
                 !this._dr_has_pending_commit(page_index) &&
                 !page_data.pdf_render_css_width &&
