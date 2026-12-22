@@ -69,7 +69,16 @@ function read_const(name, pattern) {
     if (!m) throw new Error('从源码解析不到常量 ' + name + '（探针不能本地重抄）');
     return Number(m[1]);
 }
+// 算式型常量（如 96 * 1024 * 1024）：按源码表达式求值，不在探针里重抄数字。
+function read_expr_const(name) {
+    const m = new RegExp('(?:^|\\n)(?:export )?const ' + name + ' = ([^;]+);').exec(RAW);
+    if (!m) throw new Error('从源码解析不到常量 ' + name);
+    const expr = m[1].trim();
+    if (!/^[0-9\s*+().\/-]+$/.test(expr)) throw new Error('常量表达式不可安全求值: ' + expr);
+    return Number(new Function('"use strict"; return (' + expr + ');')());
+}
 const DOM_VIRTUALIZE_MIN_PAGES = read_const('DOM_VIRTUALIZE_MIN_PAGES');
+const BITMAP_L2_MAX_SOURCE_BYTES = read_expr_const('BITMAP_L2_MAX_SOURCE_BYTES');
 const COMMIT_THROTTLE_MS = read_const('_DR_COMMIT_THROTTLE_MS',
     /static get _DR_COMMIT_THROTTLE_MS\(\) \{ return (\d+); \}/);
 if (!(DOC_PAGES > DOM_VIRTUALIZE_MIN_PAGES)) {
@@ -428,6 +437,12 @@ async function run_scene() {
         cancelIdleCallback: (id) => env.cancelIdleCallback(id),
         matchMedia: () => ({ addEventListener() {} }),
         __experimentalTextLayer: false,
+        // 本探针的 L2 计数/断言（编码次数、编码画布峰值、常驻副本）只有在 L2
+        // 真正有预算时才不是永真：打开开发者实验开关，apply_perf_tier 据此下发
+        // 档位预算。显示画布冷备刻意保持默认关闭：本探针没有冷备的记账与断言，
+        // 打开只会让「池淘汰未归还」这条诊断把「按设计留在冷备」误报成泄漏；
+        // 冷备由 scroll-stress-4k-framebuffer / -real-doc 两条探针真实验证。
+        __devL2BitmapCache: true,
         main_invalidate_stroke_geometry_caches: () => {},
     };
     const performanceMock = { now: () => env.now, memory: undefined };
@@ -710,13 +725,18 @@ async function run_scene() {
         const entry = a[1];
         const bmp = entry && entry.bitmap;
         const bytes = bmp ? bmp.width * bmp.height * 4 : 0;
+        // 源上限与 _bitmap_l2_capture 同一条判据：min(96MiB, L2 预算)（预算为 0 时只按固定上限，
+        // 但那条路径先被 no_budget 拦下）。
+        const sourceCap = reader._bitmap_l2_max_bytes > 0
+            ? Math.min(BITMAP_L2_MAX_SOURCE_BYTES, reader._bitmap_l2_max_bytes)
+            : BITMAP_L2_MAX_SOURCE_BYTES;
         let reason = 'encoded_or_other';
         if (!(reader._bitmap_l2_max_bytes > 0)) reason = 'no_budget';
         else if (!entry) reason = 'no_entry';
         else if (entry.placeholder) reason = 'placeholder';
         else if (!bmp || !(bmp.width > 0) || !(bmp.height > 0)) reason = 'no_bitmap';
-        else if (bytes > 96 * 1024 * 1024) reason = 'source_over_l2_limit';
-        else if (reader._bitmap_l2_encoding >= (bytes > 32 * 1024 * 1024 ? 1 : 2)) reason = 'encode_cap';
+        else if (bytes > sourceCap) reason = 'source_over_l2_limit';
+        else if (reader._bitmap_l2_encoding >= 1) reason = 'encode_cap';   // 编码在途恒为 1
         else if (reader._dr_renders_paused() && reader._dr_flip_anim_timer === null) reason = 'paused';
         else if (!reader._in_mount_window(a[0])) reason = 'out_of_mount_window';
         env.aux.l2_bail = env.aux.l2_bail || {};
@@ -1003,8 +1023,8 @@ try {
         ok('L2 编码画布峰值不超过 L2 字节预算（编码一次不得比整个缓存还大）',
             l2.canvas_bytes_peak <= l2_max,
             'peak=' + (l2.canvas_bytes_peak / 1048576).toFixed(1) + 'MiB budget=' + (l2_max / 1048576).toFixed(1) + 'MiB');
-        ok('L2 编码源位图不超过 96MiB（既有单页上限）',
-            l2.canvas_bytes_peak <= 96 * 1024 * 1024,
+        ok('L2 编码源位图不超过固定单页上限（96MiB）',
+            l2.canvas_bytes_peak <= BITMAP_L2_MAX_SOURCE_BYTES,
             'peak=' + (l2.canvas_bytes_peak / 1048576).toFixed(1) + 'MiB');
         ok('L2 编码次数不超过「位图缓存条目上限 + L2 回贴次数」（不编码注定被淘汰的页）',
             l2.encode_started <= (bitmap_cache_entries + l2.decode_started),

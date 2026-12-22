@@ -455,7 +455,10 @@ class DocumentReaderManager {
         this._display_canvas_pool_bytes = 0;
         // 冷备：热池淘汰但尚未归还 backing store 的画布（见 cache.js
         // _spill_display_canvas）。字节/条数各有硬上限，关文档时整体归还。
+        // 字节上限由档位表下发（display_canvas_spill_bytes），且只有开发者实验
+        // 开关 __devCanvasSpill 打开时才生效；0 = 关闭，淘汰画布当场归还。
         this._display_canvas_spill = [];
+        this._display_canvas_spill_max_bytes = 0;
         this._display_canvas_pool_max_bytes = 48 * 1024 * 1024;
         this._display_canvas_pool_max_count = 4;
 
@@ -530,12 +533,21 @@ class DocumentReaderManager {
         // L2 是压缩副本（独立字节上限），两者容量互不挤占。
         this._page_bitmap_l2 = new Map();      // page_index -> {blob, css_w, dpr, width, height, bytes, last_use, pm}
         this._bitmap_l2_bytes = 0;
-        this._bitmap_l2_max_bytes = 24 * 1024 * 1024;
+        // 默认关闭：只有开发者实验开关 __devL2BitmapCache 打开时，apply_perf_tier
+        // 才会把档位预算写进来（见 perf.js）。PNG 编解码本身吃 CPU 与瞬时内存，
+        // 它只是回访加速层，关闭后的行为与「没有 L2」完全一致。
+        this._bitmap_l2_max_bytes = 0;
         this._bitmap_l2_epoch = 0;             // 清空代号：关文档/换档时作废在途编解码
         this._bitmap_l2_pending = new Map();   // page_index -> 在途编码的令牌（最新者胜）
         this._bitmap_l2_decoding = new Map();  // page_index -> 在途解码的 key（同页只解一份）
         this._bitmap_l2_decoding_bytes = new Map(); // page_index -> 在途解码位图字节（解码并发封顶）
         this._bitmap_l2_encoding = 0;          // 在途编码数（每份含一块整页画布，必须封顶）
+        // 在途编码画布的字节与令牌：并发恒 1，但它是一块整页画布，必须进总账
+        // （memory_structure_report）。令牌让迟到的 finally 不会把新编码的记账清零。
+        this._bitmap_l2_encode_bytes = 0;
+        this._bitmap_l2_encode_token = null;
+        // 在途解码允许的峰值字节（准入时记录：单份解码可超过压缩预算，并发恒 1）。
+        this._bitmap_l2_decode_cap_bytes = 0;
 
         // 文档级 cleanup 去抖定时器
         this._doc_cleanup_timer = null;

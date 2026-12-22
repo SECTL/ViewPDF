@@ -26,10 +26,10 @@ const MUTATIONS = [
   {
     label: '动画期间不保留并集（只留当前可见集）',
     expect: '动画结束的补扫统一回收',
-    from: `            this._dr_prev_visible = prev_visible
-                ? new Set([...prev_visible, ...cur_visible])
-                : cur_visible;`,
-    to: `            this._dr_prev_visible = cur_visible;`,
+    // 并集改为就地并入后（for…add），「只留当前集」的等价变异是先把历史集清空再并入
+    // 当前集：对象身份不变，但动画起点可见页不再被保留，动画结束的补扫就漏掉它们。
+    from: '            if (prev_visible) for (const i of cur_visible) prev_visible.add(i);',
+    to: '            if (prev_visible) { prev_visible.clear(); for (const i of cur_visible) prev_visible.add(i); }',
   },
   {
     label: '翻页动画中仍按运动期跳过留档（翻回必重渲）',
@@ -44,6 +44,12 @@ const MUTATIONS = [
     expect: '连续滑动中不留档（同步回读代价）',
     from: '// 降密度保持窗口，那不是「正在连续滑动」。\n        if (this._dr_renders_paused() && this._dr_flip_anim_timer === null) return;',
     to: '// 降密度保持窗口，那不是「正在连续滑动」。\n        if (false) return;',
+  },
+  {
+    label: '整页位图超过整个缓存上限仍做同步回读（留档必被驱逐）',
+    expect: '单页超过整个缓存上限时不留档',
+    from: '            if (reach < 1) return;',
+    to: '            if (false) return;',
   },
 ];
 

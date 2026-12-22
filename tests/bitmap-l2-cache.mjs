@@ -148,6 +148,9 @@ const history_state = { undo_list: [], redo_list: [], on_state_change: null };
 `;
     const windowMock = {
         state: { fileList: [] }, DRAW_CONFIG: {},
+        // L2 默认关闭（constructor 预算 0）：harness 直接设预算绕过了 apply_perf_tier，
+        // 这里显式打开开发者开关，保持「这些断言测的是 L2 开启时的行为」。
+        __devL2BitmapCache: true,
         ResolutionController: { mark_interaction() {}, is_memory_pressured: () => overrides.memoryPressured === true },
         requestIdleCallback: (cb) => 0, cancelIdleCallback() {},
     };
@@ -281,6 +284,49 @@ console.log('\n=== 2. 准入条件 ===');
     eq('手势期不编码', r._page_bitmap_l2.has(6), false);
     r._render_pause_until = 0;
 
+    r._dr_flip_anim_timer = 1;   // 翻页动画中
+    r._bitmap_l2_capture(61, entry(61));
+    await flush();
+    eq('翻页动画期不编码（与连续滑动同口径）', r._page_bitmap_l2.has(61), false);
+    r._dr_flip_anim_timer = null;
+
+    r._bitmap_l2_capture(12, entry(12, { seen: false }));
+    await flush();
+    eq('从未上过屏的页不编码（压缩副本没有消费者）', r._page_bitmap_l2.has(12), false);
+    r._bitmap_l2_capture(13, entry(13, { seen: undefined }));
+    await flush();
+    eq('seen 缺省按未看过处理（只认严格 true）', r._page_bitmap_l2.has(13), false);
+
+    // 同页编码在途：第二次调用必须被去重（否则同一页占两块整页编码画布）。
+    // 先把全局计数归零，证明去重靠的是 pending 令牌而不是「恰好计数非零」。
+    CODEC.deferEncode = true;
+    r._bitmap_l2_capture(8, entry(8));
+    r._bitmap_l2_encoding = 0;
+    r._bitmap_l2_capture(8, entry(8));
+    eq('同页第二次编码被去重（pending 是每页权威，不只看全局计数）', CODEC.encodeQueue.length, 1);
+    while (CODEC.encodeQueue.length) { const q = CODEC.encodeQueue.shift(); q.resolve(q.blob); }
+    await flush();
+    CODEC.deferEncode = false;
+
+    // 准入：L2 已满且本页无旧副本 → 编出来也会立刻被驱逐，不分配编码画布
+    CODEC.encodes.length = 0;
+    const savedBytes = r._bitmap_l2_bytes;
+    r._bitmap_l2_bytes = r._bitmap_l2_max_bytes;
+    r._bitmap_l2_capture(9, entry(9));
+    eq('L2 已满且无旧副本：不启动编码', CODEC.encodes.length, 0);
+    r._bitmap_l2_bytes = savedBytes;
+
+    // 清空必须把在途编码计数归零，且迟到的 finally 只能 clamp 回 0：
+    // 否则一份永不 settle（或被清空打断）的编码会永久占死上限 / 把计数变负。
+    CODEC.deferEncode = true;
+    r._bitmap_l2_capture(10, entry(10));
+    r._bitmap_l2_clear();
+    eq('清空 L2 时在途编码计数归零', r._bitmap_l2_encoding, 0);
+    while (CODEC.encodeQueue.length) { const q = CODEC.encodeQueue.shift(); q.resolve(q.blob); }
+    await flush();
+    eq('迟到编码的 finally 被 clamp 在 0（不变负）', r._bitmap_l2_encoding, 0);
+    CODEC.deferEncode = false;
+
     r._bitmap_l2_capture(120, entry(120));   // 距活动页 115 > 挂载窗口 50
     await flush();
     eq('挂载窗口外的页不编码', r._page_bitmap_l2.has(120), false);
@@ -327,11 +373,13 @@ console.log('\n=== 3. 编码竞态 ===');
     await flush();
     eq('清空后迟到的编码结果被丢弃', r._page_bitmap_l2.size, 0);
 
-    // 令牌：同页第二次编码取代第一次，先到的旧结果必须丢弃
+    // 令牌：清空后（pending 被清、编码计数归零）重新编码，旧结果必须丢弃
     CODEC.deferEncode = true;
     r._bitmap_l2_capture(9, entry(9, 1));
+    eq('第一次编码在途', CODEC.encodeQueue.length, 1);
+    r._bitmap_l2_clear();
     r._bitmap_l2_capture(9, entry(9, 2));
-    eq('同页两次编码都在途（画布副本各自独立）', CODEC.encodeQueue.length, 2);
+    eq('清空后可重新编码（新令牌）', CODEC.encodeQueue.length, 2);
     const [first, second] = CODEC.encodeQueue.splice(0);
     second.resolve(second.blob);
     await flush();
@@ -353,7 +401,7 @@ console.log('\n=== 3b. 编码在途封顶 ===');
     CODEC.deferEncode = true;
     const r = makeReader(pages);
     for (const i of [1, 2, 3]) r._bitmap_l2_capture(i, small(i));
-    eq('普通整页最多 2 份编码在途', CODEC.encodeQueue.length, 2);
+    eq('普通整页最多 1 份编码在途', CODEC.encodeQueue.length, 1);
     while (CODEC.encodeQueue.length) { const q = CODEC.encodeQueue.shift(); q.resolve(q.blob); }
     await flush();
 
@@ -364,9 +412,14 @@ console.log('\n=== 3b. 编码在途封顶 ===');
     r2._bitmap_l2_max_bytes = 128 * 1024 * 1024;
     r2._bitmap_l2_capture(1, huge(1));
     r2._bitmap_l2_capture(2, huge(2));
-    eq('单页超过 32MB 时只允许 1 份在途（避免双份整页画布）', CODEC.encodeQueue.length, 1);
+    eq('大页同样只允许 1 份在途（避免双份整页画布）', CODEC.encodeQueue.length, 1);
     while (CODEC.encodeQueue.length) { const q = CODEC.encodeQueue.shift(); q.resolve(q.blob); }
     await flush();
+
+    // 源位图超过 min(固定上限, L2 预算)：连编码画布都不分配
+    const r3 = makeReader(pages);   // 预算 8MiB
+    r3._bitmap_l2_capture(1, huge(1));
+    eq('源位图超预算时不分配编码画布', CODEC.encodeQueue.length, 0);
     CODEC.deferEncode = false;
 }
 
@@ -406,8 +459,39 @@ console.log('\n=== 4. 查询与淘汰 ===');
     eq('清空后条目为空', r2._page_bitmap_l2.size, 0);
 }
 
-/* ══════════ 5. 解码回贴的代号竞态（真实 _bitmap_l2_restore） ══════════ */
-console.log('\n=== 5. 解码回贴竞态 ===');
+/* ══════════ 4b. 留档与 L1 复活：L2 有同参数副本时不盲目跳过回读 ══════════ */
+console.log('\n=== 4b. 留档 / L1 复活 ===');
+{
+    const pages = Array.from({ length: 20 }, (_, i) => makePage(i));
+    const r = makeReader(pages);
+    const pd = pages[5];
+    pd.pdf_canvas = { width: 8, height: 8 };
+    pd.pdf_render_css_width = 100;
+    pd.pdf_render_dpr = 1;
+    pd.pdf_render_seq = 1;
+    r._bitmap_l2_put(5, new PngBlob(8, 8, makePixels(8, 8, 3)), 100, 1, 8, 8, r.page_manager, true);
+
+    r._archive_page_bitmap(5);
+    await flush();
+    ok('L2 命中但 L1 有空间：仍留档，把页重新热进 L1', r._page_bitmap_cache.has(5));
+
+    // L1 装不下：跳过同步回读（编进去也会被下一次 put 驱逐）
+    r._bitmap_cache_delete(5);
+    r._bitmap_cache_bytes = r._bitmap_cache_max_bytes;
+    r._archive_page_bitmap(5);
+    await flush();
+    eq('L2 命中且 L1 装不下：跳过回读', r._page_bitmap_cache.has(5), false);
+
+    // 非刷新的 peek：跳过不得把 L2 条目的 last_use 续命
+    const l2 = r._page_bitmap_l2.get(5);
+    const before = l2.last_use;
+    NOW += 100;
+    r._archive_page_bitmap(5);
+    eq('跳过留档不刷新 L2 的 LRU 时间', r._page_bitmap_l2.get(5)?.last_use, before);
+}
+
+
+console.log('\n=== 5. 解码回贴的代号竞态（真实 _bitmap_l2_restore） ===');
 {
     const mkWorld = () => {
         const pages = Array.from({ length: 20 }, (_, i) => makePage(i));
@@ -518,6 +602,232 @@ console.log('\n=== 5. 解码回贴竞态 ===');
         eq('第二次调用直接返回 false', await p2, false);
         eq('第一次调用正常完成', await p1, true);
         CODEC.deferDecode = false;
+    }
+    // 便宜守卫先于解码：页在调用时已不可见 → 连解码都不发起
+    {
+        const { r, pd } = mkWorld();
+        pd.is_visible = false;
+        CODEC.deferDecode = true;
+        const before = CODEC.decodeQueue.length;
+        const p = r._bitmap_l2_restore(5, pd, 100, 2, 3, false);
+        // 先记下有没有排队再放行：守卫失效时不能把 await 挂死在一个永不结算的解码上。
+        const queued = CODEC.decodeQueue.length;
+        while (CODEC.decodeQueue.length) {
+            const q = CODEC.decodeQueue.shift();
+            q.resolve(decodeBlob(q.src));
+        }
+        eq('已不可见的页：解码前守卫直接返回 false', await p, false);
+        eq('  且不发起解码（便宜守卫先于解码）', queued, before);
+        CODEC.deferDecode = false;
+    }
+    // 解码在途字节：单份可超预算，第二份不行
+    {
+        const { r, pd } = mkWorld();
+        r._bitmap_l2_max_bytes = 32;   // 小于一页 4×4×4 = 64B
+        CODEC.deferDecode = true;
+        const p1 = r._bitmap_l2_restore(5, pd, 100, 2, 3, false);
+        eq('单份解码允许超过 L2 预算（无其它解码在途时）', CODEC.decodeQueue.length, 1);
+        const q1 = CODEC.decodeQueue.shift();
+        q1.resolve(decodeBlob(q1.src));
+        await p1;
+        r._bitmap_l2_decoding_bytes.set(99, 8);   // 另一份在途
+        const p2 = r._bitmap_l2_restore(5, pd, 100, 2, 3, false);
+        eq('已有解码在途时，超预算的第二份被拒（不排队）', CODEC.decodeQueue.length, 0);
+        eq('  且直接返回 false', await p2, false);
+        r._bitmap_l2_decoding_bytes.delete(99);
+        CODEC.deferDecode = false;
+    }
+}
+
+/* ══════════ 6. 内存结构总账与严格上限 ══════════ */
+console.log('\n=== 6. 内存结构总账（memory_structure_report）与严格上限 ===');
+{
+    const pages = Array.from({ length: 20 }, (_, i) => makePage(i));
+    const r = makeReader(pages);
+    r.page_manager = { pages_list: pages, current_index: 5 };
+    r.active_page_index = 0;   // 可见页正好在近邻窗口内：本段只考察「可见页也不豁免」
+    r._bitmap_cache_max_bytes = 1000;
+    r._bitmap_cache_max_entries = 10;
+    pages[0].is_visible = true;
+    pages[1].is_visible = true;
+    pages[2].is_visible = true;
+    r._bitmap_cache_put(0, new PixelBitmap(10, 10, makePixels(10, 10, 1)), 100, 1, 10, 10);
+    r._bitmap_cache_put(1, new PixelBitmap(10, 10, makePixels(10, 10, 2)), 100, 1, 10, 10);
+    r._bitmap_cache_put(2, new PixelBitmap(10, 10, makePixels(10, 10, 3)), 100, 1, 10, 10);
+    ok('L1：可见页也不得让字节超上限', r._bitmap_cache_bytes <= r._bitmap_cache_max_bytes,
+        r._bitmap_cache_bytes + ' > ' + r._bitmap_cache_max_bytes);
+    ok('L1：条目数不超上限', r._page_bitmap_cache.size <= r._bitmap_cache_max_entries);
+    const big = new PixelBitmap(100, 100, makePixels(100, 100, 4));
+    r._bitmap_cache_put(3, big, 100, 1, 100, 100);
+    eq('L1：单条超过整个上限 → 不常驻', r._page_bitmap_cache.has(3), false);
+    ok('L1：被拒位图已释放', big.closed === true);
+
+    const rep = r.memory_structure_report();
+    ok('总账：没有超限行', rep.over.length === 0, rep.over.join(','));
+    ok('总账：没有计数超限', rep.count_over.length === 0, rep.count_over.join(','));
+    ok('总账：缓存合计 ≤ 上限合计', rep.cache_bytes <= rep.cache_cap,
+        rep.cache_bytes + ' > ' + rep.cache_cap);
+    ok('总账：合计 ≤ 上限合计', rep.total_bytes <= rep.total_cap);
+    eq('总账：L1 行 == 字段', rep.rows.find((x) => x.id === 'l1_bitmap').bytes, r._bitmap_cache_bytes);
+    ok('总账：每一行都带 id/kind/bytes/cap',
+        rep.rows.every((x) => x.id && x.kind && Number.isFinite(x.bytes) && Number.isFinite(x.cap)));
+
+    // ---- 在途编码画布的字节记账与令牌 ----
+    CODEC.deferEncode = true;
+    r._bitmap_l2_capture(4, { bitmap: new PixelBitmap(16, 16, makePixels(16, 16, 9)), css_w: 100, dpr: 1, placeholder: false, seen: true });
+    eq('编码在途：画布字节已记账', r._bitmap_l2_encode_bytes, 16 * 16 * 4);
+    {
+        const row = r.memory_structure_report().rows.find((x) => x.id === 'l2_encode');
+        eq('总账：编码行字节 = 在途画布', row.bytes, 16 * 16 * 4);
+        ok('总账：编码行 ≤ 上限', row.bytes <= row.cap, row.bytes + ' > ' + row.cap);
+        eq('总账：编码并发 ≤ 1', row.count, 1);
+    }
+    r._bitmap_l2_clear();
+    r._bitmap_l2_capture(5, { bitmap: new PixelBitmap(16, 16, makePixels(16, 16, 10)), css_w: 100, dpr: 1, placeholder: false, seen: true });
+    const [oldQ, newQ] = CODEC.encodeQueue.splice(0);
+    oldQ.resolve(oldQ.blob);
+    await flush();
+    eq('迟到的旧编码不清新编码的记账', r._bitmap_l2_encode_bytes, 16 * 16 * 4);
+    newQ.resolve(newQ.blob);
+    await flush();
+    eq('编码结束：画布字节归零', r._bitmap_l2_encode_bytes, 0);
+    CODEC.deferEncode = false;
+
+    // ---- 在途解码的记账与令牌 ----
+    {
+        const pagesW = Array.from({ length: 20 }, (_, i) => makePage(i));
+        const rw = makeReader(pagesW);
+        rw.page_manager = { pages_list: pagesW, current_index: 5 };
+        rw._bitmap_l2_put(5, new PngBlob(4, 4, makePixels(4, 4, 7)), 100, 2, 4, 4, rw.page_manager, true);
+        const pd = pagesW[5];
+        pd.pdf_canvas = { width: 200, height: 200 };
+        pd.pdf_render_seq = 3;
+        pd.is_visible = true;
+        CODEC.deferDecode = true;
+        const p1 = rw._bitmap_l2_restore(5, pd, 100, 2, 3, false);
+        rw._bitmap_l2_clear();
+        rw._bitmap_l2_put(5, new PngBlob(4, 4, makePixels(4, 4, 8)), 100, 2, 4, 4, rw.page_manager, true);
+        const p2 = rw._bitmap_l2_restore(5, pd, 100, 2, 3, false);
+        eq('清空后同页可重新解码（旧令牌不挡新解码）', CODEC.decodeQueue.length, 2);
+        const [d1, d2] = CODEC.decodeQueue.splice(0);
+        d1.resolve(decodeBlob(d1.src));
+        await p1;
+        eq('迟到的旧解码 finally 不清新解码的字节记账', rw._bitmap_l2_decoding_bytes.size, 1);
+        d2.resolve(decodeBlob(d2.src));
+        await p2;
+        eq('新解码结束：记账归零', rw._bitmap_l2_decoding_bytes.size, 0);
+        eq('新解码结束：峰值上限归零', rw._bitmap_l2_decode_cap_bytes, 0);
+        CODEC.deferDecode = false;
+    }
+
+    // ---- 上限归零后，下一次 put 先收敛旧条目 ----
+    {
+        const r2 = makeReader(pages);
+        r2.page_manager = { pages_list: pages, current_index: 5 };
+        r2._bitmap_l2_max_bytes = 100;
+        r2._bitmap_l2_put(0, { size: 60 }, 100, 1, 10, 10, r2.page_manager, true);
+        eq('归零前 L2 有一条', r2._page_bitmap_l2.size, 1);
+        r2._bitmap_l2_max_bytes = 0;
+        r2._bitmap_l2_put(1, { size: 10 }, 100, 1, 10, 10, r2.page_manager, true);
+        eq('上限归零后：旧条目被清掉、新条目也不存', r2._page_bitmap_l2.size, 0);
+        eq('上限归零后：字节归零', r2._bitmap_l2_bytes, 0);
+    }
+
+    // ---- 挂起提交：回退口径必须与 render.js 权威实现一致 ----
+    {
+        const r3 = makeReader(pages);
+        r3._deferred_commits.set(1, { src_w: 100, src_h: 50 });
+        r3._dr_flush_held_bytes = 40;
+        eq('挂起提交总账：回退口径 == render.js 权威口径',
+            r3._deferred_commit_held_bytes(), r3._dr_deferred_commit_bytes());
+        eq('挂起提交上限：回退口径 == render.js 权威口径',
+            r3._deferred_commit_cap_bytes(), r3._dr_deferred_cap_bytes());
+        ok('挂起提交条数上限镜像与 render.js 一致（8）',
+            /this\._deferred_commits\.size > 8/.test(SRC));
+        r3._deferred_commits.clear();
+        r3._dr_flush_held_bytes = 0;
+    }
+}
+
+/* ══════════ 7. 投机条目策略：不因「可能会用」而增长 ══════════ */
+console.log('\n=== 7. 投机条目策略（只保留确定/接近确定的复用） ===');
+{
+    const pages = Array.from({ length: 30 }, (_, i) => makePage(i));
+    const mkReaderAt = (capBytes = 800) => {
+        const r = makeReader(pages);
+        r.page_manager = { pages_list: pages, current_index: 5 };
+        r.active_page_index = 5;
+        r._bitmap_cache_max_bytes = capBytes;
+        r._bitmap_cache_max_entries = 10;
+        return r;
+    };
+
+    // (a) 有空位：投机条目可留；无空位：它先走，近邻条目留下
+    {
+        const r = mkReaderAt(800);
+        const near = new PixelBitmap(10, 10, makePixels(10, 10, 1));
+        const spec = new PixelBitmap(10, 10, makePixels(10, 10, 2));
+        r._bitmap_cache_put(6, near, 100, 1, 10, 10, false, false);   // 距活动页 1 → 近邻
+        r._bitmap_cache_put(20, spec, 100, 1, 10, 10, false, false);  // 距 15 → 投机
+        eq('有空位时投机条目允许存在', r._page_bitmap_cache.has(20), true);
+        eq('  且被标记 speculative', r._page_bitmap_cache.get(20).speculative, true);
+        eq('  近邻条目不是 speculative', r._page_bitmap_cache.get(6).speculative, false);
+        r._bitmap_cache_put(7, new PixelBitmap(10, 10, makePixels(10, 10, 3)), 100, 1, 10, 10, false, false);
+        eq('无空位时：投机条目被先驱逐', r._page_bitmap_cache.has(20), false);
+        eq('  近邻条目保留', r._page_bitmap_cache.has(6) && r._page_bitmap_cache.has(7), true);
+        ok('  投机位图已释放', spec.closed === true);
+        ok('  字节仍 ≤ 上限', r._bitmap_cache_bytes <= r._bitmap_cache_max_bytes);
+    }
+
+    // 已满时：投机条目直接丢弃（不挤占近邻），也不留下永久副本
+    {
+        const r = mkReaderAt(400);
+        const near = new PixelBitmap(10, 10, makePixels(10, 10, 4));
+        r._bitmap_cache_put(6, near, 100, 1, 10, 10, false, false);
+        let evicts = 0;
+        const realEvict = r._bitmap_cache_evict.bind(r);
+        r._bitmap_cache_evict = () => { evicts++; return realEvict(); };
+        const spec = new PixelBitmap(10, 10, makePixels(10, 10, 5));
+        r._bitmap_cache_put(20, spec, 100, 1, 10, 10, false, false);
+        eq('缓存已满：投机条目在插入前就被丢弃（不触发淘汰）', evicts, 0);
+        eq('缓存已满：投机条目不挤占近邻', r._page_bitmap_cache.has(6), true);
+        eq('缓存已满：投机条目未保留', r._page_bitmap_cache.has(20), false);
+        ok('  投机位图已释放', spec.closed === true);
+        ok('  字节 ≤ 上限', r._bitmap_cache_bytes <= r._bitmap_cache_max_bytes);
+    }
+
+    // (b) 冷回访：被丢弃的投机页是 miss（宁可重新栅格化），不是第二份常驻副本
+    {
+        const r = mkReaderAt(400);
+        r._bitmap_cache_put(6, new PixelBitmap(10, 10, makePixels(10, 10, 6)), 100, 1, 10, 10, false, false);
+        r._bitmap_cache_put(20, new PixelBitmap(10, 10, makePixels(10, 10, 7)), 100, 1, 10, 10, false, false);
+        r._bitmap_cache_put(21, new PixelBitmap(10, 10, makePixels(10, 10, 8)), 100, 1, 10, 10, false, false);
+        eq('冷回访被丢弃的投机页：L1 未命中（将重新栅格化）', r._bitmap_cache_get(20, 100, 1), null);
+        ok('近邻页仍可命中', r._bitmap_cache_get(6, 100, 1) !== null);
+    }
+
+    // 内存压力：投机条目、热池、冷备、临时画布池全部先归还；近邻/看过的保留
+    {
+        const ReaderPressure = loadClass({ memoryPressured: true });
+        const rp = new ReaderPressure();
+        rp.page_manager = { pages_list: pages, current_index: 5 };
+        rp.active_page_index = 5;
+        rp._bitmap_cache_max_bytes = 1e9;
+        rp._bitmap_cache_max_entries = 10;
+        rp._bitmap_cache_put(6, new PixelBitmap(10, 10, makePixels(10, 10, 9)), 100, 1, 10, 10, false, false);
+        rp._bitmap_cache_put(20, new PixelBitmap(10, 10, makePixels(10, 10, 10)), 100, 1, 10, 10, false, false);
+        rp._bitmap_cache_put(25, new PixelBitmap(10, 10, makePixels(10, 10, 11)), 100, 1, 10, 10, false, true);
+        rp._display_canvas_pool = [{ width: 100, height: 100, __pooled: true }];
+        rp._display_canvas_pool_bytes = 100 * 100 * 4;
+        rp._canvas_pool = [{ width: 50, height: 50 }];
+        rp._bitmap_l2_trim_under_pressure();
+        eq('内存压力：投机条目被清掉', rp._page_bitmap_cache.has(20), false);
+        eq('内存压力：近邻条目保留', rp._page_bitmap_cache.has(6), true);
+        eq('内存压力：看过的条目保留', rp._page_bitmap_cache.has(25), true);
+        eq('内存压力：显示画布热池归还', rp._display_canvas_pool.length, 0);
+        eq('内存压力：热池字节归零', rp._display_canvas_pool_bytes, 0);
+        eq('内存压力：临时画布池归还', rp._canvas_pool.length, 0);
+        ok('内存压力：全部结构仍 ≤ 上限', rp.memory_structure_report().over.length === 0);
     }
 }
 

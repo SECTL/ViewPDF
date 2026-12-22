@@ -214,8 +214,12 @@ export const MOUNT_TAIL_KEEP_PAGES = 3;
 
 export const RENDER_PERF_TIERS = {
     low: {
-        raster_max_dev_w: 1024,     // 仅影响放大上限；1x 由 1:1 下限兜住
-        zoom_headroom: 1,           // 不给放大余量
+        // 低配清晰度上限（2026-12 上调）：1080p@DPR1 的静止页由 1:1 下限兜底，本就
+        // 不糊；真正低于 1:1 的是**放大后**与 HiDPI 屏。这两项只影响位图宽上限/放大
+        // 余量，不改变任何内存字段（缓存、池、运动密度保持低配口径）。
+        // 正常电脑走 balanced/high，完全不受影响。
+        raster_max_dev_w: 1280,     // 仅影响放大上限；1x 由 1:1 下限兜住
+        zoom_headroom: 1.5,         // 放大时给 1.5x 余量（位图宽仍受上面的上限约束）
         motion_dpr_max: 0.5,        // 运动期直接用占位密度
         bitmap_cache_bytes: 32 * 1024 * 1024,
         bitmap_cache_entries: 4,
@@ -237,8 +241,14 @@ export const RENDER_PERF_TIERS = {
         canvas_pool_max: 1,
         // 显示画布池（虚拟化卸载归还的全尺寸画布）与瓦片像素预算。
         // 这三项此前写死在构造函数里，档位切换完全不生效。
+        // 池是**硬上限**（无「至少保留一块」例外）：单块画布超过本值时就当场归还
+        // backing store，宁可池为空也不越界。4K 整页 78MB > 48MB 时热池为空，
+        // 想留住刚离场的整页画布只能靠开发者冷备开关（display_canvas_spill_bytes）。
         display_canvas_pool_bytes: 24 * 1024 * 1024,
         display_canvas_pool_count: 2,
+        // 显示画布冷备（被热池挤出的画布暂留一块，等下一轮同尺寸取用）。
+        // 低配给得更小：它只是「刚离场、马上又要用」的窗口，不是第二份常驻。
+        display_canvas_spill_bytes: 32 * 1024 * 1024,
         canvas_budget_bytes: 96 * 1024 * 1024,
         sidebar_thumbnail_cache_max: 12,
     },
@@ -261,6 +271,7 @@ export const RENDER_PERF_TIERS = {
         // 显示画布池 / 瓦片像素预算：中档即原构造函数里的写死值
         display_canvas_pool_bytes: 48 * 1024 * 1024,
         display_canvas_pool_count: 4,
+        display_canvas_spill_bytes: 128 * 1024 * 1024,
         canvas_budget_bytes: 192 * 1024 * 1024,
         sidebar_thumbnail_cache_max: 24,
     },
@@ -282,6 +293,7 @@ export const RENDER_PERF_TIERS = {
         // 高配：画布池与瓦片预算放开（独显/高分屏，纹理吞吐是瓶颈时多常驻几页更划算）
         display_canvas_pool_bytes: 64 * 1024 * 1024,
         display_canvas_pool_count: 6,
+        display_canvas_spill_bytes: 128 * 1024 * 1024,
         canvas_budget_bytes: 256 * 1024 * 1024,
         sidebar_thumbnail_cache_max: 30,
     },
@@ -319,6 +331,8 @@ export const EXTREME_LOW_SPEC = {
     canvas_pool_max: 1,
     display_canvas_pool_bytes: 8 * 1024 * 1024,
     display_canvas_pool_count: 1,
+    // 关闭冷备：内存第一，被热池挤出的画布当场归还 backing store。
+    display_canvas_spill_bytes: 0,
     canvas_budget_bytes: 48 * 1024 * 1024,
     sidebar_thumbnail_cache_max: 6,
 };

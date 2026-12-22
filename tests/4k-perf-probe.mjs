@@ -1077,16 +1077,23 @@ async function run_scene(scene) {
     }
 
     // ── 显示画布池策略（定向执行，不计分）────────────────────────────────
-    // 4K 下整页画布（≈78MB）超过档位字节上限，而两块占位画布（≈20MB）放得下。
-    // 池必须按面积留下整页那块，而不是先入先出把预算让给占位。
+    // 内存硬规则（2026-12）：池的记账字节任何时刻都不得超过上限，没有
+    // 「至少保留一块」的例外。4K 整页（≈78MB）> balanced 热池（48MiB），
+    // 所以热池里一块都不留；开发者冷备开关打开时由冷备承接，而不是被两块
+    // 占位（≈20MB）挤掉后丢弃。面积优先（淘汰最小者）只在预算内仍然生效。
     // 计数整体回滚，不进入总分。
     {
         const savedC = { ...env.C };
         const savedAux = env.aux;
         const savedPool = reader._display_canvas_pool;
         const savedPoolBytes = reader._display_canvas_pool_bytes;
+        const savedSpill = reader._display_canvas_spill;
+        const savedSpillCap = reader._display_canvas_spill_max_bytes;
+        const savedPoolCap = reader._display_canvas_pool_max_bytes;
         reader._display_canvas_pool = [];
         reader._display_canvas_pool_bytes = 0;
+        reader._display_canvas_spill = [];
+        reader._display_canvas_spill_max_bytes = 128 * 1024 * 1024;
         const mk = (w, h) => { const c = make_canvas(env); c.width = w; c.height = h; return c; };
         const small1 = mk(1904, 2695);
         const small2 = mk(1904, 2695);
@@ -1096,10 +1103,31 @@ async function run_scene(scene) {
         reader._release_display_canvas(small1);
         reader._release_display_canvas(small2);
         const kept = reader._display_canvas_pool.map((c) => c.width + 'x' + c.height);
-        ok('显示画布池：4K 整页画布不被两块占位挤出（按面积保留）',
-            kept.includes('3808x5389'), 'kept=' + JSON.stringify(kept));
+        ok('显示画布池：4K 整页超过热池上限时热池不留（无「至少一块」例外）',
+            reader._display_canvas_pool_bytes <= reader._display_canvas_pool_max_bytes &&
+            !kept.includes('3808x5389'), 'kept=' + JSON.stringify(kept));
+        ok('显示画布池：被热池挤出的整页画布进入冷备（不被两块占位挤丢）',
+            (reader._display_canvas_spill || []).some((c) => c.width === 3808 && c.height === 5389),
+            'spill=' + JSON.stringify((reader._display_canvas_spill || []).map((c) => c.width + 'x' + c.height)));
+        // 预算内的面积优先：上限调到能装下两块时，仍淘汰最小者而不是 FIFO。
+        reader._display_canvas_pool_max_bytes = 20 * 1024 * 1024;
+        reader._display_canvas_pool = [];
+        reader._display_canvas_pool_bytes = 0;
+        const med = mk(2000, 2000);      // 15.26MB
+        const s1 = mk(1000, 1000);       // 3.81MB
+        const s2 = mk(1000, 1000);       // 3.81MB
+        reader._release_display_canvas(med);
+        reader._release_display_canvas(s1);
+        reader._release_display_canvas(s2);   // 合计 22.9MB > 20MB → 淘汰最小者
+        ok('显示画布池：预算内按面积淘汰最小者（不是先入先出丢最大的）',
+            reader._display_canvas_pool.includes(med) && reader._display_canvas_pool.length === 2,
+            'kept=' + JSON.stringify(reader._display_canvas_pool.map((c) => c.width + 'x' + c.height)));
+        reader._display_canvas_pool_max_bytes = savedPoolCap;
         reader._display_canvas_pool = savedPool;
         reader._display_canvas_pool_bytes = savedPoolBytes;
+        reader._display_canvas_spill = savedSpill;
+        reader._display_canvas_spill_max_bytes = savedSpillCap;
+        for (const c of [small1, small2, big, med, s1, s2]) { c.width = 0; c.height = 0; }
         Object.assign(env.C, savedC);
         env.aux = savedAux;
     }

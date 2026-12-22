@@ -49,8 +49,14 @@ const M = [
     {
         label: '手势期照常编码',
         expect: '手势期不编码',
-        from: '        if (this._dr_renders_paused() && this._dr_flip_anim_timer === null) return;\n        if (typeof this._in_mount_window',
+        from: '        if (this._dr_renders_paused() || this._dr_flip_anim_timer !== null) return;\n        if (typeof this._in_mount_window',
         to: '        if (typeof this._in_mount_window',
+    },
+    {
+        label: '从未上过屏的页也编码（压缩副本没有消费者）',
+        expect: '从未上过屏的页不编码',
+        from: '        if (entry.seen !== true) return;',
+        to: '',
     },
     {
         label: '挂载窗口外的页也编码（永远用不到）',
@@ -72,15 +78,108 @@ const M = [
     },
     {
         label: '编码在途不再封顶（瞬时内存无上限）',
-        expect: '普通整页最多 2 份编码在途',
-        from: '        if (this._bitmap_l2_encoding >= encode_cap) return;',
+        expect: '普通整页最多 1 份编码在途',
+        from: '        if (this._bitmap_l2_encoding >= 1) return;',
         to: '        if (false) return;',
     },
     {
-        label: '大页也允许 2 份编码在途（4K 双份整页画布）',
-        expect: '单页超过 32MB 时只允许 1 份在途',
-        from: '        const encode_cap = (bmp.width * bmp.height * 4 > 32 * 1024 * 1024) ? 1 : 2;',
-        to: '        const encode_cap = 2;',
+        label: '同页编码不去重（同页占两块整页编码画布）',
+        expect: '同页第二次编码被去重',
+        from: '        if (this._bitmap_l2_pending.has(page_index)) return;',
+        to: '',
+    },
+    {
+        label: '清空 L2 不重置在途编码计数（永不 settle 的编码占死上限）',
+        expect: '清空 L2 时在途编码计数归零',
+        from: '        this._page_bitmap_l2.clear();\n        this._bitmap_l2_bytes = 0;\n        // 在途编码计数归零：旧编码的 finally 仍会执行（并 clamp 到 0），不归零\n        // 则一份永不 settle 的编码会把上限永久占死（此后 L2 再也不编码）。\n        this._bitmap_l2_encoding = 0;',
+        to: '        this._page_bitmap_l2.clear();\n        this._bitmap_l2_bytes = 0;',
+    },
+    {
+        label: '编码计数自减不 clamp（迟到的 finally 把计数变负）',
+        expect: 'clamp 在 0',
+        from: '            }).finally(() => {\n                // clamp 到 0：_bitmap_l2_clear() 会把计数归零，旧编码的 finally\n                // 之后仍会执行；直接自减会变负，下一份编码就绕过上限。\n                this._bitmap_l2_encoding = Math.max(0, this._bitmap_l2_encoding - 1);',
+        to: '            }).finally(() => { this._bitmap_l2_encoding--;',
+    },
+    {
+        label: '在途编码画布不做字节记账（整页画布从总账里消失）',
+        expect: '编码在途：画布字节已记账',
+        from: '        this._bitmap_l2_encode_bytes = w * h * 4;',
+        to: '        this._bitmap_l2_encode_bytes = 0;',
+    },
+    {
+        label: '旧编码 finally 不清令牌（迟到结果把新编码记账清零）',
+        expect: '迟到的旧编码不清新编码的记账',
+        from: `                if (this._bitmap_l2_encode_token === token) {
+                    this._bitmap_l2_encode_token = null;
+                    this._bitmap_l2_encode_bytes = 0;
+                }
+            });`,
+        to: `                this._bitmap_l2_encode_bytes = 0;
+            });`,
+    },
+    {
+        label: '上限归零后不先收敛旧条目（L2 永远超预算）',
+        expect: '上限归零后',
+        from: `        // 上限可能已收缩（切档/关开关/测试直接调参）：先按当前上限收敛旧条目，
+        // 再做准入判断。否则「上限归零」后旧条目会一直留到下一次成功存入为止。
+        this._bitmap_l2_evict();
+        const bytes = blob.size || 0;`,
+        to: '        const bytes = blob.size || 0;',
+    },
+    {
+        label: '旧解码 finally 用页键删记账（清空后误删新解码）',
+        expect: '迟到的旧解码 finally',
+        from: `            if (this._bitmap_l2_decoding.get(page_index) === token) {
+                this._bitmap_l2_decoding.delete(page_index);
+                this._bitmap_l2_decoding_bytes.delete(page_index);
+                this._bitmap_l2_decode_cap_bytes = 0;
+            }`,
+        to: `            this._bitmap_l2_decoding.delete(page_index);
+            this._bitmap_l2_decoding_bytes.delete(page_index);`,
+    },
+    {
+        label: 'L1 淘汰不兜底驱逐可见页（字节可以无限超过上限）',
+        expect: '可见页也不得让字节超上限',
+        from: `        for (const [idx] of entries) {
+            if (!over_budget()) return;
+            evict_one(idx, false);
+        }`,
+        to: '',
+    },
+    // ===== 投机条目策略 =====
+    {
+        label: '已满时仍插入投机条目（先挤掉近邻再被驱逐）',
+        expect: '投机条目在插入前就被丢弃',
+        from: `            if (would_overflow_bytes || would_overflow_count) {
+                try { bitmap.close?.(); } catch (_) {}
+                return;
+            }`,
+        to: '',
+    },
+    {
+        label: '淘汰不再优先投机条目（LRU 先动近邻页）',
+        expect: '无空位时：投机条目被先驱逐',
+        from: `                (Number(b[1].speculative === true) - Number(a[1].speculative === true))
+                || (Number(b[1].placeholder) - Number(a[1].placeholder))`,
+        to: '                (Number(b[1].placeholder) - Number(a[1].placeholder))',
+    },
+    {
+        label: '内存压力下不清投机条目',
+        expect: '内存压力：投机条目被清掉',
+        from: '                if (e.speculative === true) this._bitmap_cache_delete(idx);',
+        to: '',
+    },
+    {
+        label: '内存压力下不归还显示画布热池',
+        expect: '内存压力：显示画布热池归还',
+        from: '        while (this._display_canvas_pool?.length) {',
+        to: '        while (false) {',
+    },
+    {
+        label: 'L2 已满仍为新页启动编码（编完立刻被驱逐）',
+        expect: 'L2 已满且无旧副本：不启动编码',
+        from: '        if (this._bitmap_l2_bytes >= this._bitmap_l2_max_bytes\n            && !this._page_bitmap_l2.has(page_index)) return;',
+        to: '',
     },
     // ===== 编码竞态 =====
     {
@@ -93,8 +192,21 @@ const M = [
     {
         label: '淘汰退回纯 LRU（预渲染挤掉回翻页）',
         expect: '超字节上限时按两档优先级淘汰',
-        from: '                const seen = e.seen !== false;\n                if (victim < 0 || (victim_seen && !seen) ||\n                    (seen === victim_seen && e.last_use < oldest)) {',
-        to: '                const seen = true;\n                if (victim < 0 ||\n                    (seen === victim_seen && e.last_use < oldest)) {',
+        from: '        const victims = [...this._page_bitmap_l2.entries()].sort((a, b) => {\n            const seen_a = a[1].seen !== false;\n            const seen_b = b[1].seen !== false;\n            if (seen_a !== seen_b) return seen_a ? 1 : -1;\n            return a[1].last_use - b[1].last_use;\n        });',
+        to: '        const victims = [...this._page_bitmap_l2.entries()].sort((a, b) =>\n            a[1].last_use - b[1].last_use);',
+    },
+    // ===== 留档 / L1 复活 =====
+    {
+        label: 'L2 命中就无条件跳过留档（L1 永远空着，回访仍要解码）',
+        expect: '仍留档',
+        from: '            this._bitmap_l2_peek(page_index, css_w, dpr) &&\n            this._bitmap_cache_bytes + w * h * 4 > this._bitmap_cache_max_bytes) return;',
+        to: '            this._bitmap_l2_peek(page_index, css_w, dpr)) return;',
+    },
+    {
+        label: '留档决策用刷新版查询（跳过的页永远保温）',
+        expect: '不刷新 L2 的 LRU',
+        from: '            this._bitmap_l2_peek(page_index, css_w, dpr) &&\n            this._bitmap_cache_bytes',
+        to: '            this._bitmap_l2_lookup(page_index, css_w, dpr) &&\n            this._bitmap_cache_bytes',
     },
     // ===== 解码回贴竞态 =====
     {
@@ -116,6 +228,12 @@ const M = [
         to: '',
     },
     {
+        label: '便宜守卫不先于解码（已离场页也解码一整页位图）',
+        expect: '且不发起解码',
+        from: '        if (!page_data || !page_data.pdf_canvas || page_data.pdf_render_seq !== my_seq ||\n            (!page_data.is_visible && !is_prerender)) return false;',
+        to: '',
+    },
+    {
         label: '解码回贴不校验 epoch（换文档后旧 blob 回贴）',
         expect: '解码期间关文档（epoch 自增）→ 不提交',
         from: '            if (epoch !== this._bitmap_l2_epoch || this.page_manager !== pm) return false;',
@@ -130,7 +248,8 @@ const M = [
     {
         label: '同页重复解码（并发申请位图）',
         expect: '同页第二次调用不重复解码',
-        from: '        if (this._bitmap_l2_decoding.get(page_index) === key) return false;',
+        from: `        const cur = this._bitmap_l2_decoding.get(page_index);
+        if (cur && cur.key === key) return false;`,
         to: '',
     },
     {

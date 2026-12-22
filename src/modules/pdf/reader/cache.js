@@ -20,19 +20,53 @@
 const BITMAP_L2_MAX_SOURCE_BYTES = 96 * 1024 * 1024;
 
 /**
- * 显示画布冷备缓冲的上限（字节 + 条数）。
+ * 显示画布冷备的条数上限（字节上限由档位表 display_canvas_spill_bytes 下发）。
  *
  * 为什么需要它：热池按档位预算裁剪（4K 下整页就超过预算），被裁掉的画布若当场
  * `width/height = 0`，下一轮同尺寸取用只能重新分配 —— 真机每次重分配 ≈ 200ms rAF
  * 帧饿。翻页 burst 一次会释放十几块同尺寸画布，全部丢弃等于把池的意义抹平。
- * 冷备至多留一块「即将被再次取用」的画布：命中时零重分配，超出上限时才显式归还。
+ * 冷备至多留几块「即将被再次取用」的画布：命中时零重分配，超出上限时才显式归还。
  *
- * 取 128MiB：1080p 整页 ~20MiB → 能吸收一次 burst 的多数画布；4K 整页
- * 78MiB → 只留一块（与热池「至少保留一块整页」同一原则）；8K 整页 316MiB
- * 单块就超上限 → 一块都不留（冷备不是第二份常驻，绝不为它翻倍）。
+ * 字节上限按档位给（low 32MiB / balanced·high 128MiB）：1080p 整页 ~20MiB →
+ * 能吸收一次 burst 的多数画布；4K 整页 78MiB → 只留一块（与热池「至少保留一块
+ * 整页」同一原则）；8K 整页 316MiB 单块就超上限 → 一块都不留（冷备不是第二份
+ * 常驻，绝不为它翻倍）。它受开发者实验开关 __devCanvasSpill 控制，默认关闭。
  */
-const DISPLAY_CANVAS_SPILL_BYTES = 128 * 1024 * 1024;
 const DISPLAY_CANVAS_SPILL_MAX_COUNT = 8;
+
+/**
+ * 近邻窗口（页）：活动页前后 N 页内的位图视为「马上会用」。
+ *
+ * 策略（2026-12）：缓存只为**确定/接近确定**的复用而增长。一个从未上过屏、
+ * 又不在活动页近邻的位图（远窗预渲染的产物）只是「可能会用」：
+ *  - 缓存还有空余时允许留下（不挤占别人），但标记 speculative，压力下第一个走；
+ *  - 没有空余时**直接丢弃**（连一次插入-驱逐往返都不做）：它一定会先把
+ *    「看过 / 紧邻」的条目挤出去，而那正是缓存存在的理由。
+ * ±2 覆盖一次翻页能到达的全部页（上一页/下一页 + 再一页缓冲）；更远的页
+ * 由预渲染负责把画布先画好，位图副本对它们没有额外价值。
+ */
+const BITMAP_CACHE_NEAR_PAGES = 2;
+
+/**
+ * ===== 内存结构总账（memory_structure_report）的估算与镜像常量 =====
+ *
+ * 无法精确字节记账的结构按「单条保守上界 × 条数」估算，并把 条数上限 × 同一上界
+ * 作为它的字节上限：这样 `bytes <= cap` 等价于 `count <= count_cap`（真正被执行的
+ * 那条不变量），既不会伪造精度，也不会让未记账的大对象从总账里消失。
+ *
+ * PDF_PAGE_CACHE_EST_BYTES：PDFPageProxy 持有解析后的操作符列表与页级对象引用
+ * （字体/图像本身经 pdf.js 的 commonObjs 跨页共享）。4MiB 是「一页矢量内容 +
+ * 一页对象引用」的保守上界，远大于正常页、又远小于一页 4K 位图。
+ *
+ * SIDEBAR_*_EST_BYTES：一页缩略图 = 编码后的 blob（JPEG，≤280 CSS 宽）+ 浏览器
+ * 解码纹理（280×~400×4 ≈ 0.45MiB）+ 条目 DOM。1MiB 覆盖两者。
+ */
+const PDF_PAGE_CACHE_EST_BYTES = 4 * 1024 * 1024;
+const SIDEBAR_THUMB_EST_BYTES = 1 * 1024 * 1024;
+const SIDEBAR_ITEM_EST_BYTES = 1 * 1024 * 1024;
+/** 挂起提交的条数上限（镜像 render.js `_dr_enforce_deferred_cap` 的 `size > 8`）。 */
+const DR_DEFERRED_COMMIT_MAX_COUNT = 8;
+
 
 const cache_methods = {
     _release_page_image(page_index) {
@@ -60,22 +94,45 @@ const cache_methods = {
         return canvas;
     },
 
+    /** 池化画布的字节求和（显示池 / 冷备 / 临时画布池共用同一口径）。 */
+    _sum_canvas_bytes(list) {
+        let bytes = 0;
+        for (const c of list || []) bytes += (c?.width || 0) * (c?.height || 0) * 4;
+        return bytes;
+    },
+
+    /** 临时画布池的字节上限：与显示画布池同源（同一份档位预算值）。
+     *  未初始化（局部测试）时才用 48MiB 兜底；显式 0 就是 0（不得被兜底重新打开）。 */
+    _temp_canvas_pool_max_bytes() {
+        return Number.isFinite(this._display_canvas_pool_max_bytes)
+            ? this._display_canvas_pool_max_bytes
+            : 48 * 1024 * 1024;
+    },
+
     _release_temp_canvas(canvas) {
         if (!canvas) return;
         // 只按条数封顶时，池里每块整页画布（2048×2896 ≈ 23.7MB）会常驻到关闭，
         // 而池的复用又要按尺寸重设 width/height（尺寸不同反而重分配）。
         // 与显示画布池同源封顶字节，超预算的画布立即置零释放 backing store。
-        const max_bytes = this._display_canvas_pool_max_bytes > 0
-            ? this._display_canvas_pool_max_bytes
-            : 48 * 1024 * 1024;
-        let pooled = 0;
-        for (const c of this._canvas_pool) pooled += (c.width || 0) * (c.height || 0) * 4;
+        const max_bytes = this._temp_canvas_pool_max_bytes();
+        const max_count = this._canvas_pool_max || 0;
+        // 上限可能已收缩（切档 / 关开关）：先把池里超预算的旧画布归还，
+        // 而不是只拒绝新画布、让旧的继续常驻。
+        let pooled = this._sum_canvas_bytes(this._canvas_pool);
+        while (this._canvas_pool.length &&
+               (pooled > max_bytes || this._canvas_pool.length > max_count)) {
+            const old = this._canvas_pool.shift();
+            pooled -= (old.width || 0) * (old.height || 0) * 4;
+            old.width = 0;
+            old.height = 0;
+        }
         const bytes = (canvas.width || 0) * (canvas.height || 0) * 4;
-        if (bytes > 0 && this._canvas_pool.length < this._canvas_pool_max
+        if (bytes > 0 && this._canvas_pool.length < max_count
             && pooled + bytes <= max_bytes) {
             this._canvas_pool.push(canvas);
             return;
         }
+        // 装不下就当场归还 backing store（宁可关掉，不保留超预算的画布）。
         if (canvas.width) canvas.width = 0;
         if (canvas.height) canvas.height = 0;
     },
@@ -121,17 +178,24 @@ const cache_methods = {
      * 冷备：被热池预算挤出的画布不立即归还 backing store，先留作下一轮同尺寸
      * 取用的候选；超过字节/条数上限时才显式归还最旧的一块。
      *
-     * 冷备不是第二份常驻缓存：上限 128MiB（4K 整页 78MiB 只留一块，8K 整页
-     * 316MiB 一块都不留）。它只负责「刚离场、马上又要用」的那一小段窗口，
+     * 冷备不是第二份常驻缓存：字节上限由档位表下发（且受开发者实验开关控制），
+     * 关闭时为 0 → 当场归还。它只负责「刚离场、马上又要用」的那一小段窗口，
      * 让显式归还不落在热路径上。
      */
     _spill_display_canvas(c) {
         if (!c || c.__pooled === true) return;
         if (!(c.width && c.height)) return;
+        const cap = this._display_canvas_spill_max_bytes || 0;
+        // 冷备关闭（开关关闭/极低配置）：它不是必需品，立即显式归还。
+        if (!(cap > 0)) {
+            c.width = 0;
+            c.height = 0;
+            return;
+        }
         if (!this._display_canvas_spill) this._display_canvas_spill = [];
         const bytes = c.width * c.height * 4;
         // 单块就超上限：不留（4K 留一块；8K 一块都不留）。
-        if (bytes > DISPLAY_CANVAS_SPILL_BYTES) {
+        if (bytes > cap) {
             c.width = 0;
             c.height = 0;
             return;
@@ -139,7 +203,7 @@ const cache_methods = {
         let total = 0;
         for (const s of this._display_canvas_spill) total += s.width * s.height * 4;
         while (this._display_canvas_spill.length > 0 &&
-               (total + bytes > DISPLAY_CANVAS_SPILL_BYTES ||
+               (total + bytes > cap ||
                 this._display_canvas_spill.length >= DISPLAY_CANVAS_SPILL_MAX_COUNT)) {
             const old = this._display_canvas_spill.shift();
             total -= old.width * old.height * 4;
@@ -158,10 +222,10 @@ const cache_methods = {
      *  丢掉、留下两块占位，于是下一次整页获取必然 miss（实测池命中 0/8）。
      *  按最小者先出后，整页画布始终留在池里，占位画布在需要时再分配。
      *
-     *  字节预算至少保留一块：4K 单块就超过档位上限（78MB > balanced 48MB），
-     *  「一块都不许留」会让池的意义整个归零。与 _dr_defer_commit 的
-     *  「字节上限至少保留 1 条」同一原则。1080p 下单块 ~20MB 远低于上限，
-     *  裁剪结果与旧行为逐项一致。 */
+     *  字节预算**没有任何例外**：单块超过上限时就归还它（宁可关掉池），
+     *  不保留「至少一块」。4K 单页 78MB > balanced 48MB 时热池为空，
+     *  靠冷备（开发者开关打开时）承接；冷备也装不下就当场释放。
+     *  1080p 下单块 ~20MB 远低于上限，裁剪结果与旧行为逐项一致。 */
     _release_display_canvas(c) {
         if (!c || c.__pooled) return;
         // 默认 300×150 / 空画布没有可复用 backing store，入池只会用零字节
@@ -180,6 +244,21 @@ const cache_methods = {
         }
         if (c.parentNode) c.parentNode.removeChild(c);
         const bytes = c.width * c.height * 4;
+        const max_bytes = this._display_canvas_pool_max_bytes || 0;
+        const max_count = this._display_canvas_pool_max_count || 0;
+        // 上限为 0 也是合法配置（「这个池关掉」）：把已有的也一并归还，
+        // 不得因空池而越界读 undefined，也不得让旧画布留在已关闭的池里。
+        if (!(max_bytes > 0) || !(max_count > 0)) {
+            while (this._display_canvas_pool.length) {
+                const old = this._display_canvas_pool.pop();
+                this._display_canvas_pool_bytes -= old.width * old.height * 4;
+                old.__pooled = false;
+                this._spill_display_canvas(old);   // 冷备也关闭时当场归还
+            }
+            this._display_canvas_pool_bytes = 0;
+            this._spill_display_canvas(c);
+            return;
+        }
         const smallest = () => {
             let mi = 0;
             for (let i = 1; i < this._display_canvas_pool.length; i++) {
@@ -188,7 +267,7 @@ const cache_methods = {
             }
             return mi;
         };
-        if (this._display_canvas_pool.length >= this._display_canvas_pool_max_count) {
+        if (this._display_canvas_pool.length >= max_count) {
             const mi = smallest();
             const min = this._display_canvas_pool[mi];
             if (min.width * min.height >= c.width * c.height) {
@@ -207,8 +286,10 @@ const cache_methods = {
         c.__pooled = true;
         this._display_canvas_pool.push(c);
         this._display_canvas_pool_bytes += bytes;
-        while (this._display_canvas_pool.length > 1 &&
-               this._display_canvas_pool_bytes > this._display_canvas_pool_max_bytes) {
+        // 无例外：超预算就淘汰（含刚入池的这块）。
+        while (this._display_canvas_pool.length > 0 &&
+               (this._display_canvas_pool_bytes > max_bytes ||
+                this._display_canvas_pool.length > max_count)) {
             const mi = smallest();
             const victim = this._display_canvas_pool.splice(mi, 1)[0];
             this._display_canvas_pool_bytes -= victim.width * victim.height * 4;
@@ -281,17 +362,37 @@ const cache_methods = {
             try { bitmap.close?.(); } catch (_) {}
             return;
         }
+        const bytes = width * height * 4;
+        // 投机条目：从未上过屏，且不在活动页近邻（见 BITMAP_CACHE_NEAR_PAGES）。
+        // 「可能有用」不等于「有用」：没有空余空间时它一定会挤掉
+        // 「看过 / 紧邻」的条目，所以直接丢弃（调用方已转移所有权，这里 close）。
+        const anchor = this.active_page_index >= 0 ? this.active_page_index : page_index;
+        const near = Math.abs(page_index - anchor) <= BITMAP_CACHE_NEAR_PAGES;
+        const speculative = seen !== true && !near;
+        if (speculative) {
+            const replacing = prev ? prev.bytes : 0;
+            const would_overflow_bytes =
+                this._bitmap_cache_bytes - replacing + bytes > this._bitmap_cache_max_bytes;
+            const would_overflow_count =
+                this._page_bitmap_cache.size - (prev ? 1 : 0) + 1 > this._bitmap_cache_max_entries;
+            if (would_overflow_bytes || would_overflow_count) {
+                try { bitmap.close?.(); } catch (_) {}
+                return;
+            }
+        }
         // 同页旧条目作废（参数已变化，保留无意义）
         this._bitmap_cache_delete(page_index);
-        const bytes = width * height * 4;
         this._page_bitmap_cache.set(page_index, {
             bitmap, css_w, dpr, bytes, last_use: performance.now(),
             pm: this.page_manager,
             // 占位/运动期低密度位图在 LRU 中优先被驱逐，别挤掉可用的全清图。
             placeholder: is_placeholder || dpr <= 0.5,
-            // 「用户真的看到过」：L2 只收这类页。从未上过屏的预渲染页被驱逐后
-            // 会在接近时重新预渲染，压缩副本没有消费者；而看过的页正是回翻的目标。
+            // 「用户真的看到过」：L2 只收这类页（_bitmap_l2_capture 首部即拒
+            // seen !== true）。从未上过屏的预渲染页被驱逐后会在接近时重新预渲染，
+            // 压缩副本没有消费者；而看过的页正是回翻的目标。
             seen: seen === true,
+            // 压力下最先丢：远窗预渲染的副本。
+            speculative,
         });
         this._bitmap_cache_bytes += bytes;
         this._bitmap_cache_evict();
@@ -312,51 +413,128 @@ const cache_methods = {
         if (!e) return;
         this._page_bitmap_cache.delete(page_index);
         this._bitmap_cache_bytes -= e.bytes;
+        // 记账不得变负（与 _bitmap_l2_delete 同口径）：负数会让后续 put 低估占用。
+        if (this._bitmap_cache_bytes < 0) this._bitmap_cache_bytes = 0;
         try { e.bitmap.close(); } catch (_) {}
     },
 
     /**
-     * 画布像素面积预算：只在活动页附近的 keep 窗口内收集候选并淘汰，
-     * 不对全文档排序。窗口外页由虚拟化卸载/位图缓存 LRU 各自负责。
+     * 收集瓦片层像素字节：**可显示**（可见页/活动页）与**可缓存**（其余页）分开。
+     *
+     * 为什么必须分开：可见页的瓦片就是屏幕上的批注本身，不是缓存副本；
+     * 为像素预算把它擦掉，用户看到的是批注消失。其余页的瓦片是纯保留
+     * （离开视口后本可重建），预算不足时必须先降 DPR、再整体销毁。
+     * 也统计挂载窗口之外的页：它们更该被释放（窗口外本来就会被回收，
+     * 只是回收队列可能还没跑到）。
+     */
+    _collect_tile_bytes() {
+        const pages = this.page_manager?.pages_list || [];
+        const center = this.active_page_index >= 0 ? this.active_page_index : 0;
+        const keep = this._wrapper_keep_distance || 0;
+        let live = 0;
+        const retained = [];
+        const visit = (i) => {
+            const pd = pages[i];
+            const tr = pd?.tile_renderer;
+            if (!tr) return;
+            const bytes = typeof tr.estimate_bytes === 'function' ? tr.estimate_bytes() : 0;
+            if (pd.is_visible || i === this.active_page_index) {
+                if (bytes > 0) live += bytes;
+                return;
+            }
+            if (!(bytes > 0)) return;
+            retained.push({ i, pd, bytes, in_window: Math.abs(i - center) <= keep });
+        };
+        // 遍历「有瓦片的页」索引，而不是全部页：长文档里 99% 的页没有
+        // tile_renderer，逐页判空是热路径上的 O(N)（_enforce_canvas_budget 每次
+        // 运行都要走一遍）。集合由 _init_page_tiles / _destroy_page_tiles 维护，
+        // 窗口外的页在回收队列排空之前仍留在集合里（严格预算仍能释放它们）。
+        // 集合尚未建立（局部测试 / 尚未初始化）时回退全表扫描。
+        const index = this._pages_with_tiles instanceof Set ? this._pages_with_tiles : null;
+        if (index) {
+            for (const i of index) visit(i);
+        } else {
+            for (let i = 0; i < pages.length; i++) visit(i);
+        }
+        return { live, retained };
+    },
+
+    /** 释放一页的瓦片层。真实类里有 layout.js 的 _destroy_page_tiles（含集合维护）；
+     *  局部测试只装了 cache.js 时按同一语义就地归还 backing store。 */
+    _destroy_page_tiles_strict(page_index, page_data) {
+        if (typeof this._destroy_page_tiles === 'function') {
+            this._destroy_page_tiles(page_index);
+            return;
+        }
+        const tr = page_data?.tile_renderer;
+        for (const info of tr?.tileInfos || []) {
+            if (!info.canvas) continue;
+            info.canvas.width = 0;
+            info.canvas.height = 0;
+        }
+        tr?.destroy?.();
+        if (page_data) page_data.tile_renderer = null;
+    },
+
+    /**
+     * 画布像素面积预算：可缓存的瓦片字节必须 ≤ max(0, 预算 − 可显示瓦片字节)。
+     *
+     * 与旧实现的区别（旧实现会在候选耗尽时放弃，于是预算只是建议）：
+     *  - 统计全部页，不只挂载窗口：窗口外的瓦片是纯保留，最该先放掉；
+     *  - 先降 DPR 到 1x（最轻的释放方式，按实际释放字节记账）；
+     *  - 仍然超预算就整体销毁保留的瓦片（先窗口外、再最大者），直到装下；
+     *    装不下就一块都不留（宁可关掉），而不是「反正已经超了」。
+     * 可见页的瓦片不参与释放：那是显示内容，不是缓存。
      */
     _enforce_canvas_budget() {
         const pages = this.page_manager?.pages_list;
-        if (!pages?.length) return;
-        const center = this.active_page_index >= 0 ? this.active_page_index : 0;
-        const lo = Math.max(0, center - this._wrapper_keep_distance);
-        const hi = Math.min(pages.length - 1, center + this._wrapper_keep_distance);
-        const max_bytes = this._canvas_budget_bytes || 192 * 1024 * 1024;
+        if (!pages?.length) return { live: 0, retained: 0, cap: 0, released: 0, over: 0 };
+        const budget = Number.isFinite(this._canvas_budget_bytes)
+            ? this._canvas_budget_bytes
+            : 192 * 1024 * 1024;
+        const { live, retained } = this._collect_tile_bytes();
+        const cap = Math.max(0, budget - live);
         let total = 0;
-        const candidates = [];
-        for (let i = lo; i <= hi; i++) {
-            const pd = pages[i];
-            if (!pd?.tile_renderer) continue;
-            const bytes = typeof pd.tile_renderer.estimate_bytes === 'function'
-                ? pd.tile_renderer.estimate_bytes() : 0;
-            total += bytes;
-            if (pd.is_visible || i === this.active_page_index) continue;
-            candidates.push({ pd, bytes });
-        }
-        if (total <= max_bytes) return;
-        // 只淘汰窗口内的不可见页（面积小者先），不做全表排序
-        candidates.sort((a, b) => a.bytes - b.bytes);
-        for (const c of candidates) {
-            if (total <= max_bytes) break;
-            const tr = c.pd.tile_renderer;
-            const has_estimate = typeof tr.estimate_bytes === 'function';
-            const before = has_estimate ? tr.estimate_bytes() : 0;
-            let recreated = 0;
-            // 整页瓦片降回 1x：只动窗口内不可见页，显式判空防止空网格抛错
-            for (const info of tr.tileInfos || []) {
-                if (info.dpr > 1) { tr._recreate_tile(info, 1, false); recreated++; }
+        for (const c of retained) total += c.bytes;
+        const before = total;
+        if (total > cap) {
+            // 第一轮：降 DPR 到 1x。
+            retained.sort((a, b) => a.bytes - b.bytes);
+            for (const c of retained) {
+                if (total <= cap) break;
+                const tr = c.pd.tile_renderer;
+                if (!tr) continue;
+                const has_estimate = typeof tr.estimate_bytes === 'function';
+                const b0 = has_estimate ? tr.estimate_bytes() : 0;
+                let recreated = 0;
+                // 整页瓦片降回 1x：只动不可见页，显式判空防止空网格抛错。
+                // 懒分配的空块没有 backing store，_recreate_tile 对它只改 dpr 不分配，
+                // 记进 recreated 会让循环误以为已经释放了东西。
+                for (const info of tr.tileInfos || []) {
+                    if (!info.canvas) continue;
+                    if (info.dpr > 1) { tr._recreate_tile(info, 1, false); recreated++; }
+                }
+                if (!recreated) continue;   // 本来就全是 1x：没有释放任何东西，不得记账
+                // 按**实际**释放的字节记账：无脑减 c.bytes 会在该页几乎没变时虚报释放，
+                // 让循环提前以为达标、后面的可降页不再处理。
+                const b1 = has_estimate ? tr.estimate_bytes() : 0;
+                total -= Math.max(0, b0 - b1);
             }
-            if (!recreated) continue;   // 本来就全是 1x：没有释放任何东西，不得记账
-            // 按**实际**释放的字节记账：无脑减 c.bytes 会在该页几乎没变时虚报释放，
-            // 让循环提前以为达标、后面的可降页不再处理。
-            const after = has_estimate ? tr.estimate_bytes() : 0;
-            const released = has_estimate ? Math.max(0, before - after) : c.bytes;
-            if (released > 0) total -= released;
+            // 第二轮：整体销毁。先窗口外（最不可能被回访）、再最大者。
+            if (total > cap) {
+                retained.sort((a, b) => (Number(a.in_window) - Number(b.in_window)) || (b.bytes - a.bytes));
+                for (const c of retained) {
+                    if (total <= cap) break;
+                    const tr = c.pd.tile_renderer;
+                    if (!tr) continue;
+                    const b = typeof tr.estimate_bytes === 'function' ? tr.estimate_bytes() : 0;
+                    this._destroy_page_tiles_strict(c.i, c.pd);
+                    total -= b;
+                    if (total < 0) total = 0;
+                }
+            }
         }
+        return { live, retained: total, cap, released: before - total, over: Math.max(0, total - cap) };
     },
 
     _bitmap_cache_evict() {
@@ -364,27 +542,40 @@ const cache_methods = {
             || this._page_bitmap_cache.size > this._bitmap_cache_max_entries;
         if (!over_budget()) return;
         const entries = [...this._page_bitmap_cache.entries()]
-            // 先按质量分档：占位/低密度位图排在前面优先被淘汰，同样质量再按 LRU。
-            .sort((a, b) => (Number(b[1].placeholder) - Number(a[1].placeholder))
+            // 先按「确定性」分档：投机副本（从未上屏、远离活动页）最先走，
+            // 其次是占位/低密度位图，同档再按 LRU。
+            .sort((a, b) =>
+                (Number(b[1].speculative === true) - Number(a[1].speculative === true))
+                || (Number(b[1].placeholder) - Number(a[1].placeholder))
                 || (a[1].last_use - b[1].last_use));
-        // 可见页/活动页永不因预算被驱逐：它们的画布就在 DOM 里，缓存条目是**副本**，
-        // 删掉不释放任何正在显示的内容，却让下次离场/回访少一份可回贴的位图。
-        // 早先的「两轮：第二轮连可见页一起清」在 4K 下必然触发——单张整页位图
-        // 就可能超过预算，第二轮随即把刚看过的页删掉，回访只能重新栅格化。
-        // 代价是有界的：超预算量 ≤ 可见页数 × 单页字节，它们一离场就恢复回收。
-        for (const [idx] of entries) {
-            if (!over_budget()) return;
-            if (!this._page_bitmap_cache.has(idx)) continue;
-            const pd = this.page_manager?.pages_list?.[idx];
-            if (pd?.is_visible || idx === this.active_page_index) continue;
+        const evict_one = (idx, capture) => {
+            const victim = this._page_bitmap_cache.get(idx);
+            if (!victim) return;
             // 驱逐前先留一份无损压缩副本（同步 drawImage，异步编码；
             // _bitmap_cache_delete 随后 close 位图，所以必须在此之前）。
             // 归属校验：viewKeepAlive 切标签不经过 close()，L1 是实例级、按页索引的，
             // 表里可能还留着**上一份文档**的条目。它的位图绝不能按当前文档的代次
             // 编码进 L2 —— 回贴时 pm 校验会通过，把另一份文档的内容画到这一页。
-            const victim = this._page_bitmap_cache.get(idx);
-            if (victim && victim.pm === this.page_manager) this._bitmap_l2_capture(idx, victim);
+            if (capture && victim.pm === this.page_manager) this._bitmap_l2_capture(idx, victim);
             this._bitmap_cache_delete(idx);
+        };
+        // 第一轮：不可见页（正常情况这一轮就够）。
+        for (const [idx] of entries) {
+            if (!over_budget()) return;
+            const pd = this.page_manager?.pages_list?.[idx];
+            if (pd?.is_visible || idx === this.active_page_index) continue;
+            evict_one(idx, true);
+        }
+        // 第二轮（兜底）：可见页/活动页也驱逐。它们是缓存的**使用者**，不是所有者：
+        // 显示画布就在 DOM 里，删掉缓存条目不改变屏幕内容（回访只是重新栅格化）。
+        // 不删则超预算量 = 可见页数 × 单页字节（4K 下可见 4 页就超预算数百 MB），
+        // 与「缓存永不超过上限」的硬规则冲突。单张位图就超过整个上限时，
+        // 这一轮会把刚写入的那一条也删掉（宁可关掉，不留超预算条目）。
+        // 不做 L2 留档：可见页的像素仍在显示画布上，离场时 _archive_page_bitmap
+        // 会从画布留档；这里再同步回读一次整页只是白付一次 drawImage。
+        for (const [idx] of entries) {
+            if (!over_budget()) return;
+            evict_one(idx, false);
         }
     },
 
@@ -422,6 +613,14 @@ const cache_methods = {
         this._bitmap_l2_decoding_bytes.clear();
         this._page_bitmap_l2.clear();
         this._bitmap_l2_bytes = 0;
+        // 在途编码计数归零：旧编码的 finally 仍会执行（并 clamp 到 0），不归零
+        // 则一份永不 settle 的编码会把上限永久占死（此后 L2 再也不编码）。
+        this._bitmap_l2_encoding = 0;
+        // 在途编码画布 / 解码位图的字节与令牌一并作废：旧 finally 凭令牌比对
+        // 不会把新编码的记账清零（见 _bitmap_l2_capture）。
+        this._bitmap_l2_encode_bytes = 0;
+        this._bitmap_l2_encode_token = null;
+        this._bitmap_l2_decode_cap_bytes = 0;
     },
 
     _bitmap_l2_delete(page_index) {
@@ -437,19 +636,18 @@ const cache_methods = {
      *
      * 只在「可回访」时做：页已不在挂载窗口内，解出来也永远不会再被看到，
      * 编码纯属浪费（与 _archive_page_bitmap 的 reach 判据同一理由）。
-     * 与留档同口径：连续滑动期不做（滑行中回翻概率极低），翻页动画期间例外
-     * （动画中主线程空闲，翻回上一页是常见操作）。
+     * 与留档同口径：连续滑动、翻页动画期间都不做。
      */
     _bitmap_l2_capture(page_index, entry) {
         if (!(this._bitmap_l2_max_bytes > 0)) return;
         if (!entry || entry.placeholder) return;   // 0.5x 占位不值得进 L2（回贴也只是糊图）
+        // 只收用户真正看过的页：从未上屏的预渲染页被驱逐后会在接近时重新预渲染，
+        // 压缩副本没有消费者；而看过的页正是回翻的目标（也是淘汰时优先保住的）。
+        if (entry.seen !== true) return;
         // 亚 1x 的运动位图同样不进：L2 的消费者是「停稳后回访」，而停稳后的目标
         // DPR 恒 ≥ 1（dprMin 默认 1），0.75x 的副本按参数根本匹配不上。4K 下
         // 0.75x 整页仍有 44MiB，编码一次就是一块半个 L2 预算的瞬时画布。
         if (!(entry.dpr >= 1)) return;
-        // 从未上过屏的预渲染页也收，但标记为低优先级（_bitmap_l2_evict 先淘汰它们）：
-        // 它们多半会在接近时重新预渲染，压缩副本只在「刚好要变成可见页」的瞬间
-        // 有价值；而看过的页是回翻的目标，必须优先保住。
         const bmp = entry.bitmap;
         if (!bmp || !(bmp.width > 0) || !(bmp.height > 0)) return;
         // 源位图本身超过编码上限：跳过（编码还要再分配一块同尺寸画布，见常量注释）。
@@ -463,12 +661,12 @@ const cache_methods = {
             : BITMAP_L2_MAX_SOURCE_BYTES;
         if (bmp.width * bmp.height * 4 > sourceCap) return;
         if (typeof OffscreenCanvas === 'undefined' || typeof createImageBitmap !== 'function') return;
-        // 编码在途封顶：每份是一块整页 OffscreenCanvas（1080p ≈20MB、4K ≈78MB），
+        // 编码在途恒为 1：每份是一块整页 OffscreenCanvas（1080p ≈20MB、4K ≈78MB），
         // 无上限的话一次快滑的驱逐风暴会把十几块同时压在内存里。
-        // 单页本身就超过 32MB（4K）时只允许 1 份：两份 = 156MB 的瞬时尖峰。
-        const encode_cap = (bmp.width * bmp.height * 4 > 32 * 1024 * 1024) ? 1 : 2;
-        if (this._bitmap_l2_encoding >= encode_cap) return;
-        if (this._dr_renders_paused() && this._dr_flip_anim_timer === null) return;
+        if (this._bitmap_l2_encoding >= 1) return;
+        // 连续滑动 / 翻页动画期间不编码：前者滑行中回翻概率极低；后者虽然主线程
+        // 空闲，但编码的同步 drawImage + PNG 压缩会与动画抢同一帧预算。
+        if (this._dr_renders_paused() || this._dr_flip_anim_timer !== null) return;
         if (typeof this._in_mount_window === 'function' && !this._in_mount_window(page_index)) return;
         // 同参数的副本已在 L2：不重复编码（离场与驱逐两个入口都可能到达这里）。
         {
@@ -476,9 +674,15 @@ const cache_methods = {
             if (have && have.pm === this.page_manager
                 && have.css_w === entry.css_w && have.dpr === entry.dpr) return;
         }
+        // 同页已有编码在途：再编一份只会重复占一块整页画布，结果还会互相覆盖令牌。
+        if (this._bitmap_l2_pending.has(page_index)) return;
         // 内存压力下不新增 L2（低内存机不得因本缓存更差）；已有条目由
         // _bitmap_l2_trim_under_pressure 在预算检查的同一节流点回收。
         if (this._bitmap_l2_memory_pressured()) return;
+        // 准入控制：L2 已满且本页没有旧副本时，编出来也会立刻被 evict 掉，
+        // 白白付出编码画布 + 压缩成本。有旧副本则允许（put 会替换它）。
+        if (this._bitmap_l2_bytes >= this._bitmap_l2_max_bytes
+            && !this._page_bitmap_l2.has(page_index)) return;
 
         const w = bmp.width, h = bmp.height;
         let canvas;
@@ -497,6 +701,10 @@ const cache_methods = {
         const pm = this.page_manager;
         this._bitmap_l2_pending.set(page_index, token);
         this._bitmap_l2_encoding++;
+        // 在途编码画布也是常驻字节：它不在这份 L2 的 blob 账本里，
+        // 但 4K 一块就是 78MiB。单独记账、并发恒 1（见 _bitmap_l2_encode_bytes）。
+        this._bitmap_l2_encode_bytes = w * h * 4;
+        this._bitmap_l2_encode_token = token;
         try {
             canvas.convertToBlob({ type: 'image/png' }).then((blob) => {
                 // 令牌是唯一的代次权威：_bitmap_l2_clear() 会清空 pending，
@@ -511,14 +719,30 @@ const cache_methods = {
                 if (this._bitmap_l2_pending.get(page_index) === token) {
                     this._bitmap_l2_pending.delete(page_index);
                 }
-            }).finally(() => { this._bitmap_l2_encoding--; });
+            }).finally(() => {
+                // clamp 到 0：_bitmap_l2_clear() 会把计数归零，旧编码的 finally
+                // 之后仍会执行；直接自减会变负，下一份编码就绕过上限。
+                this._bitmap_l2_encoding = Math.max(0, this._bitmap_l2_encoding - 1);
+                // 令牌比对：清空后已开始的新编码持有新令牌，旧 finally 不得把它记账清零。
+                if (this._bitmap_l2_encode_token === token) {
+                    this._bitmap_l2_encode_token = null;
+                    this._bitmap_l2_encode_bytes = 0;
+                }
+            });
         } catch (_) {
             this._bitmap_l2_pending.delete(page_index);
-            this._bitmap_l2_encoding--;
+            this._bitmap_l2_encoding = Math.max(0, this._bitmap_l2_encoding - 1);
+            if (this._bitmap_l2_encode_token === token) {
+                this._bitmap_l2_encode_token = null;
+                this._bitmap_l2_encode_bytes = 0;
+            }
         }
     },
 
     _bitmap_l2_put(page_index, blob, css_w, dpr, width, height, pm, seen = true) {
+        // 上限可能已收缩（切档/关开关/测试直接调参）：先按当前上限收敛旧条目，
+        // 再做准入判断。否则「上限归零」后旧条目会一直留到下一次成功存入为止。
+        this._bitmap_l2_evict();
         const bytes = blob.size || 0;
         if (!(bytes > 0)) return;
         // 单条就超预算：存进去只会在下一次 evict 被立刻删掉，白占一次编码。
@@ -535,34 +759,38 @@ const cache_methods = {
     },
 
     _bitmap_l2_evict() {
-        while (this._bitmap_l2_bytes > this._bitmap_l2_max_bytes && this._page_bitmap_l2.size > 0) {
-            // 两档优先级：从未上过屏的副本先淘汰（它们只是兜底），同档内 LRU。
-            // 只按 LRU 的话，一串预渲染会把真正会被回翻的页挤出去（实测 L2 命中
-            // 从 30 掉到 9）。
-            let victim = -1;
-            let victim_seen = true;
-            let oldest = Infinity;
-            for (const [k, e] of this._page_bitmap_l2) {
-                const seen = e.seen !== false;
-                if (victim < 0 || (victim_seen && !seen) ||
-                    (seen === victim_seen && e.last_use < oldest)) {
-                    victim = k;
-                    victim_seen = seen;
-                    oldest = e.last_use;
-                }
-            }
-            if (victim < 0) break;
-            this._bitmap_l2_delete(victim);
+        if (this._bitmap_l2_bytes <= this._bitmap_l2_max_bytes) return;
+        // 两档优先级（从未上过屏的副本先淘汰，它们只是兜底），同档内 LRU。
+        // 只按 LRU 的话，一串预渲染会把真正会被回翻的页挤出去（实测 L2 命中
+        // 从 30 掉到 9）。旧实现每删一个受害者就重新全表扫描一次，一次驱逐
+        // 风暴是 O(N²)；这里只收集、排序一次，再按顺序删到预算以内。
+        const victims = [...this._page_bitmap_l2.entries()].sort((a, b) => {
+            const seen_a = a[1].seen !== false;
+            const seen_b = b[1].seen !== false;
+            if (seen_a !== seen_b) return seen_a ? 1 : -1;
+            return a[1].last_use - b[1].last_use;
+        });
+        for (const [idx] of victims) {
+            if (this._bitmap_l2_bytes <= this._bitmap_l2_max_bytes) break;
+            this._bitmap_l2_delete(idx);
         }
     },
 
     /** 精确命中：与 L1 同口径（参数完全一致、同一份文档）。刷新 LRU 顺序。 */
     _bitmap_l2_lookup(page_index, css_w, dpr) {
+        const e = this._bitmap_l2_peek(page_index, css_w, dpr);
+        if (!e) return null;
+        e.last_use = performance.now();
+        return e;
+    },
+
+    /** 只读命中：参数一致且同一份文档才返回，**不刷新 LRU**。
+     *  用于「L2 已有副本，还要不要留档进 L1」这类决策：跳过不能把条目永远保温。 */
+    _bitmap_l2_peek(page_index, css_w, dpr) {
         const e = this._page_bitmap_l2.get(page_index);
         if (!e) return null;
         if (e.pm !== this.page_manager) return null;
         if (e.css_w !== css_w || e.dpr !== dpr) return null;
-        e.last_use = performance.now();
         return e;
     },
 
@@ -575,11 +803,40 @@ const cache_methods = {
         }
     },
 
-    /** 节流点调用：内存压力下清空 L2（blob 可被浏览器回收，先还内存）。 */
+    /** 节流点调用：内存压力下清空 L2、冷备与 L1 的投机条目（先还内存）。 */
     _bitmap_l2_trim_under_pressure() {
-        if (!this._page_bitmap_l2.size) return;
         if (!this._bitmap_l2_memory_pressured()) return;
-        this._bitmap_l2_clear();
+        if (this._page_bitmap_l2.size) this._bitmap_l2_clear();
+        // 冷备也是「还没显式归还」的画布：压力下整体归还 backing store。
+        if (this._display_canvas_spill?.length) {
+            for (const c of this._display_canvas_spill) {
+                c.width = 0;
+                c.height = 0;
+            }
+            this._display_canvas_spill = [];
+        }
+        // L1 的投机条目同样先放掉：压力下只留「看过 / 紧邻活动页」的副本。
+        // 它们本来就是最不可能被用到的那批，占着字节只会逼 LRU 去动有用的条目。
+        if (this._page_bitmap_cache?.size) {
+            for (const [idx, e] of [...this._page_bitmap_cache]) {
+                if (e.speculative === true) this._bitmap_cache_delete(idx);
+            }
+        }
+        // 热池 / 临时画布池也是「为了下次复用」的投机保留：压力下整体归还。
+        // 这两块画布都已脱离 DOM，释放它们不会影响任何正在显示的内容。
+        while (this._display_canvas_pool?.length) {
+            const c = this._display_canvas_pool.pop();
+            this._display_canvas_pool_bytes -= c.width * c.height * 4;
+            c.__pooled = false;
+            c.width = 0;
+            c.height = 0;
+        }
+        this._display_canvas_pool_bytes = 0;
+        while (this._canvas_pool?.length) {
+            const c = this._canvas_pool.pop();
+            c.width = 0;
+            c.height = 0;
+        }
     },
 
     /**
@@ -594,29 +851,39 @@ const cache_methods = {
      * @returns {Promise<boolean>} true = 已提交（本次渲染到此结束）；
      *   false = 未命中/竞态失败/不可见，调用方继续正常栅格化。
      */
-    async _bitmap_l2_restore(page_index, page_data, css_w, target_dpr, my_seq, is_prerender) {
-        const entry = this._bitmap_l2_lookup(page_index, css_w, target_dpr);
+    async _bitmap_l2_restore(page_index, page_data, css_w, target_dpr, my_seq, is_prerender, entry = null) {
+        if (!entry) entry = this._bitmap_l2_lookup(page_index, css_w, target_dpr);
         if (!entry) return false;
         // 同页只解一份：解码期间同一页的第二次调用直接走正常栅格化，
         // 不重复占用解码/内存（其结果也会被 seq 守卫丢弃）。
         const key = css_w + '|' + target_dpr;
-        if (this._bitmap_l2_decoding.get(page_index) === key) return false;
+        const cur = this._bitmap_l2_decoding.get(page_index);
+        if (cur && cur.key === key) return false;
+        // 便宜守卫先于解码：解码出一整页位图（4K ≈78MiB）才发现页面已离场/换代，
+        // 这份位图就白申请了一次峰值内存。解码后仍会再查一遍（期间世界会变）。
+        if (!page_data || !page_data.pdf_canvas || page_data.pdf_render_seq !== my_seq ||
+            (!page_data.is_visible && !is_prerender)) return false;
         // 解码在途字节上限：解码出的是一整页位图（4K ≈78MiB），多页同时解码就是
-        // 数份整页位图常驻。上限取 max(单页, L2 预算)：预算装不下一页时仍允许解
-        // 一份（否则 4K 下 L2 完全失效），装得下多页时按 L2 预算摊
-        // （1080p 48MiB / 20MiB → 2 份）。与编码在途封顶同一口径。
+        // 数份整页位图常驻。单份允许超过 L2 预算（预算装不下一页时否则 4K 下 L2
+        // 完全失效），但只在**没有其它解码在途**时：两份整页同时常驻就是两倍预算。
         const decodedBytes = Math.max(0, (entry.width | 0) * (entry.height | 0) * 4);
         if (decodedBytes > 0) {
             let decodingBytes = 0;
             for (const b of this._bitmap_l2_decoding_bytes.values()) decodingBytes += b;
-            const capBytes = Math.max(decodedBytes, this._bitmap_l2_max_bytes || 0);
-            if (decodingBytes + decodedBytes > capBytes) return false;
+            if (decodingBytes > 0 &&
+                decodingBytes + decodedBytes > (this._bitmap_l2_max_bytes || 0)) return false;
         }
 
         const epoch = this._bitmap_l2_epoch;
         const pm = this.page_manager;
-        this._bitmap_l2_decoding.set(page_index, key);
+        // 令牌（而不是 key 字符串）是本次解码的身份：_bitmap_l2_clear() 之后同页
+        // 同参数的新解码会拿到新令牌，旧 finally 不得删除/清零新解码的记账。
+        const token = { key, bytes: decodedBytes };
+        this._bitmap_l2_decoding.set(page_index, token);
         this._bitmap_l2_decoding_bytes.set(page_index, decodedBytes);
+        // 报告用的在途上限：单份解码允许超过压缩预算（预算算的是压缩字节，
+        // 解出来是整页像素），准入时记下本次允许的峰值，见 memory_structure_report。
+        this._bitmap_l2_decode_cap_bytes = Math.max(this._bitmap_l2_max_bytes || 0, decodedBytes);
         let bm = null;
         try {
             bm = await createImageBitmap(entry.blob);
@@ -638,8 +905,11 @@ const cache_methods = {
         } catch (_) {
             return false;
         } finally {
-            this._bitmap_l2_decoding.delete(page_index);
-            this._bitmap_l2_decoding_bytes.delete(page_index);
+            if (this._bitmap_l2_decoding.get(page_index) === token) {
+                this._bitmap_l2_decoding.delete(page_index);
+                this._bitmap_l2_decoding_bytes.delete(page_index);
+                this._bitmap_l2_decode_cap_bytes = 0;
+            }
             // cacheable=false：提交路径从不接管位图所有权，用完即还。
             if (bm) { try { bm.close?.(); } catch (_) {} }
         }
@@ -665,22 +935,32 @@ const cache_methods = {
         // 用 _dr_renders_paused 而不是 _pdf_motion_dpr_active：后者还包含翻页后的
         // 降密度保持窗口，那不是「正在连续滑动」。
         if (this._dr_renders_paused() && this._dr_flip_anim_timer === null) return;
-        // L2 已有同参数的压缩副本时同样跳过：留档是为回访，L2 已经能提供同样的
-        // 像素；再做一次 GPU→CPU 回读只会白付一次同步开销（编码副本还在）。
-        // 预算为 0（L2 关闭 / 未装配 L2 的局部测试）时没有可跳过的副本，短路不查。
-        if (this._bitmap_l2_max_bytes > 0 &&
-            this._bitmap_l2_lookup(page_index, page_data.pdf_render_css_width, page_data.pdf_render_dpr)) return;
         const css_w = page_data.pdf_render_css_width;
         const dpr = page_data.pdf_render_dpr;
         const w = canvas.width, h = canvas.height;
+        // L2 已有同参数的压缩副本时是否还要留档？留档的唯一价值是重建 L1：
+        //   · L1 还有空间 → 照常留档，让这页重新热进 LRU（否则 L2 命中会一直跳过
+        //     回读，L1 永远空着，下次回访仍要付一次解码）；
+        //   · L1 装不下 → 跳过（同步回读是大开销，编进 L1 也会被下一次 put 驱逐）。
+        // 用非刷新的 peek：跳过不能把 L2 条目的 last_use 一直续命（否则它永不淘汰）。
+        // 预算为 0（L2 关闭 / 未装配 L2 的局部测试）时没有可跳过的副本，短路不查。
+        if (this._bitmap_l2_max_bytes > 0 &&
+            this._bitmap_l2_peek(page_index, css_w, dpr) &&
+            this._bitmap_cache_bytes + w * h * 4 > this._bitmap_cache_max_bytes) return;
         // 缓存装不下的页不留档：位图缓存最多保留 reach 页，比 active 更远的页即使
         // 此刻留档，下一次 put 也会把它驱逐；而 GPU→CPU 回读（createImageBitmap）
         // 是同步的大开销，为一张注定被扔掉、回访时照常重栅格化的位图付它不值。
         // reach 用当前页字节保守估算（与 _bitmap_cache_put 的记账同口径）。
+        // active_page_index 为 -1（无活动页）时以本页为锚点：?? 只在 null/undefined
+        // 时兜底，-1 会被当成真实锚点，让每一页都距锚点很远而被判「装不下」。
         {
-            const reach = Math.max(1, Math.min(this._bitmap_cache_max_entries || 1,
-                Math.floor((this._bitmap_cache_max_bytes || 0) / Math.max(1, w * h * 4))));
-            if (Math.abs(page_index - (this.active_page_index ?? page_index)) > reach) return;
+            const anchor = this.active_page_index >= 0 ? this.active_page_index : page_index;
+            const reach = Math.min(this._bitmap_cache_max_entries || 1,
+                Math.floor((this._bitmap_cache_max_bytes || 0) / Math.max(1, w * h * 4)));
+            // reach = 0：单页位图就超过整个缓存预算，留档后必然被下一次 put 驱逐
+            // （极低配置 / 8K 整页）。同步 GPU 回读不白付。
+            if (reach < 1) return;
+            if (Math.abs(page_index - anchor) > reach) return;
         }
         // 快照是异步的：回调里必须复查「还是同一份文档、同一页、同一代内容」。
         // 旧实现比较 pdf_render_css_width/dpr：但 _on_page_hidden 在发起快照后
@@ -848,6 +1128,185 @@ const cache_methods = {
             placeholder.textContent = `第 ${page_data.page_num} 页`;
             page_data.page_element.appendChild(placeholder);
         }
+    },
+
+    /* ====== 内存结构总账 ====== */
+
+    /**
+     * 挂起提交当前持有的位图字节（表 + flush 快照）。
+     * 真实类里 render.js 的 _dr_deferred_commit_bytes 是权威实现；局部测试只装了
+     * cache.js 时按同一口径就地计算（两处必须一致，测试会逐项比对）。
+     */
+    _deferred_commit_held_bytes() {
+        if (typeof this._dr_deferred_commit_bytes === 'function') {
+            return this._dr_deferred_commit_bytes();
+        }
+        let bytes = this._dr_flush_held_bytes || 0;
+        for (const job of this._deferred_commits?.values?.() || []) {
+            bytes += Math.max(0, (job?.src_w | 0) * (job?.src_h | 0) * 4);
+        }
+        return bytes;
+    },
+
+    /** 挂起提交的字节上限（镜像 render.js _dr_deferred_cap_bytes：位图缓存预算的
+     *  1/4，至少 16MB）。存在真实方法时以它为准。 */
+    _deferred_commit_cap_bytes() {
+        if (typeof this._dr_deferred_cap_bytes === 'function') {
+            return this._dr_deferred_cap_bytes();
+        }
+        return Math.max(16 * 1024 * 1024, (this._bitmap_cache_max_bytes || 0) / 4);
+    },
+
+    /**
+     * 内存结构总账：**每一个**保留在内存里的缓存结构的已用字节与上限。
+     *
+     * 为什么要有：各项预算散落在十几个字段里（L1/L2/编码/解码/显示池/冷备/
+     * 临时画布/挂起提交/瓦片/计数型 Map），任何一项单独看都「有上限」，
+     * 合起来却没人能回答「现在总共占了多少、每一项是否都在上限内」。
+     * 这里把它们收进一张表，测试对每一步操作后断言：
+     *   - 每一行 bytes ≤ cap（计数型等价于 count ≤ count_cap）；
+     *   - cache_bytes ≤ cache_cap 且 transient_bytes ≤ transient_cap
+     *     （单个结构超限会被总数掩盖，所以两者都要断言）。
+     *
+     * kind 的语义（测试按它决定断言口径）：
+     *   cache     常驻缓存，必须严格 ≤ 上限；
+     *   transient 在途工作集（编码画布/解码位图/挂起提交），同样有上限；
+     *   count     只按条数封顶的结构，bytes 是保守估算；
+     *   live      正在显示的内容（可见页瓦片），不是缓存，不参与缓存总账。
+     *
+     * @returns {{rows: Array, cache_bytes: number, cache_cap: number,
+     *            transient_bytes: number, transient_cap: number,
+     *            total_bytes: number, total_cap: number,
+     *            over: string[], count_over: string[]}}
+     */
+    memory_structure_report() {
+        const rows = [];
+        const add = (id, kind, bytes, cap, extra) => {
+            rows.push(Object.assign({
+                id, kind,
+                bytes: Math.max(0, Math.round(Number(bytes) || 0)),
+                cap: Math.max(0, Math.round(Number(cap) || 0)),
+            }, extra || {}));
+        };
+        const sum = (list) => {
+            let n = 0;
+            for (const c of list || []) n += (c?.width || 0) * (c?.height || 0) * 4;
+            return n;
+        };
+
+        // ===== L1：已渲染页位图 =====
+        // 以「计数器」与「条目求和」的较大者为准：任一方向失真都不该让上限检查通过
+        // （计数器少记 = 真实占用被低估；条目求和更大 = 确实还留着这些字节）。
+        let l1_sum = 0;
+        for (const e of this._page_bitmap_cache?.values() || []) l1_sum += e.bytes || 0;
+        add('l1_bitmap', 'cache', Math.max(this._bitmap_cache_bytes || 0, l1_sum),
+            this._bitmap_cache_max_bytes,
+            { count: this._page_bitmap_cache?.size || 0, count_cap: this._bitmap_cache_max_entries });
+
+        // ===== L2：压缩副本 + 在途编码画布 + 在途解码位图 =====
+        let l2_sum = 0;
+        for (const e of this._page_bitmap_l2?.values() || []) l2_sum += e.bytes || 0;
+        add('l2_bitmap', 'cache', Math.max(this._bitmap_l2_bytes || 0, l2_sum),
+            this._bitmap_l2_max_bytes, { count: this._page_bitmap_l2?.size || 0 });
+        add('l2_encode', 'transient', this._bitmap_l2_encode_bytes || 0,
+            Math.min(BITMAP_L2_MAX_SOURCE_BYTES, this._bitmap_l2_max_bytes || 0),
+            { count: this._bitmap_l2_encoding || 0, count_cap: 1 });
+        {
+            let dec = 0;
+            for (const b of this._bitmap_l2_decoding_bytes?.values() || []) dec += b;
+            // 单份解码允许超过压缩预算（预算算的是压缩字节，解出来是整页像素），
+            // 并发恒 1；上限在准入时记下（_bitmap_l2_restore）。
+            add('l2_decode', 'transient', dec,
+                Math.max(this._bitmap_l2_max_bytes || 0, this._bitmap_l2_decode_cap_bytes || 0),
+                { count: this._bitmap_l2_decoding?.size || 0, count_cap: 1 });
+        }
+
+        // ===== 显示画布：热池 / 冷备 / 临时画布池 =====
+        add('display_pool', 'cache',
+            Math.max(this._display_canvas_pool_bytes || 0, sum(this._display_canvas_pool)),
+            this._display_canvas_pool_max_bytes,
+            { count: this._display_canvas_pool?.length || 0, count_cap: this._display_canvas_pool_max_count });
+        add('display_spill', 'cache', sum(this._display_canvas_spill),
+            this._display_canvas_spill_max_bytes,
+            { count: this._display_canvas_spill?.length || 0, count_cap: DISPLAY_CANVAS_SPILL_MAX_COUNT });
+        add('temp_canvas_pool', 'cache', sum(this._canvas_pool),
+            this._temp_canvas_pool_max_bytes(),
+            { count: this._canvas_pool?.length || 0, count_cap: this._canvas_pool_max });
+
+        // ===== 挂起提交：表 + flush 快照 =====
+        add('deferred_commits', 'transient', this._deferred_commit_held_bytes(),
+            this._deferred_commit_cap_bytes(),
+            { count: this._deferred_commits?.size || 0, count_cap: DR_DEFERRED_COMMIT_MAX_COUNT,
+              flush_held: this._dr_flush_held_bytes || 0 });
+
+        // ===== 渲染线程在途位图：两条车道各自一行 =====
+        // worker 跑在另一个全局里，账本不在本对象上；宿主暴露只读快照，这里把它并入
+        // 同一份总账，否则「所有资源都在可控范围内」的断言只能覆盖主线程一侧。
+        // 车道未启用（无预取 worker）时没有对应行。
+        {
+            const w = this._render_host?.inflight_memory_report?.();
+            if (w) {
+                const lanes = Array.isArray(w.lanes)
+                    ? w.lanes
+                    : [{ lane: 'display', active: true, bytes: w.bytes, cap: w.cap, count: w.count }];
+                for (const l of lanes) {
+                    if (!l || l.active === false) continue;
+                    add('worker_' + (l.lane || 'display'), 'transient', l.bytes, l.cap,
+                        { count: l.count || 0 });
+                }
+            }
+        }
+
+        // ===== 瓦片像素预算 =====
+        {
+            const t = this._collect_tile_bytes();
+            let retained = 0;
+            for (const c of t.retained) retained += c.bytes;
+            const budget = Number.isFinite(this._canvas_budget_bytes)
+                ? this._canvas_budget_bytes : 192 * 1024 * 1024;
+            add('tiles_retained', 'cache', retained, Math.max(0, budget - t.live));
+            // 可见页瓦片是屏幕内容本身，不是缓存：单独一行，不参与缓存总账。
+            add('tiles_live', 'live', t.live, budget);
+        }
+
+        // ===== 计数封顶的结构（无法精确记账，按保守常数估算） =====
+        add('pdf_page_cache', 'count',
+            (this._pdf_page_cache?.size || 0) * PDF_PAGE_CACHE_EST_BYTES,
+            (this._pdf_page_cache_max || 0) * PDF_PAGE_CACHE_EST_BYTES,
+            { count: this._pdf_page_cache?.size || 0, count_cap: this._pdf_page_cache_max });
+        add('sidebar_thumbnail_cache', 'count',
+            (this._sidebar_thumbnail_cache?.size || 0) * SIDEBAR_THUMB_EST_BYTES,
+            (this._sidebar_thumbnail_cache_max || 0) * SIDEBAR_THUMB_EST_BYTES,
+            { count: this._sidebar_thumbnail_cache?.size || 0, count_cap: this._sidebar_thumbnail_cache_max });
+        add('sidebar_item_cache', 'count',
+            (this._sidebar_item_cache?.size || 0) * SIDEBAR_ITEM_EST_BYTES,
+            (this._sidebar_item_cache_max || 0) * SIDEBAR_ITEM_EST_BYTES,
+            { count: this._sidebar_item_cache?.size || 0, count_cap: this._sidebar_item_cache_max });
+        {
+            const arch = this._sidebar_thumb_archive_store;
+            if (arch) {
+                add('sidebar_thumb_archive', 'cache', arch.bytes, arch.max_bytes,
+                    { count: arch.entries?.size || 0, count_cap: arch.max_entries });
+            }
+        }
+
+        // ===== 汇总 =====
+        const capped = rows.filter((r) => r.kind === 'cache' || r.kind === 'transient' || r.kind === 'count');
+        const cache_rows = rows.filter((r) => r.kind === 'cache');
+        const transient_rows = rows.filter((r) => r.kind === 'transient');
+        const total = (list) => list.reduce((n, r) => n + r.bytes, 0);
+        const cap = (list) => list.reduce((n, r) => n + r.cap, 0);
+        return {
+            rows,
+            cache_bytes: total(cache_rows),
+            cache_cap: cap(cache_rows),
+            transient_bytes: total(transient_rows),
+            transient_cap: cap(transient_rows),
+            total_bytes: total(capped),
+            total_cap: cap(capped),
+            over: capped.filter((r) => r.bytes > r.cap).map((r) => r.id),
+            count_over: rows.filter((r) => r.count_cap != null && (r.count || 0) > r.count_cap).map((r) => r.id),
+        };
     },
 };
 

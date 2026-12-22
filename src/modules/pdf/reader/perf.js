@@ -36,6 +36,7 @@ const perf_methods = {
         const pf = (_pressure_rc && typeof _pressure_rc.device_pixel_factor === 'function')
             ? _pressure_rc.device_pixel_factor()
             : 1;
+        const prev_tier = this.render_perf_tier;
         this.render_perf_tier = name;
         // 极低配置是独立的覆盖层，不是第四个档位（档位表仍是三档）。
         // 与高内存模式互斥且极低优先：高内存会把预加载/缓存预算放大 3 倍，
@@ -59,12 +60,21 @@ const perf_methods = {
         this._bitmap_cache_max_entries = p.bitmap_cache_entries * mul;
         // L2 与 L1 同受档位/高内存模式约束：预算在缓存被清空之前写入，
         // 清空之后 L2 才按新上限重新积累。
-        this._bitmap_l2_max_bytes = p.bitmap_l2_bytes * mul;
+        // 默认关闭：只有开发者实验开关 __devL2BitmapCache 打开且不是极低配置时
+        // 才下发预算。极低配置由下方覆盖块再压回 EXTREME_LOW_SPEC.bitmap_l2_bytes（0）。
+        const l2_cap = p.bitmap_l2_bytes * mul;
+        this._bitmap_l2_max_bytes = (typeof window !== 'undefined' && window.__devL2BitmapCache === true
+            && !this._extreme_low_spec) ? l2_cap : 0;
         this._RENDER_MAX = p.render_max;
         this._canvas_pool_max = p.canvas_pool_max;
         // 显示画布池与瓦片像素预算：此前写死在构造函数，切档不生效
         this._display_canvas_pool_max_bytes = p.display_canvas_pool_bytes * mul;
         this._display_canvas_pool_max_count = p.display_canvas_pool_count;
+        // 显示画布冷备：与 L2 同为「开发者实验开关 + 档位参数」。
+        // 关闭（或极低配置）时上限 0，_spill_display_canvas 当场归还 backing store。
+        const spill_cap = p.display_canvas_spill_bytes * mul;
+        this._display_canvas_spill_max_bytes = (typeof window !== 'undefined'
+            && window.__devCanvasSpill === true) ? spill_cap : 0;
         this._canvas_budget_bytes = p.canvas_budget_bytes * mul;
         this._sidebar_thumbnail_cache_max = p.sidebar_thumbnail_cache_max;
 
@@ -90,6 +100,7 @@ const perf_methods = {
             this._canvas_pool_max = e.canvas_pool_max;
             this._display_canvas_pool_max_bytes = e.display_canvas_pool_bytes;
             this._display_canvas_pool_max_count = e.display_canvas_pool_count;
+            this._display_canvas_spill_max_bytes = e.display_canvas_spill_bytes;
             this._canvas_budget_bytes = e.canvas_budget_bytes;
             this._sidebar_thumbnail_cache_max = e.sidebar_thumbnail_cache_max;
         }
@@ -113,23 +124,67 @@ const perf_methods = {
         // 预算/窗口变了，旧的缓存条目与已挂载页不再合规：清缓存 + 立刻驱逐超窗页，
         // 否则降档后常驻纹理仍按旧窗口留着，降档等于没生效。
         this._bitmap_cache_clear();
-        if (this._canvas_pool.length > this._canvas_pool_max) {
+        // 池的裁剪必须**显式归还 backing store**：只把数组截短只是丢引用，
+        // 纹理要等 GC。降档/关开关的语义是「现在就还」，不是「以后再说」。
+        const release_pooled = (c) => {
+            if (!c) return;
+            c.__pooled = false;
+            // 无条件写 0：backing store 的释放由「尺寸写入」触发，
+            // 只在非零时才写会让一个已是 0 尺寸以外的画布漏掉（undefined 也一样）。
+            c.width = 0;
+            c.height = 0;
+        };
+        while (this._canvas_pool.length > this._canvas_pool_max) {
             // 用实例字段而不是 p.canvas_pool_max：极低配置会在上面覆盖上限，
             // 裁剪必须按**实际生效**的上限（开关关闭时两者相等，行为不变）。
-            this._canvas_pool.length = this._canvas_pool_max;
+            release_pooled(this._canvas_pool.pop());
+        }
+        // 字节上限在降档后可能也变小了（高内存关闭 / 换档）：按字节再裁一次。
+        {
+            let pooled_bytes = 0;
+            for (const c of this._canvas_pool) pooled_bytes += (c.width || 0) * (c.height || 0) * 4;
+            const temp_cap = typeof this._temp_canvas_pool_max_bytes === 'function'
+                ? this._temp_canvas_pool_max_bytes()
+                : (Number.isFinite(this._display_canvas_pool_max_bytes)
+                    ? this._display_canvas_pool_max_bytes : 48 * 1024 * 1024);
+            while (this._canvas_pool.length && pooled_bytes > temp_cap) {
+                const c = this._canvas_pool.pop();
+                pooled_bytes -= (c.width || 0) * (c.height || 0) * 4;
+                release_pooled(c);
+            }
         }
         // 显示画布池超编（降档）时立即裁掉：与位图缓存同理，留着等于降档没生效。
         while (this._display_canvas_pool.length > this._display_canvas_pool_max_count) {
             const c = this._display_canvas_pool.shift();
             this._display_canvas_pool_bytes -= c.width * c.height * 4;
-            c.__pooled = false;
+            release_pooled(c);
         }
         while (this._display_canvas_pool_bytes > this._display_canvas_pool_max_bytes &&
                this._display_canvas_pool.length) {
             const c = this._display_canvas_pool.shift();
             this._display_canvas_pool_bytes -= c.width * c.height * 4;
-            c.__pooled = false;
+            release_pooled(c);
         }
+        if (this._display_canvas_pool_bytes < 0) this._display_canvas_pool_bytes = 0;
+        // 冷备：上限归零（开关关闭/极低配置）或档位变化时整体归还；只是因高内存
+        // 模式关闭等原因让上限变小时，从最旧开始裁到新上限以内（不得留着超预算）。
+        if (this._display_canvas_spill?.length) {
+            let spill_bytes = 0;
+            for (const c of this._display_canvas_spill) spill_bytes += (c.width || 0) * (c.height || 0) * 4;
+            if (this._display_canvas_spill_max_bytes === 0 || prev_tier !== name) {
+                for (const c of this._display_canvas_spill) release_pooled(c);
+                this._display_canvas_spill = [];
+            } else {
+                while (this._display_canvas_spill.length &&
+                       spill_bytes > this._display_canvas_spill_max_bytes) {
+                    const c = this._display_canvas_spill.shift();
+                    spill_bytes -= (c.width || 0) * (c.height || 0) * 4;
+                    release_pooled(c);
+                }
+            }
+        }
+        // 瓦片像素预算也可能变小：立即按新预算收敛（否则降档后旧瓦片继续常驻）。
+        if (typeof this._enforce_canvas_budget === 'function') this._enforce_canvas_budget();
         if (this.is_open) {
             this._cleanup_hidden_page_gpu();      // 按新 keep 窗口立即回收
             this._invalidate_page_positions();    // 窗口变了，页盒坐标缓存作废

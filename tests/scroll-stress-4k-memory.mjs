@@ -23,6 +23,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { install_cache } from '../src/modules/pdf/reader/cache.js';
 
 const ROOT = process.cwd();
 const MiB = (n) => (n / 1048576).toFixed(1);
@@ -87,24 +88,37 @@ function run_overlay() {
     eq('4K@DPR2 覆盖层 backing = 7680x4320（126.6 MiB / 132.7 MB）',
         rows[2].bw + 'x' + rows[2].bh + '/' + rows[2].bytes, '7680x4320/' + (7680 * 4320 * 4));
 
-    // 反例：530MB 出自 8K CSS @ DPR2（7680 CSS 宽再乘 2），不是 4K 的数字。
+    // 8K：软预算即硬上限（宁可降清晰度，也不得溢出）。
+    // 530MB（8K CSS × DPR2）是「清晰度下限顶回预算」时代的数字，现在不得再出现。
     const rc8 = load(2);
     const out8k2 = rc8.calc_overlay_dpr(1, { css_w: 7680, css_h: 4320 });
     const b8 = count_canvas_bytes(Math.ceil(7680 * out8k2), Math.ceil(4320 * out8k2));
-    console.log(`  反例：8K CSS 7680x4320 @ 显示DPR 2 → overlay DPR ${out8k2}，` +
-        `${Math.ceil(7680 * out8k2)}x${Math.ceil(4320 * out8k2)} = ${MiB(b8)} MiB`);
-    eq('530MB 对应 8K@2（清晰度下限顶回显示 DPR，预算让位）', out8k2, 2);
-    ok('8K@2 覆盖层 ≈ 530MB（这才是 530 的来源，4K 只有 132.7MB）',
-        b8 === 15360 * 8640 * 4, MiB(b8) + ' MiB');
+    console.log(`  8K CSS 7680x4320 @ 显示DPR 2 → overlay DPR ${out8k2}，` +
+        `${Math.ceil(7680 * out8k2)}x${Math.ceil(4320 * out8k2)} = ${MiB(b8)} MiB` +
+        `（软预算 ${MiB(rc8.MAX_OVERLAY_PIXELS * 4)} MiB）`);
+    ok('8K@2 不再达到显示 DPR 2（软预算压过清晰度下限）', out8k2 < 2, String(out8k2));
+    ok('8K@2 的实际像素 ≤ 软预算（530MB 不再可能出现）',
+        b8 <= rc8.MAX_OVERLAY_PIXELS * 4, MiB(b8) + ' MiB');
 
-    // 物理上限优先于清晰度：8K@3 是 23040×12960，Chromium 只会给黑画布。
+    // 物理上限同样优先于清晰度：8K@3 若按 3 是 23040×12960，Chromium 只会给黑画布。
     const rc8b = load(3);
     const out8k3 = rc8b.calc_overlay_dpr(1, { css_w: 7680, css_h: 4320 });
     const bw3 = Math.ceil(7680 * out8k3), bh3 = Math.ceil(4320 * out8k3);
     console.log(`  物理上限：8K CSS @ 显示DPR 3 → overlay DPR ${out8k3}，backing ${bw3}x${bh3}`);
-    ok('8K@3 被物理上限压到 2（不是 3）', out8k3 === 2);
+    ok('8K@3 被压到不超过 2（不是 3）', out8k3 <= 2);
     ok('8K@3 的最终 backing 不超过单边 / 面积硬上限',
         bw3 <= 16384 && bh3 <= 16384 && bw3 * bh3 <= 268435456, `${bw3}x${bh3}`);
+
+    // 超宽视口：单边上限必须先于预算生效（15000 CSS 宽 @ 显示 DPR2 若按预算
+    // 可以到 3x，就是 45000px 的黑画布）。
+    const rcWide = load(2);
+    const outWide = rcWide.calc_overlay_dpr(1, { css_w: 15000, css_h: 500 });
+    const bwW = Math.ceil(15000 * outWide), bhW = Math.ceil(500 * outWide);
+    console.log(`  超宽视口 15000x500 → overlay DPR ${outWide}，backing ${bwW}x${bhW}`);
+    ok('超宽视口被单边上限压住（≤ 16384）', bwW <= 16384 && bhW <= 16384, `${bwW}x${bhW}`);
+    const wideMax = rcWide._max_dpr_fitting(15000, 500, rcWide.MAX_CANVAS_AREA);
+    ok('单边上限直接约束最大可容纳倍率（15000 宽 ≤ 16384px）',
+        wideMax * 15000 <= 16384, String(wideMax * 15000));
     return rows;
 }
 
@@ -357,6 +371,353 @@ async function run_worker_host() {
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
+ * D. 严格缓存上限矩阵：1080p / 4K / 8K × DPR 1/2/4 × 开关组合
+ *
+ * 规则只有一条：**任何结构的已记账字节都不得超过它的上限**（计数型等价于
+ * 条数 ≤ 上限），且各项上限之和是总字节的上限。每一步操作后都查一遍总账
+ * （memory_structure_report），不是只在收尾查。
+ *
+ * 这里直接 import 真实的 cache.js：矩阵覆盖的是它的记账/淘汰代码本身，
+ * 任何「至少保留一块 / 一条」的例外都会让某一行越界。
+ * ══════════════════════════════════════════════════════════════════════════ */
+class CacheHost {}
+install_cache(CacheHost);
+
+const MIB = 1024 * 1024;
+
+/** 与档位表同量纲的上限组合（不 import 常量：矩阵要覆盖任意组合，不只当前表）。 */
+const MATRIX_CAPS = [
+    { name: 'extreme', l1: 16 * MIB, entries: 2, l2: 8 * MIB, pool: 8 * MIB, pool_count: 1, spill: 32 * MIB, temp_count: 1, tiles: 48 * MIB },
+    { name: 'low', l1: 32 * MIB, entries: 4, l2: 8 * MIB, pool: 24 * MIB, pool_count: 2, spill: 32 * MIB, temp_count: 1, tiles: 96 * MIB },
+    { name: 'balanced', l1: 96 * MIB, entries: 8, l2: 48 * MIB, pool: 48 * MIB, pool_count: 4, spill: 128 * MIB, temp_count: 2, tiles: 192 * MIB },
+    { name: 'high', l1: 128 * MIB, entries: 10, l2: 48 * MIB, pool: 64 * MIB, pool_count: 6, spill: 128 * MIB, temp_count: 3, tiles: 256 * MIB },
+    { name: 'highmem', l1: 384 * MIB, entries: 24, l2: 144 * MIB, pool: 192 * MIB, pool_count: 6, spill: 384 * MIB, temp_count: 3, tiles: 768 * MIB },
+];
+const MATRIX_RES = [['1080p', 1888], ['4K', 3808], ['8K', 7648]];
+const MATRIX_DPRS = [1, 2, 4];
+
+const mkBitmap = (w, h) => ({
+    width: w, height: h, closed: false,
+    close() { this.closed = true; this.width = 0; this.height = 0; },
+});
+const mkMatrixPages = (n, visible) => Array.from({ length: n }, (_, i) => ({
+    index: i, is_visible: visible.includes(i), tile_renderer: null,
+    pdf_canvas: { width: 8, height: 8 }, pdf_render_seq: 1,
+}));
+
+async function run_strict_cache_matrix() {
+    console.log('\n── D. 严格缓存上限矩阵（真实 cache.js） ──');
+    const prevDoc = globalThis.document;
+    const prevCIB = globalThis.createImageBitmap;
+    globalThis.document = {
+        createElement: () => ({ style: {}, width: 0, height: 0, className: '', getContext: () => ({}) }),
+    };
+    globalThis.createImageBitmap = async (blob) => ({
+        width: blob.w || 0, height: blob.h || 0, close() {},
+    });
+
+    let scenarios = 0, ops = 0;
+    const failures = [];
+    const maxSeen = new Map();
+    const check = (r, label) => {
+        ops++;
+        const rep = r.memory_structure_report();
+        for (const row of rep.rows) maxSeen.set(row.id, Math.max(maxSeen.get(row.id) || 0, row.bytes));
+        const problems = [];
+        for (const row of rep.rows) {
+            if (row.kind !== 'cache' && row.kind !== 'transient' && row.kind !== 'count') continue;
+            if (row.bytes > row.cap) problems.push(`${row.id}:${row.bytes}>${row.cap}`);
+        }
+        if (rep.cache_bytes > rep.cache_cap) problems.push(`cache:${rep.cache_bytes}>${rep.cache_cap}`);
+        if (rep.transient_bytes > rep.transient_cap) problems.push(`transient:${rep.transient_bytes}>${rep.transient_cap}`);
+        if (rep.total_bytes > rep.total_cap) problems.push(`total:${rep.total_bytes}>${rep.total_cap}`);
+        if (rep.count_over.length) problems.push('count:' + rep.count_over.join(','));
+        if (problems.length) failures.push(label + ' → ' + problems.join(' '));
+    };
+
+    try {
+        for (const [resName, css_w] of MATRIX_RES) {
+            for (const dpr of MATRIX_DPRS) {
+                const pw = Math.ceil(css_w * dpr);
+                const ph = Math.ceil(pw / ASPECT);
+                const pageBytes = pw * ph * 4;
+                for (const caps of MATRIX_CAPS) {
+                    for (const l2_on of [false, true]) {
+                        for (const spill_on of [false, true]) {
+                            const label = `${resName}@${dpr} ${caps.name} L2=${l2_on ? 'on' : 'off'} spill=${spill_on ? 'on' : 'off'}`;
+                            scenarios++;
+                            const r = new CacheHost();
+                            Object.assign(r, {
+                                page_manager: { pages_list: mkMatrixPages(12, [2, 3]) },
+                                active_page_index: 2,
+                                _wrapper_keep_distance: 50,
+                                _page_bitmap_cache: new Map(), _bitmap_cache_bytes: 0,
+                                _bitmap_cache_max_bytes: caps.l1, _bitmap_cache_max_entries: caps.entries,
+                                _page_bitmap_l2: new Map(), _bitmap_l2_bytes: 0,
+                                _bitmap_l2_max_bytes: l2_on ? caps.l2 : 0,
+                                _bitmap_l2_pending: new Map(), _bitmap_l2_decoding: new Map(),
+                                _bitmap_l2_decoding_bytes: new Map(), _bitmap_l2_encoding: 0,
+                                _bitmap_l2_encode_bytes: 0, _bitmap_l2_encode_token: null,
+                                _bitmap_l2_decode_cap_bytes: 0,
+                                _display_canvas_pool: [], _display_canvas_pool_bytes: 0,
+                                _display_canvas_pool_max_bytes: caps.pool,
+                                _display_canvas_pool_max_count: caps.pool_count,
+                                _display_canvas_spill: [],
+                                _display_canvas_spill_max_bytes: spill_on ? caps.spill : 0,
+                                _canvas_pool: [], _canvas_pool_max: caps.temp_count,
+                                _canvas_budget_bytes: caps.tiles,
+                                _deferred_commits: new Map(), _dr_flush_held_bytes: 0,
+                                _pdf_page_cache: new Map(), _pdf_page_cache_max: 12,
+                                _sidebar_thumbnail_cache: new Map(), _sidebar_thumbnail_cache_max: 30,
+                                _sidebar_item_cache: new Map(), _sidebar_item_cache_max: 200,
+                                _pdf_commit_render_result: () => false,
+                            });
+                            check(r, label + ' init');
+                            // 1) L1：交替「已上屏 / 离屏」的整页位图
+                            for (let i = 0; i < 12; i++) {
+                                r._bitmap_cache_put(i, mkBitmap(pw, ph), css_w, dpr, pw, ph, false, i % 3 === 0);
+                                check(r, label + ` L1 put ${i}`);
+                            }
+                            // 2) L2：压缩副本（按 8:1 估）与一次解码
+                            if (l2_on) {
+                                const blobBytes = Math.max(1, Math.min(caps.l2, Math.round(pageBytes / 8)));
+                                for (let i = 0; i < 12; i++) {
+                                    r._bitmap_l2_put(i, { size: blobBytes, w: pw, h: ph }, css_w, dpr, pw, ph, r.page_manager, true);
+                                    check(r, label + ` L2 put ${i}`);
+                                }
+                                const pd = r.page_manager.pages_list[2];
+                                const entry = r._bitmap_l2_peek(2, css_w, dpr);
+                                if (entry) {
+                                    await r._bitmap_l2_restore(2, pd, css_w, dpr, pd.pdf_render_seq, false, entry);
+                                    check(r, label + ' L2 decode');
+                                }
+                            }
+                            // 3) 显示画布：连放 6 块整页
+                            for (let i = 0; i < 6; i++) {
+                                r._release_display_canvas({ width: pw, height: ph, __pooled: false, parentNode: null });
+                                check(r, label + ` pool ${i}`);
+                            }
+                            // 4) 临时画布
+                            r._release_temp_canvas({ width: pw, height: ph });
+                            check(r, label + ' temp');
+                        }
+                    }
+                }
+            }
+        }
+    } finally {
+        if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+        if (prevCIB === undefined) delete globalThis.createImageBitmap; else globalThis.createImageBitmap = prevCIB;
+    }
+
+    ok(`矩阵：${scenarios} 组场景 × ${ops} 次操作，每一行的字节都 ≤ 上限`, failures.length === 0,
+        failures.slice(0, 3).join(' | '));
+    ok('矩阵：合计字节 ≤ 各项上限之和（每次操作后都成立）',
+        failures.every((f) => !f.includes('total:')));
+    const coverage = ['l1_bitmap', 'l2_bitmap', 'display_pool', 'display_spill', 'temp_canvas_pool']
+        .filter((id) => (maxSeen.get(id) || 0) > 0);
+    ok('矩阵不是空转：L1 / L2 / 显示池 / 冷备 / 临时画布都真的装过东西',
+        coverage.length === 5, 'covered=' + coverage.join(',') + ' max=' +
+        JSON.stringify(Object.fromEntries([...maxSeen].filter(([k]) =>
+            ['l1_bitmap', 'l2_bitmap', 'display_pool', 'display_spill', 'temp_canvas_pool'].includes(k)))));
+
+    // 上限 0 = 全部关闭：一条都不留（宁可关掉）
+    {
+        const r = new CacheHost();
+        Object.assign(r, {
+            page_manager: { pages_list: mkMatrixPages(4, []) }, active_page_index: 0,
+            _wrapper_keep_distance: 50,
+            _page_bitmap_cache: new Map(), _bitmap_cache_bytes: 0,
+            _bitmap_cache_max_bytes: 96 * MIB, _bitmap_cache_max_entries: 8,
+            _page_bitmap_l2: new Map(), _bitmap_l2_bytes: 0, _bitmap_l2_max_bytes: 48 * MIB,
+            _bitmap_l2_pending: new Map(), _bitmap_l2_decoding: new Map(),
+            _bitmap_l2_decoding_bytes: new Map(), _bitmap_l2_encoding: 0,
+            _bitmap_l2_encode_bytes: 0, _bitmap_l2_encode_token: null, _bitmap_l2_decode_cap_bytes: 0,
+            _display_canvas_pool: [], _display_canvas_pool_bytes: 0,
+            _display_canvas_pool_max_bytes: 48 * MIB, _display_canvas_pool_max_count: 4,
+            _display_canvas_spill: [], _display_canvas_spill_max_bytes: 0,
+            _canvas_pool: [], _canvas_pool_max: 3, _canvas_budget_bytes: 192 * MIB,
+            _deferred_commits: new Map(), _dr_flush_held_bytes: 0,
+            _pdf_page_cache: new Map(), _pdf_page_cache_max: 12,
+            _sidebar_thumbnail_cache: new Map(), _sidebar_thumbnail_cache_max: 30,
+            _sidebar_item_cache: new Map(), _sidebar_item_cache_max: 200,
+        });
+        // 先按正常上限装一点
+        r._bitmap_cache_put(0, mkBitmap(10, 10), 10, 1, 10, 10);
+        r._bitmap_l2_put(0, { size: 10 }, 10, 1, 10, 10, r.page_manager, true);
+        r._release_display_canvas({ width: 100, height: 100, __pooled: false, parentNode: null });
+        r._release_temp_canvas({ width: 100, height: 100 });
+        ok('上限 0 之前：确实装过东西（守卫不是空转）',
+            r._page_bitmap_cache.size === 1 && r._page_bitmap_l2.size === 1 &&
+            r._display_canvas_pool.length === 1 && r._canvas_pool.length === 1);
+        // 全部上限归零
+        r._bitmap_cache_max_bytes = 0; r._bitmap_cache_max_entries = 0;
+        r._bitmap_l2_max_bytes = 0;
+        r._display_canvas_pool_max_bytes = 0; r._display_canvas_pool_max_count = 0;
+        r._display_canvas_spill_max_bytes = 0;
+        r._canvas_pool_max = 0;
+        // 每个结构各触发一次操作：必须按新上限收敛
+        r._bitmap_cache_put(1, mkBitmap(10, 10), 10, 1, 10, 10);
+        r._bitmap_l2_put(1, { size: 10 }, 10, 1, 10, 10, r.page_manager, true);
+        r._release_display_canvas({ width: 100, height: 100, __pooled: false, parentNode: null });
+        r._release_temp_canvas({ width: 100, height: 100 });
+        eq('上限 0：L1 一条都不留', r._page_bitmap_cache.size, 0);
+        eq('上限 0：L2 一条都不留', r._page_bitmap_l2.size, 0);
+        eq('上限 0：显示池为空（旧画布也被归还）', r._display_canvas_pool.length, 0);
+        eq('上限 0：临时画布池为空（旧画布也被归还）', r._canvas_pool.length, 0);
+        const rep = r.memory_structure_report();
+        ok('上限 0：总账没有任何超限行', rep.over.length === 0, rep.over.join(','));
+    }
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * E. 瓦片像素预算：装不下就一块不留（真实 _enforce_canvas_budget）
+ * ══════════════════════════════════════════════════════════════════════════ */
+function run_strict_tile_budget() {
+    console.log('\n── E. 瓦片像素预算（严格） ──');
+    const mkCanvas = (bytes, dpr) => {
+        const px = Math.max(1, Math.round(bytes / 4));
+        const side = Math.max(1, Math.round(Math.sqrt(px)));
+        return { canvas: { width: side, height: side }, dpr };
+    };
+    const mkTR = (tiles) => ({
+        tileInfos: tiles,
+        estimate_bytes() {
+            let n = 0;
+            for (const i of this.tileInfos) if (i.canvas) n += i.canvas.width * i.canvas.height * 4;
+            return n;
+        },
+        _recreate_tile(info, dpr) {
+            if (!(info.dpr > dpr)) return;
+            const ratio = dpr / info.dpr;
+            info.canvas.width = Math.max(1, Math.round(info.canvas.width * ratio));
+            info.canvas.height = Math.max(1, Math.round(info.canvas.height * ratio));
+            info.dpr = dpr;
+        },
+        destroy() {
+            for (const i of this.tileInfos) if (i.canvas) { i.canvas.width = 0; i.canvas.height = 0; }
+            this.tileInfos = [];
+        },
+    });
+    const mkPage = (i, visible, tiles) => ({ index: i, is_visible: visible, tile_renderer: mkTR(tiles) });
+    const mkReader = (pages, budget) => {
+        const r = new CacheHost();
+        r.page_manager = { pages_list: pages };
+        r.active_page_index = 0;
+        r._wrapper_keep_distance = 50;
+        r._canvas_budget_bytes = budget;
+        r._destroy_page_tiles = (i) => {
+            const pd = r.page_manager.pages_list[i];
+            pd.tile_renderer?.destroy();
+            pd.tile_renderer = null;
+        };
+        return r;
+    };
+    const retained = (r) => {
+        const t = r._collect_tile_bytes();
+        return t.retained.reduce((n, c) => n + c.bytes, 0);
+    };
+    const live = (r) => r._collect_tile_bytes().live;
+
+    // E1 预算内：原样不动
+    {
+        const pages = [mkPage(0, true, [mkCanvas(20 * MIB, 1)]),
+            mkPage(1, false, [mkCanvas(20 * MIB, 1)]), mkPage(2, false, [mkCanvas(20 * MIB, 1)])];
+        const r = mkReader(pages, 192 * MIB);
+        const out = r._enforce_canvas_budget();
+        eq('预算内：不释放任何字节', out.released, 0);
+        eq('预算内：三页瓦片都在', pages.filter((p) => p.tile_renderer).length, 3);
+    }
+    // E2 先降 DPR，不销毁
+    {
+        const pages = [mkPage(0, true, []), mkPage(1, false, [mkCanvas(40 * MIB, 2)]),
+            mkPage(2, false, [mkCanvas(40 * MIB, 2)]), mkPage(3, false, [mkCanvas(40 * MIB, 2)])];
+        const r = mkReader(pages, 100 * MIB);
+        const out = r._enforce_canvas_budget();
+        ok('超预算：保留瓦片 ≤ max(0, 预算 − 可见)',
+            retained(r) <= out.cap, retained(r) + ' > ' + out.cap);
+        eq('先降 DPR：没有销毁任何页', pages.filter((p) => p.tile_renderer).length, 4);
+        ok('确实降过 DPR（不是空转）', pages.slice(1).some((p) =>
+            p.tile_renderer.tileInfos.every((i) => i.dpr === 1)));
+    }
+    // E3 降无可降 → 整体销毁
+    {
+        const pages = [mkPage(0, true, []),
+            ...[1, 2, 3, 4, 5, 6].map((i) => mkPage(i, false, [mkCanvas(40 * MIB, 1)]))];
+        const r = mkReader(pages, 100 * MIB);
+        const out = r._enforce_canvas_budget();
+        ok('降无可降：保留瓦片 ≤ 上限', retained(r) <= out.cap, retained(r) + ' > ' + out.cap);
+        ok('降无可降：确实销毁了页（不是放弃）', pages.filter((p) => p.tile_renderer).length < 7,
+            'kept=' + pages.filter((p) => p.tile_renderer).length);
+    }
+    // E4 可见页超预算：保留瓦片必须全部让路，可显示瓦片一块不动
+    {
+        const pages = [mkPage(0, true, [mkCanvas(120 * MIB, 1)]), mkPage(1, false, [mkCanvas(40 * MIB, 1)])];
+        const r = mkReader(pages, 100 * MIB);
+        const liveBefore = live(r);
+        const out = r._enforce_canvas_budget();
+        eq('可见页超预算：可保留瓦片清零', retained(r), 0);
+        eq('可见页超预算：可显示瓦片一块不动', live(r), liveBefore);
+        eq('可见页超预算：上限为 0', out.cap, 0);
+        ok('可见页超预算：离屏页被销毁', pages[1].tile_renderer === null);
+    }
+    // E5 窗口外优先销毁
+    {
+        const pages = [mkPage(0, true, [])];
+        for (let i = 1; i <= 3; i++) pages.push(mkPage(i, false, [mkCanvas(20 * MIB, 1)]));
+        pages.push(mkPage(4, false, []));
+        const far = mkPage(5, false, [mkCanvas(30 * MIB, 1)]);   // 窗口外（keep=3）
+        pages.push(far);
+        const r = mkReader(pages, 60 * MIB);
+        r._wrapper_keep_distance = 3;
+        r._enforce_canvas_budget();
+        ok('先销毁窗口外的瓦片', far.tile_renderer === null);
+        ok('窗口内的尽量保留', pages.slice(1, 4).filter((p) => p.tile_renderer).length >= 1);
+    }
+    // E6 预算 0：保留的一块不留
+    {
+        const pages = [mkPage(0, true, [mkCanvas(10 * MIB, 1)]), mkPage(1, false, [mkCanvas(10 * MIB, 1)])];
+        const r = mkReader(pages, 0);
+        const out = r._enforce_canvas_budget();
+        eq('预算 0：可保留瓦片清零', retained(r), 0);
+        eq('预算 0：可显示瓦片仍保留（显示内容不是缓存）', live(r), pages[0].tile_renderer.estimate_bytes());
+        eq('预算 0：over = 0', out.over, 0);
+    }
+    // E7 8K 整页（316MB）单页就超预算：销毁而不是「反正已经超了」
+    {
+        const pages = [mkPage(0, true, []), mkPage(1, false, [mkCanvas(316 * MIB, 1)])];
+        const r = mkReader(pages, 48 * MIB);
+        r._enforce_canvas_budget();
+        eq('8K 整页超 48MB 预算：销毁', pages[1].tile_renderer, null);
+    }
+    // E8 没有 _destroy_page_tiles 时按同一语义就地归还
+    {
+        const r = new CacheHost();
+        const pd = mkPage(1, false, [mkCanvas(10 * MIB, 1)]);
+        r.page_manager = { pages_list: [mkPage(0, true, []), pd] };
+        r.active_page_index = 0;
+        r._wrapper_keep_distance = 50;
+        r._canvas_budget_bytes = 0;
+        r._enforce_canvas_budget();
+        eq('无 _destroy_page_tiles：瓦片引用已清', pd.tile_renderer, null);
+    }
+    // E9 有索引时只遍历索引里的页（长文档热路径不是 O(N)）
+    {
+        let touched = 0;
+        const r = new CacheHost();
+        const pd1 = mkPage(1, false, []);
+        pd1.tile_renderer.estimate_bytes = () => { touched++; return 0; };
+        const pd2 = mkPage(2, false, []);
+        pd2.tile_renderer.estimate_bytes = () => { throw new Error('索引外的页不得被访问'); };
+        r.page_manager = { pages_list: [mkPage(0, true, []), pd1, pd2] };
+        r.active_page_index = 0;
+        r._pages_with_tiles = new Set([1]);
+        r._collect_tile_bytes();
+        eq('有索引时只遍历索引里的页（O(挂载页) 而非 O(N)）', touched, 1);
+    }
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
  * 主流程
  * ══════════════════════════════════════════════════════════════════════════ */
 async function main() {
@@ -364,6 +725,8 @@ async function main() {
     run_overlay();
     run_tiles();
     await run_worker_host();
+    await run_strict_cache_matrix();
+    run_strict_tile_budget();
     console.log('');
     console.log('==================== 汇总 ====================');
     console.log(`  PASS ${pass}   FAIL ${fail}`);

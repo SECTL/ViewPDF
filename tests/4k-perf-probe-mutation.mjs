@@ -84,13 +84,13 @@ const MUTATIONS = [
         expect: '退化重试不再每次全量重读页位置',
     },
     {
-        label: '显示画布池退回先入先出（整页画布被占位挤出）',
+        label: '显示画布池退回先入先出（预算内丢掉最大的那块）',
         file: F.cache,
         mutate: (t) => rep(t, `            for (let i = 1; i < this._display_canvas_pool.length; i++) {
                 if (this._display_canvas_pool[i].width * this._display_canvas_pool[i].height <
                     this._display_canvas_pool[mi].width * this._display_canvas_pool[mi].height) mi = i;
             }`, '            // MUT: 固定淘汰第 0 块（先入先出）'),
-        expect: '显示画布池：4K 整页画布不被两块占位挤出',
+        expect: '显示画布池：预算内按面积淘汰最小者',
     },
 ];
 

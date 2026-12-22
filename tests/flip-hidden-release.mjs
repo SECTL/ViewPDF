@@ -101,15 +101,17 @@ const archive = extractMethod('_archive_page_bitmap', 'page_index,createImageBit
 ok('抠出 _archive_page_bitmap 方法体', !!archive);
 if (archive) {
   const fakeBm = { width: 100, height: 100 };
-  const runArchive = ({ paused, flipping }) => {
+  const runArchive = ({ paused, flipping, cap = 96 * 1024 * 1024, w = 100, h = 100 }) => {
     const puts = [];
     let calls = 0;
     const self = {
       _dr_renders_paused: () => paused,
       _dr_flip_anim_timer: flipping ? 1 : null,
+      _bitmap_cache_max_bytes: cap,
+      _bitmap_cache_max_entries: 8,
       page_manager: {
         pages_list: [{
-          pdf_canvas: { width: 100, height: 100 },
+          pdf_canvas: { width: w, height: h },
           pdf_render_css_width: 100,
           pdf_render_dpr: 1,
         }],
@@ -131,6 +133,9 @@ if (archive) {
   eq('翻页动画中仍留档位图', runArchive({ paused: true, flipping: true }).calls, 1);
   eq('  且真正写入缓存', runArchive({ paused: true, flipping: true }).puts, 1);
   eq('非手势期照常留档', runArchive({ paused: false, flipping: false }).calls, 1);
+  // 单页位图就超过整个缓存上限（8K 整页 316MB vs 96MB 预算）：留档后必然被下一次
+  // put 驱逐，同步 GPU 回读不白付。reach = 0 必须真的跳过。
+  eq('单页超过整个缓存上限时不留档', runArchive({ paused: false, flipping: false, w: 8000, h: 8000 }).calls, 0);
 }
 
 console.log('\n==== ' + pass + ' passed, ' + fail + ' failed ====');

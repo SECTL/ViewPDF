@@ -125,6 +125,75 @@ console.log('\n=== 3. 源码顺序守卫 ===');
     ok('_on_page_hidden 有归还调用', /_on_page_hidden[\s\S]{0,1200}?_release_display_canvas/.test(src));
 }
 
+/* ══════════ 4. 严格字节上限：任何尺寸都不越界（无「至少一块」例外） ══════════ */
+console.log('\n=== 4. 严格字节上限（1080p / 4K / 8K） ===');
+{
+    const MIB = 1024 * 1024;
+    const PAGE = {
+        '1080p': [1888, 2673],
+        '4K': [3808, 5389],
+        '8K': [7648, 10823],
+    };
+    const poolSum = (r) => r._display_canvas_pool.reduce((a, c) => a + c.width * c.height * 4, 0);
+    for (const [name, [w, h]] of Object.entries(PAGE)) {
+        const pageBytes = w * h * 4;
+        for (const capMb of [24, 48, 64, 128]) {
+            const r = new R();
+            r._display_canvas_pool_max_bytes = capMb * MIB;
+            r._display_canvas_pool_max_count = 6;
+            const cs = [0, 1, 2].map(() => ({ width: w, height: h, __pooled: false, parentNode: null }));
+            for (const c of cs) r._release_display_canvas(c);
+            ok(`${name} cap=${capMb}MB: 池字节 ≤ 上限（一页 ${(pageBytes / MIB).toFixed(1)}MB）`,
+                r._display_canvas_pool_bytes <= r._display_canvas_pool_max_bytes,
+                r._display_canvas_pool_bytes + ' > ' + r._display_canvas_pool_max_bytes);
+            eq(`${name} cap=${capMb}MB: 字节计数 == 池内容`, r._display_canvas_pool_bytes, poolSum(r));
+            if (pageBytes > r._display_canvas_pool_max_bytes) {
+                eq(`${name} cap=${capMb}MB: 单页超上限 → 一块都不留`, r._display_canvas_pool.length, 0);
+                ok(`${name} cap=${capMb}MB: 超限画布已归还 backing store`,
+                    cs.every((c) => c.width === 0 && c.height === 0));
+            }
+        }
+    }
+    // 冷备开着：热池装不下的进冷备，冷备同样不超上限
+    {
+        const r = new R();
+        r._display_canvas_pool_max_bytes = 48 * MIB;
+        r._display_canvas_pool_max_count = 4;
+        r._display_canvas_spill_max_bytes = 128 * MIB;
+        for (let i = 0; i < 4; i++) {
+            r._release_display_canvas({ width: 3808, height: 5389, __pooled: false, parentNode: null });
+        }
+        const spill = r._display_canvas_spill.reduce((a, c) => a + c.width * c.height * 4, 0);
+        ok('4K 整页: 热池 ≤ 上限', r._display_canvas_pool_bytes <= r._display_canvas_pool_max_bytes);
+        ok('4K 整页: 冷备 ≤ 上限', spill <= r._display_canvas_spill_max_bytes, spill + '');
+        eq('4K 整页: 冷备装下一块（128MB > 78MB）', r._display_canvas_spill.length, 1);
+    }
+    // 上限为 0 = 池关闭：一块都不留（含之前已入池的）
+    {
+        const r = new R();
+        r._release_display_canvas({ width: 100, height: 100, __pooled: false, parentNode: null });
+        eq('上限 0 之前：池里有一块', r._display_canvas_pool.length, 1);
+        r._display_canvas_pool_max_bytes = 0;
+        r._display_canvas_pool_max_count = 0;
+        const c = { width: 100, height: 100, __pooled: false, parentNode: null };
+        r._release_display_canvas(c);
+        eq('上限 0：池为空', r._display_canvas_pool.length, 0);
+        eq('上限 0：字节为 0', r._display_canvas_pool_bytes, 0);
+        eq('上限 0：新画布已归还', [c.width, c.height].join('x'), '0x0');
+    }
+    // 临时画布池同样受字节上限
+    {
+        const r = new R();
+        r._display_canvas_pool_max_bytes = 8 * MIB;
+        r._canvas_pool_max = 3;
+        r._release_temp_canvas({ width: 3808, height: 5389 });   // 78MB > 8MB
+        eq('临时画布池：超上限不留', r._canvas_pool.length, 0);
+        r._release_temp_canvas({ width: 800, height: 800 });     // 2.4MB
+        eq('临时画布池：上限内保留', r._canvas_pool.length, 1);
+        ok('临时画布池：合计 ≤ 上限', r._sum_canvas_bytes(r._canvas_pool) <= 8 * MIB);
+    }
+}
+
 console.log('');
 console.log('==================== 汇总 ====================');
 console.log(`  PASS ${pass}   FAIL ${fail}`);

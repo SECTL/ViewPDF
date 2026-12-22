@@ -78,7 +78,6 @@ const FIELD = {
   motion_dpr_max: '_DR_MOTION_DPR_MAX',
   bitmap_cache_bytes: '_bitmap_cache_max_bytes',
   bitmap_cache_entries: '_bitmap_cache_max_entries',
-  bitmap_l2_bytes: '_bitmap_l2_max_bytes',
   wrapper_keep_distance: '_wrapper_keep_distance',
   image_keep_distance: '_image_keep_distance',
   blob_keep_distance: '_blob_keep_distance',
@@ -113,6 +112,8 @@ for (const tier of NAMES_ARR) {
   const wrong = Object.entries(FIELD)
     .filter(([k, f]) => r[f] !== T[tier][k]).map(([k, f]) => k + '→' + f + '=' + r[f]);
   eq(tier + ' 开关关闭：全部 ' + Object.keys(FIELD).length + ' 个字段 = 档位原值', wrong.join(','), '');
+  // L2 默认关闭（开发者实验开关未开），不是档位原值
+  eq(tier + ' 开关关闭：L2 默认关闭', r._bitmap_l2_max_bytes, 0);
   eq(tier + ' 开关关闭：_extreme_low_spec=false', r._extreme_low_spec, false);
   eq(tier + ' 开关关闭：_high_memory_mode=false', r._high_memory_mode, false);
   eq(tier + ' 开关关闭：预挂载页数 = 常量', r._premount_near_pages, 5);
@@ -132,13 +133,19 @@ for (const tier of NAMES_ARR) {
 // 1b. 开关打开：每个参数都落到字段
 for (const tier of NAMES_ARR) {
   const r = mkReader(true, 3);
+  const origPool = r._display_canvas_pool.slice();
   apply.call(r, tier, false, true);
   const wrong = Object.entries(FIELD)
     .filter(([k, f]) => r[f] !== E[k]).map(([k, f]) => k + '→' + f + '=' + r[f]);
   eq(tier + ' + 极低：全部 ' + Object.keys(FIELD).length + ' 个字段 = EXTREME_LOW_SPEC', wrong.join(','), '');
+  eq(tier + ' + 极低：L2 = 0', r._bitmap_l2_max_bytes, 0);
+  eq(tier + ' + 极低：显示画布冷备 = 0', r._display_canvas_spill_max_bytes, 0);
   eq(tier + ' + 极低：_extreme_low_spec=true', r._extreme_low_spec, true);
   eq(tier + ' + 极低：画布池被裁到 1', r._canvas_pool.length, E.canvas_pool_max);
   eq(tier + ' + 极低：显示画布池被裁到 1', r._display_canvas_pool.length, E.display_canvas_pool_count);
+  const removed = origPool.filter((c) => !r._display_canvas_pool.includes(c));
+  ok(tier + ' + 极低：被裁掉的显示画布已归还 backing store',
+    removed.every((c) => c.width === 0 && c.height === 0));
 }
 
 // 1c. 极低优先：与高内存模式同时打开时不放大
@@ -169,15 +176,16 @@ for (const tier of NAMES_ARR) {
   const capture = new Function('OffscreenCanvas', 'createImageBitmap', 'BITMAP_L2_MAX_SOURCE_BYTES',
     'return ({' + capM[0] + '})._bitmap_l2_capture;')(OffscreenCanvasMock, () => Promise.resolve(), srcMax);
   capture.call({
-    _bitmap_l2_max_bytes: 0, _page_bitmap_l2: new Map(),
+    _bitmap_l2_max_bytes: 0, _page_bitmap_l2: new Map([[0, { pm: {}, css_w: 1, dpr: 1 }]]),
+    _bitmap_l2_bytes: 0, _bitmap_l2_pending: new Map(),
     _dr_renders_paused: () => false, _dr_flip_anim_timer: null,
     _in_mount_window: () => true, _bitmap_l2_memory_pressured: () => false,
     _bitmap_l2_encoding: 0,
   }, 0, { bitmap: { width: 8, height: 8 }, css_w: 100, dpr: 1, placeholder: false, seen: true });
-  eq('L2=0：编码路径零调用（不建编码画布）', canvasCtor, 0);
+  eq('L2=0：编码路径零调用（即使有残留条目也不建编码画布）', canvasCtor, 0);
 
   ok('L2=0：解码调用点被预算守卫短路',
-    /if \(!is_placeholder && this\._bitmap_l2_max_bytes > 0 &&[\s\S]{0,300}?await this\._bitmap_l2_restore\(/.test(SRC));
+    /if \(!is_placeholder && this\._bitmap_l2_max_bytes > 0\) \{[\s\S]{0,400}?await this\._bitmap_l2_restore\(/.test(SRC));
   let decodeCalls = 0;
   const resM = /async\s+_bitmap_l2_restore\s*\([^)]*\)\s*\{([\s\S]*?)\n    \}/.exec(SRC);
   const restore = new Function('createImageBitmap',
