@@ -136,12 +136,12 @@ const M = [
         from: '        if (this._bitmap_l2_max_bytes > 0 &&\n            this._bitmap_l2_peek(page_index, css_w, dpr) &&\n            this._bitmap_cache_bytes + w * h * 4 > this._bitmap_cache_max_bytes) return;',
         to: '',
     },
-    // ===== 预览只服务从未渲染过的页（已渲染的页不再重复 0.5x） =====
+    // ===== 预览只服务从未渲染过的页（已渲染的页不再重复 0.5x，除非真实入口被暂停门挡住） =====
     {
         label: '已渲染过的页重新发 0.5x 预览（同一页重复栅格化）',
         expect: '总分不高于钉死的基线上限',
-        from: '                !prior_render &&\n',
-        to: '',
+        from: '                (!prior_render || real_path_blocked) &&\n',
+        to: '                true &&\n',
     },
 ];
 
