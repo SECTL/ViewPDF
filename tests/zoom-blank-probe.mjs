@@ -332,6 +332,10 @@ function makeRenderHost() {
     const host = {
         available: true, pending, throttled: [],
         ensure_document: async () => true,
+        // 渲染线程已持有本文档：首帧豁免（_render_pdf_page_direct 的
+        // skip_worker_for_first）不生效，本探针继续验证 worker 路径。
+        // 缺这个方法会被当成「worker 还没解析完」，首帧径直流向主线程。
+        has_document: () => true,
         render(pageNum, cssW, dpr, isPrerender) {
             // 与真实宿主一致：按页合流，同页旧请求立即作废（调用方的 seq 守卫
             // 本就会丢弃过期结果）。取消/替换的 promise 一律挂 noop catch，
@@ -403,6 +407,10 @@ function makeReader(opts = {}) {
     r.page_manager = makePageManager(n);
     r.active_page_index = 0;
     r.page_manager.current_index = 0;
+    // 本探针用虚拟时钟快进：有界等待的超时会在这里被误触发（getPage 故意
+    // 永不完成），刷出成百上千条 RenderTimeoutError。超时语义本身由
+    // reader-blank-page 的 F3 用真实定时器覆盖，这里关闭它。
+    r._render_wait_max_ms = Number.MAX_SAFE_INTEGER;
     r.batch_draw = { overlay: makeOverlay(), _tileRenderer: null };
     r._render_host = makeRenderHost();
     r._dom_virtualize = opts.virtualize

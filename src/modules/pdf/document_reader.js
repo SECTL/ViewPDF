@@ -68,6 +68,10 @@ class DocumentReaderManager {
         this.current_pressure = 0.5;
         this.current_line_width = 5;
         this.last_line_width = 5;
+        // 快速移动补点：单次移动最多细分多少段（见 input.js inputMove），
+        // 以及上一段的压力（用于两端插值）。
+        this._STROKE_INTERP_MAX = 16;
+        this._interp_pressure = null;
 
         this._scroll_container = null;
         this._dr_tool_group = null;
@@ -348,7 +352,7 @@ class DocumentReaderManager {
             console.log(`[motionDprCap] ${old} → ${this._DR_MOTION_DPR_MAX}` + (n === 0 ? '（已关闭运动期降密度）' : ''));
             return this._DR_MOTION_DPR_MAX;
         };
-        this._DR_MOTION_DPR_HOLD_MS = 420; // 停止后维持低密度的时长（长窗出，防抖动）
+        this._DR_MOTION_DPR_HOLD_MS = 150; // 停止移动后维持低密度的时长：150ms 无新移动即升清
         // 运行时调节页面栅格化分辨率上限（真机定档用，详见 PDF_RASTER_MAX_DEV_W_DEFAULT）。
         // __rasterCap() 读当前值；__setRasterCap(px) 改并立即对可见页重新生效。
         // 最小 1024（再低位图已无法承载正文），非有限值或缺参一律拒绝并原样返回。
@@ -377,6 +381,9 @@ class DocumentReaderManager {
         // 单页位图宽上限（设备像素）。可运行时改（__setRasterCap），定档后
         // 把选中的值固化回 PDF_RASTER_MAX_DEV_W_DEFAULT。
         this._raster_max_dev_w = PDF_RASTER_MAX_DEV_W_DEFAULT;
+        // 常驻整页画布上限（含零拷贝层之外的所有页）。8K 压力下一页数百 MB，
+        // 反复缩放会同时留下多块；超过时释放最远的不可见页（见 render.js）。
+        this._live_page_canvas_max = 4;
         // 放大清晰度余量：上限 = 基准 × min(1+(scale-1), 余量)。默认 2。
         // 运行时可调（__zoomHeadroom / __setZoomHeadroom）——余量越大放大越锐，
         // 但 2x 以上时单页纹理向 300MB 级别飞涨，GPU 侧扛不住。
@@ -416,6 +423,9 @@ class DocumentReaderManager {
         // 多页同现的渲染峰值（避免 getPage + drawImage 在主线程堆叠卡顿），首屏活动页优先
         this._render_in_flight = 0;
         this._RENDER_MAX = 2;
+        // 单个渲染等待外部依赖（渲染线程回复 / pdf.js 任务）的上限：永不落地
+        // 的 await 会让并发计数永不归还，最终整份文档排在闸门前。见 _await_bounded。
+        this._render_wait_max_ms = 20000;
 
         // ====== 手势期渲染暂停（平移/缩放流畅优先） ======
         // _render_pause_until 之前不启动新渲染、挂起渲染结果提交：
@@ -586,6 +596,7 @@ class DocumentReaderManager {
         }
 
         try {
+            window.__vpOpenTrace?.mark?.('reader:open', { folder: folder_index });
             const folder = window.state.fileList[folder_index];
             if (!folder || !folder.pages || folder.pages.length === 0) return;
 
@@ -670,6 +681,7 @@ class DocumentReaderManager {
         const cachePromise = this._load_annotations_from_cache();
 
         this._build_page_dom();
+        window.__vpOpenTrace?.mark?.('reader:dom-built', { pages: folder.pages.length });
 
         // 确保滚动容器事件已绑定（close() 可能已移除）
         this._setup_events();
@@ -683,6 +695,7 @@ class DocumentReaderManager {
 
         // 等待缓存就绪
         const saved_state = await cachePromise;
+        window.__vpOpenTrace?.mark?.('reader:cache-loaded', { has_state: !!saved_state });
         // 批注已恢复：此后"空页面"延迟判定才是可靠的
         this._cache_ready = true;
 
@@ -738,6 +751,7 @@ class DocumentReaderManager {
 
         // 滚动到初始页面（会触发 _dr_apply_scale → _check_page_visibility → _on_page_visible → 首批页面渲染）
         await this._scroll_to_page(target_page);
+        window.__vpOpenTrace?.mark?.('reader:scroll-done', { page: target_page + 1 });
 
         // 恢复缩放 transform（_scroll_to_page 内部会调 _dr_apply_scale，此处需重新设置）；
         // 窗口尺寸在缓存保存后已变化时偏移失效，保持 _scroll_to_page 的重新锚定结果
@@ -825,7 +839,7 @@ class DocumentReaderManager {
         this._cached_container_rect = null;
         this._dr_transform_changed = true;
         this._dr_mb_dom_dirty = true;
-        if (this._page_positions) this._page_positions.stale = true;
+        this._invalidate_page_positions();
         this._dr_cancel_zoom_debounce();
 
         // 重应用保存的视图状态（_scroll_to_page 会重置偏移），随后统一触发首批渲染；
@@ -840,6 +854,7 @@ class DocumentReaderManager {
         this._dr_apply_scale(true);
 
         await this._wait_panel_settled(panel);
+        window.__vpOpenTrace?.mark?.('reader:panel-settled');
         if (!this.is_open) return;
 
         // 面板已稳定：几何已可信，强制执行一次全量重布局，对齐阅读器关闭期间
@@ -849,7 +864,7 @@ class DocumentReaderManager {
         this._cached_container_rect = null;
         this._dr_transform_changed = true;
         this._dr_mb_dom_dirty = true;
-        if (this._page_positions) this._page_positions.stale = true;
+        this._invalidate_page_positions();
         this._dr_cancel_zoom_debounce();
         this._sync_reader_overlay_size();
         this._handle_reader_resize();
@@ -1137,7 +1152,10 @@ class DocumentReaderManager {
                     if (!alive) continue;
                     probed.add(i);
                     // 瓦片存在但探针显示全空 → 被清空后未回填，强制重绘
-                    const probe = pd.tile_renderer.diag_content_ratio(true);
+                    // 每块瓦片一次同步 GPU→CPU 回读：8K 一页几十块能把主线程
+                    // 占住几百毫秒（真机 LoAF 实测 346ms）。只看门狗需要的
+                    // 「是否全空」判断，等距抽样 8 块足够，不能全量回读。
+                    const probe = pd.tile_renderer.diag_content_ratio(true, 8);
                     if (probe.tilesAlive > 0 && probe.tilesWithContent === 0) {
                         // 仍为空：下一轮允许复探（重绘可能已生效）
                         probed.delete(i);

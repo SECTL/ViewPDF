@@ -23,6 +23,8 @@ const COPY = [
     'src/modules/canvas/tile-renderer.js',
     'src/modules/pdf/render-worker-host.js',
     'src/modules/pdf/reader/cache.js',
+    // 宿主 import 的依赖：缺了它整份 harness 加载失败，所有变异都「没抓到」。
+    'src/modules/perf/open-trace.js',
     'src/modules/pdf/reader/layout.js',
     HARNESS,
 ];

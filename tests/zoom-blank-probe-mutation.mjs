@@ -60,10 +60,9 @@ const M = [
         label: '滚轮缩放路径停止补扫',
         expect: 'S12 滚轮缩放（_dr_apply_scale）也做可见性补扫',
         from: `        if (this._dr_is_zooming) {
-            this._dr_motion_scan();
-            return;
-        }`,
-        to: `        if (this._dr_is_zooming) return;`,
+            this._dr_motion_scan();`,
+        to: `        if (this._dr_is_zooming) {
+            return;`,
     },
     {
         label: '运动期照常做位图留档（GPU 同步回读）',
@@ -97,14 +96,14 @@ const M = [
     {
         label: '守卫参数在绘制之前写入（绘制失败留下「已达标」假象）',
         expect: 'S8 失败提交不得写入达标守卫',
-        from: `        const ctx = canvas.getContext('2d', { alpha: false });
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        if (_ph_stretch) {`,
-        to: `        page_data.pdf_render_css_width = css_w;
-        page_data.pdf_render_dpr = target_dpr;
-        const ctx = canvas.getContext('2d', { alpha: false });
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        if (_ph_stretch) {`,
+        from: `            const ctx = canvas.getContext('2d', { alpha: false });
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            if (_ph_stretch) {`,
+        to: `            page_data.pdf_render_css_width = css_w;
+            page_data.pdf_render_dpr = target_dpr;
+            const ctx = canvas.getContext('2d', { alpha: false });
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            if (_ph_stretch) {`,
     },
 ];
 

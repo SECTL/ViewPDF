@@ -630,7 +630,8 @@ function zoomFrame(frameNo, scale) {
 
 /** 真实收尾：150ms 缩放收尾 + ~128ms 渲染恢复，都靠假时钟自然到期。 */
 function settle() {
-    // 260ms 覆盖两个定时器（150 / ~128），刻意不覆盖 420ms 的运动期升清。
+    // 260ms 覆盖两个定时器（150 / ~128）；运动期 hold 已缩短为 150ms，
+    // 因此这 260ms 也会覆盖到 hold 到期后的升清补扫（计数里已包含它）。
     advance(260);
     if (process.env.ZOOM_PROBE_DEBUG) {
         console.error('[settle] scale=' + reader.dr_scale.toFixed(2) +
@@ -693,7 +694,7 @@ eq('虚拟化阈值从源码解析后，固定文档确实走虚拟化', reader.
 eq('apply_perf_tier 后 prerender_distance = balanced 档源码值',
     reader._prerender_distance, BALANCED_PRERENDER_DISTANCE);
 eq('提交节流常量从源码解析', COMMIT_THROTTLE_MS, 48);
-eq('运动期 hold 常量从源码解析', MOTION_DPR_HOLD_MS, 420);
+eq('运动期 hold 常量从源码解析', MOTION_DPR_HOLD_MS, 150);
 eq('近邻预挂载页数从源码解析', reader._premount_near_pages, PREMOUNT_NEAR_PAGES);
 
 ok('12 帧轨迹全部执行', C.raf_callback > 0 && TRAJECTORY.length === 12);
@@ -805,6 +806,12 @@ for (const u of UNITS) {
 // 这不是重复排定时器：_dr_schedule_disable_smooth_transform 已有「id 非空
 // 只后移截止时间、不重建」的合并逻辑；且批注模式只剩一指按住时，
 // onPinchCompleted 的收尾分支不会执行，收尾里的这一次调度是唯一的释放点。
+//
+// timer_arm 29→41（2026-12 有界等待）：_await_bounded 给每个外部 await
+// （渲染线程 open/render、主线程 getPage/render）注册一个超时定时器，完成时
+// 清除；arm 与 clear 各计一次，故每个等待 +2（本轨迹 6 个）。换的是「promise
+// 永不落地时 finally 仍会执行、_render_in_flight 归还」，没有它几个卡死请求
+// 之后整份文档都排在槽位闸门前（整屏空白）。只改本项、total 不动。
 const BASELINE = {
     total: 99671,
     units: {
@@ -828,7 +835,7 @@ const BASELINE = {
         move_bound_compute: 14,
         mark_interaction: 12,
         gesture_mark: 12,
-        timer_arm: 29,
+        timer_arm: 41,
         visibility_scan: 20,
     },
 };

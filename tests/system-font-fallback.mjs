@@ -71,8 +71,12 @@ ok('识别 pdf.js 的系统字体替换标记',
   /styles\[name\]\?\.fontSubstitution/.test(main));
 ok('识别字体解析失败兜底名',
   /\/\^InvalidPDFjsFont_\/\.test\(name\)/.test(main));
-eq('文档打开后挂了询问（两处）',
-  count(main, /main_ask_system_font_fallback\(/g), 3); // 1 定义 + 2 调用
+eq('文档打开后挂了询问（延后到首帧之后）',
+  count(main, /main_ask_font_fallback_after_first_render\(/g), 3); // 1 定义 + 2 调用
+eq('真正的字体探测只在延后包装器里调用一次',
+  count(main, /main_ask_system_font_fallback\(/g), 2); // 1 定义 + 1 调用
+ok('延后包装器会等首帧提交',
+  /reader\._pending_first_render/.test(main) && /requestIdleCallback/.test(main));
 
 console.log('--- 询问对话框与启用 ---');
 ok('用原生 dialog + showModal',

@@ -83,7 +83,7 @@
         "https://github.com/SECTL/ViewPDF/releases/latest/download/latest.json",
         "https://gh-proxy.com/https://github.com/SECTL/ViewPDF/releases/latest/download/latest.json"
       ],
-      "windows": { "installMode": "passive" },
+      "windows": { "installMode": "quiet" },
       "requireSignedVersion": true
     }
   }

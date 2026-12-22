@@ -145,7 +145,7 @@ console.log('\n=== 3. installDownload ===');
 console.log('\n=== 4. 配置 ===');
 const conf = read('src-tauri/tauri.conf.json');
 ok('installMode currentUser（无 UAC）', /"installMode":\s*"currentUser"/.test(conf));
-ok('updater installMode passive（有进度、无交互、无 UAC）', /"installMode":\s*"passive"/.test(conf));
+ok('updater installMode quiet（完全无界面、不走 UAC）', /"installMode":\s*"quiet"/.test(conf));
 ok('createUpdaterArtifacts 开启', /"createUpdaterArtifacts":\s*true/.test(conf));
 ok('requireSignedVersion 开启（防降级，camelCase 才是正确键名）', /"requireSignedVersion":\s*true/.test(conf));
 ok('没有写错的 snake_case 键名', !/"require_signed_version"/.test(conf));
@@ -177,7 +177,7 @@ ok('进度事件 updater-progress', lib.includes('"updater-progress"'));
 const n300 = (lib.match(/from_secs\(300\)/g) || []).length;
 ok('timeout 已设置（check 30s / 下载 300s，后者两处：旧下载 + updater）',
   lib.includes('from_secs(30)') && n300 >= 2, `from_secs(300) count=${n300}`);
-ok('旧 update_install_release 保留（beta/完整包路径）', lib.includes('async fn update_install_release'));
+ok('旧 update_install_release 保留（beta/完整包路径）', /async fn update_install_release\(/.test(lib));
 ok('旧域名白名单保留（函数定义还在）', lib.includes('fn url_validate_update_source('));
 ok('无 state 缓存 Update（一段式）', !lib.includes('Mutex<Option<Update'));
 

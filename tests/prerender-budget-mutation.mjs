@@ -20,6 +20,9 @@ for (const f of FILES) {
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.writeFileSync(dst, ORIG[f], 'utf8');
 }
+// 宿主 import 的依赖：缺了它整份 harness 加载失败，所有变异都「没抓到」。
+fs.mkdirSync(path.join(tmpDir, 'src/modules/perf'), { recursive: true });
+fs.copyFileSync('src/modules/perf/open-trace.js', path.join(tmpDir, 'src/modules/perf/open-trace.js'));
 
 const M = [
     {

@@ -392,7 +392,7 @@ html.is-fullscreen .titlebar {
     padding-top: 8px;
 }
 
-/* 主页「有可用更新」入口：仅在 autoCheckUpdate 开启且确有更新时显示 */
+/* 主页「有可用更新」入口：仅在 autoUpdateMode 非 off 且确有更新时显示 */
 #sideUpdate {
     color: var(--color-brand-accent, var(--color-ink));
     font-weight: 600;
@@ -2406,6 +2406,20 @@ html.is-fullscreen .titlebar {
     width: 100%;
     height: 100%;
     background: #fff;
+    pointer-events: none;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+/* 零拷贝显示层：bitmaprenderer 直接合成 ImageBitmap 的纹理，叠在 2D 画布之上。
+   尺寸由 JS 按页的 CSS 宽高写入；2D 画布在这层生效时让出 backing store，
+   同一页只保留一份整页纹理。 */
+.doc-reader-pdf-bitmap {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 1;
+    display: none;
     pointer-events: none;
     user-select: none;
     -webkit-user-select: none;

@@ -26,10 +26,14 @@ const MUTATIONS = [
   {
     label: '动画期间不保留并集（只留当前可见集）',
     expect: '动画结束的补扫统一回收',
-    // 并集改为就地并入后（for…add），「只留当前集」的等价变异是先把历史集清空再并入
-    // 当前集：对象身份不变，但动画起点可见页不再被保留，动画结束的补扫就漏掉它们。
-    from: '            if (prev_visible) for (const i of cur_visible) prev_visible.add(i);',
-    to: '            if (prev_visible) { prev_visible.clear(); for (const i of cur_visible) prev_visible.add(i); }',
+    // 合并后的源码是 if/else 形式（不是就地并入的单行），变异仍按「只留当前集」：
+    // 把并集整体替换成当前可见集，动画起点可见页不再被保留，动画结束的补扫就漏掉它们。
+    from: `            if (!prev_visible) {
+                this._dr_prev_visible = cur_visible;
+            } else {
+                for (const i of cur_visible) prev_visible.add(i);
+            }`,
+    to: `            this._dr_prev_visible = cur_visible;`,
   },
   {
     label: '翻页动画中仍按运动期跳过留档（翻回必重渲）',

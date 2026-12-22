@@ -22,6 +22,9 @@ import { resolve_build_identity, on_build_identity_change } from '../build-ident
 let _init_promise = null;
 let _open_update_page = null;
 let _auto_unsub = null;   // 面板初始化失败重试时，先退订旧监听再重新订阅
+// 自动更新档位的回显状态：设置与构建身份是两个异步来源，谁后到谁触发同步。
+let _auto_update_mode = 'off';
+let _build_prerelease = null; // null = 未知（按正式版展示；Rust 安装前仍会复核）
 
 /**
  * 初始化设置面板（幂等：重复调用返回同一个 Promise，避免"正在初始化时
@@ -255,6 +258,9 @@ async function initSettings() {
             if (versionNumber) {
                 versionNumber.textContent = info?.prerelease ? (info.tag || v) : v;
             }
+            // 「完全自动」档位只在正式版构建上出现；预发布构建按「检查并下载」回显。
+            _build_prerelease = info?.prerelease === true;
+            settings_sync_auto_update_mode();
 
             if (banner) {
                 if (info?.prerelease) {
@@ -272,7 +278,29 @@ async function initSettings() {
             if (banner) banner.style.display = 'none';
         }
     }
-    
+
+    /**
+     * 回显自动更新档位。设置与构建身份异步到达，两边各调用一次。
+     *
+     * 预发布构建不提供「完全自动」：选项隐藏，已保存的 install 按 download
+     * 回显（实际安装也会被 Rust 拒绝）。这里只改显示，不改写配置。
+     */
+    function settings_sync_auto_update_mode() {
+        const selected = document.getElementById('autoUpdateModeSelected');
+        const options = document.getElementById('autoUpdateModeOptions');
+        if (!selected || !options) return;
+        const stable = _build_prerelease !== true;
+        const installOption = document.getElementById('autoUpdateInstallOption');
+        if (installOption) installOption.style.display = stable ? '' : 'none';
+        const effective = (_auto_update_mode === 'install' && !stable) ? 'download' : _auto_update_mode;
+        options.querySelectorAll('.sp-select-option').forEach(opt => {
+            const on = opt.dataset.value === effective;
+            opt.classList.toggle('sp-selected', on);
+            opt.setAttribute('aria-selected', on ? 'true' : 'false');
+            if (on) selected.textContent = opt.textContent;
+        });
+    }
+
     // ==================== 设置加载 ====================
     /**
      * 从后端加载设置并更新UI
@@ -351,6 +379,20 @@ async function initSettings() {
                 if (pinchMomentumToggle) {
                     pinchMomentumToggle.checked = pinchMomentumEnabled;
                     if (window.DRAW_CONFIG) window.DRAW_CONFIG.pinchMomentumEnabled = pinchMomentumEnabled;
+                }
+
+                // 惯性速率：4 档对应不同阻力（映射在 motion.js 的 DR_MOMENTUM_FRICTION）
+                const momentumLevel = settings.momentumLevel || 'normal';
+                if (window.DRAW_CONFIG) window.DRAW_CONFIG.momentumLevel = momentumLevel;
+                const momentumLevelSelected = document.getElementById('momentumLevelSelected');
+                const momentumLevelOptions = document.getElementById('momentumLevelOptions');
+                if (momentumLevelSelected && momentumLevelOptions) {
+                    momentumLevelOptions.querySelectorAll('.sp-select-option').forEach(opt => {
+                        const on = opt.dataset.value === momentumLevel;
+                        opt.classList.toggle('sp-selected', on);
+                        opt.setAttribute('aria-selected', on ? 'true' : 'false');
+                        if (on) momentumLevelSelected.textContent = opt.textContent;
+                    });
                 }
 
                 const sidebarThumbHighResToggle = document.getElementById('sidebarThumbHighResToggle');
@@ -483,6 +525,14 @@ async function initSettings() {
                     }
                 }
                 
+                // 真实笔感：独立开关，开启时接管钢笔效果（旧选择保留）。
+                const penRealFeelToggle = document.getElementById('penRealFeelToggle');
+                if (penRealFeelToggle) {
+                    const on = settings.penRealFeelEnabled === true;
+                    penRealFeelToggle.checked = on;
+                    if (window.DRAW_CONFIG) window.DRAW_CONFIG.penRealFeelEnabled = on;
+                }
+
                 const penEffectModeGroup = document.getElementById('penEffectModeGroup');
                 if (penEffectModeGroup) {
                     const mode = settings.penEffectMode || 'full';
@@ -527,6 +577,19 @@ async function initSettings() {
                         const txt = k ? window.i18n?.format_translate('settings.' + k) : '';
                         if (txt) hint.textContent = txt;
                     }
+                }
+
+                // 聚合纹理预算上限（MB）：回显存档值，缺省 1024。
+                const texBudgetSelected = document.getElementById('gpuTextureBudgetSelected');
+                const texBudgetOptions = document.getElementById('gpuTextureBudgetOptions');
+                if (texBudgetSelected && texBudgetOptions) {
+                    const saved = String(Number(settings.gpuTextureBudgetMB) || 1024);
+                    texBudgetOptions.querySelectorAll('.sp-select-option').forEach(opt => {
+                        const on = opt.dataset.value === saved;
+                        opt.classList.toggle('sp-selected', on);
+                        opt.setAttribute('aria-selected', on ? 'true' : 'false');
+                        if (on) texBudgetSelected.textContent = opt.textContent;
+                    });
                 }
 
                 // 外观设置 — 深浅色 / 强调色 / 工具栏位置（写 <html> 属性，立即生效）
@@ -588,23 +651,11 @@ async function initSettings() {
                     telemetryToggle.checked = telemetryEnabled;
                 }
 
-                // 自动检查更新：默认关闭，只有显式 true 才回显为开。
-                const autoCheckUpdateToggle = document.getElementById('autoCheckUpdateToggle');
-                if (autoCheckUpdateToggle) {
-                    autoCheckUpdateToggle.checked = settings.autoCheckUpdate === true;
-                }
-
-                // 自动下载更新：默认关闭。开启后只影响「下载」这一环，安装始终要用户点。
-                const autoDownloadUpdateToggle = document.getElementById('autoDownloadUpdateToggle');
-                if (autoDownloadUpdateToggle) {
-                    autoDownloadUpdateToggle.checked = settings.autoDownloadUpdate === true;
-                }
-
-                // 应用内快捷更新：默认开启，只有显式 false 才回显为关。
-                const inAppUpdateToggle = document.getElementById('inAppUpdateToggle');
-                if (inAppUpdateToggle) {
-                    inAppUpdateToggle.checked = settings.inAppUpdate !== false;
-                }
+                // 自动更新档位：off / check / download / install（默认关闭）。
+                // 选项文本由 i18n 负责，这里只同步选中态。
+                _auto_update_mode = ['off', 'check', 'download', 'install'].includes(settings.autoUpdateMode)
+                    ? settings.autoUpdateMode : 'off';
+                settings_sync_auto_update_mode();
 
                 // 复杂文字兼容模式：只有显式开启过（=== true）才回显为开。
                 const systemFontFallbackToggle = document.getElementById('systemFontFallbackToggle');
@@ -745,6 +796,17 @@ async function initSettings() {
         if (!settings_init_all_selects._docClickBound) {
             settings_init_all_selects._docClickBound = true;
             document.addEventListener('click', closeAllSelects);
+        }
+        // 下拉是 portal 到 body + fixed 定位：页面一滚就与触发项脱节，直接收起。
+        // scroll 不冒泡，必须在捕获阶段监听；选项列表自身可滚动（max-height +
+        // overflowY:auto），那一种滚动要放过，否则列表一长就滚不动。
+        if (!settings_init_all_selects._scrollBound) {
+            settings_init_all_selects._scrollBound = true;
+            document.addEventListener('scroll', (e) => {
+                const t = e.target;
+                if (t && t.nodeType === 1 && t.closest?.('.sp-select-options')) return;
+                closeAllSelects();
+            }, true);
         }
         let selectId = 0;
         document.querySelectorAll('.sp-custom-select').forEach(select => {
@@ -1194,6 +1256,21 @@ async function initSettings() {
             const value = pinchMomentumToggle.checked;
             if (window.DRAW_CONFIG) window.DRAW_CONFIG.pinchMomentumEnabled = value;
             await settings_save_all_local({ pinchMomentumEnabled: value });
+        });
+    }
+
+    // 惯性速率：档位 → DR_MOMENTUM_FRICTION（motion.js 消费）
+    const momentumLevelSelect = document.getElementById('momentumLevelSelect');
+    const momentumLevelSelected = document.getElementById('momentumLevelSelected');
+    const momentumLevelOptions = document.getElementById('momentumLevelOptions');
+    if (momentumLevelSelect && momentumLevelSelected && momentumLevelOptions) {
+        momentumLevelOptions.querySelectorAll('.sp-select-option').forEach(option => {
+            option.addEventListener('click', async () => {
+                momentumLevelSelected.textContent = option.textContent;
+                closeSelect(momentumLevelSelect);
+                if (window.DRAW_CONFIG) window.DRAW_CONFIG.momentumLevel = option.dataset.value;
+                await settings_save_all_local({ momentumLevel: option.dataset.value });
+            });
         });
     }
 
@@ -1661,6 +1738,15 @@ async function initSettings() {
     }
     
     // 钢笔效果模式选择
+    const penRealFeelToggle = document.getElementById('penRealFeelToggle');
+    if (penRealFeelToggle) {
+        penRealFeelToggle.addEventListener('change', async () => {
+            const value = penRealFeelToggle.checked;
+            if (window.DRAW_CONFIG) window.DRAW_CONFIG.penRealFeelEnabled = value;
+            await settings_save_all_local({ penRealFeelEnabled: value });
+        });
+    }
+
     const penEffectModeGroup = document.getElementById('penEffectModeGroup');
     if (penEffectModeGroup) {
         const buttons = penEffectModeGroup.querySelectorAll('.sp-option-btn');
@@ -1720,6 +1806,20 @@ async function initSettings() {
                 buttons.forEach(b => b.classList.toggle('sp-active', b === btn));
                 setHint(tier);
                 await settings_save_all_local({ renderPerfTier: tier });
+            });
+        });
+    }
+
+    // 聚合纹理预算上限：保存后由 main.js 的 settings-changed 重放 apply_perf_tier。
+    const texBudgetSelect = document.getElementById('gpuTextureBudgetSelect');
+    const texBudgetSelected = document.getElementById('gpuTextureBudgetSelected');
+    const texBudgetOptions = document.getElementById('gpuTextureBudgetOptions');
+    if (texBudgetSelect && texBudgetSelected && texBudgetOptions) {
+        texBudgetOptions.querySelectorAll('.sp-select-option').forEach(option => {
+            option.addEventListener('click', async () => {
+                texBudgetSelected.textContent = option.textContent;
+                closeSelect(texBudgetSelect);
+                await settings_save_all_local({ gpuTextureBudgetMB: Number(option.dataset.value) });
             });
         });
     }
@@ -2238,36 +2338,20 @@ async function initSettings() {
         });
     }
 
-    // 自动检查更新：保存后 settings-changed 会通知主页入口重新决定是否检查。
-    const autoCheckUpdateToggle = document.getElementById('autoCheckUpdateToggle');
-    if (autoCheckUpdateToggle) {
-        autoCheckUpdateToggle.addEventListener('change', async () => {
-            await settings_save_all_local({ autoCheckUpdate: autoCheckUpdateToggle.checked });
-        });
-    }
-
-    // 自动下载更新：开启了但「自动检查」关着时没有意义 —— 保存时一并把检查打开，
-    // 否则用户会得到一个「看起来开了、其实永远不触发」的组合。
-    const autoDownloadUpdateToggle = document.getElementById('autoDownloadUpdateToggle');
-    if (autoDownloadUpdateToggle) {
-        autoDownloadUpdateToggle.addEventListener('change', async () => {
-            const downloading = autoDownloadUpdateToggle.checked;
-            const payload = { autoDownloadUpdate: downloading };
-            const checkToggle = document.getElementById('autoCheckUpdateToggle');
-            if (downloading && checkToggle && !checkToggle.checked) {
-                checkToggle.checked = true;
-                payload.autoCheckUpdate = true;
-            }
-            await settings_save_all_local(payload);
-        });
-    }
-
-    // 应用内快捷更新开关：保存后 settings-changed 同步 window.__inAppUpdateEnabled，
-    // 下一次点更新即按新路径走（无需重启）。
-    const inAppUpdateToggle = document.getElementById('inAppUpdateToggle');
-    if (inAppUpdateToggle) {
-        inAppUpdateToggle.addEventListener('change', async () => {
-            await settings_save_all_local({ inAppUpdate: inAppUpdateToggle.checked });
+    // 自动更新档位：一个下拉同时决定 检查 / 下载 / 退出时安装。
+    // 保存后 settings-changed 会通知控制器与主页入口按新档位重排。
+    const autoUpdateModeSelect = document.getElementById('autoUpdateModeSelect');
+    const autoUpdateModeOptions = document.getElementById('autoUpdateModeOptions');
+    if (autoUpdateModeSelect && autoUpdateModeOptions) {
+        autoUpdateModeOptions.querySelectorAll('.sp-select-option').forEach(option => {
+            option.addEventListener('click', async () => {
+                // 预发布构建上「完全自动」不允许选中（Rust 安装前还会复核一次）。
+                if (_build_prerelease === true && option.dataset.value === 'install') return;
+                _auto_update_mode = option.dataset.value;
+                settings_sync_auto_update_mode();
+                closeSelect(autoUpdateModeSelect);
+                await settings_save_all_local({ autoUpdateMode: option.dataset.value });
+            });
         });
     }
 

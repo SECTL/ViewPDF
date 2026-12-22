@@ -60,11 +60,11 @@ console.log('\n=== 2. 控制器 ===');
         check: async () => { calls++; return { has_update: true }; },
         open_update_settings: () => opened.push('open'),
     });
-    c.start({ autoCheckUpdate: false });
+    c.start({ autoUpdateMode: 'off' });
     eq('默认关闭时不请求', calls, 0);
     eq('默认关闭时入口隐藏', btn.style.display, 'none');
 
-    c.start({ autoCheckUpdate: true, updateChannel: 'stable' });
+    c.start({ autoUpdateMode: 'check', updateChannel: 'stable' });
     await new Promise(r => setTimeout(r, 0));
     eq('开启后请求一次', calls, 1);
     eq('有更新时入口显示', btn.style.display, '');
@@ -74,7 +74,7 @@ console.log('\n=== 2. 控制器 ===');
     btn.click();
     eq('点击入口打开设置', opened.length, 1);
 
-    c.on_settings_changed({ autoCheckUpdate: false });
+    c.on_settings_changed({ autoUpdateMode: 'off' });
     eq('关闭后入口隐藏', btn.style.display, 'none');
     eq('关闭后不再请求', calls, 1);
 }
@@ -85,7 +85,7 @@ console.log('\n=== 2. 控制器 ===');
         document: makeDoc(btn),
         check: async () => { calls++; throw new Error('网络失败'); },
     });
-    c.start({ autoCheckUpdate: true });
+    c.start({ autoUpdateMode: 'check' });
     await new Promise(r => setTimeout(r, 0));
     eq('检查失败也只请求一次', calls, 1);
     eq('失败时入口保持隐藏', btn.style.display, 'none');
@@ -97,7 +97,7 @@ console.log('\n=== 2. 控制器 ===');
         document: makeDoc(btn),
         check: async o => { seen.push(o.channel); return { has_update: false }; },
     });
-    c.start({ autoCheckUpdate: true, updateChannel: 'stable' });
+    c.start({ autoUpdateMode: 'check', updateChannel: 'stable' });
     await new Promise(r => setTimeout(r, 0));
     c.on_settings_changed({ updateChannel: 'prerelease' });
     await new Promise(r => setTimeout(r, 0));
@@ -117,7 +117,7 @@ console.log('\n=== 2. 控制器 ===');
     check: async () => { calls++; return { has_update: true }; },
   });
   globalThis.window = { autoUpdate: { get_state: () => ({ checkedOnce: true }) } };
-  c.start({ autoCheckUpdate: true });
+  c.start({ autoUpdateMode: 'check' });
   await new Promise(r => setTimeout(r, 0));
   eq('控制器已查过时不重复请求', calls, 0);
   // 结论由控制器异步推过来（init.js 先启动它）：推到时开关状态已经就位，
@@ -127,7 +127,7 @@ console.log('\n=== 2. 控制器 ===');
   eq('控制器结论到达后入口显示', btn.style.display, '');
 
   globalThis.window = undefined;
-  c.start({ autoCheckUpdate: true });
+  c.start({ autoUpdateMode: 'check' });
   await new Promise(r => setTimeout(r, 0));
   eq('没有控制器时入口自己查', calls, 1);
 }
@@ -140,7 +140,7 @@ console.log('\n=== 2b. apply_result / set_ready ===');
         check: async () => ({ has_update: false }),
         translate: (k, fb) => fb,
     });
-    c.start({ autoCheckUpdate: true });
+    c.start({ autoUpdateMode: 'check' });
     await new Promise(r => setTimeout(r, 0));
     eq('自己检查没更新时不显示', btn.style.display, 'none');
 
@@ -162,7 +162,7 @@ console.log('\n=== 2b. apply_result / set_ready ===');
     c.set_ready(false);
     eq('取消 ready 回到「有可用更新」', btn.querySelector('span').textContent, '有可用更新');
 
-    c.on_settings_changed({ autoCheckUpdate: false });
+    c.on_settings_changed({ autoUpdateMode: 'off' });
     eq('关开关后隐藏', btn.style.display, 'none');
 }
 
@@ -170,7 +170,7 @@ console.log('\n=== 2b. apply_result / set_ready ===');
 console.log('\n=== 3. 接线 ===');
 {
     const rust = strip(read('src-tauri/src/lib.rs'));
-    ok('Rust 默认 false', /"autoCheckUpdate"\s*:\s*false/.test(rust));
+    ok('Rust 默认 off', /"autoUpdateMode"\s*:\s*"off"/.test(rust));
 
     const main = strip(read('src/main.js'));
     ok('settings-changed 通知入口', /homeUpdateEntry\?\.on_settings_changed\(settings\)/.test(main));
@@ -195,17 +195,17 @@ console.log('\n=== 3. 接线 ===');
     const openFn = settings.slice(openAt, openAt + 220);
     ok('跳转复用现有 show + check 流程',
         /settings_show_page\('pageUpdate'\)/.test(openFn) && /setupCheckUpdate\(\)/.test(openFn));
-    ok('回显用 === true',
-        /autoCheckUpdateToggle\.checked\s*=\s*settings\.autoCheckUpdate\s*===\s*true/.test(settings));
+    ok('回显只认四个合法档位',
+        /_auto_update_mode = \['off', 'check', 'download', 'install'\]\.includes\(settings\.autoUpdateMode\)/.test(settings));
     ok('保存同一 key',
-        /settings_save_all_local\(\{\s*autoCheckUpdate:\s*autoCheckUpdateToggle\.checked\s*\}\)/.test(settings));
+        /settings_save_all_local\(\{\s*autoUpdateMode:\s*option\.dataset\.value\s*\}\)/.test(settings));
 
     const html = read('src/index.html');
     ok('入口在设置按钮上方',
         html.indexOf('id="sideUpdate"') > 0 && html.indexOf('id="sideUpdate"') < html.indexOf('id="sideSettings"'));
     ok('入口默认隐藏', /id="sideUpdate"[^>]*style="display:none"/.test(html));
     const panel = read('src/modules/settings/settings-panel.js');
-    ok('设置面板有开关', /id="autoCheckUpdateToggle"/.test(panel));
+    ok('设置面板有自动更新下拉', /id="autoUpdateModeSelect"/.test(panel));
     ok('实验性文字开关仍在（未被覆盖）', /id="experimentalTextLayerToggle"/.test(panel));
     const css = strip(read('src/styles.css'));
     ok('入口有高亮样式', /#sideUpdate\s*\{[\s\S]{0,200}?color:\s*var\(--color-brand-accent/.test(css));
@@ -232,10 +232,10 @@ console.log('\n=== 3. 接线 ===');
     for (const f of locales) {
         const j = JSON.parse(read('src/locales/' + f));
         ok(`${f} 含新 key`,
-            typeof j.settings?.autoCheckUpdate === 'string' &&
-            typeof j.settings?.autoCheckUpdateHint === 'string' &&
-            j.settings.autoCheckUpdate.length > 0 &&
-            j.settings.autoCheckUpdateHint.length > 0);
+            typeof j.settings?.autoUpdateMode === 'string' &&
+            typeof j.settings?.autoUpdateModeHint === 'string' &&
+            j.settings.autoUpdateMode.length > 0 &&
+            j.settings.autoUpdateModeHint.length > 0);
     }
 }
 

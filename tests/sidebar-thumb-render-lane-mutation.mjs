@@ -15,8 +15,12 @@ ORIG['src/modules/pdf/document_reader.js'] = read_reader_source();
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thumb-lane-mut-'));
 fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
 fs.mkdirSync(path.join(tmpDir, 'src', 'modules', 'pdf'), { recursive: true });
+fs.mkdirSync(path.join(tmpDir, 'src', 'modules', 'perf'), { recursive: true });
 fs.copyFileSync(HARNESS, path.join(tmpDir, HARNESS));
 fs.copyFileSync('tests/_reader-source.mjs', path.join(tmpDir, 'tests', '_reader-source.mjs'));
+// 宿主 import 的依赖必须一起复制：缺了它整份 harness 加载失败，
+// 全部变异看起来都「未触发」，实际一条断言都没跑。
+fs.copyFileSync('src/modules/perf/open-trace.js', path.join(tmpDir, 'src', 'modules', 'perf', 'open-trace.js'));
 for (const f of FILES) fs.writeFileSync(path.join(tmpDir, f), ORIG[f], 'utf8');
 
 const M = [

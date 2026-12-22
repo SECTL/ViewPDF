@@ -105,6 +105,10 @@ const M = [
     label: '几何变化不作废窗口签名',
     expect: 'G8 几何变化作废预加载窗口签名',
     from: `        this._invalidate_base_width_cache();
+        // 缩略图后台预取在尺寸变化期间没有意义：页位置每帧都在动，预取窗口
+        // 立即作废，还会和 resize 的轻量重布局抢主线程（LoAF 实测 idle 回调
+        // 386ms）。停手后由正常的当前页变化重新武装。
+        this._cancel_sidebar_thumb_prefetch?.();
         // 预加载窗口的早退签名同样作废：页尺寸变了，同一窗口下的骨架网格
         // 可能已不匹配，必须重新走一遍差集/网格校验。
         this._dr_preload_sig = null;`,

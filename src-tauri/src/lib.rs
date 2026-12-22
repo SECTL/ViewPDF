@@ -1,9 +1,10 @@
 // lib.rs — ViewPDF Rust 后端
 // Tauri IPC 命令注册入口，集成了图像处理、设置管理、文件转换、更新检测等核心模块
 
-// settings_defaults 是一整条 serde_json::json! 字面量（近百个键），宏展开按嵌套深度
-// 递归；默认上限 128 已不够（v0.7.5 新增三个开发者实验键后实测触顶）。这里只放宽
-// 宏展开上限，不改变任何运行时行为。
+// settings_defaults 是一整条 serde_json::json! 字面量（近百个键，两侧各自还在增长），
+// 宏展开按嵌套深度递归；默认上限 128 已不够（v0.7.5 新增开发者实验键 /
+// 默认值表多轮追加后实测触顶，recursion limit reached while expanding
+// `$crate::json_internal!`）。这里只放宽宏展开上限，不改变任何运行时行为。
 #![recursion_limit = "256"]
 
 use tauri::{Manager, Emitter};
@@ -2100,6 +2101,9 @@ fn config_fetch_default() -> serde_json::Value {
         "devAnnotationPreload": false,
         "devCanvasSpill": false,
         "penMinWidthRatio": 0.2,
+        // 真实笔感：独立宽度模型（压力 0.6–1.4 + 速度 + 首尾包络），
+        // 开启时接管钢笔效果。放进 defaults 才能吃到 bool 类型校验。
+        "penRealFeelEnabled": false,
         "lastOpenDoc": null,
         "restoreLastDoc": true,
         // 渲染性能档位（low / balanced / high）。首次运行的 OOBE 会调
@@ -2107,15 +2111,20 @@ fn config_fetch_default() -> serde_json::Value {
         // 放进 defaults 才能吃到 config_validate_and_merge 的类型校验
         // （未知键会被原样保留、不校验），档位值拼错时才能被挡下。
         "renderPerfTier": "balanced",
+        // 聚合纹理预算上限（MB）：位图 L1、L2、显示画布池、批注瓦片四项预算
+        // 之和的天花板。高内存/高压模式会把它们放大数倍，低端核显可能因此
+        // 丢掉 GPU 进程（整窗黑掉）。放进 defaults 才能吃到数值范围校验。
+        "gpuTextureBudgetMB": 1024,
         // 复杂文字兼容模式：开启后用系统字体补全 PDF 缺失字形。
         // 放进 defaults 才能吃到 config_validate_and_merge 的 bool 类型校验。
         "systemFontFallback": false,
-        // 自动检查更新：默认关闭。开启后启动时静默检查，有更新时主页显示入口。
-        // 放进 defaults 才能吃到 config_validate_and_merge 的 bool 类型校验。
-        "autoCheckUpdate": false,
-        // 自动更新：发现新版本后在后台静默下载（不自动安装），下载完成后提示重启安装。
-        // 放进 defaults 才能吃到 config_validate_and_merge 的 bool 类型校验。
-        "autoDownloadUpdate": false,
+        // 自动更新档位：off / check / download / install，默认关闭。
+        //   check    = 启动查一次 + 每 6 小时复查，有更新时主页显示入口
+        //   download = 再在后台静默下载，完成后提示可安装
+        //   install  = 再在退出应用时静默安装（正式版构建才生效），下次打开即新版
+        // 放进 defaults 才能吃到 config_validate_and_merge 的类型校验；
+        // 旧键 autoCheckUpdate / autoDownloadUpdate 由 config_migrate_legacy_keys 迁移。
+        "autoUpdateMode": "off",
         // 应用内快捷更新：默认开启。关闭后 stable+Windows 也走旧的完整安装包路径，
         // 用于新更新模式出问题时可快速回退。放进 defaults 才能吃到 bool 类型校验。
         "inAppUpdate": true,
@@ -2128,6 +2137,9 @@ fn config_fetch_default() -> serde_json::Value {
         // 高内存模式：内存充裕的电脑主动开启，拉大预加载/预挂载与缓存窗口。
         // 放进 defaults 才能吃到 config_validate_and_merge 的 bool 类型校验。
         "highMemoryMode": false,
+        // 惯性速率档位（slow / normal / fast / ultra）：对应不同阻力。
+        // 放进 defaults 才能吃到类型校验，非法值由 config_sanitize_value 挡下。
+        "momentumLevel": "normal",
         // 极低配置模式：内存很少 / CPU 很慢的旧电脑。与高内存模式互斥（极低优先），
         // 强制关闭 L2 位图缓存、缩略图高清与实验性纯文字直排。
         // 放进 defaults 才能吃到 bool 类型校验。
@@ -2204,6 +2216,20 @@ fn config_sanitize_value(key: &str, value: &serde_json::Value) -> bool {
         }
         "overlayDpr" => {
             value.as_f64().is_some_and(|n| (0.25..=8.0).contains(&n))
+        }
+        // 聚合纹理预算（MB）：低于 128 连一页 4K 位图都装不下，高于 8192 没有意义。
+        "gpuTextureBudgetMB" => {
+            value.as_f64().is_some_and(|n| (128.0..=8192.0).contains(&n))
+        }
+        // 惯性速率：只接受四档之一（映射在 motion.js 的 DR_MOMENTUM_FRICTION）
+        "momentumLevel" => {
+            matches!(value.as_str(), Some("slow") | Some("normal") | Some("fast") | Some("ultra"))
+        }
+        // 自动更新档位：只接受四档之一（语义在 auto-update.js）。
+        // 拼错的值会静默退回 off —— 那正是「开关看起来开了却不更新」的来源，
+        // 所以必须在这里挡下并记入 recovered。
+        "autoUpdateMode" => {
+            matches!(value.as_str(), Some("off") | Some("check") | Some("download") | Some("install"))
         }
         "autoClearCacheDays" => {
             value.as_f64().is_some_and(|n| (0.0..=3650.0).contains(&n))
@@ -2315,22 +2341,47 @@ fn config_load_and_merge(
     Ok((merged_config, recovered))
 }
 
-/// 2026-12 主题重构：旧键 theme（主题包名）迁移为 themeMode。
-/// simplify=浅色、dark=深色；其余值（用户自建主题包已随功能一起删除）回落 light。
+/// 旧键一次性迁移（幂等：迁完即删，第二次读取什么也不做）。
 fn config_migrate_legacy_keys(mut existing_config: serde_json::Value) -> serde_json::Value {
-    let old = existing_config
+    // 2026-12 主题重构：旧键 theme（主题包名）迁移为 themeMode。
+    // simplify=浅色、dark=深色；其余值（用户自建主题包已随功能一起删除）回落 light。
+    if let Some(old) = existing_config
         .get("theme")
         .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let Some(old) = old else { return existing_config; };
-    if let Some(m) = existing_config.as_object_mut() {
-        if !m.contains_key("themeMode") {
-            m.insert("themeMode".into(), serde_json::json!(
-                if old.contains("dark") { "dark" } else { "light" }
-            ));
-            log::info!("配置迁移: theme={} → themeMode", old);
+        .map(str::to_string)
+    {
+        if let Some(m) = existing_config.as_object_mut() {
+            if !m.contains_key("themeMode") {
+                m.insert("themeMode".into(), serde_json::json!(
+                    if old.contains("dark") { "dark" } else { "light" }
+                ));
+                log::info!("配置迁移: theme={} → themeMode", old);
+            }
+            m.remove("theme");
         }
-        m.remove("theme");
+    }
+
+    // 自动更新三开关合并为一个档位下拉：check+download → download，
+    // 只 check → check，都没开 → off。已有 autoUpdateMode 时不再覆盖，
+    // 但旧键仍要删掉，避免两个事实来源并存。
+    let legacy_mode = existing_config.as_object().and_then(|m| {
+        let has_old = m.contains_key("autoCheckUpdate") || m.contains_key("autoDownloadUpdate");
+        if !has_old || m.contains_key("autoUpdateMode") {
+            return None;
+        }
+        let check = m.get("autoCheckUpdate").and_then(|v| v.as_bool()).unwrap_or(false);
+        let download = m.get("autoDownloadUpdate").and_then(|v| v.as_bool()).unwrap_or(false);
+        Some(if !check { "off" } else if download { "download" } else { "check" })
+    });
+    if let Some(mode) = legacy_mode {
+        if let Some(m) = existing_config.as_object_mut() {
+            m.insert("autoUpdateMode".into(), serde_json::json!(mode));
+            log::info!("配置迁移: autoCheckUpdate/autoDownloadUpdate → autoUpdateMode={}", mode);
+        }
+    }
+    if let Some(m) = existing_config.as_object_mut() {
+        m.remove("autoCheckUpdate");
+        m.remove("autoDownloadUpdate");
     }
     existing_config
 }
@@ -2428,6 +2479,39 @@ mod config_tests {
         let (cfg, _) = config_load_and_merge(&path).unwrap();
         assert_eq!(cfg["themeMode"], serde_json::json!("light"));
         assert!(cfg.get("theme").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 自动更新三开关合并为单一档位：check+download → download，只 check → check，
+    /// 都没开 → off；旧键必须删除，且迁移结果写回后第二次读取不再变化。
+    #[test]
+    fn legacy_auto_update_keys_migrate_to_mode_once() {
+        for (raw, expect) in [
+            (r#"{"autoCheckUpdate":true,"autoDownloadUpdate":true}"#, "download"),
+            (r#"{"autoCheckUpdate":true}"#, "check"),
+            (r#"{"autoCheckUpdate":false,"autoDownloadUpdate":true}"#, "off"),
+        ] {
+            let (dir, path) = temp_config("auto-update");
+            std::fs::write(&path, raw).unwrap();
+            let (cfg, recovered) = config_load_and_merge(&path).unwrap();
+            assert_eq!(cfg["autoUpdateMode"], serde_json::json!(expect), "raw={raw}");
+            assert!(cfg.get("autoCheckUpdate").is_none(), "旧键必须删除");
+            assert!(cfg.get("autoDownloadUpdate").is_none(), "旧键必须删除");
+            assert!(recovered.is_empty());
+            let (cfg2, _) = config_load_and_merge(&path).unwrap();
+            assert_eq!(cfg2, cfg, "迁移必须幂等");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// 已有 autoUpdateMode 时旧键不得覆盖它（新键是唯一事实来源）。
+    #[test]
+    fn legacy_auto_update_keys_do_not_override_existing_mode() {
+        let (dir, path) = temp_config("auto-update-both");
+        std::fs::write(&path, r#"{"autoUpdateMode":"install","autoCheckUpdate":true}"#).unwrap();
+        let (cfg, _) = config_load_and_merge(&path).unwrap();
+        assert_eq!(cfg["autoUpdateMode"], serde_json::json!("install"));
+        assert!(cfg.get("autoCheckUpdate").is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2974,7 +3058,13 @@ async fn update_download_file(
 /// 启动安装程序后自动退出当前应用，由安装程序接管后续流程
 #[tauri::command]
 async fn update_install_release(app: tauri::AppHandle, file_path: String) -> Result<(), String> {
-    let paths = AppPaths::new(&app)?;
+    update_install_release_impl(&app, file_path).await
+}
+
+/// 启动安装包并退出应用的实现。退出时的自动安装（auto_update_install_on_exit）
+/// 复用同一条路径，路径白名单才不会只在手动流程里生效。
+async fn update_install_release_impl(app: &tauri::AppHandle, file_path: String) -> Result<(), String> {
+    let paths = AppPaths::new(app)?;
 
     // 只允许执行「更新目录内」的安装包：该命令会 spawn 一个可执行文件，
     // 若不限制路径，页面内任意脚本都能借它执行任意程序。
@@ -2996,17 +3086,23 @@ async fn update_install_release(app: tauri::AppHandle, file_path: String) -> Res
 
     #[cfg(target_os = "windows")]
     {
-        let exe_path = path.to_string_lossy().to_string();
-        std::process::Command::new("cmd")
-            .arg("/c")
-            .arg("start")
-            .arg("")
-            .arg(&exe_path)
-            .spawn()
-            .map_err(|e| {
-                log::error!("启动安装程序失败: {}", e);
-                format!("启动安装程序失败: {}", e)
-            })?;
+        // 静默安装：更新是应用内发起的，不需要再弹一遍安装向导。
+        // NSIS 用 /S，MSI 用 msiexec /qn（UAC 提权框无法隐藏，那是系统行为）。
+        // 原先 `cmd /c start` 会完整显示安装包窗口。
+        let ext = path.extension().and_then(|e| e.to_str())
+            .unwrap_or("").to_ascii_lowercase();
+        let spawned = if ext == "msi" {
+            std::process::Command::new("msiexec.exe")
+                .arg("/i").arg(path)
+                .arg("/qn").arg("/norestart")
+                .spawn()
+        } else {
+            std::process::Command::new(path).arg("/S").spawn()
+        };
+        spawned.map_err(|e| {
+            log::error!("启动安装程序失败: {}", e);
+            format!("启动安装程序失败: {}", e)
+        })?;
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -3073,7 +3169,7 @@ async fn updater_prepare(app: tauri::AppHandle) -> Result<UpdaterInfo, String> {
 ///
 /// 不用两段式缓存 Update/bytes：Update 虽是 Send+Sync，但跨 command 持有它
 /// 会让「检查」与「安装」之间出现 manifest 漂移窗口；一段式把这个窗口压到最小。
-/// 已下载并存档的更新包。autoDownloadUpdate 开启时由 updater_download 填充，
+/// 已下载并存档的更新包。autoUpdateMode 为 download/install 时由 updater_download 填充，
 /// updater_install_stashed 取出安装 —— 这样「后台静默下载」与「重启安装」才能分开：
 /// 下载阶段验签通过后字节已在内存里，安装只是把已验证的字节交给 plugin。
 struct StashedUpdate {
@@ -3147,23 +3243,69 @@ async fn updater_download(app: tauri::AppHandle) -> Result<UpdaterInfo, String> 
 /// 调用方应回退到「点一次按钮走 updater_install_and_restart」的完整路径。
 #[tauri::command]
 async fn updater_install_stashed(app: tauri::AppHandle) -> Result<(), String> {
-    let stashed = updater_stash_slot()
+    updater_install_stashed_impl(true)?;
+    // install 内部结束进程（Windows quiet 模式安装器会自行收尾），到这里说明
+    // 安装器走的是「不退出」分支，主动重启以保证版本切换生效。
+    app.restart()
+}
+
+/// 取走已验签的更新包（没有则 None）。取走与安装之间不会再被别的调用抢到。
+fn updater_take_stashed() -> Result<Option<StashedUpdate>, String> {
+    Ok(updater_stash_slot()
         .lock()
         .map_err(|_| "更新包存档锁中毒")?
-        .take();
-    let stashed = stashed.ok_or_else(|| "没有已下载的更新包，请重新检查更新".to_string())?;
-    log::info!("[updater] 安装已下载的更新包: {}", stashed.version);
+        .take())
+}
+
+/// 安装一个已取出的更新包。
+///
+/// `restart_after_install` 决定安装器完成后是否把应用重新拉起来：
+/// 手动「立即安装」要拉起（true），退出应用时的自动安装不要（false）——
+/// 那时进程本就该结束，重新拉起会让用户关不掉应用。
+fn updater_install_taken(stashed: StashedUpdate, restart_after_install: bool) -> Result<(), String> {
+    log::info!("[updater] 安装已下载的更新包: {} (restart={})", stashed.version, restart_after_install);
     // install 只接受已验证的字节；签名校验发生在 download 阶段。
     stashed
         .update
+        .restart_after_install(restart_after_install)
         .install(stashed.bytes)
         .map_err(|e| {
             log::error!("[updater] 安装失败: {}", e);
             e.to_string()
-        })?;
-    // install 内部结束进程（Windows passive 模式安装器会自行收尾），到这里说明
-    // 安装器走的是「不退出」分支，主动重启以保证版本切换生效。
-    app.restart()
+        })
+}
+
+/// 取出并安装已验签的更新包。
+fn updater_install_stashed_impl(restart_after_install: bool) -> Result<(), String> {
+    let stashed = updater_take_stashed()?
+        .ok_or_else(|| "没有已下载的更新包，请重新检查更新".to_string())?;
+    updater_install_taken(stashed, restart_after_install)
+}
+
+/// 退出应用时的自动安装入口（`autoUpdateMode = install` 才由前端调用）。
+///
+/// 正式版构建才生效：预发布构建即使配置里残留 install 档位也直接拒绝。
+/// 优先安装 updater 已验签暂存的包；没有暂存时退回完整安装包路径。
+/// 返回 false 表示没有可安装的东西，正常关闭即可。
+#[tauri::command]
+async fn auto_update_install_on_exit(
+    app: tauri::AppHandle,
+    file_path: Option<String>,
+) -> Result<bool, String> {
+    if app_fetch_build_info().prerelease {
+        log::info!("[auto-update] 预发布构建不自动安装更新");
+        return Ok(false);
+    }
+    if let Some(stashed) = updater_take_stashed()? {
+        // 退出场景：安装器只替换文件，不再把应用拉起来。
+        updater_install_taken(stashed, false)?;
+        return Ok(true);
+    }
+    if let Some(path) = file_path {
+        update_install_release_impl(&app, path).await?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[tauri::command]
@@ -4908,6 +5050,7 @@ pub fn app_init_run() {
             updater_download,
             updater_install_stashed,
             updater_install_and_restart,
+            auto_update_install_on_exit,
             update_check_legacy_install,
             update_list_legacy_installs,
             legacy_cleanup_run,

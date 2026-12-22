@@ -178,11 +178,28 @@ const layout_methods = {
         // 放在这里会把刚挂上的观测掐掉。它随 close() 一起断开。
     },
 
+    /**
+     * 窗口尺寸变化是否仍在进行。
+     *
+     * 轻量 rAF 或 180ms 重量级防抖还挂着，就说明几何是瞬态：此时按新尺寸
+     * 栅格化的结果会在下一帧作废（页盒/缩放还在变）。渲染一律让路，
+     * 复用旧位图按 CSS 缩放显示；稳定后的重量级通道再统一重算与升清。
+     */
+    _dr_resize_in_progress() {
+        return this._resize_light_raf != null
+            || this._resize_heavy_timer != null
+            || this._resize_retry_timer != null;
+    },
+
     _on_reader_geometry_changed() {
         // 容器几何变化的统一入口：基准页宽缓存必须**同步**作废。
         // 轻量通道的 rAF 可能晚一帧，这一帧里 _dr_update_move_bound /
         // _resize_page_layout 仍会读到旧宽度。
         this._invalidate_base_width_cache();
+        // 缩略图后台预取在尺寸变化期间没有意义：页位置每帧都在动，预取窗口
+        // 立即作废，还会和 resize 的轻量重布局抢主线程（LoAF 实测 idle 回调
+        // 386ms）。停手后由正常的当前页变化重新武装。
+        this._cancel_sidebar_thumb_prefetch?.();
         // 预加载窗口的早退签名同样作废：页尺寸变了，同一窗口下的骨架网格
         // 可能已不匹配，必须重新走一遍差集/网格校验。
         this._dr_preload_sig = null;
@@ -194,7 +211,7 @@ const layout_methods = {
                 this._cached_container_rect = null;
                 // 包含块几何变了 → 橡皮擦提示的基准 rect 缓存作废，下一帧重新读取
                 this._eraser_hint_rect_cache = null;
-                if (this._page_positions) this._page_positions.stale = true;
+                this._invalidate_page_positions();
                 // 容器尺寸变了 → 移动边界几何（cw/vw/vh）随之失效。
                 // 此处是直接写 stale 而非走 _invalidate_page_positions，故单独置脏。
                 this._dr_mb_dom_dirty = true;
@@ -225,6 +242,8 @@ const layout_methods = {
         }
         this._sync_reader_overlay_size();
         this._handle_reader_resize();
+        // 尺寸已稳定：补上 resize 期间被挂起的自愈补扫（有界两轮，无空白即空转）。
+        this._dr_arm_blank_sweep?.();
     },
 
     _sync_reader_overlay_size() {

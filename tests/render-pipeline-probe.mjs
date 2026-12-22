@@ -1078,6 +1078,53 @@ try {
         host._worker.reply({ type: 'render-error', req: 1, cancelled: true });
         host._worker.reply({ type: 'render-done', req: 2, bitmap: new ImageBitmapMock(8, 8), width: 8, height: 8 });
     }
+    {
+        // 9i. has_document 是同步查询（不等待、不触发打开）：首帧据此决定
+        //     是等渲染线程解析，还是先让主线程把已经解析好的文档画出来。
+        const host = mkHost();
+        const pd = { _vpPdfUrl: 'http://127.0.0.1:9999/tok', _vpRangeChunk: 65536 };
+        eq('9.32 未打开时 has_document=false', host.has_document(pd), false);
+        const p = host.ensure_document(pd);
+        await settle(tick(), 'has-doc-post');
+        const openMsg = host._worker.posted.filter(x => x.msg.type === 'open').pop();
+        host._worker.reply({ type: 'opened', id: openMsg.msg.id });
+        const s = await settle(p, 'has-doc');
+        no_timeout(s, '9.33 has_document open settle');
+        eq('9.34 打开后 has_document=true', host.has_document(pd), true);
+        eq('9.35 其它文档仍为 false', host.has_document({ _vpPdfUrl: 'http://127.0.0.1:1/x' }), false);
+
+        // has_page_request：空白页补扫据此区分「慢慢画」与「承诺卡死」。
+        const pr = host.render(7, 800, 1);
+        await settle(tick(), 'req-post');
+        eq('9.36 排队/在途请求可查询', host.has_page_request(7), true);
+        eq('9.37 其它页查询为 false', host.has_page_request(8), false);
+        const rq = host._worker.posted.filter(x => x.msg.type === 'render').pop();
+        host._worker.reply({ type: 'render-done', req: rq.msg.req, bitmap: new ImageBitmapMock(8, 8), width: 8, height: 8 });
+        await settle(pr, 'req-done');
+        eq('9.38 完成后查询为 false', host.has_page_request(7), false);
+
+        host.close_document();
+        eq('9.39 close 后 has_document=false', host.has_document(pd), false);
+    }
+    {
+        // 9j. 旧请求晚到：不得取消更新的请求（否则新渲染被掐死 → 白屏）
+        const host = mkHost();
+        host._max_inflight = 0;   // 全部排队，不派发
+        const pNew = host.render(9, 800, 1, false, 0, { render_seq: 2 });
+        const pOld = host.render(9, 800, 1, false, 0, { render_seq: 1 });
+        const sOld = await settle(pOld, 'old-seq');
+        no_timeout(sOld, '9.40 旧请求 settle');
+        eq('9.41 旧请求按取消语义拒绝', sOld.e?.name, 'RenderingCancelledException');
+        eq('9.42 队列里只剩新请求', host._queue.length, 1);
+        eq('9.43 没有向 worker 发 cancel', host._worker.posted.some(x => x.msg.type === 'cancel'), false);
+        host._max_inflight = 2;
+        host._drain();
+        const disp = host._worker.posted.filter(x => x.msg.type === 'render').pop();
+        eq('9.44 派发的是新请求', disp.msg.pageNum, 9);
+        host._worker.reply({ type: 'render-done', req: disp.msg.req, bitmap: new ImageBitmapMock(8, 8), width: 8, height: 8 });
+        const sNew = await settle(pNew, 'new-seq');
+        no_timeout(sNew, '9.45 新请求 settle');
+    }
 } finally {
     delete globalThis.Worker;
 }

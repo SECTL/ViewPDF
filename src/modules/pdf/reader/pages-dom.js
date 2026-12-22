@@ -104,7 +104,12 @@ const pages_dom_methods = {
                 // 图片层（懒加载：data-src 替代 src）
                 const img = document.createElement('img');
                 img.alt = `第 ${page_data.page_num} 页`;
-                img.loading = 'lazy';
+                // 不用浏览器原生懒加载：本阅读器已经按挂载/虚拟化窗口决定
+                // 哪些页存在、什么时候写 src。再叠一层 loading="lazy" 会让
+                // Chromium 把离屏图片换成占位符并推迟 load 事件
+                // （[Intervention] Images loaded lazily…），缩放回来时异步重载，
+                // 期间就是白屏。我们只需要它立即按已写入的 src 解码。
+                img.loading = 'eager';
                 img.decoding = 'async';
                 if (page_data.image_url) {
                     img.dataset.src = page_data.image_url;
@@ -203,9 +208,10 @@ const pages_dom_methods = {
 
     // ====== 页面位置缓存（避免 _check_page_visibility 中反复读 offsetTop 触发布局） ======
 
-    /** 标记页面位置缓存为脏（页面尺寸变更后调用） */
+    /** 标记页面位置缓存为脏（页面尺寸变更后调用）。
+     *  缓存可能还没建（首次打开前）或已被换文档整体替换：空值不得抛错。 */
     _invalidate_page_positions() {
-        this._page_positions.stale = true;
+        if (this._page_positions) this._page_positions.stale = true;
         // 内容总高是移动边界几何的输入之一，布局重算后必须同步失效（见 _dr_update_move_bound）
         this._dr_mb_dom_dirty = true;
     },
@@ -492,6 +498,9 @@ const pages_dom_methods = {
     _unmount_page_element(page_index) {
         const pd = this.page_manager.pages_list[page_index];
         if (!pd?.page_element) return;
+        // 位图层的引用与整页位图不能跟着游离的 DOM 一起漏掉：
+        // 先释放，再卸载页元素。
+        this._dr_clear_display_bitmap(pd);
         if (pd.page_element.parentNode) {
             pd.page_element.parentNode.removeChild(pd.page_element);
         }
@@ -509,6 +518,12 @@ const pages_dom_methods = {
         const page_data = this.page_manager.pages_list[page_index];
         const page_el = page_data?.page_element;
         if (!page_el) return;
+
+        // 零拷贝层若已脱离页（卸载/重建后残留 active 标志），先作废：
+        // 否则成图守卫会认为这页已有内容，跳过重绘 → 黑屏。
+        if (page_data._dr_bmp_active && page_data._dr_bmp_canvas?.parentNode !== page_el) {
+            this._dr_clear_display_bitmap(page_data);
+        }
 
         page_el.classList.remove('virtualized');
         page_data.is_virtualized = false;
@@ -544,7 +559,8 @@ const pages_dom_methods = {
         if (!img) {
             img = document.createElement('img');
             img.alt = `第 ${page_data.page_num} 页`;
-            img.loading = 'lazy';
+            // eager：懒加载由本阅读器的挂载窗口负责（见 _spawn_page_element）
+            img.loading = 'eager';
             img.decoding = 'async';
             page_el.prepend(img);
             page_data._img_el = img;

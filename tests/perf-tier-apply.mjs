@@ -17,16 +17,20 @@ const exSrc = /const EXTREME_LOW_SPEC\s*=\s*\{[\s\S]*?\n\};/.exec(src);
 if (!exSrc) { console.error('FAIL  未找到 EXTREME_LOW_SPEC'); process.exit(1); }
 const E = new Function(exSrc[0] + ' return EXTREME_LOW_SPEC;')();
 
+// --- 聚合纹理预算上限（从源码解析） ---
+const TEXTURE_CAP = new Function('return ' +
+  /const TEXTURE_BUDGET_CAP_BYTES = ([^;]+);/.exec(src)[1] + ';')();
+
 // --- 抠出方法体，转成可调用函数 ---
 const m = /apply_perf_tier\s*\([^)]*\)\s*\{([\s\S]*?)\n    \}/.exec(src);
 if (!m) { console.error('FAIL  未找到 apply_perf_tier'); process.exit(1); }
-// 方法体现在还引用 highMemory 形参和两个预挂载常量（高内存模式），一并注入。
+// 方法体现在还引用 highMemory 形参和两个预挂载常量（高内存模式）与聚合纹理上限，一并注入。
 // window 也显式注入：开发者实验开关（__devL2BitmapCache / __devCanvasSpill）从它读取，
 // 传 undefined 就是「无 window」的零回归路径。
 const makeApply = (win) => new Function('window', 'RENDER_PERF_TIERS', 'RENDER_PERF_TIER_NAMES',
-  'PREMOUNT_NEAR_PAGES', 'HIGH_MEMORY_PRELOAD_MULT', 'EXTREME_LOW_SPEC',
+  'PREMOUNT_NEAR_PAGES', 'HIGH_MEMORY_PRELOAD_MULT', 'EXTREME_LOW_SPEC', 'TEXTURE_BUDGET_CAP_BYTES',
   'return function (tier, highMemory = false, extremeLow = false) {' + m[1] + '\n};')(
-  win, T, NAMES_ARR, 5, 3, E);
+  win, T, NAMES_ARR, 5, 3, E, TEXTURE_CAP);
 const apply = makeApply(undefined);
 const DEV_WIN = { __devL2BitmapCache: true, __devCanvasSpill: true };
 const applyDev = makeApply(DEV_WIN);
@@ -85,7 +89,9 @@ const mkReader = (is_open, poolLen) => {
 for (const tier of NAMES_ARR) {
   const r = mkReader(true, 3);
   apply.call(r, tier);
-  const wrong = Object.entries(FIELD).filter(([k, f]) => r[f] !== T[tier][k]).map(([k, f]) => k + '→' + f + '=' + r[f]);
+  // L2 只在高内存模式下启用：默认（未开高内存）预算为 0
+  const want = (k) => (k === 'bitmap_l2_bytes' ? 0 : T[tier][k]);
+  const wrong = Object.entries(FIELD).filter(([k, f]) => r[f] !== want(k)).map(([k, f]) => k + '→' + f + '=' + r[f]);
   eq(tier + ' 档把全部 ' + Object.keys(FIELD).length + ' 个参数落到实例字段', wrong.join(','), '');
   eq(tier + ' 档镜像字段同步', r.render_perf_tier, tier);
   eq(tier + ' 档：L2 默认关闭（开发者实验开关未开）', r._bitmap_l2_max_bytes, 0);
@@ -102,7 +108,16 @@ for (const tier of NAMES_ARR) {
 {
   const r = mkReader(true, 3);
   applyDev.call(r, 'balanced', true);   // 高内存模式同样放大
-  eq('L2 开关 + 高内存：L2 预算 = 档位值 × 3', r._bitmap_l2_max_bytes, T.balanced.bitmap_l2_bytes * 3);
+  // 合并后 apply_perf_tier 还有聚合纹理上限：四项字节预算 ×3 超过上限时按比例缩，
+  // 期望值必须按最终源码重算（cap_scale 与 dev-high-pressure.mjs 同口径）。
+  const cap_scale = (src, mul) => {
+    const sum = ['bitmap_cache_bytes', 'bitmap_l2_bytes', 'display_canvas_pool_bytes', 'canvas_budget_bytes']
+      .reduce((a, k) => a + src[k] * mul, 0);
+    return sum > TEXTURE_CAP ? TEXTURE_CAP / sum : 1;
+  };
+  const shm = cap_scale(T.balanced, 3);
+  eq('L2 开关 + 高内存：L2 预算 = 档位值 × 3 × 聚合缩放', r._bitmap_l2_max_bytes,
+    Math.floor(T.balanced.bitmap_l2_bytes * 3 * shm));
   eq('冷备开关 + 高内存：冷备上限 = 档位值 × 3', r._display_canvas_spill_max_bytes,
     T.balanced.display_canvas_spill_bytes * 3);
 }
@@ -255,9 +270,10 @@ for (const tier of NAMES_ARR) {
   apply.call(r, tier, false, false);
   eq(tier + ' 开关关闭：_extreme_low_spec 为 false', r._extreme_low_spec, false);
   eq(tier + ' 开关关闭：_high_memory_mode 为 false', r._high_memory_mode, false);
+  const want = (k) => (k === 'bitmap_l2_bytes' ? 0 : T[tier][k]);
   const wrong = Object.entries(FIELD)
-    .filter(([k, f]) => r[f] !== T[tier][k]).map(([k, f]) => k + '→' + f + '=' + r[f]);
-  eq(tier + ' 开关关闭：全部字段等于档位原值（零回归）', wrong.join(','), '');
+    .filter(([k, f]) => r[f] !== want(k)).map(([k, f]) => k + '→' + f + '=' + r[f]);
+  eq(tier + ' 开关关闭：全部字段等于档位原值（零回归，L2 关闭）', wrong.join(','), '');
   eq(tier + ' 开关关闭：预挂载页数等于常量', r._premount_near_pages, 5);
 }
 {

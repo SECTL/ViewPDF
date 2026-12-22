@@ -203,11 +203,64 @@ const MUTATIONS = [
     to: `            /* never started */`,
   },
   {
-    label: 'settings panel forgets the auto-download preference',
-    expect: 'settings panel persists autoDownloadUpdate',
+    label: 'settings panel forgets the auto-update preference',
+    expect: 'settings panel persists autoUpdateMode',
     file: FILES.settings,
-    from: `        const payload = { autoDownloadUpdate: downloading };`,
-    to: `        const payload = { autoDownloadUpdated: downloading };`,
+    from: `                await settings_save_all_local({ autoUpdateMode: option.dataset.value });`,
+    to: `                await settings_save_all_local({ autoUpdateMode: 'off' });`,
+  },
+  {
+    label: 'close flow never installs the ready update',
+    expect: 'close flow installs a ready update on exit',
+    file: FILES.init,
+    from: `                await window.autoUpdate?.install_on_exit?.();`,
+    to: `                /* skipped */`,
+  },
+  {
+    label: 'on-exit install ignores the mode (download-only installs too)',
+    expect: 'download mode never installs on exit',
+    file: FILES.ctrl,
+    from: `        if (mode !== 'install' || phase !== 'ready' || !filePath) return false;`,
+    to: `        if (phase !== 'ready' || !filePath) return false;`,
+  },
+  {
+    label: 'on-exit install failure is reported as success',
+    expect: 'install failure is swallowed',
+    file: FILES.ctrl,
+    from: `            console.warn('[auto-update] 退出时安装失败，继续关闭:', e);
+            return false;`,
+    to: `            console.warn('[auto-update] 退出时安装失败，继续关闭:', e);
+            return true;`,
+  },
+  {
+    label: 'on-exit install restarts the app',
+    expect: 'on-exit install never restarts the app',
+    file: FILES.lib,
+    from: `        updater_install_taken(stashed, false)?;`,
+    to: `        updater_install_taken(stashed, true)?;`,
+  },
+  {
+    label: 'on-exit install no longer refuses prerelease builds',
+    expect: 'on-exit install refuses prerelease builds',
+    file: FILES.lib,
+    from: `        log::info!("[auto-update] 预发布构建不自动安装更新");
+        return Ok(false);`,
+    to: `        log::info!("[auto-update] 预发布构建不自动安装更新");
+        return Ok(true);`,
+  },
+  {
+    label: 'Rust default auto-update mode is not off',
+    expect: 'Rust default autoUpdateMode is off',
+    file: FILES.lib,
+    from: `"autoUpdateMode": "off",`,
+    to: `"autoUpdateMode": "install",`,
+  },
+  {
+    label: 'unknown auto-update mode is treated as enabled',
+    expect: 'unknown mode falls back to off',
+    file: FILES.ctrl,
+    from: `    return AUTO_UPDATE_MODES.includes(value) ? value : 'off';`,
+    to: `    return value;`,
   },
   {
     // behaviour mutation, not an export removal: removing the export makes the

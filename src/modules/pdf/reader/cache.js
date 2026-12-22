@@ -137,6 +137,25 @@ const cache_methods = {
         if (canvas.height) canvas.height = 0;
     },
 
+    /**
+     * 抹掉池化画布上的旧像素。
+     *
+     * 池化画布保留着上一页的整页内容；取用后它会先挂到新页面上，异步渲染完成
+     * 前用户看到的就是别的页面的图（"错用其他页面内容"的闪现）。fillRect 不重
+     * 分配 backing store，成本远低于一次 ~200ms 的重分配；白底与 PDF 纸张一致
+     * （alpha:false 下 clearRect 是黑色，更突兀）。
+     */
+    _wipe_display_canvas(c) {
+        if (!c || !(c.width > 0) || !(c.height > 0)) return;
+        try {
+            const g = c.getContext('2d', { alpha: false });
+            if (!g || typeof g.fillRect !== 'function') return;
+            g.setTransform(1, 0, 0, 1, 0, 0);
+            g.fillStyle = '#ffffff';
+            g.fillRect(0, 0, c.width, c.height);
+        } catch (_) { /* 取不到上下文：保持旧行为 */ }
+    },
+
     /** 取一块已按 (w,h) 分配好 backing store 的显示画布；复用时绝不重赋
      *  width/height——那会重新分配，正是要消掉的开销。池空才新建（唯一一次分配）。 */
     _acquire_display_canvas(w, h) {
@@ -153,6 +172,7 @@ const cache_methods = {
                 // 旧路径会再插一块白底画布盖住真正的内容。
                 c.className = 'doc-reader-pdf-canvas';
                 c.style.background = '';
+                this._wipe_display_canvas(c);
                 return c;
             }
         }
@@ -165,6 +185,7 @@ const cache_methods = {
             s.__pooled = false;
             s.className = 'doc-reader-pdf-canvas';
             s.style.background = '';
+            this._wipe_display_canvas(s);
             return s;
         }
         const c = document.createElement('canvas');
@@ -406,6 +427,8 @@ const cache_methods = {
             this._enforce_canvas_budget();
             this._bitmap_l2_trim_under_pressure();
         }
+        // 聚合纹理压力：90% 起清理过时缓存，清理后仍超上限才关缓存（内部节流）。
+        this._check_texture_pressure?.();
     },
 
     _bitmap_cache_delete(page_index) {
@@ -640,6 +663,9 @@ const cache_methods = {
      */
     _bitmap_l2_capture(page_index, entry) {
         if (!(this._bitmap_l2_max_bytes > 0)) return;
+        // 连续滑动/缩放期间不编码（与留档同口径）：PNG 编码是主线程 CPU，
+        // 运动帧优先给渲染。翻页动画例外（动画中主线程空闲，回翻很常见）。
+        if (this._dr_motion_active?.() === true && this._dr_flip_anim_timer == null) return;
         if (!entry || entry.placeholder) return;   // 0.5x 占位不值得进 L2（回贴也只是糊图）
         // 只收用户真正看过的页：从未上屏的预渲染页被驱逐后会在接近时重新预渲染，
         // 压缩副本没有消费者；而看过的页正是回翻的目标（也是淘汰时优先保住的）。
@@ -923,7 +949,8 @@ const cache_methods = {
      */
     _archive_page_bitmap(page_index) {
         const page_data = this.page_manager.pages_list[page_index];
-        const canvas = page_data?.pdf_canvas;
+        // 零拷贝显示生效时内容在位图画布上，2D 画布已被让出（width=0）。
+        const canvas = page_data?._dr_bmp_active ? page_data._dr_bmp_canvas : page_data?.pdf_canvas;
         if (!canvas || !(canvas.width > 0) || !(canvas.height > 0)) return;
         if (!(page_data.pdf_render_css_width > 0) || !(page_data.pdf_render_dpr > 0)) return;
         // 只在缓存里已有**不低于**当前密度的条目时跳过：同宽的 0.5x 占位条目
@@ -985,6 +1012,11 @@ const cache_methods = {
     _release_pdf_page_render(page_index) {
         const page_data = this.page_manager.pages_list[page_index];
         if (!page_data) return;
+        // 延迟释放定时器必须撤销：否则它会在画布已归还之后再触发一次。
+        if (page_data._canvas_release_timer) {
+            clearTimeout(page_data._canvas_release_timer);
+            page_data._canvas_release_timer = null;
+        }
 
         // 实验性分层管线：卸载页时统一释放（旧栅格逻辑不感知其内部状态）
         this._hybrid?.release(page_data);
@@ -1006,6 +1038,10 @@ const cache_methods = {
             page_data._dr_render_worker_active = false;
         }
 
+        // 零拷贝显示层与 2D 画布同生命周期：先清位图并复位标志，
+        // 避免已卸载页的画布继续持有整页纹理。
+        this._dr_clear_display_bitmap(page_data);
+
         // 位图留档只在 _on_page_hidden 做一次（画布仍挂着内容、尚未还池）。
         // 这里不再重复调用：离开视口的页 pdf_canvas 早已置 null，重复调用
         // 只会白走一遍无效守卫；预渲染页的留档由它自己的路径负责。
@@ -1025,6 +1061,7 @@ const cache_methods = {
             }
         }
         page_data.pdf_canvas = null;
+        page_data._dr_canvas_painted = false;
         page_data.pdf_render_css_width = 0;
         // 关键：必须清空渲染守卫 promise，否则页面被虚拟化卸载后重建时，
         // _render_pdf_page_direct 会因 pdf_render_promise 残留（truthy）而直接

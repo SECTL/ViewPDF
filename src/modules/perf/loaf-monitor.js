@@ -139,6 +139,32 @@
                 // （采样器不常驻，见 __raf_probe_start 处注释：常驻 rAF 循环会让
                 //   应用永远无法空闲，实测把 GpuVSyncThread 顶到 99.8% 占用。）
                 try { window.__raf_probe_start && window.__raf_probe_start(); } catch (_) {}
+                // rIC 归因：LoAF 只显示 user-callback:IdleRequestCallback@loaf-monitor.js
+                //（包装函数的位置）。async 回调的耗时在微任务续体里，同步计时量不到，
+                // 所以用调度环按时间就近匹配，把真正的调度方直接拼进这一行。
+                // 只有 rIC 本身够长才标注：一个 8ms 的 idle 回调也会出现在 scripts
+                // 里，把整条 GPU 长帧记到它头上是误导。匹配到的环条目无论是否
+                // 显示都消费掉，下一帧不该再匹配到它。
+                var ric_info = '';
+                try {
+                    var ric_ms = 0;
+                    (e.scripts || []).forEach(function (s) {
+                        if (s.invokerType === 'user-callback' && s.invoker === 'IdleRequestCallback') {
+                            ric_ms = Math.max(ric_ms, Number(s.duration) || 0);
+                        }
+                    });
+                    var ring = window.__ric_sched;
+                    if (ring && ring.length) {
+                        var best = null;
+                        for (var k = 0; k < ring.length; k++) {
+                            if (ring[k].at <= e.startTime + 100) best = ring[k];
+                        }
+                        if (best) {
+                            if (ric_ms > 50) ric_info = ' rIC调度方: ' + best.caller;
+                            window.__ric_sched = ring.filter(function (x) { return x.at > best.at; });
+                        }
+                    }
+                } catch (_) {}
                 console.warn(
                     '[LoAF] 长帧 ' + rec.dur + 'ms' +
                     ' (script=' + rec.script +
@@ -148,7 +174,7 @@
                     (ts_missing ? ' ⚠时间戳缺失 rs=' + rec.rs + ' sls=' + rec.sls : '') + ')' +
                     (heap ? ' 堆' + heap : '') +
                     raf_info +
-                    ' top: ' + top
+                    ' top: ' + top + ric_info
                 );
             }
         });
@@ -235,6 +261,68 @@
         // 与「应用没卡」无法区分，排查时会把仪器故障误判成没有问题。
         try { window.__loaf_active = false; } catch (_) {}
     }
+
+    // ===== 压力模式下的 idle 回调归因 =====
+    // idle 回调没有硬性执行上限：一个忘了看 deadline 的循环能独占主线程数秒，
+    // 而 LoAF 只能记到 user-callback:IdleRequestCallback，指不出是谁。
+    // 只在高压模式（设备像素系数 > 1）生效：调度时记下调用栈，回调超过
+    // 100ms 就把栈打出来。系数为 1 时只多一次透传调用。
+    function _pressure_on() {
+        try {
+            var rc = window.ResolutionController;
+            var f = (rc && typeof rc.device_pixel_factor === 'function')
+                ? rc.device_pixel_factor() : 1;
+            return f > 1;
+        } catch (_) {
+            return false;
+        }
+    }
+
+    /** 栈里第一个不属于本文件的帧 = 真正的调度方 */
+    function _first_caller(stack) {
+        try {
+            var lines = String(stack || '').split('\n');
+            for (var i = 1; i < lines.length; i++) {
+                if (lines[i].indexOf('loaf-monitor') !== -1) continue;
+                return lines[i].trim();
+            }
+        } catch (_) {}
+        return '';
+    }
+
+    try {
+        var _orig_ric = window.requestIdleCallback;
+        if (typeof _orig_ric === 'function') {
+            window.requestIdleCallback = function (cb, opts) {
+                if (typeof cb !== 'function' || !_pressure_on()) {
+                    return _orig_ric.call(this, cb, opts);
+                }
+                var stack = '';
+                try { stack = (new Error()).stack || ''; } catch (_) {}
+                var caller = _first_caller(stack);
+                // 调度记录进环：rIC 回调如果是 async，耗时在微任务续体里，
+                // 同步计时量不到；LoAF 报告按时间就近匹配这个环，把调度方
+                // 直接拼进它自己那行长帧日志里。
+                try {
+                    var ring = window.__ric_sched || (window.__ric_sched = []);
+                    ring.push({ at: performance.now(), caller: caller });
+                    if (ring.length > 16) ring.shift();
+                } catch (_) {}
+                return _orig_ric.call(this, function (deadline) {
+                    var t0 = performance.now();
+                    try {
+                        return cb(deadline);
+                    } finally {
+                        var ms = performance.now() - t0;
+                        if (ms > 100) {
+                            console.warn('[LoAF][rIC] ' + Math.round(ms) + 'ms <- ' +
+                                (caller || '(未知调用方)') + '\n' + stack);
+                        }
+                    }
+                }, opts);
+            };
+        }
+    } catch (_) { /* 纯观测：失败静默 */ }
 
     /** GPU renderer 一次性探测（懒触发：首条长帧时才建 WebGL 上下文）
      *  ⚠️ 绝不只依赖懒触发（2026-10-02 修）：原先只在「观察到 >=300ms 的 LoAF

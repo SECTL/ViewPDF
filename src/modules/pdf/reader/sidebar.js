@@ -5,7 +5,7 @@
  * 安装到 DocumentReaderManager.prototype 上，this 语义与拆分前一致。
  */
 import { create_outline_controller } from '../outline.js';
-import { SIDEBAR_THUMB_MAX_W, SIDEBAR_ITEM_CONTENT_W, SIDEBAR_ITEM_GAP, SIDEBAR_ITEM_MIN_H, SIDEBAR_ITEM_MAX_H, SIDEBAR_ITEM_DEFAULT_ASPECT } from './constants.js';
+import { SIDEBAR_THUMB_MAX_W, SIDEBAR_ITEM_CONTENT_W, SIDEBAR_ITEM_GAP, SIDEBAR_ITEM_MIN_H, SIDEBAR_ITEM_MAX_H, SIDEBAR_ITEM_DEFAULT_ASPECT, SIDEBAR_THUMB_REUSE_MAX_AREA_RATIO } from './constants.js';
 
 /**
  * 高清缩略图的倍率区间。
@@ -779,8 +779,9 @@ const sidebar_methods = {
         if (this.page_manager.pages_list[it.page_index] !== it.page) return true;
         if (this._sidebar_thumbnail_cache.has(it.page_index)) return true;
         if (it.prefetch) {
-            return !!(this._sidebar_prefetch_window &&
-                !this._sidebar_prefetch_window.has(it.page_index));
+            // 无窗口 = 预取已被手势/关闭取消（见 drain 的让出点），一律视为失效
+            return !this._sidebar_prefetch_window ||
+                !this._sidebar_prefetch_window.has(it.page_index);
         }
         const root = this._sidebar_thumb_root;
         const in_root = (img) => !root || !root.isConnected || root.contains(img);
@@ -887,9 +888,16 @@ const sidebar_methods = {
                 // 把主线程占满（用户输入/翻页始终优先）。在用户可见的加载路径上
                 // 不加这段，避免给正常缩略图显示增加延迟。
                 if (item.prefetch && this._sidebar_thumb_queue.length > 0) {
-                    await new Promise(r => window.requestIdleCallback
-                        ? window.requestIdleCallback(r, { timeout: 50 })
-                        : setTimeout(r, 0));
+                    // 手势期不再继续预取：窗口已随 active 移动，剩余预取项作废，
+                    // 交给 prune 摘掉；手势结束后重新调度。
+                    if (this._dr_renders_paused?.()) {
+                        this._sidebar_prefetch_window = null;
+                        this._sidebar_thumb_prune();
+                    } else {
+                        await new Promise(r => window.requestIdleCallback
+                            ? window.requestIdleCallback(r, { timeout: 50 })
+                            : setTimeout(r, 0));
+                    }
                 }
             }
         } finally {
@@ -924,8 +932,9 @@ const sidebar_methods = {
         // 放在最前面：无论侧边栏开没开、预取是否被让路，保留规则都要生效。
         this._sidebar_thumb_archive_prune();
         if (!this.is_open || this._sidebar_prefetch_idle !== null) return;
-        // 正文正在渲染（滑动/惯性/连点/可见页在途）：缩略图是后台优化，先让路。
-        // 让路不是永久停手：_sidebar_prefetch_retry 会在忙完后重新排队。
+        // 正文正在渲染（滑动/惯性/连点/可见页在途）或窗口尺寸变化中：缩略图是
+        // 后台优化，先让路。让路不是永久停手：_sidebar_prefetch_retry 会在忙完后
+        // 重新排队。
         if (this._sidebar_prefetch_should_yield()) { this._sidebar_prefetch_retry(); return; }
         if (document.getElementById('drPageSidebar')) return; // 已打开：交给正常加载流程
         const run = () => {
@@ -945,12 +954,15 @@ const sidebar_methods = {
      * 另外只要还有可见页的渲染在途，也不插队。
      *
      * 此前只挡了连点翻页：滑动期间照样预取，正好与可见页的首帧争主线程。
-     * 可见页扫描放最后：运动期的前两条已经短路，静止时才做 O(页数) 的检查。
+     * 可见页扫描放最后：运动期的前几条已经短路，静止时才做 O(页数) 的检查。
      */
     _sidebar_prefetch_should_yield() {
         if (this._dr_renders_paused()) return true;
         if (this._dr_momentum_active === true) return true;
         if (this._dr_flipping_rapidly()) return true;
+        // 窗口尺寸变化中：几何与页位置每帧都在变，预取窗口立即作废，
+        // 且 resize 的轻量通道本身就在跑全量可见性扫描（LoAF 实测）。
+        if (this._resize_heavy_timer != null) return true;
         const pages = this.page_manager?.pages_list;
         if (pages) {
             for (let i = 0; i < pages.length; i++) {
@@ -983,6 +995,10 @@ const sidebar_methods = {
 
     _pump_sidebar_thumb_prefetch() {
         if (!this.is_open || document.getElementById('drPageSidebar')) return;
+        // idle 回调可能在手势开始后才执行：调度时是空闲，执行时不是了。
+        if (this._dr_renders_paused?.()) return;
+        // 同 _schedule：idle 可能在 resize 开始后才触发，这一轮直接放弃。
+        if (this._resize_heavy_timer != null) return;
         // 后台预取只在渲染线程可用时做：没有 worker 时宁可不预取，
         // 也不把缩略图栅格化压到主线程上（那会挤占正常操作）。
         if (!this._render_host?.available) return;
@@ -1361,6 +1377,15 @@ const sidebar_methods = {
         const { canvas_w, canvas_h } = this._sidebar_thumb_canvas_size(css_w, aspect);
         // 不放大：源位图必须覆盖目标画布，否则缩略图比矢量渲染更糊。
         if (!(bitmap.width >= canvas_w) || !(bitmap.height >= canvas_h)) return null;
+        // 上界：源位图远大于目标时，复用并不便宜。高质量下采样要对整张源图
+        // 生成 mipmap，成本 ∝ 源像素；目标只有十几万像素，直接矢量渲染的
+        // 成本与源分辨率无关。8K 整页（≈95M px）是目标的近千倍，一次复用
+        // 就能把 idle 回调拉到数秒（LoAF 实测）。超过面积上限就放弃复用，
+        // 返回 null 让调用方走重渲染链路。
+        if (bitmap.width * bitmap.height >
+            canvas_w * canvas_h * SIDEBAR_THUMB_REUSE_MAX_AREA_RATIO) {
+            return null;
+        }
         thumb_el.width = canvas_w;
         thumb_el.height = canvas_h;
         thumb_el.style.width = '100%';

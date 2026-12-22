@@ -27,6 +27,7 @@
                 // Wave 1: independent modules in parallel
                 await Promise.all([
                     import('./themes/theme.js'),
+                    import('./modules/canvas/pen-feel.js'),
                     import('./modules/canvas/batch-draw.js'),
                     import('./modules/canvas/pen_tessellator.js'),
                     import('./modules/canvas/tile-renderer.js'),

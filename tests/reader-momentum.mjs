@@ -20,13 +20,22 @@ const eq = (label, got, want) => {
 function ok(label, got) { eq(label, !!got, true); }
 
 // 从真实源码抠出方法体，保留 this 语义
+// 惯性阻力表：模块级常量，切出的方法体拿不到作用域，必须显式注入
+const frictionSrc = /const DR_MOMENTUM_FRICTION = \{([^}]+)\};/.exec(SRC);
+if (!frictionSrc) { console.error('FAIL  未找到 DR_MOMENTUM_FRICTION'); process.exit(1); }
+const DR_MOMENTUM_FRICTION = new Function('return {' + frictionSrc[1] + '};')();
+
 const methods = {};
 for (const name of ['_dr_update_move_bound', '_dr_update_canvas_position',
   '_dr_start_momentum', '_dr_momentum_tick', '_dr_snap_deferred_motion',
   '_dr_set_zooming', '_dr_finish_zooming', '_dr_finish_zooming_now', '_dr_abort_gesture']) {
   const m = new RegExp('(?:^|\\n)\\s*' + name + '\\s*\\([^)]*\\)\\s*\\{([\\s\\S]*?)\\n    \\}').exec(SRC);
   if (!m) { console.error('FAIL  未找到方法 ' + name); process.exit(1); }
-  methods[name] = new Function(m[1]);
+  // tick 需要模块级阻力表：用闭包捕获它，而不是 bind（bind 会锁死 this，
+  // 而调用方是把方法挂回 self 上以方法形式调用的）。
+  methods[name] = name === '_dr_momentum_tick'
+    ? new Function('DR_MOMENTUM_FRICTION', 'return function () {\n' + m[1] + '\n};')(DR_MOMENTUM_FRICTION)
+    : new Function(m[1]);
 }
 
 // ---- 可控时钟 ----
@@ -443,6 +452,21 @@ ok('inputDown 接线：调用了 _dr_snap_deferred_motion',
     globalThis.setTimeout = realSet;
     globalThis.clearTimeout = realClear;
   }
+}
+
+// ---- 惯性速率四档：映射与 UI 一一对应，阻力随档位单调减小 ----
+{
+  eq('四档齐全', Object.keys(DR_MOMENTUM_FRICTION).join(','), 'slow,normal,fast,ultra');
+  ok('阻力随档位单调减小（档位越高滑得越远）',
+    DR_MOMENTUM_FRICTION.slow < DR_MOMENTUM_FRICTION.normal &&
+    DR_MOMENTUM_FRICTION.normal < DR_MOMENTUM_FRICTION.fast &&
+    DR_MOMENTUM_FRICTION.fast < DR_MOMENTUM_FRICTION.ultra);
+  eq('默认档位与历史值一致', DR_MOMENTUM_FRICTION.normal, 0.94);
+  const mainSrc = fs.readFileSync('src/main.js', 'utf8');
+  ok('DRAW_CONFIG 有默认档位', /momentumLevel: 'normal'/.test(mainSrc));
+  const panel = fs.readFileSync('src/modules/settings/settings-panel.js', 'utf8');
+  ok('设置页四个档位与映射键一一对应',
+    Object.keys(DR_MOMENTUM_FRICTION).every((k) => panel.includes('data-value="' + k + '"')));
 }
 
 console.log('');

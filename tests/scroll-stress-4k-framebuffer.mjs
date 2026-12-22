@@ -198,7 +198,12 @@ function make_canvas(env, role = 'page') {
         removeChild(x) { if (x) x.parentNode = null; return x; },
         replaceChild(n, o) { n.parentNode = c; if (o) o.parentNode = null; return o; },
         addEventListener() {}, removeEventListener() {},
-        getContext() { return c._ctx || (c._ctx = make_ctx(env, c)); },
+        // 本探针的画布是 2D 上下文：其它上下文类型如实返回 null，
+        // 否则 Proxy 的「未知方法一律无操作」会把 bitmaprenderer 也伪装成可用。
+        getContext(kind) {
+            if (kind && kind !== '2d') return null;
+            return c._ctx || (c._ctx = make_ctx(env, c));
+        },
         getBoundingClientRect() {
             const ww = parseFloat(c.style.width) || c.width || 0;
             const hh = parseFloat(c.style.height) || c.height || 0;
@@ -621,6 +626,9 @@ function make_world(env, opts = {}) {
 
     // 初始化（与 framebuffer-stress-8k-reader 同一字段集）
     reader.apply_perf_tier('balanced');
+    // L2 现在只在高内存模式下启用；本探针专门验证 L2 编解码与峰值，
+    // 单独把它打开到旧默认值（48MB），其余预算保持 balanced 基线。
+    reader._bitmap_l2_max_bytes = 48 * 1024 * 1024;
     reader._dr_last_move_time = env.now - 10;
     reader._prerender_enabled = true;
     reader._open_prerender_locked = false;
@@ -827,6 +835,9 @@ async function main() {
         const offBefore = env.offscreens;
         r._dr_mark_render_gesture();          // 仍在手势窗口内
         ok('前提：此刻处于手势暂停窗口', r._dr_renders_paused());
+        // L2 门控看的是 _dr_motion_active（连续运动），不是 _dr_renders_paused：
+        // 前提不成立时下面的“运动期不编码”断言永远绿，变异也就永远抓不到。
+        ok('前提：此刻处于连续运动中', r._dr_motion_active() === true);
         const seed1 = small();
         r._bitmap_l2_capture(near + 1, {
             bitmap: seed1, css_w: BASE_W, dpr: 1, placeholder: false, seen: true,
@@ -862,6 +873,22 @@ async function main() {
         sub.close();
         await env.advance(20);
         eq('亚 1x 位图不进 L2（回访参数必然不匹配）', env.offscreens, offBeforeSub);
+
+        // 两道门控分别保护，避免只测到其中一道：
+        // 1) 惯性期：motion_active=true 但手势暂停窗口已过期（paused=false）。
+        r._render_pause_until = 0;
+        r._dr_momentum_active = true;
+        ok('前提：惯性期 renders_paused=false 但 motion=true',
+            !r._dr_renders_paused() && r._dr_motion_active() === true);
+        const offMomentum = env.offscreens;
+        const seedM = small();
+        r._bitmap_l2_capture(near + 4, {
+            bitmap: seedM, css_w: BASE_W, dpr: 1, placeholder: false, seen: true,
+        });
+        seedM.close();
+        await env.advance(20);
+        eq('惯性期同样不发起 L2 编码（按 motion 判定）', env.offscreens, offMomentum);
+        r._dr_momentum_active = false;
     }
     const peakAt60 = {
         total: meter.peakTotal,

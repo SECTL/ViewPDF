@@ -56,14 +56,14 @@ class ResolutionController {
         this._dprWatcher = null;
 
         // ===== 开发者模式「高压模式」（settings.devHighPressureMode）=====
-        // 在 1080p 窗口上模拟 4K 设备像素负载：两个开关同时为 true 时，
-        // 设备像素系数为 2（见 device_pixel_factor）。它只乘**设备像素量**
-        // （页位图宽高、瓦片 backing、覆盖层 backing 与各项字节预算），
-        // 绝不参与 CSS 布局几何（页盒尺寸、页位置、滚动范围、落点）。
+        // 在 1080p 窗口上模拟 8K 设备像素负载：两个开关同时为 true 时，
+        // 设备像素系数为 4（1920×1080 × 4 = 7680×4320，见 device_pixel_factor）。
+        // 它只乘**设备像素量**（页位图宽高、瓦片 backing、覆盖层 backing 与各项
+        // 字节预算），绝不参与 CSS 布局几何（页盒尺寸、页位置、滚动范围、落点）。
         // 开关关闭时系数恒为 1，所有 calc_* 与预算逐项等于旧值。
         this._developer_mode = false;
         this._dev_high_pressure = false;
-        this._DEV_PRESSURE_FACTOR = 2;
+        this._DEV_PRESSURE_FACTOR = 4;
     }
 
     /**

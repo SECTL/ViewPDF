@@ -1009,6 +1009,13 @@ function make_tile_canvas(c) {
     const canvas = {
         __rec: rec,
         style: {}, className: '', parentNode: null,
+        // destroy() 通过 el.remove() 清空 DOM：必须真的从父节点摘掉自己，
+        // 否则 wrapper.children 永远不收敛（同一实例复用路径的闩锁断言）。
+        remove() {
+            const p = this.parentNode;
+            if (p?.removeChild) p.removeChild(this);
+            else this.parentNode = null;
+        },
         get width() { return rec.w; },
         set width(v) { rec.sizeWrites++; v = Math.max(0, Math.floor(Number(v) || 0)); if (v !== rec.w) { rec.w = v; c.reallocs++; } },
         get height() { return rec.h; },

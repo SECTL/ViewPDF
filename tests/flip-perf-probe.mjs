@@ -749,6 +749,10 @@ const ReaderClass = new Function('window', 'document', 'performance', 'requestAn
  * 固定场景
  * ════════════════════════════════════════════════════════════════════════ */
 const reader = new ReaderClass();
+// 本探针用虚拟时钟快进整段时间：有界等待的超时逃生会在这里被误触发
+// （大量 RenderTimeoutError → 重试 → 重复栅格化），而超时语义本身由
+// reader-blank-page 的 F3 用真实定时器覆盖。这里关闭它。
+reader._render_wait_max_ms = Number.MAX_SAFE_INTEGER;
 
 const container = makeElement('div');
 {

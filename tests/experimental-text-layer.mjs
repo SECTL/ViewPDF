@@ -432,6 +432,10 @@ console.log('\n=== 4. 设置接线 / CSS / i18n ===');
     const panel = read('src/modules/settings/settings-panel.js');
     ok('设置面板有手动开关', /id="experimentalTextLayerToggle"/.test(panel));
     ok('标签带 i18n key', /data-i18n="settings\.experimentalTextLayer"/.test(panel));
+    // 已去掉「实验性」徽章：功能本身还在，但标签不再标注。
+    const tlItemAt = panel.indexOf('id="experimentalTextLayerItem"');
+    const tlItem = tlItemAt >= 0 ? panel.slice(tlItemAt, tlItemAt + 600) : '';
+    ok('标签不再标注实验性', tlItem.length > 0 && !tlItem.includes('sp-exp-badge'));
     const sjs = strip(read('src/modules/settings/settings.js'));
     ok('回显用 === true', /experimentalTextLayerToggle\.checked\s*=\s*settings\.experimentalTextLayer\s*===\s*true/.test(sjs));
     ok('保存同一 key', /settings_save_all_local\(\{\s*experimentalTextLayer:\s*experimentalTextLayerToggle\.checked\s*\}\)/.test(sjs));
@@ -453,9 +457,8 @@ console.log('\n=== 4. 设置接线 / CSS / i18n ===');
         ok(`${f} 标签与提示齐全`,
             typeof j.settings?.experimentalTextLayer === 'string' &&
             typeof j.settings?.experimentalTextLayerHint === 'string' &&
-            typeof j.settings?.experimentalBadge === 'string' &&
             j.settings.experimentalTextLayer.length > 0 &&
-            /实验|實驗|Experimental|Experimentell|Expérimental|実験的|실험적|Эксперимент/.test(j.settings.experimentalBadge));
+            j.settings.experimentalTextLayerHint.length > 0);
     }
 }
 

@@ -196,17 +196,42 @@ const input_methods = {
             const dx = x - this.last_x;
             const dy = y - this.last_y;
 
-            if (dx * dx + dy * dy > 1) {
-                this._save_stroke_point(this.last_x, this.last_y, x, y, this.current_pressure);
-                if (this.batch_draw) {
-                    // draw 仅绘制到 overlay，无需 tile_renderer；erase 仍需 tile 命中计算
-                    if (this.cached_draw_type === 'draw' || page_data.tile_renderer) {
-                    this.batch_draw.batch_draw_create_command(
-                        this.cached_draw_type, this.last_x, this.last_y, x, y,
-                        this.cached_draw_color, this.cached_draw_line_width
-                    );
+            const dist2 = dx * dx + dy * dy;
+            if (dist2 > 1) {
+                // 快速移动时相邻采样点可能隔几十像素：只连两点会画成一段一段的
+                // 长胶囊。按屏幕约 3px 的步长细分（上限 _STROKE_INTERP_MAX），
+                // 压力在两端之间线性插值。轨迹形状不变，只让圆角连接与逐段宽度
+                // 连续；点数与命令数同步增加，storedWidths 的长度契约不受影响。
+                const dist = Math.sqrt(dist2);
+                const step = Math.max(0.5, 3 * inv);
+                const maxSeg = this._STROKE_INTERP_MAX || 16;
+                const n = Math.max(1, Math.min(maxSeg, Math.ceil(dist / step)));
+                const p0 = this._interp_pressure ?? this.current_pressure ?? 0.5;
+                const p1 = this.current_pressure ?? 0.5;
+                let px = this.last_x, py = this.last_y;
+                for (let k = 1; k <= n; k++) {
+                    const t = k / n;
+                    const nx = this.last_x + dx * t;
+                    const ny = this.last_y + dy * t;
+                    // 宽度（压力）走三次贝塞尔缓动而不是线性 t：
+                    // 控制点 (1/3,0)、(2/3,1)，两端切线为零，采样点处宽度导数
+                    // 连续，不会每到一个采样点就折一次。位置仍按线性 t 均分。
+                    const te = t * t * (3 - 2 * t);
+                    const np = p0 + (p1 - p0) * te;
+                    this._save_stroke_point(px, py, nx, ny, np);
+                    if (this.batch_draw) {
+                        // draw 仅绘制到 overlay，无需 tile_renderer；erase 仍需 tile 命中计算
+                        if (this.cached_draw_type === 'draw' || page_data.tile_renderer) {
+                            this.batch_draw.batch_draw_create_command(
+                                this.cached_draw_type, px, py, nx, ny,
+                                this.cached_draw_color, this.cached_draw_line_width, np
+                            );
+                        }
+                    }
+                    px = nx;
+                    py = ny;
                 }
-                }
+                this._interp_pressure = p1;
                 this.last_x = x;
                 this.last_y = y;
             }
@@ -772,9 +797,16 @@ const input_methods = {
         this.current_stroke = null;
         if (stroke && stroke.points.length > 0) {
             if (this.batch_draw) {
+                // 停顿必须在 flush 之前量（见 batch_draw_apply_real_feel_tail）
+                const tail_pause = performance.now() - (this.batch_draw._last_point_time || 0);
                 this.batch_draw.batch_draw_handle_flush();
+                // 真实笔感：收笔包络必须赶在下面接管 _storedWidths 之前
+                this.batch_draw.batch_draw_apply_real_feel_tail?.(tail_pause);
                 const penMode = window.get_pen_effect_mode ? window.get_pen_effect_mode() : 'off';
-                if (penMode === 'limited' && this.batch_draw._storedWidths.length > 0) {
+                // 真实笔感开启时不再叠 limited 模式的尾部重算：两者都改尾宽会双重收缩，
+                // 也违背「新开关优先、与旧效果隔离」。
+                if (penMode === 'limited' && !this.batch_draw._realFeelState
+                    && this.batch_draw._storedWidths.length > 0) {
                     const baseW = stroke.lineWidth || 5;
                     this.batch_draw._apply_speed_taper(this.batch_draw._storedWidths, stroke.points, baseW);
                 }
@@ -785,6 +817,11 @@ const input_methods = {
                     // 新数组（不是原地清空），旧数组自此只属于这一笔。
                     // 小黑板 drawing-engine.js 早已按同一约定直接接管引用。
                     stroke.storedWidths = stored_widths;
+                } else if (window.DRAW_CONFIG?.penRealFeelEnabled && stored_widths?.length) {
+                    // 长度不一致 = 成品会回退压力宽度，与预览明显不同。
+                    // 不再静默：带上两个长度方便定位是哪条路径漏了段。
+                    console.warn('[真实笔感] storedWidths 与 points 长度不一致，成品回退压力宽度',
+                        stored_widths.length, stroke.points.length);
                 }
             }
 

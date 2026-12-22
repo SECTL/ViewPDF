@@ -27,8 +27,8 @@ const MUTATIONS = [
   {
     label: '整页主线程 await 的不是被兜底的 promise',
     file: DR, expect: '整页主线程 render：await 的就是被兜底的 promise',
-    from: 'await task_promise;\n                    page_data.pdf_render_task = null;',
-    to: 'await render_task.promise;\n                    page_data.pdf_render_task = null;',
+    from: 'await this._await_bounded(task_promise,',
+    to: 'await this._await_bounded(render_task.promise,',
   },
   {
     label: '删掉缩略图 task promise 的 noop catch',

@@ -35,6 +35,7 @@ const render_methods = {
             canvas.setAttribute('aria-label', `第 ${page_data.page_num} 页`);
             page_el.appendChild(canvas);
             page_data.pdf_canvas = canvas;
+            page_data._dr_canvas_painted = false;
         } else {
             page_data.pdf_canvas = page_el.querySelector('.doc-reader-pdf-canvas');
         }
@@ -88,8 +89,8 @@ const render_methods = {
      * 而 _wrapper_keep_distance=8 让约 17 个包裹常驻，纹理常驻量随之
      * 从 ~765MB 降到 ~190MB。
      *
-     * 进入运动即刻降、停止后延 _DR_MOTION_DPR_HOLD_MS 再升：短窗进长窗出，
-     * 避免滑动中 dy 短暂归零造成「降↔升」反复重栅格化。
+     * 进入运动即刻降、停止移动 150ms（_DR_MOTION_DPR_HOLD_MS）后升：
+     * 窗口由每次手势帧续期，短暂停顿不会造成「降↔升」反复重栅格化。
      * 捏合缩放中不降密度——放大时降密度等于主动把画面做糊。
      */
     _pdf_motion_dpr_active() {
@@ -301,6 +302,32 @@ const render_methods = {
             .test(String(err.name || '') + ' ' + String(err.message || ''));
     },
 
+    /**
+     * 有界等待：外部依赖（渲染线程、pdf.js 任务）可能永不落地。
+     *
+     * 一个永不 settle 的 await 会让本函数的 finally 永不执行，
+     * `_render_in_flight` 就永远不归还；几个这样的请求之后，整份文档的每一页
+     * 都排在那道闸门前（真机日志：inflight 3 = cap 3，补扫反复接管同一页）。
+     * 上限是性能参数不是正确性参数：超时只放弃**这一次**等待，计数在 finally
+     * 归还，下一轮补扫/可见性扫描会重新发起。
+     *
+     * 不用 AbortController：底层是 Web worker 消息与 pdf.js RenderTask，
+     * 它们没有统一的取消接口；调用方在超时后各自尽力取消（见使用处）。
+     */
+    _await_bounded(promise, ms, label) {
+        let timer = null;
+        const timeout = new Promise((_, reject) => {
+            timer = setTimeout(() => {
+                const err = new Error('渲染等待超时: ' + label);
+                err.name = 'RenderTimeoutError';
+                reject(err);
+            }, ms);
+        });
+        return Promise.race([promise, timeout]).finally(() => {
+            if (timer !== null) clearTimeout(timer);
+        });
+    },
+
     async _render_pdf_page_direct(page_index, force = false, is_prerender = false, is_placeholder = false) {
         const page_data = this.page_manager.pages_list[page_index];
         if (!page_data || page_data.render_mode !== 'pdfjs') return;
@@ -332,12 +359,15 @@ const render_methods = {
         // _on_page_visible，静默后由 _dr_on_render_resume / 缩放结束批量刷新
         // 统一补扫；失败重试、收敛跟进等 force 路径同样挂起（各自有补扫通道）。
         // 首屏渲染豁免：打开后的首帧内容不因用户立刻拖动而延迟。
-        // 预渲染不暂停：低 DPR 后台栅格化是防白屏机制（紧急预渲染泵依赖它）。
+        // 预渲染：静止时照常（低 DPR 后台栅格化是防白屏机制），但**连续运动期间
+        // 一律暂停** —— 滑动时预渲染只会在窗口移动后作废，还和可见页抢渲染线程/GPU。
+        // 停手后由恢复路径重新武装。
         // 低清占位不暂停：滑动到未加载页时白屏整段手势期不可接受，
         // 0.5x 占位渲染由 _on_page_visible 显式发起（触发点自控频次）。
-        if (!is_prerender && !is_placeholder &&
+        const motion_pause = is_prerender && this._dr_motion_active?.() === true;
+        if (!is_placeholder &&
             !(this._pending_first_render && page_index === this.active_page_index) &&
-            this._dr_renders_paused()) {
+            (motion_pause || (!is_prerender && this._dr_renders_paused()))) {
             return;
         }
 
@@ -351,6 +381,9 @@ const render_methods = {
         const folder = this._get_active_folder();
         if (!folder?.pdfDoc || !page_data.page_element) return;
 
+        // GPU 崩溃/上下文丢失后先换掉已黑的画布，否则下面的渲染会画进一个
+        // 永远黑着的上下文（尺寸守卫还会认为它已就绪）。
+        this._dr_recover_lost_canvas(page_data);
         this._create_pdf_page_layers(page_data);
 
         const desired = this._pdf_desired_render_params(page_index, page_data, is_prerender, is_placeholder);
@@ -360,7 +393,7 @@ const render_methods = {
         if (!force &&
             page_data.pdf_render_css_width === css_w &&
             page_data.pdf_render_dpr === target_dpr &&
-            page_data.pdf_canvas?.width > 0) {
+            this._dr_page_has_display_content(page_data)) {
             return;
         }
 
@@ -373,9 +406,13 @@ const render_methods = {
             page_data.pdf_render_css_width === css_w &&
             page_data.pdf_render_dpr > target_dpr &&
             page_data.pdf_render_dpr <= target_dpr * 1.35 &&
-            page_data.pdf_canvas?.width > 0) {
+            this._dr_page_has_display_content(page_data)) {
             return;
         }
+
+        // 分配新画布之前先兜底总量：反复缩放时整页画布会一页页堆积，
+        // 几块 8K 就能把 GPU 进程撑爆（整窗黑掉）。
+        this._enforce_live_page_canvas_cap();
 
         // 显示画布预尺寸化（2026-11-21）：新页/回翻页的画布若无有效内容，换入
         // 一块**已按目标位图尺寸分配好 backing store** 的画布（来自虚拟化归还
@@ -398,6 +435,7 @@ const render_methods = {
                     if (old && old.parentNode) old.parentNode.replaceChild(fresh, old);
                     else if (page_data.page_element) page_data.page_element.prepend(fresh);
                     page_data.pdf_canvas = fresh;
+                    page_data._dr_canvas_painted = false;
                     this._release_display_canvas(old);
                 }
             }
@@ -435,6 +473,7 @@ const render_methods = {
                 ctx0.fillStyle = '#fff';
                 ctx0.fillRect(0, 0, c0.width, c0.height);
                 ctx0.drawImage(stale.bitmap, 0, 0, c0.width, c0.height);
+                page_data._dr_canvas_painted = true;
                 c0.style.width = Math.ceil(css_w) + 'px';
                 c0.style.height = Math.ceil(css_w / this._get_page_aspect(page_data)) + 'px';
                 // 占位请求到此为止：缓存位图密度必然 >= 0.5x 占位目标，
@@ -447,6 +486,9 @@ const render_methods = {
         // 旧结果在完成后必须丢弃——否则低分辨率的旧任务会反向覆盖新画面，
         // 或把守卫值改写成过期参数（表现为动态分辨率时好时坏、无法稳定复现）
         const my_seq = (page_data.pdf_render_seq = (page_data.pdf_render_seq || 0) + 1);
+        // 阶段标记（只写字段，不改变行为）：promise 卡死时，补扫快照能直接说出
+        // 它停在哪个 await 上，而不是只知道「挂了很久」。
+        page_data._dr_render_stage = 'start';
 
         // 在途渲染参数快照：调用方（_on_page_visible 升清判定）据此区分
         // "正在渲染的已是目标清晰度"与"在途的是低清预渲染需 force 接管"，
@@ -470,11 +512,16 @@ const render_methods = {
             // "翻到两页中间时下一页持续模糊"）
             const _is_first = this._pending_first_render && page_index === this.active_page_index;
             const render_cap = is_prerender ? this._RENDER_MAX : this._RENDER_MAX + 1;
+            // 槽位等待的逃生上限（见下方循环）。8 秒在正常并发闸门下绝无可能：
+            // 一页整页栅格化是百毫秒级，8K 巨页也就数秒。
+            const _SLOT_WAIT_MAX_MS = 8000;
+            const slot_wait_start = performance.now();
             // 复查循环（不是单次 if）：多个请求会在同一帧排队等 rAF，下一帧全部
             // 从 await 恢复；不复查的话每个都无条件 `_render_in_flight++`，并发
             // 瞬间超上限数倍，闸门形同虚设。JS 单线程保证「复查 + 自增」之间
             // 不会被其它等待者插入，先醒来的占位、其余继续让出。
             while (!_is_first && this._render_in_flight >= render_cap) {
+                page_data._dr_render_stage = 'slot';
                 await new Promise(r => requestAnimationFrame(r));
                 if (!this.is_open) return;
                 const pd_chk = this.page_manager.pages_list[page_index];
@@ -484,6 +531,24 @@ const render_methods = {
                     // resolved 的空 promise，页面永久不渲染（远页空白的根因）。
                     page_data.pdf_render_promise = null;
                     return;
+                }
+                // 槽位可能已焊死：并发计数只在每个渲染的 finally 里归还，只要有一个
+                // 在途渲染永不落地（渲染线程无响应 / 旧 promise 卡死），计数就永远
+                // 停在上限，此后**整份文档的每一页**都排在这道闸门前，表现为整屏
+                // 空白、且没有任何页面有失败可重试。上限是性能参数不是正确性参数：
+                // 放行只会短暂多跑一个栅格化，而死等的代价是全部页面。
+                // 每 8 秒最多放行一个，避免等待者同一帧集体冲出把峰值放大数倍。
+                const now_wait = performance.now();
+                if (now_wait - slot_wait_start >= _SLOT_WAIT_MAX_MS &&
+                    now_wait - (this._render_slot_escape_at || 0) >= _SLOT_WAIT_MAX_MS) {
+                    this._render_slot_escape_at = now_wait;
+                    this._dr_diag?.('render-slot-wedge', {
+                        page: page_index + 1, inflight: this._render_in_flight, cap: render_cap,
+                    });
+                    console.warn('[reader] 渲染槽位长时间未释放，放行本页渲染', {
+                        page: page_index + 1, inflight: this._render_in_flight, cap: render_cap,
+                    });
+                    break;
                 }
             }
             this._render_in_flight++;
@@ -547,9 +612,24 @@ const render_methods = {
                         if (main_cap > 0) page_data._dr_main_cap_px = main_cap;
                     }
                 }
+                // 首帧绝不等渲染线程的文档解析：主线程已经有同一份解析好的文档，
+                // 直接画出来。大文档在渲染线程里再解析一次可能比第一次还久，
+                // 等它等于把首屏按两次解析结算。后台预热照常进行，后续页仍用 worker。
+                const skip_worker_for_first = _is_first && !worker_host?.has_document?.(folder.pdfDoc);
+                if (skip_worker_for_first) window.__vpOpenTrace?.mark?.('render:first-main');
                 let worker_done = false;
-                if (worker_host && page_data.pdf_render_seq === my_seq) {
-                    const opened = await worker_host.ensure_document(folder.pdfDoc);
+                if (worker_host && !skip_worker_for_first && page_data.pdf_render_seq === my_seq) {
+                    page_data._dr_render_stage = 'worker-open';
+                    let opened = false;
+                    try {
+                        opened = await this._await_bounded(
+                            worker_host.ensure_document(folder.pdfDoc),
+                            this._render_wait_max_ms || 20000, 'worker-open');
+                    } catch (_) {
+                        // 打开超时 = 渲染线程本轮不可用：按未打开处理，走主线程，
+                        // 而不是把整页渲染判失败（那会触发失败重试与全局连败）。
+                        this._note_render_fallback('document-open-timeout');
+                    }
                     if (!opened) {
                         this._note_render_fallback('document-open-failed');
                         // 打开失败/退避中：主线程是唯一路径，同样按安全上限栅格化。
@@ -574,14 +654,17 @@ const render_methods = {
                             const est_h = est_w > 0
                                 ? Math.ceil(est_w / (this._get_page_aspect(page_data) || 0.70710678))
                                 : 0;
+                            page_data._dr_render_stage = 'worker-render';
                             let res;
                             try {
-                                res = await worker_host.render(
+                                res = await this._await_bounded(worker_host.render(
                                     // 占位按可见页优先级派发（unshift 队首 + 不可被预渲染抢占）：
                                     // 它服务的是用户正看着的页面，不能排在预渲染后面
                                     page_data.page_num, css_w, attempt_dpr, is_prerender && !is_placeholder,
                                     this._page_rotation,
-                                    { est_bytes: est_w * est_h * 4 });
+                                    // 渲染代次：旧请求晚到时不得取消更新的请求（白屏根因之一）。
+                                    { est_bytes: est_w * est_h * 4, render_seq: my_seq }),
+                                    this._render_wait_max_ms || 20000, 'worker-render');
                             } catch (err) {
                                 if (err?.name === 'RenderingCancelledException') throw err;
                                 // 上下文丢失/GPU 类失败：空白页降一半密度重试一次；
@@ -630,6 +713,11 @@ const render_methods = {
                             if (err?.name === 'RenderingCancelledException') {
                                 throw err; // 取消属预期路径，交给上层统一吞掉
                             }
+                            if (err?.name === 'RenderTimeoutError') {
+                                // 超时只是本调用放弃；宿主里的条目还在，尽力取消，
+                                // 让槽位立即释放（cancel_render 已同步清账）。
+                                try { this._render_host?.cancel_render(page_data.page_num); } catch (_) {}
+                            }
                             this._note_render_fallback('render-error', err);
                             if (this._is_gpu_render_error(err)) {
                                 // GPU 类失败：记下主线程安全上限。已有内容 → 保留画面；
@@ -676,7 +764,10 @@ const render_methods = {
 
             let pdf_page = this._pdf_page_cache.get(page_index);
             if (!pdf_page) {
-                pdf_page = await folder.pdfDoc.getPage(page_data.page_num);
+                page_data._dr_render_stage = 'main-getpage';
+                pdf_page = await this._await_bounded(
+                    folder.pdfDoc.getPage(page_data.page_num),
+                    this._render_wait_max_ms || 20000, 'main-getpage');
                 this._pdf_page_cache.set(page_index, pdf_page);
                 this._pdf_page_cache_evict();
             } else {
@@ -735,7 +826,15 @@ const render_methods = {
                     task_promise.catch(() => {});
                     page_data.pdf_render_task = render_task;
                     page_data.pdf_render_task_promise = task_promise;
-                    await task_promise;
+                    page_data._dr_render_stage = 'main-render';
+                    try {
+                        await this._await_bounded(task_promise,
+                            this._render_wait_max_ms || 30000, 'main-render');
+                    } catch (task_err) {
+                        // 超时：pdf.js 任务可能永不落地，尽力取消并交给外层失败恢复。
+                        try { render_task.cancel?.(); } catch (_) {}
+                        throw task_err;
+                    }
                     page_data.pdf_render_task = null;
                     page_data.pdf_render_task_promise = null;
 
@@ -762,6 +861,9 @@ const render_methods = {
         // 已处理，不会吞掉下方 await 收到的异常（取消仍走正常清理路径）。
         render_promise.catch(() => {});
         page_data.pdf_render_promise = render_promise;
+        // 开始时刻：补扫据此判断「承诺挂着但可能只是还在早期异步阶段」，
+        // 不能一看到没有 worker 请求就 force 取消（那会把慢页渲染反复掐死）。
+        page_data.pdf_render_started_at = performance.now();
 
         try {
             // 必须 await 本地 render_promise 而非 page_data.pdf_render_promise：
@@ -775,15 +877,200 @@ const render_methods = {
                 this._handle_render_failure(page_index);
             }
         } finally {
+            page_data._dr_render_stage = 'done';
             // 仅当仍指向本调用创建的 promise 时才清空，避免覆盖并发 force 调用写入的新 promise
             if (page_data.pdf_render_promise === render_promise) {
             page_data.pdf_render_promise = null;
+            page_data.pdf_render_started_at = 0;
+            // 渲染结束却没有成图（被取消 / 提交被丢弃）：可见页不能停在空白。
+            // 补扫是一次性的两轮，可能早于本 promise 落地；这里重新武装。
+            this._dr_note_render_settled(page_index);
         }
             // 在途参数快照同理按引用清理：本调用被 force 接管后，快照已归属新调用
             if (page_data.pdf_render_inflight === my_inflight) {
                 page_data.pdf_render_inflight = null;
             }
     }
+    },
+
+    /**
+     * 一次渲染结束后的空白兜底：可见页没有成图、也没有挂起提交时，有界地
+     * 重新武装补扫（每页最多 3 次，成图后清零）。
+     *
+     * 为什么需要：补扫只在停手/缩放收尾跑两轮，若那两轮之后某个被取消的渲染
+     * 才落地，页面就再无人驱动 —— 表现正是「快速滑过几十页后整屏空白，
+     * 缩放一下才恢复」。
+     *
+     * @returns {boolean} 是否重新武装了补扫
+     */
+    _dr_note_render_settled(page_index) {
+        const pd = this.page_manager?.pages_list?.[page_index];
+        if (!pd || pd.is_visible !== true) return false;
+        if (this._dr_page_has_display_content(pd)) return false;
+        if (this._dr_has_pending_commit(page_index)) return false;
+        if ((pd._dr_blank_rearm || 0) >= 3) return false;
+        pd._dr_blank_rearm = (pd._dr_blank_rearm || 0) + 1;
+        this._dr_arm_blank_sweep?.();
+        return true;
+    },
+
+    /** 该页当前是否有可显示的成图：2D 画布或零拷贝位图画布。 */
+    _dr_page_has_display_content(page_data) {
+        if (!page_data) return false;
+        const cv = page_data.pdf_canvas;
+        if (cv?.width > 0) {
+            // GPU 进程崩溃/上下文丢失后画布尺寸仍在、像素全黑；守卫若只看
+            // 尺寸会永远认为这一页已就绪 → 黑屏钉死。isContextLost 是 JS 侧
+            // 唯一能看到的信号，丢失时按「无内容」处理，让可见性扫描重新渲染。
+            try {
+                const ctx = cv.getContext('2d');
+                if (ctx && typeof ctx.isContextLost === 'function' && ctx.isContextLost()) return false;
+            } catch (_) {}
+            // 只有尺寸不代表有内容：新换入/刚清空的画布是白屏。
+            // 显式 false 才算无内容；旧数据没有该字段时按有内容处理（零回归）。
+            return page_data._dr_canvas_painted !== false;
+        }
+        // 零拷贝层必须是「挂在页上、且有尺寸」才算内容：只看 active 标志的话，
+        // 画布被卸载/清空后守卫仍判已就绪，页面就会停在黑屏上不再重绘。
+        const bmp = page_data._dr_bmp_canvas;
+        return page_data._dr_bmp_active === true && !!bmp &&
+            bmp.parentNode === page_data.page_element &&
+            bmp.width > 0 && bmp.height > 0;
+    },
+
+    /**
+     * 常驻整页画布总量上限。
+     *
+     * 每块整页画布在 8K 压力下可达数百 MB，缩放会不断产生新尺寸的画布，而它们
+     * 只在页面离场时才归还。反复缩放几轮就能把 GPU 进程撑爆（整窗黑掉）。
+     * 超过上限时按「离活动页最远」优先释放**不可见**页：不在这里做 GPU 回读
+     * 留档（那正是要避免的同步开销），内容若已在缓存里，回访零栅格化，
+     * 否则重新渲染。
+     */
+    _enforce_live_page_canvas_cap() {
+        const pages = this.page_manager?.pages_list;
+        if (!pages) return;
+        const max = this._live_page_canvas_max || 4;
+        const live = [];
+        for (const pd of pages) {
+            if (pd?.pdf_canvas?.width > 0) live.push(pd);
+        }
+        if (live.length <= max) return;
+        live.sort((a, b) =>
+            Math.abs(b.index - this.active_page_index) - Math.abs(a.index - this.active_page_index));
+        let excess = live.length - max;
+        for (const pd of live) {
+            if (excess <= 0) break;
+            if (pd.is_visible || pd.index === this.active_page_index) continue;
+            if (pd.pdf_render_promise || this._dr_has_pending_commit(pd.index)) continue;
+            const c = pd.pdf_canvas;
+            pd.pdf_canvas = null;
+            pd.pdf_render_css_width = 0;
+            pd.pdf_render_dpr = 0;
+            pd._dr_canvas_painted = false;
+            this._dr_clear_display_bitmap(pd);
+            this._release_display_canvas(c);
+            excess--;
+        }
+    },
+
+    /** GPU 上下文丢失后的自愈：丢掉已黑的 2D 画布，随后的 _create_pdf_page_layers 重建。
+     *  只重置尺寸没用（丢失的上下文不会因此恢复），必须换一个新元素。
+     *  @returns {boolean} 是否真的换掉了 */
+    _dr_recover_lost_canvas(page_data) {
+        const cv = page_data?.pdf_canvas;
+        if (!cv) return false;
+        let lost = false;
+        try {
+            const ctx = cv.getContext('2d');
+            lost = !!(ctx && typeof ctx.isContextLost === 'function' && ctx.isContextLost());
+        } catch (_) {}
+        if (!lost) return false;
+        try {
+            cv.width = 0;
+            cv.height = 0;
+            cv.remove?.();
+        } catch (_) {}
+        page_data.pdf_canvas = null;
+        page_data.pdf_render_css_width = 0;
+        page_data.pdf_render_dpr = 0;
+        // 代次前移：在途的旧渲染结果不得再写进重建后的页
+        page_data.pdf_render_seq = (page_data.pdf_render_seq || 0) + 1;
+        this._dr_clear_display_bitmap(page_data);
+        // 位图画布一并丢弃：GPU 崩溃后它的上下文同样可能失效，而
+        // bitmaprenderer 没有可靠的 isContextLost 可查，重建一次最稳。
+        page_data._dr_bmp_canvas = null;
+        page_data._dr_bmp_ctx = null;
+        return true;
+    },
+
+    /**
+     * 取/建零拷贝显示画布（bitmaprenderer）。
+     *
+     * ImageBitmapRenderingContext.transferFromImageBitmap 把位图所有权直接交给
+     * 画布，合成器直接用位图的纹理，不再经过一次整页 drawImage 上传。
+     * 不支持的 WebView 返回 null，调用方回退 2D 路径（行为不变）。
+     */
+    _dr_bitmap_display_canvas(page_data) {
+        if (page_data._dr_bmp_canvas) return page_data._dr_bmp_canvas;
+        try {
+            const c = document.createElement('canvas');
+            c.className = 'doc-reader-pdf-bitmap';
+            const ctx = c.getContext('bitmaprenderer');
+            if (!ctx || typeof ctx.transferFromImageBitmap !== 'function') return null;
+            page_data._dr_bmp_canvas = c;
+            page_data._dr_bmp_ctx = ctx;
+            return c;
+        } catch (_) {
+            return null;
+        }
+    },
+
+    /**
+     * 零拷贝上屏：把位图所有权交给 bitmaprenderer 画布。
+     * @returns {boolean} true = 位图已被画布接管，调用方不得再 close 或入缓存。
+     *   同时让出 2D 画布的 backing store：同一页只保留一份整页纹理。
+     */
+    _dr_transfer_to_display(page_data, bitmap, css_w) {
+        if (!page_data?.page_element) return false;
+        const c = this._dr_bitmap_display_canvas(page_data);
+        const ctx = page_data._dr_bmp_ctx;
+        if (!c || !ctx) return false;
+        try {
+            ctx.transferFromImageBitmap(bitmap);
+        } catch (_) {
+            // 上下文失效（GPU 崩溃后）时丢弃这块画布，下次重建；
+            // 留着它只会一直黑。
+            try {
+                c.width = 0;
+                c.height = 0;
+            } catch (_) {}
+            page_data._dr_bmp_canvas = null;
+            page_data._dr_bmp_ctx = null;
+            page_data._dr_bmp_active = false;
+            return false;
+        }
+        if (c.parentNode !== page_data.page_element) page_data.page_element.appendChild(c);
+        const style_w = Math.ceil(css_w) + 'px';
+        const style_h = Math.ceil(css_w / this._get_page_aspect(page_data)) + 'px';
+        if (c.style.width !== style_w) c.style.width = style_w;
+        if (c.style.height !== style_h) c.style.height = style_h;
+        if (c.style.display !== 'block') c.style.display = 'block';
+        page_data._dr_bmp_active = true;
+        const cv = page_data.pdf_canvas;
+        if (cv && (cv.width || cv.height)) { cv.width = 0; cv.height = 0; }
+        page_data._dr_canvas_painted = false;
+        return true;
+    },
+
+    /** 2D 路径上屏前清掉零拷贝层：避免两层同时显示、两份整页纹理。 */
+    _dr_clear_display_bitmap(page_data) {
+        if (!page_data) return;
+        page_data._dr_bmp_active = false;
+        const c = page_data._dr_bmp_canvas;
+        if (!c) return;
+        if (c.width || c.height) { c.width = 0; c.height = 0; }
+        if (c.style.display !== 'none') c.style.display = 'none';
     },
 
     /**
@@ -821,6 +1108,9 @@ const render_methods = {
             !this._dr_force_blank_commit &&
             typeof ImageBitmap !== 'undefined' && source instanceof ImageBitmap) {
             page_data._dr_commit_pending = true;
+            window.__vpOpenTrace?.mark?.('commit:defer', {
+                page: page_index + 1, reason: 'gesture', bytes: src_w * src_h * 4,
+            });
             this._dr_defer_commit({ page_index, page_data, source, src_w, src_h,
                 css_w, target_dpr, my_seq, is_prerender, cacheable, is_placeholder });
             return true;
@@ -856,6 +1146,9 @@ const render_methods = {
             const now_ms = performance.now();
             if (!is_active_real && now_ms - (this._dr_last_full_commit_at || 0) < 48) {
                 page_data._dr_commit_pending = true;
+                window.__vpOpenTrace?.mark?.('commit:defer', {
+                    page: page_index + 1, reason: 'throttle', bytes: src_w * src_h * 4,
+                });
                 this._dr_defer_commit({ page_index, page_data, source, src_w, src_h,
                     css_w, target_dpr, my_seq, is_prerender, cacheable, is_placeholder });
                 return true;
@@ -863,73 +1156,111 @@ const render_methods = {
             this._dr_last_full_commit_at = now_ms;
         }
 
-        let canvas = page_data.pdf_canvas;
-        if (!canvas) return false;
+        // ===== 零拷贝显示（bitmaprenderer）=====
+        // 只在「位图本来就要在本次提交后 close」时启用：可见页的真实渲染与占位。
+        // 需要入缓存的结果（预渲染/离屏）不走这里，位图所有权必须留给缓存；
+        // cacheable=false 的回贴路径也不走（位图归位图缓存所有，不能转移）。
+        // 失败（不支持 / 上下文异常）静默回退 2D 路径，行为与旧实现一致。
+        const will_cache = cacheable && (!page_data.is_visible || is_prerender);
+        const transfer_ok = !will_cache && cacheable && page_data.is_visible && !is_prerender &&
+            typeof ImageBitmap !== 'undefined' && source instanceof ImageBitmap &&
+            this._dr_transfer_to_display(page_data, source, css_w);
+        if (transfer_ok) {
+            window.__vpOpenTrace?.mark?.('commit:upload', {
+                page: page_index + 1, path: 'zero-copy', bytes: src_w * src_h * 4, dpr: target_dpr,
+            });
+            page_data.pdf_render_css_width = css_w;
+            page_data.pdf_render_dpr = target_dpr;
+            page_data._render_retry_count = 0;
+            this._note_render_success();
+            page_data._dr_blank_rearm = 0;
+            page_data._dr_blank_force_at = 0;
+            page_data._dr_blank_strikes = 0;
+            page_data._dr_blank_strike_key = null;
+            page_data._dr_blank_soft_at = 0;
+        } else {
+            let canvas = page_data.pdf_canvas;
+            if (!canvas) return false;
 
-        // 原子交换到显示 canvas（resize + drawImage 在同一帧完成）。
-        // 同尺寸不重赋 width/height：canvas 尺寸赋值会重置并重新分配 backing
-        // store（GPU 纹理），是快滑期间同参数重复提交时最大的单点开销；
-        // 跳过赋值保留旧像素，下方 drawImage 为不透明全幅覆盖，像素级等价
-        //
-        // ⚠️ 占位零重分配（2026-09-25 真机数据，勿回退）：真机实测 1.1MB 占位
-        // commit 与 19.8MB 全幅 commit 引起的帧饿同为 ~200ms——与上传体积无关，
-        // 元凶是 canvas width/height 重分配本身（合成器层纹理重建）。
-        // 占位本就是模糊上采样：直接把占位位图按画布现有尺寸 drawImage 拉伸
-        // 覆盖，视觉与「小画布 CSS 放大」等价（同为双线性），管线零重分配。
-        // pdf_render_dpr 仍记录 target_dpr（0.5）——它是内容质量语义（升清
-        // 判定用），画布物理尺寸不参与任何判定。画布无尺寸（新页首挂）才分配。
-        const _ph_stretch = is_placeholder && canvas.width > 0 && canvas.height > 0;
-        if (!_ph_stretch && (canvas.width !== src_w || canvas.height !== src_h)) {
+            // 原子交换到显示 canvas（resize + drawImage 在同一帧完成）。
+            // 同尺寸不重赋 width/height：canvas 尺寸赋值会重置并重新分配 backing
+            // store（GPU 纹理），是快滑期间同参数重复提交时最大的单点开销；
+            // 跳过赋值保留旧像素，下方 drawImage 为不透明全幅覆盖，像素级等价
+            //
+            // ⚠️ 占位零重分配（2026-09-25 真机数据，勿回退）：真机实测 1.1MB 占位
+            // commit 与 19.8MB 全幅 commit 引起的帧饿同为 ~200ms——与上传体积无关，
+            // 元凶是 canvas width/height 重分配本身（合成器层纹理重建）。
+            // 占位本就是模糊上采样：直接把占位位图按画布现有尺寸 drawImage 拉伸
+            // 覆盖，视觉与「小画布 CSS 放大」等价（同为双线性），管线零重分配。
+            // pdf_render_dpr 仍记录 target_dpr（0.5）——它是内容质量语义（升清
+            // 判定用），画布物理尺寸不参与任何判定。画布无尺寸（新页首挂）才分配。
+            const _ph_stretch = is_placeholder && canvas.width > 0 && canvas.height > 0;
             // 离屏页换帧延到 idle（2026-12）：页面不在视口里，画布不在屏幕上，
             // 此刻做 backing-store 重分配 + 整页 drawImage 只是把纹理上传塞进
             // 手势/恢复帧。只在结果归本函数所有（cacheable 的 ImageBitmap）时
             // 延后：主线程 tempCanvas 是池化物件，提交一结束就归还，不能持有。
-            // 可见页绝不受影响；它一进入视口，_on_page_visible 会先同步排空。
+            // 与尺寸是否相同无关：相同的画布尺寸同样要付一次整页上传，而页根本
+            // 不在屏幕上。可见时标记被 _on_page_visible 删掉，走缓存回贴。
             if (!page_data.is_visible && is_prerender && !is_placeholder &&
                 cacheable && typeof ImageBitmap !== 'undefined' && source instanceof ImageBitmap) {
                 this._dr_defer_idle_swap({ page_index, page_data, source, src_w, src_h,
                     css_w, target_dpr, my_seq, is_prerender, cacheable, is_placeholder });
                 return true;
             }
-            this._dr_swap_display_canvas(page_data, src_w, src_h);
-            // 换帧后必须从页上重取：局部变量还是被换下的旧画布，
-            // 把位图画进旧画布 = 新画布永远空白（换帧等于白换）。
-            canvas = page_data.pdf_canvas || canvas;
-        }
-        const ctx = canvas.getContext('2d', { alpha: false });
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        if (_ph_stretch) {
-            ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
-        } else {
-            ctx.drawImage(source, 0, 0);
-        }
-        // 幂等样式写入先比较再写：本方法每次提交都会走到，同值赋值同样会打上
-        // 样式重算标记（连续翻页/回贴时全是重复值）。
-        const style_w = Math.ceil(css_w) + 'px';
-        // css 高 = css_w / 宽高比（与 css_viewport.height 同值，见 _get_page_aspect）
-        const style_h = Math.ceil(css_w / this._get_page_aspect(page_data)) + 'px';
-        if (canvas.style.width !== style_w) canvas.style.width = style_w;
-        if (canvas.style.height !== style_h) canvas.style.height = style_h;
-
-        page_data.pdf_render_css_width = css_w;
-        page_data.pdf_render_dpr = target_dpr;
-        // 渲染成功：清零重试与连败计数
-        page_data._render_retry_count = 0;
-        this._note_render_success();
-
-        if (cacheable && src_w > 0) {
-            // 可见页不写位图缓存（2026-12）：同一内容的显示画布就在 DOM 里，
-            // 缓存一份副本等于把正在阅读的整页纹理常驻两份（2048 宽 A4 ≈ 23.7MB/份），
-            // 而 _bitmap_cache_evict 的第一轮又刻意跳过可见页，重复副本会先占满预算、
-            // 把真正需要留档的离屏回访页挤出去。可见页离场时由 _on_page_hidden 的
-            // _archive_page_bitmap 从画布留档；预渲染页必须缓存（它可能永远不成为
-            // 可见页，画布一旦回收，成果就只剩这里）。
-            // 所有权：cacheable 的位图在提交成功时归本函数，不缓存就必须显式释放。
-            if (!page_data.is_visible || is_prerender) {
-                this._bitmap_cache_put(page_index, source, css_w, target_dpr, src_w, src_h, is_placeholder,
-                    page_data.is_visible === true);
+            if (!_ph_stretch && (canvas.width !== src_w || canvas.height !== src_h)) {
+                this._dr_swap_display_canvas(page_data, src_w, src_h);
+                // 换帧后必须从页上重取：局部变量还是被换下的旧画布，
+                // 把位图画进旧画布 = 新画布永远空白（换帧等于白换）。
+                canvas = page_data.pdf_canvas || canvas;
+            }
+            const ctx = canvas.getContext('2d', { alpha: false });
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            if (_ph_stretch) {
+                ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
             } else {
-                try { source.close?.(); } catch (_) {}
+                ctx.drawImage(source, 0, 0);
+            }
+            page_data._dr_canvas_painted = true;
+            window.__vpOpenTrace?.mark?.('commit:upload', {
+                page: page_index + 1, path: '2d', bytes: src_w * src_h * 4,
+                dpr: target_dpr, placeholder: is_placeholder === true,
+            });
+            // 2D 内容画成功之后才撤掉零拷贝层：同一个任务里不会闪，
+            // 而 drawImage 万一抛错时旧位图仍在（先撤就会留下黑屏）。
+            this._dr_clear_display_bitmap(page_data);
+            // 幂等样式写入先比较再写：本方法每次提交都会走到，同值赋值同样会打上
+            // 样式重算标记（连续翻页/回贴时全是重复值）。
+            const style_w = Math.ceil(css_w) + 'px';
+            // css 高 = css_w / 宽高比（与 css_viewport.height 同值，见 _get_page_aspect）
+            const style_h = Math.ceil(css_w / this._get_page_aspect(page_data)) + 'px';
+            if (canvas.style.width !== style_w) canvas.style.width = style_w;
+            if (canvas.style.height !== style_h) canvas.style.height = style_h;
+
+            page_data.pdf_render_css_width = css_w;
+            page_data.pdf_render_dpr = target_dpr;
+            // 渲染成功：清零重试与连败计数
+            page_data._render_retry_count = 0;
+            this._note_render_success();
+            page_data._dr_blank_rearm = 0;
+            page_data._dr_blank_force_at = 0;
+            page_data._dr_blank_strikes = 0;
+            page_data._dr_blank_strike_key = null;
+            page_data._dr_blank_soft_at = 0;
+
+            if (cacheable && src_w > 0) {
+                // 可见页不写位图缓存（2026-12）：同一内容的显示画布就在 DOM 里，
+                // 缓存一份副本等于把正在阅读的整页纹理常驻两份（2048 宽 A4 ≈ 23.7MB/份），
+                // 而 _bitmap_cache_evict 的第一轮又刻意跳过可见页，重复副本会先占满预算、
+                // 把真正需要留档的离屏回访页挤出去。可见页离场时由 _on_page_hidden 的
+                // _archive_page_bitmap 从画布留档；预渲染页必须缓存（它可能永远不成为
+                // 可见页，画布一旦回收，成果就只剩这里）。
+                // 所有权：cacheable 的位图在提交成功时归本函数，不缓存就必须显式释放。
+                if (!page_data.is_visible || is_prerender) {
+                    this._bitmap_cache_put(page_index, source, css_w, target_dpr, src_w, src_h, is_placeholder,
+                        page_data.is_visible === true);
+                } else {
+                    try { source.close?.(); } catch (_) {}
+                }
             }
         }
 
@@ -957,6 +1288,11 @@ const render_methods = {
             if (this._vp_first_render_path == null) {
                 this._vp_first_render_path = page_data._vp_render_path || 'main';
             }
+            // 首屏可见的判定点：探针的终点（加载层在这里才隐藏）。
+            window.__vpOpenTrace?.mark?.('reader:first-render', {
+                page: page_index + 1,
+                path: page_data._vp_render_path || 'main',
+            });
             this._pending_first_render = false;
             this._hide_reader_loading();
         }
@@ -989,7 +1325,12 @@ const render_methods = {
     // 渲染全部恢复，无状态丢失。
 
     _dr_renders_paused() {
-        return this._dr_is_zooming || performance.now() < this._render_pause_until;
+        // 窗口尺寸变化期间同样暂停：几何是瞬态，按中间尺寸栅格化必然作废。
+        // 旧位图由 CSS 缩放继续显示（分辨率不变，只是显示尺寸变了），
+        // 稳定后的重量级 resize 统一处理。
+        return this._dr_is_zooming
+            || this._dr_resize_in_progress?.() === true
+            || performance.now() < this._render_pause_until;
     },
 
     /** 手势帧标记：平移/惯性/滚轮每帧调用，续期静默期限并确保恢复定时器在途 */
@@ -1038,6 +1379,10 @@ const render_methods = {
         // _dr_arm_motion_upgrade）。必须在这里武装，否则静止后无人补扫，
         // 页面永久停留在低密度档。
         this._dr_arm_motion_upgrade();
+        // 停手后的权威补扫已完成：再给一次空白页自愈机会。此前补扫只在
+        // 缩放收尾武装，于是「滑到某页后一直空白、缩放一下才恢复」正是
+        // 没有缩放就没有自愈的口子。
+        this._dr_arm_blank_sweep?.();
         // 补扫之后再续批回收——用 rIC 让出：恢复帧已有挂起提交回贴+瓦片错峰
         // 两件事，回收批（单页最重 ~12ms）叠上去会突破帧预算。执行时重验
         // is_visible，已回可见页自动跳过。
@@ -1048,6 +1393,10 @@ const render_methods = {
             } else {
                 setTimeout(drain_fn, 0);
             }
+        }
+        // 滑动已停：把运动期推迟的纹理压力检查补上（force 跳过运动让路）。
+        if (this._texture_pressure_deferred === true) {
+            this._check_texture_pressure?.(true);
         }
     },
 
@@ -1447,6 +1796,7 @@ const render_methods = {
                     if (canvas.parentNode) canvas.parentNode.replaceChild(fresh, canvas);
                     else page_data.page_element?.prepend?.(fresh);
                     page_data.pdf_canvas = fresh;
+                    page_data._dr_canvas_painted = false;
                     this._release_display_canvas(canvas);
                     return fresh;
                 }
@@ -1466,6 +1816,9 @@ const render_methods = {
      *  少一次离屏补画，可见时照常栅格化，绝不会画出已 close 的位图。 */
     _dr_defer_idle_swap(job) {
         const pd = job.page_data;
+        window.__vpOpenTrace?.mark?.('commit:idle-swap', {
+            page: job.page_index + 1, bytes: (job.src_w | 0) * (job.src_h | 0) * 4,
+        });
         if (job.cacheable) {
             this._bitmap_cache_put(job.page_index, job.source, job.css_w, job.target_dpr,
                 job.src_w, job.src_h, job.is_placeholder === true,

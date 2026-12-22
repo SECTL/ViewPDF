@@ -80,6 +80,16 @@ process.on('unhandledRejection', onUnhandled);
   eq('队列超限没有未处理的 rejection', unhandled.length, 0);
 }
 
+// ===== 3b. 宿主 render() 返回的 promise 统一兜底 =====
+// 调用方可能因 seq 过期 / 页面卸载而放弃 await（同页合流、cancel_render
+// 都会主动 reject 它）。有界等待的 race 也订阅了底层 promise，所以这条
+// 不再表现为 unhandled rejection，只能静态钉住。
+{
+  const hostSrc = fs.readFileSync('src/modules/pdf/render-worker-host.js', 'utf8');
+  ok('render() 返回的 promise 统一兜底',
+    /promise\.catch\(\(\) => \{\}\);\s*return promise;/.test(hostSrc));
+}
+
 // ===== 4. 主线程 pdf.js render_task.promise 的取消兜底 =====
 // 日志里曾出现 4× "Uncaught (in promise) RenderingCancelledException: ... page 44"：
 // force 重渲染/页面卸载在 await 之前 cancel 主线程 render task，其 promise 无 awaiter。
@@ -87,7 +97,7 @@ process.on('unhandledRejection', onUnhandled);
   const dr = read_reader_source();
   ok('主线程 render_task 创建后立即挂 noop catch（兜底的就是 await 的那个 promise）',
     /const task_promise = render_task\.promise;[\s\S]{0,40}?task_promise\.catch\(\(\) => \{\}\)/.test(dr) &&
-    /task_promise\.catch\(\(\) => \{\}\)[\s\S]{0,300}?await task_promise;/.test(dr));
+    /task_promise\.catch\(\(\) => \{\}\)[\s\S]{0,400}?await this\._await_bounded\(task_promise,/.test(dr));
 }
 
 process.off('unhandledRejection', onUnhandled);

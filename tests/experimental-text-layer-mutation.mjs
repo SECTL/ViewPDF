@@ -208,15 +208,15 @@ const M = [
         label: '某语言缺失 key',
         expect: 'fr-FR.json 标签与提示齐全',
         file: 'src/locales/fr-FR.json',
-        from: '    "experimentalBadge": "Expérimental",',
-        to: '    "unusedKey": "x",',
+        from: '    "experimentalTextLayerHint":',
+        to: '    "unusedKey":',
     },
     {
-        label: '标签不再标注实验性',
-        expect: 'en-US.json 标签与提示齐全',
-        file: 'src/locales/en-US.json',
-        from: '"experimentalBadge": "Experimental",',
-        to: '"experimentalBadge": "Not experimental",',
+        label: '标签又被标注实验性',
+        expect: '标签不再标注实验性',
+        file: 'src/modules/settings/settings-panel.js',
+        from: '<span data-i18n="settings.experimentalTextLayer">纯文字页直排</span>',
+        to: '<span data-i18n="settings.experimentalTextLayer">纯文字页直排</span><span class="sp-exp-badge">实验性</span>',
     },
 ];
 

@@ -265,6 +265,7 @@ function makeReader(world, { pages = 40, cache_max = 30, bitmaps_every = 5, aspe
         SIDEBAR_THUMB_MAX_DEV_PIXELS: MAX_DEV_PX,
         SIDEBAR_THUMB_HD_MIN_DPR: HD_MIN,
         SIDEBAR_THUMB_HD_MAX_DPR: HD_MAX,
+        SIDEBAR_THUMB_REUSE_MAX_AREA_RATIO: 64,
         SIDEBAR_THUMB_ARCHIVE_MAX_BYTES: ARCH_BYTES,
         SIDEBAR_THUMB_ARCHIVE_MAX_ENTRIES: ARCH_ENTRIES,
         SIDEBAR_THUMB_KEEP_RADIUS: KEEP_R,
@@ -700,6 +701,19 @@ console.log('\n=== 5. 入队 / 预取接线 ===');
     ok('静止预取只派发当前页 ±1（3 页）后停止',
         JSON.stringify(w4.prefetch) === JSON.stringify([5, 6, 4]),
         JSON.stringify(w4.prefetch));
+
+    // 手势期不预取：预取窗口随 active 每帧移动，成果很快作废且与正文抢 GPU
+    const w3 = makeWorld();
+    const r3 = makeReader(w3, { pages: 40 });
+    r3.is_open = true;
+    r3.active_page_index = 5;
+    r3._sidebar_prefetch_idle = null;
+    r3._sidebar_prefetch_window = null;
+    r3._schedule_sidebar_thumb_prefetch = () => {};
+    r3._sidebar_thumb_enqueue = (i) => { (w3.prefetch = w3.prefetch || []).push(i); };
+    r3._dr_renders_paused = () => true;
+    pump.call(r3);
+    ok('手势期不预取缩略图', (w3.prefetch || []).length === 0, JSON.stringify(w3.prefetch));
 }
 
 /* ══════════ 5b. 预取让路：正文渲染忙时不预取 ══════════ */

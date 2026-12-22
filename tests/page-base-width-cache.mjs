@@ -140,7 +140,7 @@ const BASE_METHODS = ['_get_page_base_width', '_invalidate_base_width_cache'];
 {
     const env = makeEnv();
     const r = makeReader(env);
-    install(r, env, [...BASE_METHODS, '_on_reader_geometry_changed']);
+    install(r, env, [...BASE_METHODS, '_on_reader_geometry_changed', '_invalidate_page_positions']);
     r._get_page_base_width();
     eq('前置：已缓存', r.reads.w, 1);
     r._on_reader_geometry_changed();

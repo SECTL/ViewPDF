@@ -51,8 +51,8 @@ const M = [
         // 定点执行的「隐藏页丢弃挂起提交」。
         label: '隐藏页不丢弃挂起提交（回视被阻塞）',
         expect: 'B: 页面隐藏时挂起提交被丢弃（定点：discard 且挂起表清空）',
-        from: '        page_data._dr_placeholder_done = false;\n        page_data.pdf_render_inflight = null;\n        this._dr_cancel_page_deferred_commit(page_index);',
-        to: '        page_data._dr_placeholder_done = false;\n        page_data.pdf_render_inflight = null;',
+        from: '        page_data._dr_blank_soft_at = 0;\n        this._dr_cancel_page_deferred_commit(page_index);',
+        to: '        page_data._dr_blank_soft_at = 0;',
     },
     {
         label: '运动期 DPR 上限被去掉',
@@ -81,8 +81,8 @@ const M = [
     {
         label: '占位渲染不再豁免手势门控',
         expect: 'C: 平移尾触发 0.5x 占位',
-        from: '        if (!is_prerender && !is_placeholder &&',
-        to: '        if (!is_prerender &&',
+        from: '        if (!is_placeholder &&\n            !(this._pending_first_render && page_index === this.active_page_index) &&',
+        to: '        if (\n            !(this._pending_first_render && page_index === this.active_page_index) &&',
     },
 ];
 

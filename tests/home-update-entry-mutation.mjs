@@ -15,10 +15,10 @@ fs.cpSync('src-tauri/src/lib.rs', path.join(tmpDir, 'src-tauri/src/lib.rs'));
 const M = [
     {
         label: 'Rust 默认改为开启',
-        expect: 'Rust 默认 false',
+        expect: 'Rust 默认 off',
         file: 'src-tauri/src/lib.rs',
-        from: '"autoCheckUpdate": false,',
-        to: '"autoCheckUpdate": true,',
+        from: '"autoUpdateMode": "off",',
+        to: '"autoUpdateMode": "install",',
     },
     {
         label: '判据恒为 true',
@@ -169,17 +169,17 @@ const M = [
         to: "        /* no check */\n    };\n\n    async function _doCheckUpdate()",
     },
     {
-        label: '回显不再用 === true',
-        expect: '回显用 === true',
+        label: '回显不再过滤非法档位',
+        expect: '回显只认四个合法档位',
         file: 'src/modules/settings/settings.js',
-        from: 'autoCheckUpdateToggle.checked = settings.autoCheckUpdate === true;',
-        to: 'autoCheckUpdateToggle.checked = !!settings.autoCheckUpdate;',
+        from: "_auto_update_mode = ['off', 'check', 'download', 'install'].includes(settings.autoUpdateMode)",
+        to: '_auto_update_mode = settings.autoUpdateMode',
     },
     {
         label: '保存不写该 key',
         expect: '保存同一 key',
         file: 'src/modules/settings/settings.js',
-        from: 'settings_save_all_local({ autoCheckUpdate: autoCheckUpdateToggle.checked });',
+        from: 'settings_save_all_local({ autoUpdateMode: option.dataset.value });',
         to: 'settings_save_all_local({});',
     },
     {
@@ -197,11 +197,11 @@ const M = [
         to: 'id="sideUpdate"',
     },
     {
-        label: '设置面板删掉开关',
-        expect: '设置面板有开关',
+        label: '设置面板删掉下拉',
+        expect: '设置面板有自动更新下拉',
         file: 'src/modules/settings/settings-panel.js',
-        from: 'id="autoCheckUpdateToggle"',
-        to: 'id="unusedToggle"',
+        from: 'id="autoUpdateModeSelect"',
+        to: 'id="unusedSelect"',
     },
     {
         label: '覆盖掉实验性文字开关',
@@ -246,7 +246,7 @@ const M = [
         label: '某语言缺失 key',
         expect: 'fr-FR.json 含新 key',
         file: 'src/locales/fr-FR.json',
-        from: '    "autoCheckUpdate": "Rechercher automatiquement les mises à jour",',
+        from: '    "autoUpdateMode": "Mise à jour automatique",',
         to: '    "unusedKey": "x",',
     },
 ];

@@ -668,9 +668,9 @@ console.log('--- 诊断探针不得留在生产路径（2026-10-02 GPU 回读）
   };
 
   eq('TileRenderer.diag_enabled 默认关闭', /static diag_enabled = false;/.test(tr), true);
-  eq('diag_content_ratio 接受 force 参数', /diag_content_ratio\(force = false\)/.test(tr), true);
+  eq('diag_content_ratio 接受 force 参数', /diag_content_ratio\(force = false, maxTiles = Infinity\)/.test(tr), true);
   eq('diag_content_ratio 在未开启时立即返回（不做任何回读）',
-     /diag_content_ratio\(force = false\) \{\s*\n\s*if \(!force && !TileRenderer\.diag_enabled\) return \{\};/.test(tr), true);
+     /diag_content_ratio\(force = false, maxTiles = Infinity\) \{\s*\n\s*if \(!force && !TileRenderer\.diag_enabled\) return \{\};/.test(tr), true);
   // getImageData 必须仍在循环体内（探针本身没被掏空成假绿）
   eq('diag_content_ratio 仍真做逐 tile getImageData（否则探针是假绿）',
      /getImageData\(0, 0, 48, 48\)/.test(tr), true);
@@ -678,7 +678,7 @@ console.log('--- 诊断探针不得留在生产路径（2026-10-02 GPU 回读）
   // 三个调用点：生产路径不得传 force；功能性调用点（开页看门狗自愈）必须传。
   // 负向判据必须能识破 `diag_content_ratio(true)` 与 `diag_content_ratio?.(true)`
   // 两种写法——只匹配前者的正则会在后者出现时空转（变异测试实测踩过）。
-  const FORCE_TRUE = /diag_content_ratio\??\.?\(\s*true\s*\)/;
+  const FORCE_TRUE = /diag_content_ratio\??\.?\(\s*true\b/;
   const visBody = method('_check_page_visibility') || '';
   eq('翻页路径的探针调用不得 force（否则又回到每次翻页 24 次回读）',
      !FORCE_TRUE.test(visBody), true);
@@ -687,9 +687,16 @@ console.log('--- 诊断探针不得留在生产路径（2026-10-02 GPU 回读）
   eq('_render_page_strokes 的探针调用不得 force',
      !FORCE_TRUE.test(method('_render_page_strokes') || ''), true);
   eq('开页看门狗的探针必须 force=true（它是功能性自愈，不是纯诊断）',
-     /diag_content_ratio\(true\)/.test(method('_start_open_watchdog') || ''), true);
+     FORCE_TRUE.test(method('_start_open_watchdog') || ''), true);
+  // 每块瓦片一次同步 GPU 回读：8K 一页几十块会把主线程占住几百毫秒，必须限流。
+  eq('开页看门狗限流探测块数',
+     /diag_content_ratio\(true, 8\)/.test(method('_start_open_watchdog') || ''), true);
   eq('宿主按 drDiag 开关注入 diagEnabled（默认即关，显式传入表明意图）',
      /diagEnabled: this\._diag_verbose/.test(dr), true);
+  // 换缓冲的新画布必须继承身份与定位：只设位图尺寸会让整块画到 (0,0)，
+  // 表现为「这块瓦片批注不上」。
+  eq('瓦片换缓冲的新画布继承 class 与定位',
+     /_begin_tile_swap[\s\S]{0,700}fresh\.className = 'canvas-tile'[\s\S]{0,300}fresh\.style\.left = info\.rect\.x/.test(tr), true);
 }
 
 console.log('--- 运动期降密度 / 停止后升清（2026-10-02 用户指定策略）---');

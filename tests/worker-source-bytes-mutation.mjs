@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 const HARNESS = 'tests/worker-source-bytes.mjs';
-const FILES = ['src/main.js', 'src/modules/pdf/render-worker-host.js', 'src/modules/pdf/render-lanes.js'];
+const FILES = ['src/main.js', 'src/modules/pdf/render-worker-host.js', 'src/modules/pdf/render-lanes.js', 'src/modules/perf/open-trace.js'];
 const ORIG = Object.fromEntries(FILES.map(f => [f, fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n')]));
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wsb-mut-'));

@@ -469,6 +469,46 @@ console.log('\n=== 8. 笔迹瓦片分配后立即收敛画布预算 ===');
     ok('未安装预算方法时不抛错（可选调用）', !threw);
 }
 
+/* ══════════ 9. 连点翻页的合并 ══════════ */
+console.log('\n=== 5. 连点翻页：不做 CSS 插值、不重派预渲染 ===');
+{
+    const r = new Reader();
+    const cls = [];
+    r._zoom_wrapper = {
+        style: {},
+        classList: { add: (c) => cls.push(c), remove: () => {} },
+    };
+    r._dr_flip_anim_ms = 360;
+    r._dr_flip_recent_until = 0;
+    r._check_page_visibility = () => {};
+    r._dr_transform_changed = false;
+
+    r._dr_flip_animate_start();
+    eq('单次翻页有 CSS 动画', r._zoom_wrapper.style.transitionDuration, '360ms');
+    ok('单次翻页建立收尾定时器', r._dr_flip_anim_timer !== null);
+    ok('单次翻页启用 smooth-transform', cls.includes('smooth-transform'));
+    r._dr_flip_animate_cancel();
+
+    // 连点窗口内（30Hz 连按的常态）：直接落位。用注入的时钟（类内看到的就是它）。
+    r._dr_flip_recent_until = perf.now() + 100;
+    r._dr_flip_animate_start();
+    eq('连点不做 CSS 插值', r._zoom_wrapper.style.transitionDuration, '');
+    ok('连点仍建立收尾定时器（停手后重扫）', r._dr_flip_anim_timer !== null);
+    r._dr_flip_animate_cancel();
+
+    // 连点期间不调度预渲染：目标每按一次就移动，刚排出的窗口立即过期
+    r._dr_is_zooming = false;
+    r._prerender_enabled = true;
+    r._prerender_queue = ['sentinel'];
+    // 若守卫被移除，下面会走完整调度；这些桩让它能跑完并留下可断言的痕迹，
+    // 而不是抛错让整个 harness 崩掉（崩溃不是「守卫失败」）。
+    r._prerender_window_has = () => true;
+    r._prerender_candidate_ok = () => true;
+    r._process_prerender_queue = () => {};
+    r._schedule_prerender([0], 0);
+    eq('连点期间不重排预渲染队列', r._prerender_queue.join(), 'sentinel');
+}
+
 console.log('');
 console.log('==================== 汇总 ====================');
 console.log(`  PASS ${pass}   FAIL ${fail}`);

@@ -42,6 +42,14 @@ function canvas_bytes(c) {
     return c.width * c.height * 4;
 }
 
+/**
+ * 打开链路探针：只在显式开启时记录（关闭时一次布尔判断）。
+ * 瓦片渲染器也会在 node:vm 沙箱里运行，没有 window 时静默。
+ */
+function _vp_trace(tag, data) {
+    try { window.__vpOpenTrace?.mark?.(tag, data); } catch (_) { /* 探针不影响渲染 */ }
+}
+
 class TileRenderer {
     /**
      * 诊断总闸（默认关）。控制 diag_content_ratio 是否真的执行
@@ -609,15 +617,21 @@ class TileRenderer {
         // 此前此处与 batch-draw 的 overlay、阅读器的页面栅格化各写一份，
         // 改动设置时易漏改一处。
         const res = window.ResolutionController;
-        if (res && typeof res.calc_tile_dpr === 'function') {
-            return res.calc_tile_dpr(scale, opts);
+        if (!res || typeof res.calc_tile_dpr !== 'function') {
+            // 控制器缺失属于加载顺序被破坏（index.html 保证 Wave 0 先加载它）。
+            // 此处刻意**不复刻**一套公式：复刻出的第二份实现会与控制器的口径静默
+            // 漂移——而"改了设置只生效一半"正是这条分支存在时最容易出现的故障。
+            // 退回 1x 是安全降级，报错让加载顺序问题当场可见。
+            console.error('[TileRenderer] ResolutionController 未就绪，瓦片层降级为 1x');
+            return 1;
         }
-        // 控制器缺失属于加载顺序被破坏（index.html 保证 Wave 0 先加载它）。
-        // 此处刻意**不复刻**一套公式：复刻出的第二份实现会与控制器的口径静默
-        // 漂移——而"改了设置只生效一半"正是这条分支存在时最容易出现的故障。
-        // 退回 1x 是安全降级，报错让加载顺序问题当场可见。
-        console.error('[TileRenderer] ResolutionController 未就绪，瓦片层降级为 1x');
-        return 1;
+        const dpr = res.calc_tile_dpr(scale, opts);
+        // 高压模式在 dprMax 夹取**之后**又乘了设备像素系数，瓦片 DPR 可以到 16：
+        // 512²×16² = 256MB/块，一页几十块就是数 GB，GPU 进程被打爆 → 整窗黑掉。
+        // dprMax 是用户的硬上限，压力系数放大的是预算，不该把单块纹理放大到
+        // 上限之外。系数为 1 时这里恒为无操作。
+        const hard = Number(window.DRAW_CONFIG?.dprMax) || 4;
+        return dpr > hard ? hard : dpr;
     }
 
     /**
@@ -638,9 +652,12 @@ class TileRenderer {
      * @param {boolean} force - 无视开关强制执行。仅供**功能性**调用方
      *   （开页看门狗 _start_open_watchdog 用它判定"瓦片全空"并触发重绘自愈）
      *   使用；纯诊断调用方不要传。开关由宿主按 localStorage.drDiag=1 注入。
+     * @param {number} [maxTiles] - 最多探测几块（等距抽样）。每块一次同步
+     *   GPU→CPU 回读，8K 一页几十块就是几百毫秒，功能性调用方必须限流。
+     *   不传 = 全部探测（纯诊断的旧行为）。
      * @returns {{tilesWithContent?: number, tilesAlive?: number}}
      */
-    diag_content_ratio(force = false) {
+    diag_content_ratio(force = false, maxTiles = Infinity) {
         if (!force && !TileRenderer.diag_enabled) return {};
         if (!this._diag_probe) {
             this._diag_probe = document.createElement('canvas');
@@ -648,16 +665,22 @@ class TileRenderer {
             this._diag_probe.height = 48;
         }
         const pc = this._diag_probe.getContext('2d', { willReadFrequently: true });
-        let tilesWithContent = 0;
-        let tilesAlive = 0;
+        const alive = [];
         for (const info of this.tileInfos) {
             const cv = info.canvas;
-            if (!cv || !cv.width || !cv.height) continue;
-            tilesAlive++;
+            if (cv && cv.width && cv.height) alive.push(info);
+        }
+        const tilesAlive = alive.length;
+        // 限流时等距抽样，而不是只测前 N 块：有内容的块可能在网格任何位置。
+        const limit = (maxTiles > 0 && maxTiles < tilesAlive) ? maxTiles : tilesAlive;
+        const stride = limit > 0 ? tilesAlive / limit : 1;
+        let tilesWithContent = 0;
+        for (let k = 0; k < limit; k++) {
+            const info = alive[Math.floor(k * stride)];
             try {
                 pc.setTransform(1, 0, 0, 1, 0, 0);
                 pc.clearRect(0, 0, 48, 48);
-                pc.drawImage(cv, 0, 0, 48, 48);
+                pc.drawImage(info.canvas, 0, 0, 48, 48);
                 const d = pc.getImageData(0, 0, 48, 48).data;
                 for (let i = 3; i < d.length; i += 4) {
                     if (d[i] !== 0) { tilesWithContent++; break; }
@@ -725,7 +748,73 @@ class TileRenderer {
         info.canvas = canvas;
         info.ctx = ctx;
         info.dpr = applied;
+        _vp_trace('tile:create', {
+            key: info.key, dpr: applied,
+            w: canvas.width, h: canvas.height, bytes: canvas.width * canvas.height * 4,
+        });
         return info;
+    }
+
+    /**
+     * 先建新图、再删旧图（DPR 变更专用）。
+     *
+     * 与 _recreate_tile 的就地 resize 相反：新建一块目标尺寸的画布并设为
+     * info 的当前画布，旧画布原样留在 DOM（在新画布之下）作为占位。
+     * 重建成功后由 _finish_tile_swap 才释放旧图；失败则整体回滚。
+     * 这样「分辨率更新」与「清理旧图」不会跨帧，也不会在两者之间露出白屏。
+     *
+     * @returns {null|{canvas, ctx, dpr}} 旧画布记录（DPR 未变时为 null）
+     */
+    _begin_tile_swap(info, dpr) {
+        // 物理上限守卫（与 _create_tile_canvas 同口径）：双缓冲同样不得分配黑画布。
+        dpr = this._safe_tile_dpr(info.rect, dpr);
+        const prev = (info.canvas && info.ctx)
+            ? { canvas: info.canvas, ctx: info.ctx, dpr: info.dpr } : null;
+        if (!prev || prev.dpr === dpr) return null;
+        const w = Math.max(1, Math.ceil(info.rect.width * dpr));
+        const h = Math.max(1, Math.ceil(info.rect.height * dpr));
+        const fresh = document.createElement('canvas');
+        // 必须与 _create_tile_canvas 同一套身份与定位：只设位图尺寸不设
+        // CSS left/top 的话，换缓冲的这块会画到 (0,0)，表现为「这块瓦片批注不上」。
+        fresh.className = 'canvas-tile';
+        fresh.width = w;
+        fresh.height = h;
+        fresh.style.width = info.rect.width + 'px';
+        fresh.style.height = info.rect.height + 'px';
+        fresh.style.left = info.rect.x + 'px';
+        fresh.style.top = info.rect.y + 'px';
+        const ctx = fresh.getContext('2d');
+        if (!ctx) return null;
+        ctx.imageSmoothingEnabled = false;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        // 新层追加在旧层之后：画好之前用户看到的仍是旧内容
+        if (this._wrapper?.appendChild) this._wrapper.appendChild(fresh);
+        info.canvas = fresh;
+        info.ctx = ctx;
+        info.dpr = dpr;
+        return prev;
+    }
+
+    /** 收尾：成功才清理旧图；失败回滚到旧画布。 */
+    _finish_tile_swap(info, prev, ok) {
+        if (!prev) return;
+        if (!ok) {
+            try {
+                info.canvas.width = 0;
+                info.canvas.height = 0;
+                info.canvas.remove?.();
+            } catch (_) {}
+            info.canvas = prev.canvas;
+            info.ctx = prev.ctx;
+            info.dpr = prev.dpr;
+            return;
+        }
+        try {
+            prev.canvas.width = 0;
+            prev.canvas.height = 0;
+            prev.canvas.remove?.();
+        } catch (_) {}
     }
 
     _recreate_tile(info, newDpr, keepSnapshot = true) {
@@ -736,6 +825,7 @@ class TileRenderer {
         // （没有画布就没有残留像素；真有内容时 add_stroke/重建会直接处理）。
         if (!canvas || !ctx) {
             info.dpr = newDpr;
+            _vp_trace('tile:rebuild', { key: info.key, dpr: newDpr, lazy: true });
             return;
         }
         // 物理上限守卫：异常倍率在这里被降下来，绝不分配黑画布。
@@ -777,6 +867,10 @@ class TileRenderer {
         info.dpr = safeDpr;
         this.dirty.add(info.key);
         this.diag_hook?.('recreate', { key: info.key, dpr: safeDpr });
+        _vp_trace('tile:rebuild', {
+            key: info.key, dpr: safeDpr,
+            w: canvas.width, h: canvas.height, bytes: canvas.width * canvas.height * 4,
+        });
     }
 
     _acquire_snapshot(w, h) {
@@ -897,9 +991,13 @@ class TileRenderer {
                         info.dpr = targetDpr;
                         continue;
                     }
+                    // 只在静止 600ms 后执行（本方法的时间守卫），整段 recreate +
+                    // rebuild_visible 同步完成，不存在「快速缩放间隙露黑底」。
                     this._recreate_tile(info, targetDpr, false);
                     anyShrunk = true;
                 }
+                // 注：高 DPR 画布按 CSS 缩小只会更清楚，降档对显示没有收益；
+                // 这里只为回收显存，且只发生在静止后（缩放间隙由降档延后避开）。
             }
             if (anyShrunk) {
                 this.rebuild_visible(keys);
@@ -932,12 +1030,18 @@ class TileRenderer {
         // 节约交互期性能；其显存回收由 idle-shrink 完成。
         const vr = this._getVisibleRectFn ? this._getVisibleRectFn() : null;
         const queue = [];
+        let needShrink = false;
         for (const info of this.tileInfos) {
             if (!info.canvas || !info.ctx) continue;
             if (!keys.has(info.key)) continue;
             if (info.dpr === targetDpr) continue;
+            // 降分辨率不需要重栅格化：高 DPR 画布按 CSS 缩小显示，观感只会更好。
+            // 它要的是**回收内存**，交给静止后的 idle-shrink（同一批 realloc 从
+            // 缩放收尾帧挪走）。升分辨率才必须立即重建。
+            if (info.dpr > targetDpr) { needShrink = true; continue; }
             queue.push(info);
         }
+        if (needShrink) this._schedule_idle_shrink();
         if (vr && queue.length > 1) {
             const cx = vr.x + vr.width / 2;
             const cy = vr.y + vr.height / 2;
@@ -1035,10 +1139,13 @@ class TileRenderer {
             this._queuedUpgradeKeys.delete(info.key);
             if (!liveKeys.has(info.key)) continue;
             if (info.dpr === targetDpr || !info.ctx || !info.canvas) continue;
+            // 双缓冲：新分辨率先画好，旧图成功后才清理（失败回滚）
+            const swap = this._begin_tile_swap(info, targetDpr);
             try {
-                this._recreate_tile(info, targetDpr, false);
                 this.rebuild_tile(info);
+                this._finish_tile_swap(info, swap, true);
             } catch (e) {
+                this._finish_tile_swap(info, swap, false);
                 console.error('tile-renderer: DPR 重建失败', info.key, e);
                 this.dirty.add(info.key);
             }
@@ -1311,6 +1418,9 @@ class TileRenderer {
         // 只丢引用的话，一整块瓦片的显存要等 GC 才释放；窗口缩放会成批移除。
         for (const [key, info] of prev) {
             if (this._tileMap.has(key)) continue;
+            _vp_trace('tile:release', {
+                key, bytes: (info.canvas?.width | 0) * (info.canvas?.height | 0) * 4,
+            });
             if (info.canvas) {
                 if (info.canvas.parentNode) {
                     info.canvas.parentNode.removeChild(info.canvas);

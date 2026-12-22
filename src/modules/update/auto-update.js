@@ -1,5 +1,5 @@
 /**
- * auto-update.js —— 自动更新控制器（周期检查 + 后台静默下载 + 就绪提示）
+ * auto-update.js —— 自动更新控制器（周期检查 + 后台静默下载 + 就绪提示 + 退出时安装）
  *
  * 与 home-update-entry.js 的分工（一个按钮只能有一个主人）：
  *   · 本控制器负责「查」与「下」：周期 checkForUpdate、静默下载、安装；
@@ -12,7 +12,7 @@
  * 安全边界不在这里：下载地址白名单与 302 后复校验在 Rust 的
  * url_validate_update_source；updater 路径的签名校验在 download 阶段完成。
  */
-import { checkForUpdate, startDownload, installDownload, resolve_update_route } from './update.js';
+import { checkForUpdate, startDownload, installDownload, installOnExit, resolve_update_route } from './update.js';
 import { updaterDownload, updaterInstallStashed, onUpdaterProgress } from './updater.js';
 
 /**
@@ -25,7 +25,18 @@ export const AUTO_UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 /** idle→checking→(downloading)→ready / failed。failed 时仍保留 result（可手动重试）。 */
 export const AUTO_UPDATE_PHASES = ['idle', 'checking', 'downloading', 'ready', 'failed'];
 
+/**
+ * 自动更新档位：off / check / download / install（后一档包含前一档）。
+ * 单一事实来源，Rust 的 config_sanitize_value 只放行这四个值。
+ */
+export const AUTO_UPDATE_MODES = ['off', 'check', 'download', 'install'];
+
+export function normalize_auto_update_mode(value) {
+    return AUTO_UPDATE_MODES.includes(value) ? value : 'off';
+}
+
 export function create_auto_update_controller(deps = {}) {
+    let mode = 'off';
     let enabled = false;
     let autoDownload = false;
     let channel = 'stable';
@@ -48,11 +59,19 @@ export function create_auto_update_controller(deps = {}) {
     const run_updater_progress = deps.updater_progress || onUpdaterProgress;
     const run_install = deps.install || installDownload;          // 完整安装包路径
     const run_updater_install = deps.updater_install || updaterInstallStashed;
+    const run_install_on_exit = deps.install_on_exit || installOnExit;
 
     /** 所有 phase 变更都过这一道：拼错状态名会让 UI 永远等不到对应分支。 */
     function set_phase(next) {
         if (!AUTO_UPDATE_PHASES.includes(next)) throw new Error(`未知的自动更新阶段: ${next}`);
         phase = next;
+    }
+
+    /** 档位是唯一输入，enabled / autoDownload 都是派生值，避免三个变量互相矛盾。 */
+    function set_mode(next) {
+        mode = normalize_auto_update_mode(next);
+        enabled = mode !== 'off';
+        autoDownload = mode === 'download' || mode === 'install';
     }
 
     /**
@@ -89,7 +108,7 @@ export function create_auto_update_controller(deps = {}) {
 
     function get_state() {
         return {
-            enabled, autoDownload, channel, phase, progress, error,
+            enabled, autoDownload, mode, channel, phase, progress, error,
             checkedOnce, checkStarted,
             hasUpdate: !!(result && result.has_update),
             latestVersion: result?.latest_version || '',
@@ -240,6 +259,24 @@ export function create_auto_update_controller(deps = {}) {
         drain_pending_check();
     }
 
+    /**
+     * 退出应用时的自动安装（`install` 档位）。由关闭流程在保存完成之后调用。
+     *
+     * 只做「有就绪包才装」；任何失败都吞掉并返回 false —— 退出流程绝不能因为
+     * 更新装不上而卡住关闭。真正是否允许安装由 Rust 再判一次（预发布构建拒绝）。
+     */
+    async function install_on_exit() {
+        if (mode !== 'install' || phase !== 'ready' || !filePath) return false;
+        try {
+            // updater 暂存包没有真实路径，传 null 让 Rust 优先取内存里的存档。
+            await run_install_on_exit(filePath === 'updater:stashed' ? null : filePath);
+            return true;
+        } catch (e) {
+            console.warn('[auto-update] 退出时安装失败，继续关闭:', e);
+            return false;
+        }
+    }
+
     /** UI 调用：安装已就绪的更新。没有就绪的包时抛错，由 UI 回退到手动流程。 */
     async function install() {
         if (phase !== 'ready' || !filePath) {
@@ -256,11 +293,11 @@ export function create_auto_update_controller(deps = {}) {
         subscribe,
         get_state,
         install,
+        install_on_exit,
         download,
         start(settings) {
             const prevEnabled = enabled;
-            enabled = settings?.autoCheckUpdate === true;
-            autoDownload = settings?.autoDownloadUpdate === true;
+            set_mode(settings?.autoUpdateMode);
             channel = settings?.updateChannel === 'prerelease' ? 'prerelease' : 'stable';
             if (!enabled) {
                 result = null; set_phase('idle'); filePath = null; progress = 0;
@@ -280,8 +317,7 @@ export function create_auto_update_controller(deps = {}) {
             const prevEnabled = enabled;
             const prevChannel = channel;
             const prevAuto = autoDownload;
-            if (typeof settings?.autoCheckUpdate === 'boolean') enabled = settings.autoCheckUpdate === true;
-            if (typeof settings?.autoDownloadUpdate === 'boolean') autoDownload = settings.autoDownloadUpdate === true;
+            if (typeof settings?.autoUpdateMode === 'string') set_mode(settings.autoUpdateMode);
             if (settings?.updateChannel) channel = settings.updateChannel === 'prerelease' ? 'prerelease' : 'stable';
             if (!enabled) {
                 result = null; set_phase('idle'); filePath = null;
