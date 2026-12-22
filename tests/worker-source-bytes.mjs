@@ -43,6 +43,9 @@ globalThis.Worker = class FakeWorker { postMessage() {} terminate() {} };
 const { PdfRenderWorkerHost } = await import(
     '../src/modules/pdf/render-worker-host.js?t=' + Date.now()
 );
+const { PdfRenderLaneManager } = await import(
+    '../src/modules/pdf/render-lanes.js?t=' + Date.now()
+);
 
 function mkHost(onPost) {
     const h = new PdfRenderWorkerHost();
@@ -151,6 +154,68 @@ await runCase('postMessage 失败时恢复原始字节并快速失败', async ()
     assert.equal(doc._vpSourceBytes, bytes, 'transfer 没发生，必须还回去');
 });
 
+// F. open 永不回复：看门狗有界等待后返回 false，等待者不残留。
+//    （没有超时的话这条 open 会永远占着 _open_serial，之后每次 ensure_document 都排在它后面。）
+await runCase('open 无响应时有界返回且不残留等待者', async () => {
+    const bytes = new Uint8Array(32);
+    const { doc } = mkDoc(new Uint8Array(32));
+    attach(doc, bytes);
+    const h = new PdfRenderWorkerHost();
+    h.available = true;
+    h._open_timeout_ms = 20;
+    h._watchdog_grace_ms = 10;
+    const posted = [];
+    h._worker = {
+        postMessage(msg, transfer) {
+            posted.push({ msg, transfer });
+            // 模拟真实 worker 的 transfer 语义：被移交的 buffer 立即 detach。
+            if (transfer && transfer.length) structuredClone(msg, { transfer });
+        },
+        terminate() {},
+    };
+    // 看门狗的定时器是 unref 的（不能拖住应用退出），这里用一条 ref 的
+    // 超时竞速把事件循环撑住，否则 Node 会在定时器触发前直接退出。
+    const raced = await Promise.race([
+        h._open_doc(doc).then(v => ({ v })),
+        new Promise(r => setTimeout(() => r({ timeout: true }), 500)),
+    ]);
+    assert.equal(raced.timeout, undefined, 'open 必须 settle（不得永久挂起）');
+    assert.equal(raced.v, false, '无响应的 open 返回不可用');
+    assert.equal(h._open_waiters.size, 0, '等待者必须清空');
+    assert.equal(posted.length, 1, 'open 只投递一次');
+    assert.equal(doc._vpSourceBytes, null, 'buffer 已 transfer，不得回写空 buffer');
+    assert.equal(h._open_failed_doc, null, '超时不得把文档钉成永久失败');
+    assert.equal(h._worker, null, '无响应的线程被终止/摘除');
+});
+
+// G. 双车道门面：字节路径（无 loopback URL）绝不创建预取 worker。
+//    预取 worker 若被创建，它会对同一个 pdfDoc 调 getData 或抢 transfer 原始字节，
+//    而 _vpSourceBytes 只能 transfer 一次（第二次就是空 buffer）。
+await runCase('字节路径不创建预取车道', async () => {
+    const idle = [];
+    const hosts = {};
+    const mgr = new PdfRenderLaneManager({
+        create_host: (lane, config) => {
+            const h = new PdfRenderWorkerHost(config);
+            h.available = true;
+            h._worker = {
+                postMessage(msg) { Promise.resolve().then(() => h._on_message({ type: 'opened', id: msg.id })); },
+                terminate() {},
+            };
+            hosts[lane] = h;
+            return h;
+        },
+        idle_schedule: (cb) => { idle.push(cb); return idle.length; },
+    });
+    const doc = { _vpSourceBytes: new Uint8Array(64), getData: async () => new Uint8Array(64) };
+    const opened = await mgr.ensure_document(doc);
+    assert.equal(opened, true);
+    while (idle.length) idle.shift()();
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(mgr._prefetch, null, '字节路径必须完全不创建预取宿主');
+    assert.equal(Object.keys(hosts).join(','), 'display', '只应有显示车道');
+});
+
 // ===== 4. 静态守卫 =====
 {
     const attachSites = (MAIN.match(/^\s+main_attach_pdf_source\(/gm) || []).length;
@@ -179,7 +244,7 @@ await runCase('postMessage 失败时恢复原始字节并快速失败', async ()
     ok('transfer 前先清空属性（防重复 transfer 已 detach 的 buffer）',
         clear > 0 && post > 0 && clear < post);
     ok('postMessage 仍带 transfer list',
-        /type: 'open', id, data: bytes,[\s\S]{0,120}?\[bytes\.buffer\]\)/.test(HOST));
+        /type: 'open', id, data: bytes,[\s\S]{0,260}?\[bytes\.buffer\]\)/.test(HOST));
     ok('getData 复制回退仍在（原生快路径不承担正确性）',
         /getData\(\)[\s\S]{0,120}?new Uint8Array\(raw\.length\)[\s\S]{0,80}?bytes\.set\(raw\)/.test(HOST));
     ok('postMessage 失败时恢复原始字节（且只还回未 detach 的字节）',

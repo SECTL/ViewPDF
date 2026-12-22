@@ -6,6 +6,20 @@
  */
 import { _pdf_quantize_render_dpr, NAV_PRERENDER_DISTANCE, MOUNT_IDLE_AFTER_MS, _pdf_raster_limit, _pdf_cap_render_dpr, _pdf_hard_limit_dpr } from './constants.js';
 
+/**
+ * 主线程回退的安全栅格上限（设备像素）。
+ *
+ * 渲染线程不可用 / 刚失败时，主线程要同步承担整页栅格化。8K fit-width A4
+ * 一页 ≈ 82.4M px（≈316 MiB 画布 + 同样大的临时画布）：主线程被它堵住就是
+ * 整个应用冻结，叠加显示画布与位图缓存后还极易 OOM。
+ *
+ * 取 24M px（96 MiB @4Bpp）的依据：
+ *  - 4K fit-width A4 @1x ≈ 19.5M px 是常规高分场景里最大的页，必须原样通过；
+ *  - 8K 整页被压到 ≈0.54x，仍是占位档（0.5x）以上的可用清晰度；
+ *  - 96 MiB 同时也不超过一档位图缓存预算（balanced 96 MiB）。
+ */
+const MAIN_THREAD_SAFE_RASTER_PIXELS = 24 * 1024 * 1024;
+
 const render_methods = {
     _create_pdf_page_layers(page_data) {
         const page_el = page_data?.page_element;
@@ -136,11 +150,16 @@ const render_methods = {
     _pdf_desired_render_params(page_index, page_data, is_prerender, is_placeholder = false) {
         const css_w = Math.round(parseFloat(page_data.page_element.style.width)) || page_data.page_element.clientWidth || 800;
         const scale = this.dr_scale || 1;
+        // 唯一出口：帧缓冲硬上限（画布能否存在）→ 主线程安全上限（渲染线程
+        // 不可用时主线程能承担多少）。两条都在所有返回路径上，避免某条分支
+        // 漏夹后收敛检查与实际渲染口径不一致。
+        const finish = (want) => this._pdf_apply_main_thread_cap(
+            page_data, this._pdf_apply_hard_limit(page_data, want));
         if (is_placeholder) {
             // 滑动占位：手势期新进入视口的未加载页立即按固定 0.5x 栅格化——
             // 成本极低且提交豁免手势期挂起，滚动中就能上屏（先有内容再谈清晰）；
             // 停稳后由恢复补扫的 need_sharp force 判定接管升清（0.5x < 目标必触发）
-            return this._pdf_apply_hard_limit(page_data, { css_w, target_dpr: 0.5 });
+            return finish({ css_w, target_dpr: 0.5 });
         }
         // 运动期上限：滑动/连点期间把「全量」压到 _DR_MOTION_DPR_MAX。
         // 占位（0.5x）比它低，不受此门影响；升清由恢复补扫的 need_sharp 驱动。
@@ -200,8 +219,8 @@ const render_methods = {
             // 翻页时目标页已经就绪、直接上屏，不用再等一次高清重渲染；
             // 只有窗口外的页才降 1x 省资源。
             const dist = Math.abs(page_index - (this.active_page_index || 0));
-            if (dist > NAV_PRERENDER_DISTANCE) return this._pdf_apply_hard_limit(page_data, { css_w, target_dpr: 1 });
-            return this._pdf_apply_hard_limit(page_data, {
+            if (dist > NAV_PRERENDER_DISTANCE) return finish({ css_w, target_dpr: 1 });
+            return finish({
                 css_w,
                 target_dpr: _pdf_cap_render_dpr(
                     css_w,
@@ -209,7 +228,7 @@ const render_methods = {
                     raster_limit)
             });
         }
-        return this._pdf_apply_hard_limit(page_data, {
+        return finish({
             css_w,
             target_dpr: clamp_motion(_pdf_cap_render_dpr(
                 css_w,
@@ -238,6 +257,50 @@ const render_methods = {
         return want;
     },
 
+    /**
+     * 第二道上限：渲染线程不可用时，主线程最多承担多大的位图。
+     *
+     * 触发条件（任一）：
+     *  - 宿主已永久不可用（反复崩溃被禁用 / 创建失败）；
+     *  - 本页刚经历渲染线程的内存/尺寸失败（page_data._dr_main_cap_px）。
+     * 渲染线程正常时恒等返回，逐项不变。
+     *
+     * 为什么必须进 _pdf_desired_render_params 而不是只在回退处夹一次：
+     * 提交会把夹取后的 dpr 写进守卫，收敛检查再按「未夹取」的目标比较，
+     * 两者不一致就会每帧安排一次重渲染（低清 → 重渲 → 低清 … 死循环）。
+     */
+    _pdf_main_thread_cap_px() {
+        return MAIN_THREAD_SAFE_RASTER_PIXELS;
+    },
+
+    _pdf_apply_main_thread_cap(page_data, want) {
+        const host = this._render_host;
+        const host_dead = !!host && host.available === false;
+        const page_cap = Number(page_data?._dr_main_cap_px) || 0;
+        if (!host_dead && !(page_cap > 0)) return want;
+        const budget = page_cap > 0 ? page_cap : MAIN_THREAD_SAFE_RASTER_PIXELS;
+        const aspect = this._get_page_aspect(page_data) || 0.70710678;
+        // 面积 = (css_w·dpr) × (css_w·dpr / aspect) = css_w²·dpr² / aspect
+        const max_dpr = Math.sqrt(budget * aspect) / Math.max(1, want.css_w);
+        if (!(max_dpr > 0) || want.target_dpr <= max_dpr) return want;
+        // 0.999：渲染尺寸是 ceil(viewport)，恰好等于上限时一次浮点进位就超了。
+        return { ...want, target_dpr: Math.max(0.1, max_dpr * 0.999) };
+    },
+
+    /**
+     * 是否 GPU/上下文丢失类渲染失败（驱动重置、设备丢失、WebGL 上下文丢失）。
+     *
+     * 这类失败与「PDF 解析失败」的处理完全不同：解析失败回退主线程是对的，
+     * GPU 失败回退主线程却会把同一块坏掉的 GPU 路径再用一遍，而且主线程同步
+     * 栅格化会直接冻结整个应用。调用方只做一次降 DPR 重试或保留占位。
+     */
+    _is_gpu_render_error(err) {
+        if (!err) return false;
+        if (err.gpu === true || err.kind === 'gpu') return true;
+        return /context\s*(?:is\s*)?lost|webglcontextlost|gpu|device\s*lost|driver\s*(?:reset|crash)/i
+            .test(String(err.name || '') + ' ' + String(err.message || ''));
+    },
+
     async _render_pdf_page_direct(page_index, force = false, is_prerender = false, is_placeholder = false) {
         const page_data = this.page_manager.pages_list[page_index];
         if (!page_data || page_data.render_mode !== 'pdfjs') return;
@@ -248,12 +311,20 @@ const render_methods = {
             this._idle_canvas_swaps.delete(page_index);
         }
 
-        // 实验性分层混合渲染：唯一总入口。新管线自行判定 text / mixed / raster；
-        // 返回 true 时本页已上屏，下面整段旧栅格路径一行都不执行。
-        // 关闭开关或手势期时 false，旧路径行为与未引入该功能时完全一致。
-        if (await this._hybrid?.render(page_index, page_data, {
+        // 实验性透明文字选择层：与栅格路径**并行**启动，不 await。
+        // pipeline.render() 恒返回 false（视觉 100% 由下面的旧栅格路径提供，
+        // 选择层只承载文本选择/搜索，见 pipeline.js 头注释）：
+        //  - await 只会把「文本流读取 + TextLayer.render」的时长串行加在栅格派发
+        //    之前，慢文本层 = 整页上屏被推迟，收益为零；
+        //  - 生命周期不依赖这个 promise：在途构建由 __hybrid_pending 记号认领，
+        //    release / close / on_hidden 会同步作废并摘掉它已插入的容器，
+        //    alive() 再复核开关、页身份与容器（见 pipeline.js）；
+        //  - catch 兜底：管线内部已 try/catch 恒 resolve(false)，这里只防将来
+        //    回归成 reject 时冒出 Uncaught (in promise)。
+        const hybrid_task = this._hybrid?.render(page_index, page_data, {
             is_prerender, is_placeholder,
-        })) return;
+        });
+        hybrid_task?.catch?.(() => {});
 
         // 手势期暂停渲染启动：缩放全程 + 平移/惯性静默窗口（120ms）内，
         // 新渲染与升清接管一律挂起，把手势帧完整让给 transform 合成。
@@ -282,7 +353,10 @@ const render_methods = {
 
         this._create_pdf_page_layers(page_data);
 
-        const { css_w, target_dpr } = this._pdf_desired_render_params(page_index, page_data, is_prerender, is_placeholder);
+        const desired = this._pdf_desired_render_params(page_index, page_data, is_prerender, is_placeholder);
+        const css_w = desired.css_w;
+        // 可变的：渲染线程失败时会在本次调用内重新夹到主线程安全上限
+        let target_dpr = desired.target_dpr;
         if (!force &&
             page_data.pdf_render_css_width === css_w &&
             page_data.pdf_render_dpr === target_dpr &&
@@ -439,11 +513,14 @@ const render_methods = {
             // 先同步查一次再 await：没有条目时绝不能多让出一个微任务，
             // 那会改变渲染启动的时序（实测多出 3 次重复栅格化）。
             // 预算为 0（L2 关闭 / 未装配 L2 的局部测试）时直接跳过。
-            if (!is_placeholder && this._bitmap_l2_max_bytes > 0 &&
-                this._bitmap_l2_lookup(page_index, css_w, target_dpr) &&
-                await this._bitmap_l2_restore(
-                    page_index, page_data, css_w, target_dpr, my_seq, is_prerender)) {
-                return;
+            if (!is_placeholder && this._bitmap_l2_max_bytes > 0) {
+                // 只查一次：把命中条目直接交给 _bitmap_l2_restore，不在它内部再查
+                // 一遍（二次查询会重复刷新 last_use，两处条件也容易静默漂移）。
+                const l2_entry = this._bitmap_l2_lookup(page_index, css_w, target_dpr);
+                if (l2_entry && await this._bitmap_l2_restore(
+                    page_index, page_data, css_w, target_dpr, my_seq, is_prerender, l2_entry)) {
+                    return;
+                }
             }
 
             // ====== 渲染线程路径：栅格化完全离开主线程 ======
@@ -458,30 +535,73 @@ const render_methods = {
                 const worker_host = (this._render_host && this._render_host.available)
                     ? this._render_host
                     : await this._ensure_render_host();
-                if (!worker_host) this._note_render_fallback('host-unavailable');
+                if (!worker_host) {
+                    this._note_render_fallback('host-unavailable');
+                    // 渲染线程不可用：主线程回退必须带上安全像素上限，否则 8K
+                    // 整页会同步堵死主线程。宿主对象存在时由它的 available 旗标
+                    // 统一判定（_pdf_apply_main_thread_cap），不写页级标记，免得
+                    // 渲染线程恢复后该页仍被旧标记压住；只有宿主对象整个不存在
+                    // （模块加载失败）才需要页级兜底。
+                    if (!this._render_host) {
+                        const main_cap = this._pdf_main_thread_cap_px?.();
+                        if (main_cap > 0) page_data._dr_main_cap_px = main_cap;
+                    }
+                }
                 let worker_done = false;
                 if (worker_host && page_data.pdf_render_seq === my_seq) {
                     const opened = await worker_host.ensure_document(folder.pdfDoc);
-                    if (!opened) this._note_render_fallback('document-open-failed');
+                    if (!opened) {
+                        this._note_render_fallback('document-open-failed');
+                        // 打开失败/退避中：主线程是唯一路径，同样按安全上限栅格化。
+                        const main_cap = this._pdf_main_thread_cap_px?.();
+                        if (main_cap > 0) page_data._dr_main_cap_px = main_cap;
+                    }
                     if (opened && page_data.pdf_render_seq === my_seq) {
                         page_data._dr_render_worker_active = true;
+                        // GPU/上下文丢失时最多降一半 DPR 重试一次。attempt_dpr 是
+                        // 本次真实请求的密度：重试成功后提交/守卫都按它记录，
+                        // 不能让守卫写着全量而位图只有一半（收敛检查会因此每帧重渲）。
+                        let attempt_dpr = target_dpr;
+                        let gpu_retry_used = false;
                         try {
+                            for (;;) {
                             // 在途位图字节闸门：条数上限（2）不懂位图多大，4K 一页
                             // ≈78MB，两条在途就是 156MB 常驻。上限取位图缓存预算
                             // （档位值），1080p 一页远小于它，行为与只按条数一致；
                             // 4K 自动串行成一次一份。
                             worker_host.set_inflight_byte_cap?.(this._bitmap_cache_max_bytes || 0);
-                            const est_w = Math.ceil(css_w * target_dpr);
+                            const est_w = Math.ceil(css_w * attempt_dpr);
                             const est_h = est_w > 0
                                 ? Math.ceil(est_w / (this._get_page_aspect(page_data) || 0.70710678))
                                 : 0;
-                            const res = await worker_host.render(
-                                // 占位按可见页优先级派发（unshift 队首 + 不可被预渲染抢占）：
-                                // 它服务的是用户正看着的页面，不能排在预渲染后面
-                                page_data.page_num, css_w, target_dpr, is_prerender && !is_placeholder,
-                                this._page_rotation,
-                                { est_bytes: est_w * est_h * 4 });
+                            let res;
+                            try {
+                                res = await worker_host.render(
+                                    // 占位按可见页优先级派发（unshift 队首 + 不可被预渲染抢占）：
+                                    // 它服务的是用户正看着的页面，不能排在预渲染后面
+                                    page_data.page_num, css_w, attempt_dpr, is_prerender && !is_placeholder,
+                                    this._page_rotation,
+                                    { est_bytes: est_w * est_h * 4 });
+                            } catch (err) {
+                                if (err?.name === 'RenderingCancelledException') throw err;
+                                // 上下文丢失/GPU 类失败：空白页降一半密度重试一次；
+                                // 已有内容的页直接保留现有画面（不折腾）。
+                                if (!gpu_retry_used && this._is_gpu_render_error(err)
+                                    && attempt_dpr > 0.5 && !(page_data.pdf_render_css_width > 0)) {
+                                    gpu_retry_used = true;
+                                    attempt_dpr = Math.max(0.5, attempt_dpr * 0.5);
+                                    // 在途快照写真实密度：升清判定据此知道这次在途是低清的。
+                                    my_inflight.dpr = attempt_dpr;
+                                    this._note_render_fallback('gpu-retry', err);
+                                    continue;
+                                }
+                                throw err;
+                            }
+                            target_dpr = attempt_dpr;
+                            my_inflight.dpr = target_dpr;
                             page_data._dr_render_worker_active = false;
+                            // 渲染线程证明可用：解除本页的主线程安全上限。
+                            if (page_data._dr_main_cap_px) delete page_data._dr_main_cap_px;
                             // 渲染期间又被更新的渲染接管 → 丢弃结果（含位图）
                             if (page_data.pdf_render_seq !== my_seq) {
                                 try { res.bitmap.close(); } catch (_) {}
@@ -503,12 +623,34 @@ const render_methods = {
                                 try { res.bitmap.close(); } catch (_) {}
                             }
                             worker_done = true;
+                            break;
+                            }
                         } catch (err) {
                             page_data._dr_render_worker_active = false;
                             if (err?.name === 'RenderingCancelledException') {
                                 throw err; // 取消属预期路径，交给上层统一吞掉
                             }
                             this._note_render_fallback('render-error', err);
+                            if (this._is_gpu_render_error(err)) {
+                                // GPU 类失败：记下主线程安全上限。已有内容 → 保留画面；
+                                // 空白页 → 按已降到的最低密度在主线程补一张（绝不整页全量）。
+                                const main_cap = this._pdf_main_thread_cap_px?.();
+                                if (main_cap > 0) page_data._dr_main_cap_px = main_cap;
+                                if (page_data.pdf_render_css_width > 0) return;
+                                target_dpr = Math.max(0.5, Math.min(target_dpr, attempt_dpr));
+                                my_inflight.dpr = target_dpr;
+                            // 内存/尺寸类失败，或线程崩溃/退避中（retryable）：记下安全
+                            // 上限（收敛检查据此看到同一个目标，不会每帧重渲）。内存/
+                            // 尺寸类失败且已有内容时保留现状，不再折腾主线程。
+                            } else if (err?.memory === true || err?.too_large === true || err?.retryable === true) {
+                                const main_cap = this._pdf_main_thread_cap_px?.();
+                                if (main_cap > 0) page_data._dr_main_cap_px = main_cap;
+                                if ((err?.memory === true || err?.too_large === true) &&
+                                    ((page_data.pdf_render_css_width > 0) ||
+                                        (page_data.pdf_canvas?.width > 0))) {
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
@@ -521,6 +663,13 @@ const render_methods = {
                 // 只有「渲染线程不可用/打开失败」才该回退主线程，此时 seq 未变。
                 if (page_data.pdf_render_seq !== my_seq) return;
                 // else：走下方主线程路径（worker 失败时才回退）
+                // 本次调用里刚设置的页级安全上限要立即生效：重新按它夹一次目标，
+                // 否则「内存失败 → 同一调用内主线程全分辨率栅格化」正好是要治的级联。
+                // 可选调用：本方法可被单独切出执行（此时没有该扩展方法，保持原目标）。
+                const capped = this._pdf_apply_main_thread_cap?.(page_data, { css_w, target_dpr });
+                if (capped?.target_dpr > 0) target_dpr = capped.target_dpr;
+                // 在途参数快照同步：升清判定按它区分「在途已是目标」与「在途是低清」
+                my_inflight.dpr = target_dpr;
             }
 
             page_data._vp_render_path = 'main';
@@ -669,6 +818,7 @@ const render_methods = {
         // 随时可能被 LRU 驱逐 close——挂起它会在回贴时拿到已分离位图。
         // 返回 true = 本次调用已接管位图生命周期（调用方不得 close）。
         if (!is_placeholder && cacheable && this._dr_renders_paused() &&
+            !this._dr_force_blank_commit &&
             typeof ImageBitmap !== 'undefined' && source instanceof ImageBitmap) {
             page_data._dr_commit_pending = true;
             this._dr_defer_commit({ page_index, page_data, source, src_w, src_h,
@@ -693,8 +843,14 @@ const render_methods = {
         // 7 次被延迟）。给活动页真实渲染开直通：它仍会写 _dr_last_full_commit_at
         // 占住全局节奏，后续预渲染照常被节流；变的只是谁先上屏，提交总速率不变。
         // 手势期挂起（上一段）优先级更高，此处不改。
+        //
+        // 落笔期不直通（4K 总线模型）：覆盖层在落笔帧是整视口一遍合成，叠加一次
+        // 全幅上传后单帧字节超过每帧总线预算（tests/4k60-budget.mjs 的 B 组）。
+        // 笔画只持续数百毫秒，把这一页的升清让到抬笔之后用户无感：页面保持旧内容，
+        // 笔迹照常落在覆盖层。非落笔时直通语义不变。
         const is_active_real = !is_prerender && !is_placeholder &&
-            page_data.is_visible && page_index === this.active_page_index;
+            page_data.is_visible && page_index === this.active_page_index &&
+            !this.is_drawing;
         if (!is_placeholder && cacheable && !this._dr_flushing_commits &&
             typeof ImageBitmap !== 'undefined' && source instanceof ImageBitmap) {
             const now_ms = performance.now();
@@ -1028,10 +1184,41 @@ const render_methods = {
      */
     _dr_enforce_deferred_cap() {
         const max_bytes = this._dr_deferred_cap_bytes();
+        // 无例外：即使只剩最后一条，超上限也丢弃。位图不是被销毁，而是按归属
+        // 转交 L1/L2（见 _dr_discard_commit_job）；留一条等于把「上限」变成
+        // 「上限 + 单张最大位图」——8K 下就是 316MiB 的常驻超额，与「宁可关掉
+        // 也不溢出」的硬规则冲突。
         while (this._deferred_commits.size > 8 ||
-               (this._dr_deferred_commit_bytes() > max_bytes && this._deferred_commits.size > 1)) {
+               this._dr_deferred_commit_bytes() > max_bytes) {
             const victim = this._dr_pick_deferred_victim();
             if (victim == null) break;
+            const job = this._deferred_commits.get(victim);
+            // 空白可见页：这条位图是唯一的写入者。丢掉它页面会白着等下一次
+            // 可见性扫描（实测 21 帧、首内容 367ms），所以这里直接提交——
+            // 一次性 1~3ms drawImage，比一段无写入者的白屏便宜得多。
+            // 已有内容的页不受影响：它照常走「转交缓存」路径。
+            if (job && job.page_data?.is_visible && !(job.page_data.pdf_render_css_width > 0) &&
+                this.page_manager?.pages_list?.[victim] === job.page_data &&
+                job.page_data.pdf_render_seq === job.my_seq) {
+                this._deferred_commits.delete(victim);
+                job.page_data._dr_commit_pending = false;
+                const prev_flushing = this._dr_flushing_commits;
+                this._dr_flushing_commits = true;   // 绕过 48ms 提交间距
+                this._dr_force_blank_commit = true; // 绕过手势期挂起
+                try {
+                    const committed = this._pdf_commit_render_result(
+                        victim, job.page_data, job.source, job.src_w, job.src_h,
+                        job.css_w, job.target_dpr, job.my_seq, job.is_prerender,
+                        job.cacheable, job.is_placeholder === true);
+                    // 提交没接管（无画布/过期/不可见）：位图仍归本函数，必须按归属
+                    // 处理掉，否则这条被移出表的位图会永久泄漏。
+                    if (!committed) this._dr_discard_commit_job(job);
+                } finally {
+                    this._dr_flushing_commits = prev_flushing;
+                    this._dr_force_blank_commit = false;
+                }
+                continue;
+            }
             // 走取消路径而不是 discard+delete：它带文档归属校验，
             // 跨文档的残留任务只释放、不写进当前文档的位图缓存。
             this._dr_cancel_page_deferred_commit(victim);
@@ -1067,13 +1254,13 @@ const render_methods = {
         // 显示画布、位图缓存同时存在（手势期正是位图集中的时候）；条目数一样
         // 但页面尺寸可差 4 倍以上（横版/竖版、DPR 不同）。
         // 超限时优先丢弃离活动页最远的预渲染条目，其次最旧的（插入序）；
-        // 丢弃的位图按归属收进缓存，不白做栅格化。
+        // 丢弃的位图按归属转交缓存，不白做栅格化。
         //
-        // ⚠️ 字节上限至少保留 1 条（勿回退成「无脑丢」）：4K@150% 一张整页位图
-        // ≈36MB，已超过 balanced 档的 24MB 上限——旧循环会把**刚挂起的唯一一条**
-        // 立刻丢掉，随后该页必然再栅格化一次（两次渲染只换来一次可见结果）。
-        // 丢弃并不省内存：位图只是被移入位图缓存（_dr_discard_commit_job）。
-        // 保留 1 条的代价上界 = 上限 + 单张最大位图，且只在「一张就超限」时发生。
+        // 无例外（2026-12，统一内存口径）：即使只剩一条，超上限也丢。旧实现
+        // 保留最后一条，于是 8K 单张（≈316MiB）可以长期超过 24MiB 上限三倍以上，
+        // 是当时唯一还允许超预算的结构。位图不会消失：_dr_discard_commit_job
+        // 把它交给 L1，L1 按自己的上限驱逐时再交给 L2（能放下的话）。
+        // 真正放不下（源位图超过 L1/L2 上限）时位图被释放、页面下次重渲。
         this._dr_enforce_deferred_cap();
         // 非手势期挂起（=48ms 节流门路径）：必须自动调度回贴。停稳补扫触发的
         // 升清渲染完成时，resume 的 flush 早已跑过（快照不含这些新 job），flush
@@ -1130,7 +1317,15 @@ const render_methods = {
      */
     _dr_flush_deferred_commits() {
         if (this._deferred_commits.size === 0) return;
-        const jobs = [...this._deferred_commits.values()];
+        // 同帧回贴顺序：显示车道的挂起提交必须先于预取车道。
+        // 预取位图是后台投机成果，晚一帧无感；可见页/占位的位图晚一帧就是可感延迟。
+        // 显式分桶（不依赖 sort 的稳定性）：非预渲染保持插入序在前，预渲染在后。
+        const jobs = [];
+        const prefetch_jobs = [];
+        for (const job of this._deferred_commits.values()) {
+            (job.is_prerender ? prefetch_jobs : jobs).push(job);
+        }
+        jobs.push(...prefetch_jobs);
         this._deferred_commits.clear();
         // 快照持有的字节计入挂起总账（见 _dr_deferred_commit_bytes）：回贴跨帧
         // 期间新任务仍会入表，两处加起来才是真实持有量。
@@ -1173,7 +1368,7 @@ const render_methods = {
                 // 提交），恢复后的 flush 再回贴：任务不丢、位图不复制、语义不变。
                 if (!job.is_placeholder && job.cacheable &&
                     typeof ImageBitmap !== 'undefined' && job.source instanceof ImageBitmap &&
-                    this._dr_renders_paused()) {
+                    (this._dr_renders_paused() || this.is_drawing)) {
                     for (; i < jobs.length; i++) {
                         const rest = jobs[i];
                         this._dr_flush_held_bytes = Math.max(0,
@@ -1190,6 +1385,10 @@ const render_methods = {
                     // 放回后重新封顶：期间新入表的任务与快照合流，只看表的话
                     // 总持有量会是上限的两倍（见 _dr_enforce_deferred_cap）。
                     this._dr_enforce_deferred_cap();
+                    // 只因落笔而让出（不是手势暂停）：抬笔没有统一的 flush 入口，
+                    // 用 rAF 续批自轮询，抬笔后的下一帧自动回贴。每帧一次空转，
+                    // 无分配、无 DOM 读。
+                    if (!this._dr_renders_paused()) this._dr_schedule_deferred_flush();
                     return;
                 }
                 i++;
@@ -1364,6 +1563,9 @@ const render_methods = {
         if (this._render_fallback_reasons.length >= 20) return;
         this._render_fallback_reasons.push({
             reason,
+            // 结构化字段：与 reason 字符串互补，探针按 code/retryable 断言
+            code: detail?.code || null,
+            retryable: detail?.retryable === true,
             detail: detail == null ? null : String(detail?.message || detail),
             page: this.active_page_index ?? null,
             at: Date.now()

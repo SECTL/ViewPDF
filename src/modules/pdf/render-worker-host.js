@@ -10,9 +10,10 @@
  *     尺寸测量车道（三条全空才派发）
  * - 按页取消：force 重渲染、虚拟化卸载、关文档时停掉在途任务
  *
- * 失败语义：渲染线程是纯加速层，不承担正确性——任何失败（创建失败/崩溃/
- * 打开失败）只会让 available=false 或 ensure_document 返回 false，
- * 调用方（document_reader）回退到主线程 pdf.js 渲染路径。
+ * 失败语义：渲染线程是纯加速层，不承担正确性。单次崩溃不判死刑：终止当前
+ * worker，退避后由下一次请求懒重建并重开文档；同一时间窗内反复崩溃才彻底禁用。
+ * 调用方（document_reader）在不可用/退避/内存拒绝时回退主线程渲染，并按安全
+ * 像素上限收敛回退分辨率（8K 整页同步栅格化会冻死主线程）。
  */
 
 function _cancelled_error() {
@@ -21,9 +22,89 @@ function _cancelled_error() {
     return err;
 }
 
+/** 结构化错误：渲染线程被禁用（反复崩溃 / destroy / 构造失败）。不可重试。 */
+function _worker_unavailable_error(cause) {
+    const err = new Error('render worker unavailable'
+        + (cause ? ': ' + String(cause.message || cause) : ''));
+    err.name = 'WorkerUnavailableError';
+    err.code = 'worker-unavailable';
+    err.retryable = false;
+    err.worker_unavailable = true;
+    return err;
+}
+
+/** 结构化错误：崩溃后退避中，请求暂不派发。可重试（退避结束后下一次请求会懒重启）。 */
+function _worker_restarting_error(retry_after_ms = 0) {
+    const err = new Error('render worker restarting');
+    err.name = 'WorkerRestartingError';
+    err.code = 'worker-restarting';
+    err.retryable = true;
+    err.worker_restarting = true;
+    err.retry_after_ms = Math.max(0, retry_after_ms | 0);
+    return err;
+}
+
+/** 结构化错误：worker 崩溃，在途请求被拒绝。可重试（重启后重开文档）。 */
+function _worker_crashed_error(reason) {
+    const err = new Error('render worker crashed: ' + reason);
+    err.name = 'WorkerCrashedError';
+    err.code = 'worker-crashed';
+    err.retryable = true;
+    err.worker_crashed = true;
+    return err;
+}
+
+/**
+ * 结构化错误：请求在限定时间内没有任何结果（worker 可能已卡死）。
+ *
+ * 与取消刻意区分：取消是预期路径（调用方丢弃即可），超时必须**可重试**，
+ * 否则一次驱动的 GPU 挂起就会让该页永远停在占位。
+ */
+function _worker_timeout_error(kind, timeout_ms) {
+    const err = new Error('render worker ' + kind + ' timed out after ' + timeout_ms + 'ms');
+    err.name = 'WorkerTimeoutError';
+    err.code = 'worker-timeout';
+    err.retryable = true;
+    err.timed_out = true;
+    err.kind = kind;
+    err.timeout_ms = Math.max(0, timeout_ms | 0);
+    return err;
+}
+
+/** 把 worker 的 render-error 字段还原成带结构的错误（取消语义不经过这里）。 */
+function _worker_render_error(msg) {
+    const err = new Error(msg?.error || 'worker render failed');
+    err.name = 'WorkerRenderError';
+    err.kind = msg?.kind || 'other';
+    err.code = msg?.code || ('worker-' + err.kind);
+    err.memory = msg?.memory === true;
+    err.too_large = msg?.tooLarge === true;
+    err.parse = msg?.parse === true;
+    // GPU/上下文丢失类失败：调用方只做一次降 DPR 重试，绝不整页回主线程。
+    err.gpu = msg?.gpu === true || err.kind === 'gpu';
+    err.retryable = msg?.retryable === true;
+    return err;
+}
+
 export class PdfRenderWorkerHost {
-    constructor() {
+    /**
+     * @param {object} [opts] 车道选项（单 worker 用法不传，行为与旧实现完全一致）
+     * @param {'display'|'prefetch'} [opts.lane] 车道名（仅诊断/上报用）
+     * @param {boolean} [opts.open_on_demand] 文档按需 Range 加载（预取车道的显式豁免，
+     *   见 AGENTS.md「PDF 全量加载」：显示车道必须保持全量）
+     * @param {object} [opts.memory_budget] 本 worker 的画布/解析预算（由车道管理器分摊）
+     * @param {Function} [opts.on_state_change] 状态变化回调（供车道管理器仲裁）
+     * @param {Function} [opts.dispatch_gate] 派发闸门：返回 false 时主队列不派发
+     */
+    constructor(opts = {}) {
         this.available = typeof Worker !== 'undefined';
+        this._lane = opts.lane || 'display';
+        this._open_on_demand = opts.open_on_demand === true;
+        this._memory_budget = opts.memory_budget || null;
+        this._on_state_change = typeof opts.on_state_change === 'function'
+            ? opts.on_state_change : null;
+        this._dispatch_gate = typeof opts.dispatch_gate === 'function'
+            ? opts.dispatch_gate : null;
         this._worker = null;
         this._cur_doc = null;           // 当前已成功投递的 PDFDocumentProxy（身份键）
         this._open_failed_doc = null;   // 打开失败的文档：本会话内不再重试（快速失败）
@@ -63,6 +144,40 @@ export class PdfRenderWorkerHost {
         this._measure_queue = [];
         this._measure_pending = new Map();
         this._measure_max_inflight = 2;
+        // 排队上限：measure 是后台投机回填，积压再多也只会更过期。无上限时
+        // 一次全文档回填 + 渲染车道长期饱和就能把它堆成无界内存（每条都持有
+        // resolve/reject 与闭包）。超限丢最旧的一条（调用方已有 fetch 失败兜底）。
+        this._measure_queue_max = 32;
+        // ===== 崩溃重启（有界）=====
+        // 渲染线程是加速层：一次崩溃不该让整条线程永久死亡（旧的 available=false
+        // 会把后续每一页都赶回主线程全分辨率栅格化，高分屏下直接冻住应用）。
+        // 策略：崩溃后在退避期内不重建；下一次请求（ensure_document）懒重建并
+        // 重开文档。同一时间窗内崩溃到上限则彻底禁用，避免「崩溃-重启-再崩溃」。
+        this._now = () => Date.now();   // 测试注入假时钟
+        this._crash_window_ms = 60 * 1000;
+        this._max_crashes_in_window = 2; // 第 1 次崩溃允许重启，第 2 次禁用
+        this._crash_times = [];
+        this._restart_backoff_ms = 500;
+        this._restart_not_before = 0;
+        this._disabled_reason = null;
+        // ===== 看门狗（有界）=====
+        // worker 是独立线程/全局：一条永不 settle 的 promise（病态 PDF 页、GPU
+        // 驱动挂起、transfer 丢失）会让 _inflight 永不清空、字节账本永久占用，
+        // 之后每条渲染都排在字节闸门后面永远不派发。超时必须远超正常慢渲染：
+        // 4K 整页实测数百 ms 到数秒，CPU 满载时再放大一个量级，30s 不会误杀；
+        // 真挂死的请求最多多等一个宽限期。
+        this._render_timeout_ms = 30 * 1000;
+        // open 含解析 xref/首页/字体：192MB 文档首屏实测 ~8s（含 IPC），
+        // 留 2.5 倍余量；外部 Range 流卡住时也不至于永远占着 open 串行链。
+        this._open_timeout_ms = 20 * 1000;
+        // 超时后先发 cancel 再等这么久：pdf.js 的取消在 operator 边界生效，
+        // 大图片算子可能要一会儿；宽限期内仍无任何回复才判定线程无响应，
+        // 走既有的有界重启（终止 + 退避 + 按需懒重建）。
+        this._watchdog_grace_ms = 3 * 1000;
+        this._timed_out_requests = 0;   // 诊断计数（超时触发次数）
+        // worker 自己兜住的异常（全局 error/unhandledrejection 守卫上报）：
+        // 只记诊断，不重启、不失败在途请求。有界保存，避免刷屏。
+        this._worker_faults = [];
     }
 
     /** 是否走缩略图专用车道。显式 lane:'thumb' 优先，兼容按合流通道名判定。 */
@@ -87,6 +202,10 @@ export class PdfRenderWorkerHost {
 
     _ensure_worker() {
         if (this._worker) return this._worker;
+        if (!this.available) return null;
+        // 崩溃退避期内不重建：懒重启由退避结束后的下一次请求触发。
+        if (this._restart_not_before > this._now()) return null;
+        this._restart_not_before = 0;
         // new URL(..., import.meta.url)：worker 地址相对本模块解析，而不是相对
         // 页面 URL。字符串路径只在页面位于站点根时才正确，一旦入口变了（子路径/
         // 内嵌页面）就会 404 成 HTML，worker 静默失败、整条渲染线程回退主线程。
@@ -99,16 +218,167 @@ export class PdfRenderWorkerHost {
         return this._worker;
     }
 
+    /** 是否处于「崩溃后等待懒重启」的退避窗口（阅读器据此保留占位/压低回退分辨率）。 */
+    is_restarting() {
+        return this.available && !this._worker && this._restart_not_before > this._now();
+    }
+
+    /**
+     * 本车道是否还有未完成的工作（排队 / 已派发 / 打开中 / 测量中）。
+     * 车道管理器用它做仲裁：显示车道有任何需求时，预取车道一律停止派发新任务。
+     */
+    has_demand() {
+        return this._open_waiters.size > 0 ||
+            this._pending.size > 0 ||
+            this._inflight.size > 0 ||
+            this._queue.length > 0 ||
+            this._thumb_queue.length > 0 ||
+            this._measure_pending.size > 0 ||
+            this._measure_queue.length > 0;
+    }
+
+    /** 主队列此刻是否还有可派发的余量（有线程、有槽位、有排队项）。 */
+    can_dispatch() {
+        return !!this._worker && this._inflight.size < this._max_inflight &&
+            this._queue.length > 0;
+    }
+
+    /**
+     * 状态变化上报（唯一出口，异常一律吞掉）。
+     * 车道管理器据此知道「显示车道空了 → 可以让预取跑」「显示车道崩了 → 预取必须停」。
+     * 绝不让回调的异常影响本线程的请求处理。
+     */
+    _notify_state(type) {
+        if (!this._on_state_change) return;
+        try {
+            this._on_state_change({
+                lane: this._lane,
+                type,
+                available: this.available,
+                restarting: this.is_restarting(),
+            });
+        } catch (_) { /* 观察者的异常不得影响渲染线程 */ }
+    }
+
+    /** 本 worker 的内存预算（只带合法正数；未配置时返回 null = worker 用默认上限）。 */
+    _memory_budget_message() {
+        const b = this._memory_budget;
+        if (!b) return null;
+        const out = {};
+        for (const k of ['canvas_bytes', 'parsed_bytes', 'page_cache_max',
+            'near_term_radius', 'temp_canvas_max', 'pool_max_bytes']) {
+            const v = Number(b[k]);
+            if (Number.isFinite(v) && v > 0) out[k] = Math.floor(v);
+        }
+        return Object.keys(out).length ? out : null;
+    }
+
+    /* ===== 看门狗 ===== */
+
+    /** Node 的定时器对象有 unref（浏览器是数字）。看门狗绝不能拖住进程退出。 */
+    _unref_timer(t) {
+        try { t?.unref?.(); } catch (_) {}
+    }
+
+    /** 给一条已派发的请求挂看门狗。entry 必须有 settled 字段与 watchdog_timer。 */
+    _arm_watchdog(entry, kind, timeout_ms) {
+        if (!entry) return;
+        entry.watchdog_kind = kind;
+        entry.timed_out = false;
+        entry.watchdog_timer = setTimeout(() => this._on_watchdog_timeout(entry, kind), timeout_ms);
+        this._unref_timer(entry.watchdog_timer);
+    }
+
+    /** 撤掉一条请求的看门狗（正常完成 / 出错 / 被清空时必须调用）。 */
+    _clear_watchdog(entry) {
+        if (!entry) return;
+        if (entry.watchdog_timer != null) {
+            clearTimeout(entry.watchdog_timer);
+            entry.watchdog_timer = null;
+        }
+        if (entry.grace_timer != null) {
+            clearTimeout(entry.grace_timer);
+            entry.grace_timer = null;
+        }
+    }
+
+    /** 请求收尾：标记 settled 并撤掉看门狗；迟到的定时器回调一律空转。 */
+    _settle_entry(entry) {
+        if (!entry || entry.settled) return false;
+        entry.settled = true;
+        this._clear_watchdog(entry);
+        return true;
+    }
+
+    /**
+     * 看门狗到期：先礼后兵。
+     *  - render：先发 cancel（pdf.js 在 operator 边界检查），再等一个宽限期；
+     *  - open / measure：没有可取消的句柄，只等宽限期。
+     * 宽限期内任何回复都算「线程还活着」，由 _on_message 正常收尾。
+     */
+    _on_watchdog_timeout(entry, kind) {
+        entry.watchdog_timer = null;
+        if (entry.settled) return;
+        entry.timed_out = true;
+        this._timed_out_requests++;
+        if (kind === 'render' && entry.reqId != null) {
+            try { this._worker?.postMessage({ type: 'cancel', req: entry.reqId }); } catch (_) {}
+        }
+        entry.grace_timer = setTimeout(
+            () => this._on_watchdog_grace_expired(entry, kind), this._watchdog_grace_ms);
+        this._unref_timer(entry.grace_timer);
+    }
+
+    /**
+     * 宽限期也过了：请求仍无任何回复 → 线程判定无响应。
+     *
+     * 顺序是关键：先把这条请求从各自的表里摘掉并释放字节账本，再走
+     * _on_worker_down。否则 _fail_all 会先把它以「crashed」拒绝，调用方
+     * 就分不清「线程崩溃」与「这条请求超时」（前者要重开文档，后者只重试该页）。
+     */
+    _on_watchdog_grace_expired(entry, kind) {
+        entry.grace_timer = null;
+        if (entry.settled) return;
+        const timeout_ms = kind === 'open' ? this._open_timeout_ms : this._render_timeout_ms;
+        const err = _worker_timeout_error(kind, timeout_ms);
+        if (kind === 'open') {
+            if (this._open_waiters.get(entry.id) === entry) this._open_waiters.delete(entry.id);
+        } else if (kind === 'measure') {
+            if (this._measure_pending.get(entry.reqId) === entry) this._measure_pending.delete(entry.reqId);
+        } else {
+            if (this._inflight.get(entry.reqId) === entry) this._inflight.delete(entry.reqId);
+            this._release_inflight_bytes(entry);
+            if (entry.key != null && this._by_page.get(entry.key) === entry.reqId) {
+                this._by_page.delete(entry.key);
+            }
+        }
+        this._settle_entry(entry);
+        entry.reject(err);
+        if (kind !== 'open') this._drain();
+        // 宽限期内连一句回复都没有：按崩溃处理（终止 + 退避 + 有界懒重启）。
+        this._on_worker_down('watchdog: ' + kind + ' timeout');
+    }
+
     _on_message(msg) {
         switch (msg?.type) {
             case 'opened': {
                 const w = this._open_waiters.get(msg.id);
-                if (w) { this._open_waiters.delete(msg.id); w.resolve(true); }
+                if (w) {
+                    this._open_waiters.delete(msg.id);
+                    // 宽限期内的迟到回复：线程还活着，正常收尾（看门狗撤掉）。
+                    this._settle_entry(w);
+                    w.resolve(true);
+                }
+                this._notify_state('opened');
                 break;
             }
             case 'open-error': {
                 const w = this._open_waiters.get(msg.id);
-                if (w) { this._open_waiters.delete(msg.id); w.reject(new Error(msg.error || 'open failed')); }
+                if (w) {
+                    this._open_waiters.delete(msg.id);
+                    this._settle_entry(w);
+                    w.reject(new Error(msg.error || 'open failed'));
+                }
                 break;
             }
             case 'render-done': {
@@ -118,6 +388,8 @@ export class PdfRenderWorkerHost {
                     this._release_inflight_bytes(p);
                     if (this._by_page.get(p.key) === msg.req) this._by_page.delete(p.key);
                     p.resolve({ bitmap: msg.bitmap, width: msg.width, height: msg.height, pageW: msg.pageW, pageH: msg.pageH });
+                    // 结算放在 resolve 之后：不改变既有调用顺序，只撤看门狗/标记。
+                    this._settle_entry(p);
                 } else {
                     // 无人接收的位图（close_document/worker 崩溃时 _fail_all 已清空在途表，
                     // 而 worker 已完成的位图仍会 transfer 回来）。ImageBitmap 不吃 GC 提示，
@@ -133,9 +405,17 @@ export class PdfRenderWorkerHost {
                     this._inflight.delete(msg.req);
                     this._release_inflight_bytes(p);
                     if (this._by_page.get(p.key) === msg.req) this._by_page.delete(p.key);
-                    const err = msg.cancelled
-                        ? _cancelled_error()
-                        : new Error(msg.error || 'worker render failed');
+                    // 取消语义完全不变；其余失败带回结构化分类（memory / tooLarge /
+                    // parse / gpu / retryable），调用方据此决定回退分辨率或保留占位。
+                    // 看门狗已经发过 cancel 的请求：即使 worker 回的是 cancelled，
+                    // 也要报「超时（可重试）」而不是「取消」——取消会被调用方静默丢弃，
+                    // 该页就永远停在占位上了。
+                    const err = p.timed_out && msg.cancelled
+                        ? _worker_timeout_error('render', this._render_timeout_ms)
+                        : msg.cancelled
+                            ? _cancelled_error()
+                            : _worker_render_error(msg);
+                    this._settle_entry(p);
                     p.reject(err);
                 }
                 this._drain();
@@ -145,6 +425,7 @@ export class PdfRenderWorkerHost {
                 const p = this._measure_pending.get(msg.req);
                 if (p) {
                     this._measure_pending.delete(msg.req);
+                    this._settle_entry(p);
                     p.resolve({ width: msg.width, height: msg.height });
                 }
                 this._drain();
@@ -154,9 +435,25 @@ export class PdfRenderWorkerHost {
                 const p = this._measure_pending.get(msg.req);
                 if (p) {
                     this._measure_pending.delete(msg.req);
+                    this._settle_entry(p);
                     p.reject(new Error(msg.error || 'worker measure failed'));
                 }
                 this._drain();
+                break;
+            }
+            case 'worker-fault': {
+                // 渲染线程内部已兜住的异常：线程仍在正常服务，
+                // 绝不能当成崩溃重启（那会把“一条消息出错”升级成“整份文档重开”）。
+                this._worker_faults.push({
+                    kind: msg.kind || 'error',
+                    error: String(msg.error || ''),
+                    dropped_type: msg.dropped_type || null,
+                    at: this._now(),
+                });
+                if (this._worker_faults.length > 10) {
+                    this._worker_faults.splice(0, this._worker_faults.length - 10);
+                }
+                console.warn('[render-worker-host] worker 内部异常（线程继续）:', msg.kind, msg.error);
                 break;
             }
             case 'fatal': {
@@ -167,19 +464,63 @@ export class PdfRenderWorkerHost {
         }
     }
 
-    /** worker 崩溃/不可用：置死本实例，所有在途请求按取消语义拒绝（调用方回退主线程路径） */
+    /**
+     * worker 崩溃/不可用：终止当前实例，所有在途请求按结构化错误拒绝。
+     *
+     * 有界重启（不是永久死亡）：同一时间窗内第 1 次崩溃只安排退避，下一次
+     * ensure_document 懒重建并重开文档；窗口内第 2 次崩溃才彻底禁用。
+     * 旧实现无条件 available=false，之后每一页都回退主线程全分辨率栅格化，
+     * 高分屏下正是「渲染线程一崩整个应用就冻住」的那条链。
+     */
     _on_worker_down(reason) {
-        if (!this.available && !this._worker) return;
-        console.warn('[render-worker-host] 渲染线程不可用，回退主线程渲染:', reason);
-        this.available = false;
-        const err = _cancelled_error();
-        this._fail_all(err);
-        try { this._worker?.terminate(); } catch (_) {}
+        if (!this._worker) return;   // 已经下线：onerror + fatal 双报只记一次
+        const worker = this._worker;
+        // 先摘引用再 terminate：terminate 若同步触发 onerror，重入会看到 null，
+        // 否则一次崩溃被记两次，第 2 次就直接禁用整条线程。
         this._worker = null;
+        try { worker.terminate(); } catch (_) {}
+        this._register_worker_failure(reason);
+    }
+
+    /** 崩溃记账（唯一实现）：有界重启 / 彻底禁用 / 清空全部表与账本。 */
+    _register_worker_failure(reason) {
+        const now = this._now();
+        this._crash_times.push(now);
+        this._crash_times = this._crash_times.filter(t => now - t <= this._crash_window_ms);
+        const crashes = this._crash_times.length;
+        const err = _worker_crashed_error(reason);
+        // 在途 open 的 catch 靠代号认出「这次不是打开失败」：不自增的话它会把
+        // 文档钉成永久失败，重启后再也打不开。
+        this._doc_generation += 1;
+        this._fail_all(err);
         this._cur_doc = null;
+        this._open_failed_doc = null;
+        if (crashes >= this._max_crashes_in_window) {
+            this.available = false;
+            this._disabled_reason = reason;
+            console.warn('[render-worker-host] 渲染线程反复崩溃，本次会话禁用:', reason);
+        } else {
+            this._restart_not_before = now + this._restart_backoff_ms * (2 ** (crashes - 1));
+            console.warn('[render-worker-host] 渲染线程崩溃，退避后按需重启:', reason,
+                `(+${this._restart_not_before - now}ms)`);
+        }
+        this._notify_state('crash');
+    }
+
+    /**
+     * 撤掉所有在途请求的看门狗。
+     * _fail_all 必须在拒绝之前调用：拒绝后调用方的续体会在微任务里跑，
+     * 而看门狗定时器仍会按原定时间触发；届时 worker 可能已经重启，
+     * 迟到的看门狗会把新线程误杀。
+     */
+    _settle_all_watchdogs() {
+        for (const w of this._open_waiters.values()) this._settle_entry(w);
+        for (const p of this._inflight.values()) this._settle_entry(p);
+        for (const p of this._measure_pending.values()) this._settle_entry(p);
     }
 
     _fail_all(err) {
+        this._settle_all_watchdogs();
         for (const w of this._open_waiters.values()) w.reject(err);
         this._open_waiters.clear();
         for (const p of this._pending.values()) p.reject(err);
@@ -203,6 +544,29 @@ export class PdfRenderWorkerHost {
     }
 
     /**
+     * 字节闸门判定（唯一定义：_drain 的派发闸门与 render() 的抢占判定共用）。
+     * 在途账本为空时永不拦截 = 「至少放行一条」：4K 单页本身就超上限时也必须能派发。
+     */
+    _byte_gate_blocked(est_bytes) {
+        return this._max_inflight_bytes > 0 && this._inflight.size > 0 &&
+            this._inflight_bytes + (est_bytes || 0) > this._max_inflight_bytes;
+    }
+
+    /**
+     * 在途位图内存快照（只读）。渲染线程跑在另一个线程/全局里，统一内存报告
+     * 拿不到它的账本；这里把宿主侧的「已派发未完成的位图字节估计」暴露出来，
+     * 高压测试可以一起审计。
+     * @returns {{bytes:number, cap:number, count:number}} cap=0 表示只按条数限制
+     */
+    inflight_memory_report() {
+        return {
+            bytes: this._inflight_bytes,
+            cap: this._max_inflight_bytes,
+            count: this._inflight.size,
+        };
+    }
+
+    /**
      * 确保渲染线程已装载该文档。按 pdfDoc 对象身份记忆：
      * 同一文档重复调用零开销；换文档自动关闭旧文档；
      * 打开失败按文档记忆，本会话内快速失败（不再反复拷贝字节）。
@@ -219,6 +583,40 @@ export class PdfRenderWorkerHost {
         return this._open_serial;
     }
 
+    /**
+     * 有界等待：超过 ms 没有结果就按结构化 open 超时拒绝。
+     * 原 promise 仍可能稍后失败，先挂 noop catch，绝不把超时变成 unhandled rejection。
+     */
+    _race_timeout(promise, ms, kind = 'open') {
+        let timer = null;
+        const guarded = Promise.resolve(promise);
+        guarded.catch(() => {});
+        const timeout = new Promise((_, reject) => {
+            timer = setTimeout(() => reject(_worker_timeout_error(kind, ms)), ms);
+            this._unref_timer(timer);
+        });
+        return Promise.race([guarded, timeout]).finally(() => {
+            if (timer != null) clearTimeout(timer);
+        });
+    }
+
+    /**
+     * 建一个 open 等待者并挂看门狗。
+     * open 没有逐请求的取消句柄：超时后只能等宽限期，仍无回复就按线程无响应
+     * 走有界重启（_on_watchdog_grace_expired）。
+     */
+    _new_open_waiter(id) {
+        let resolve, reject;
+        const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+        const entry = {
+            id, resolve, reject, settled: false, timed_out: false,
+            watchdog_timer: null, grace_timer: null,
+        };
+        this._open_waiters.set(id, entry);
+        this._arm_watchdog(entry, 'open', this._open_timeout_ms);
+        return promise;
+    }
+
     async _open_doc(pdfDoc, gen = this._doc_generation) {
         // 串行链中前一个请求可能已把同一文档装载完成
         if (this._cur_doc === pdfDoc) return true;
@@ -233,27 +631,36 @@ export class PdfRenderWorkerHost {
         if (typeof docUrl === 'string' && /^http:\/\/127\.0\.0\.1:\d+\//.test(docUrl)) {
             try {
                 if (gen !== this._doc_generation) return false;
-                this._ensure_worker();
-                await new Promise((resolve, reject) => {
-                    const id = ++this._req_id;
-                    this._open_waiters.set(id, { resolve, reject });
-                    // chunkSize 必须与主线程同口径：pdf.js 要求 contentLength > 2*rangeChunkSize，
+                // 退避中/已禁用时 _ensure_worker 返回 null：本次回退即可，
+                // 绝不能把文档钉成永久失败（重启后还要用它）。
+                const worker = this._ensure_worker();
+                if (!worker) return false;
+                const id = ++this._req_id;
+                // chunkSize 必须与主线程同口径：pdf.js 要求 contentLength > 2*rangeChunkSize，
                 // 否则判定"不支持 Range"，文档根本打不开。worker 侧无法自己知道文件大小，
                 // 所以由主线程算好后随 open 消息带过来。
                 const chunk = pdfDoc?._vpRangeChunk;
                 // 系统字体补全开关随文档带过来（pdfDoc._vpUseSystemFonts，由 main.js attach 时挂上）。
                 // 开启时 worker 用 FontFace 路径渲染特殊字符，不再回主线程。
                 const useSystemFonts = pdfDoc?._vpUseSystemFonts === true;
-                this._worker.postMessage({
+                const budget = this._memory_budget_message();
+                worker.postMessage({
                     type: 'open', id, url: docUrl,
                     ...(Number(chunk) > 0 ? { chunkSize: Number(chunk) } : {}),
                     ...(useSystemFonts ? { useSystemFonts: true } : {}),
+                    ...(budget ? { memoryBudget: budget } : {}),
+                    // 预取车道按需 Range 加载（AGENTS.md「PDF 全量加载」的显式豁免）：
+                    // 预取只是加速层，拉整份文件会把内存与本地流服务都翻倍。
+                    ...(this._open_on_demand ? { onDemand: true } : {}),
                 });
-                });
+                // 等待者必须在 postMessage 成功之后才建：post 同步抛错时若已建，
+                // 它的看门狗会在宽限期后拒绝一条没人 await 的 promise（unhandled）。
+                // worker 的回复永远异步，先发后建不会漏消息。
+                await this._new_open_waiter(id);
                 this._cur_doc = pdfDoc;
                 return true;
             } catch (e) {
-                console.warn('[render-worker-host] URL 投递失败，回退字节路径:', e);
+                console.warn('[render-worker-host] URL 投递失败，本次回退主线程渲染:', e);
                 if (gen === this._doc_generation) this._open_failed_doc = pdfDoc;
                 return false;
             }
@@ -276,8 +683,10 @@ export class PdfRenderWorkerHost {
                 pdfDoc._vpSourceBytes = null;
             } else {
                 // getData() 返回原字节副本；再复制一份以 transfer（零拷贝移交，
-                // 避免与 pdf.js 内部持有的缓冲共享所有权）
-                const raw = await pdfDoc.getData();
+                // 避免与 pdf.js 内部持有的缓冲共享所有权）。
+                // getData 也可能永不 settle（pdf.js 内部挂起）：有界等待，超时按
+                // open 失败处理，而不是让整条 open 串行链永远卡住。
+                const raw = await this._race_timeout(pdfDoc.getData(), this._open_timeout_ms, 'open');
                 bytes = new Uint8Array(raw.length);
                 bytes.set(raw);
             }
@@ -293,16 +702,21 @@ export class PdfRenderWorkerHost {
                 if (from_source && bytes.byteLength > 0) { try { pdfDoc._vpSourceBytes = bytes; } catch (_) {} }
                 return false;
             }
-            this._ensure_worker();
-            await new Promise((resolve, reject) => {
-                const id = ++this._req_id;
-                this._open_waiters.set(id, { resolve, reject });
-                const useSystemFonts = pdfDoc?._vpUseSystemFonts === true;
-                this._worker.postMessage({
-                    type: 'open', id, data: bytes,
-                    ...(useSystemFonts ? { useSystemFonts: true } : {}),
-                }, [bytes.buffer]);
-            });
+            const worker = this._ensure_worker();
+            if (!worker) {
+                if (from_source && bytes.byteLength > 0) { try { pdfDoc._vpSourceBytes = bytes; } catch (_) {} }
+                return false;
+            }
+            const id = ++this._req_id;
+            const useSystemFonts = pdfDoc?._vpUseSystemFonts === true;
+            const budget = this._memory_budget_message();
+            worker.postMessage({
+                type: 'open', id, data: bytes,
+                ...(useSystemFonts ? { useSystemFonts: true } : {}),
+                ...(budget ? { memoryBudget: budget } : {}),
+            }, [bytes.buffer]);
+            // 同 URL 路径：post 成功后才建等待者（见上方说明）。
+            await this._new_open_waiter(id);
             this._cur_doc = pdfDoc;
             return true;
         } catch (e) {
@@ -332,7 +746,20 @@ export class PdfRenderWorkerHost {
      */
     render(pageNum, cssW, dpr, is_prerender = false, rotation = 0, opts = {}) {
         if (!this.available) {
-            return Promise.reject(new Error('render worker unavailable'));
+            return Promise.reject(_worker_unavailable_error());
+        }
+        // 崩溃退避中：明确拒绝（可重试），而不是入队后永远等不到派发。
+        // 退避结束后下一次 ensure_document 会懒重启，请求自然恢复。
+        if (!this._worker) {
+            try { this._ensure_worker(); }
+            catch (e) {
+                // Worker 构造失败（地址/安全策略）：本线程不可用，回退主线程。
+                this.available = false;
+                return Promise.reject(_worker_unavailable_error(e));
+            }
+            if (!this._worker) {
+                return Promise.reject(_worker_restarting_error(this._restart_not_before - this._now()));
+            }
         }
         // 合流 key：同一通道内同页合流，跨通道互不干扰。cancel_render(pageNum)
         // 只作用于默认通道（正文），这正是它的语义。
@@ -354,6 +781,7 @@ export class PdfRenderWorkerHost {
             // 渲染槽位让给最新参数——频繁缩放时不再出现「worker 忙着栅格化
             // 注定被丢弃的过期请求」，最新画面更快就位。
             const prev_id = this._by_page.get(key);
+            let coalesced_inflight_id = null;   // 本次已发过 cancel 的在途 id，抢占段不得重复发
             if (prev_id != null) {
                 // 旧请求可能排在主队列，也可能排在缩略图车道：两条都要找。
                 const main_i = this._queue.findIndex(it => it.reqId === prev_id);
@@ -368,6 +796,7 @@ export class PdfRenderWorkerHost {
                     }
                 } else if (this._inflight.has(prev_id)) {
                     // inflight 条目保留：worker 回 render-error(cancelled) 时统一清理
+                    coalesced_inflight_id = prev_id;
                     try { this._worker?.postMessage({ type: 'cancel', req: prev_id }); } catch (_) {}
                 }
             }
@@ -377,20 +806,15 @@ export class PdfRenderWorkerHost {
             // （进度最少、浪费最小），worker 回 cancelled 后 _drain 会优先派发本
             // 请求（unshift 在队首）。否则可见页要排在整页栅格化（大页可达数百 ms）
             // 之后——多指令并发下翻页升清明显延迟。
-            if (!is_thumb && this._inflight.size >= this._max_inflight) {
-                let preempt_id = null;
-                for (const [id, p] of this._inflight) {
-                    if (p.is_thumb) { preempt_id = id; break; }  // 缩略图第一个让位
-                }
-                if (preempt_id == null) {
-                    for (const [id, p] of this._inflight) {
-                        if (p.is_prerender) preempt_id = id; // Map 迭代序=插入序，取最新
-                    }
-                }
-                if (preempt_id != null) {
-                    try { this._worker?.postMessage({ type: 'cancel', req: preempt_id }); } catch (_) {}
-                }
-            }
+            //
+            // 预渲染请求本身**绝不**抢占（2026-12 双 worker 改造）：它是全队列最低
+            // 优先级，抢占别的后台任务只会把已栅格化的成果作废重来。单 worker 时
+            // 也一样：预渲染之间互相抢占曾让 ±10 窗口每来一页就取消上一页。
+            //
+            // 字节闸门挡住本条正文时也必须视同「槽位已满」：4K 一页 ≈78MB 对
+            // 96MB 上限，条数上还有空槽（size 1 < 2），旧条件不成立，可见页只能
+            // 等整份后台预渲染栅格化完（数百 ms 到 1s+）。
+            const byte_blocked = !is_thumb && !is_prerender && this._byte_gate_blocked(est_bytes);
 
             // 预渲染/缩略图队列上限：长距离滚动时积压的预渲染多数已离开视口
             // （过期），保留只会被逐个栅格化浪费线程时间。超限丢最旧的那个
@@ -426,6 +850,25 @@ export class PdfRenderWorkerHost {
             if (is_thumb) this._thumb_queue.push(item);
             else if (is_prerender) this._queue.push(item);
             else this._queue.unshift(item);
+            // 抢占放在**入队之后**：取消确认（同步或异步）会触发 _drain，此时新请求
+            // 必须已经在队首，否则刚腾出的槽位会被下一条后台请求抢走，可见页又被
+            // 字节闸门挡住，白白多等一整页栅格化。
+            if (!is_thumb && !is_prerender && (this._inflight.size >= this._max_inflight || byte_blocked)) {
+                let preempt_id = null;
+                for (const [id, p] of this._inflight) {
+                    if (id === coalesced_inflight_id) continue;  // 合流段刚取消过，不重复发
+                    if (p.is_thumb) { preempt_id = id; break; }  // 缩略图第一个让位
+                }
+                if (preempt_id == null) {
+                    for (const [id, p] of this._inflight) {
+                        if (id === coalesced_inflight_id) continue;
+                        if (p.is_prerender) preempt_id = id; // Map 迭代序=插入序，取最新
+                    }
+                }
+                if (preempt_id != null) {
+                    try { this._worker?.postMessage({ type: 'cancel', req: preempt_id }); } catch (_) {}
+                }
+            }
             this._drain();
         });
         // 取消（RenderingCancelledException）属预期路径：调用方可能因 seq 过期、
@@ -442,10 +885,30 @@ export class PdfRenderWorkerHost {
      * @returns {Promise<{width:number, height:number}>}
      */
     measure(pageNum, rotation = 0) {
-        if (!this.available) return Promise.reject(new Error('render worker unavailable'));
+        if (!this.available) return Promise.reject(_worker_unavailable_error());
+        if (!this._worker) {
+            try { this._ensure_worker(); }
+            catch (e) {
+                this.available = false;
+                return Promise.reject(_worker_unavailable_error(e));
+            }
+            if (!this._worker) {
+                return Promise.reject(_worker_restarting_error(this._restart_not_before - this._now()));
+            }
+        }
         const promise = new Promise((resolve, reject) => {
             const reqId = ++this._req_id;
-            this._measure_pending.set(reqId, { resolve, reject, pageNum });
+            // 排队上限（见构造函数）：丢最旧的一条，按取消语义拒绝。
+            if (this._measure_queue.length >= this._measure_queue_max) {
+                const oldest = this._measure_queue.shift();
+                const op = this._measure_pending.get(oldest.reqId);
+                if (op) {
+                    this._measure_pending.delete(oldest.reqId);
+                    this._settle_entry(op);
+                    op.reject(_cancelled_error());
+                }
+            }
+            this._measure_pending.set(reqId, { resolve, reject, pageNum, reqId });
             this._measure_queue.push({ reqId, pageNum, rotation });
             this._drain();
         });
@@ -455,7 +918,13 @@ export class PdfRenderWorkerHost {
     }
 
     _drain() {
-        if (!this._worker) return;
+        if (!this._worker) { this._notify_state('drain'); return; }
+        // 派发闸门（车道管理器注入）：预取车道的闸门在显示车道有需求时关闭。
+        // 只在派发前判定，已在途的任务不受影响（自然跑完）。
+        if (this._dispatch_gate && !this._dispatch_gate()) {
+            this._notify_state('gated');
+            return;
+        }
         // 1) 主队列：正文可见页（unshift）+ 预渲染（push）。
         //    ⚠️ 预渲染受独立并发闸门限制：最多 _prerender_max_inflight 个在途，
         //    永远给正文留至少一个槽位。否则 ±10 的 20 页预渲染会占满 2 个在途
@@ -474,8 +943,9 @@ export class PdfRenderWorkerHost {
             // 「至少放行一条」：单页本身就超上限时也不能永远不派发。
             // 这里只是让出派发，不抢占在途任务：在途位图完成（或取消）后本
             // 请求由下一次 _drain 继续派发，语义与 _max_inflight 满时一致。
+            // （可见页到达时的抢占判定在 render() 里，两处共用 _byte_gate_blocked。）
             if (this._max_inflight_bytes > 0 && this._inflight.size > 0 &&
-                this._inflight_bytes + (item.est_bytes || 0) > this._max_inflight_bytes) {
+                this._byte_gate_blocked(item.est_bytes)) {
                 break;
             }
             this._queue.shift();
@@ -496,12 +966,17 @@ export class PdfRenderWorkerHost {
                         type: 'measure', req: item.reqId,
                         pageNum: item.pageNum, rotation: item.rotation
                     });
+                    // 尺寸测量同样可能永不回复（卡在同一份病态文档的 getPage 上）：
+                    // 挂了看门狗才不会把 measure 车道和等待它的调用方永久卡住。
+                    this._arm_watchdog(p, 'measure', this._render_timeout_ms);
                 } catch (e) {
                     this._measure_pending.delete(item.reqId);
+                    this._settle_entry(p);
                     p.reject(e);
                 }
             }
         }
+        this._notify_state('drain');
     }
 
     /** 派发一条 render 请求（主队列与缩略图车道共用）。 */
@@ -510,9 +985,13 @@ export class PdfRenderWorkerHost {
         if (!p) return false; // 已被取消
         this._pending.delete(item.reqId);
         // 位图字节随请求进入在途账本；render-done / render-error 统一释放
+        p.reqId = item.reqId;
         p.bytes = item.est_bytes || 0;
         this._inflight_bytes += p.bytes;
         this._inflight.set(item.reqId, p);
+        // 派发即挂看门狗：worker 永不回复时由它在超时 + 宽限后重启线程，
+        // 否则 _inflight 与字节账本永久占用，整条队列被字节闸门卡死。
+        this._arm_watchdog(p, 'render', this._render_timeout_ms);
         try {
             this._worker.postMessage({
                 type: 'render',
@@ -525,6 +1004,7 @@ export class PdfRenderWorkerHost {
         } catch (e) {
             this._inflight.delete(item.reqId);
             this._release_inflight_bytes(p);
+            this._settle_entry(p);
             p.reject(e);
         }
         return true;
@@ -532,6 +1012,12 @@ export class PdfRenderWorkerHost {
 
     _drain_thumbs() {
         if (this._thumb_queue.length === 0) return;
+        // 正文队首正被字节闸门挡住（它还持有在途字节，只是派发不出去）：
+        // 缩略图不得占空槽，否则取消确认到达后正文还要再等一次缩略图栅格化。
+        // 字节阻塞的项仍留在 _queue 里，下面的让路规则今天也覆盖它；这里显式
+        // 判一次，使守卫不依赖「队列非空」这个巧合。
+        const head = this._queue[0];
+        if (head && this._byte_gate_blocked(head.est_bytes)) return;
         // 正文还有活：缩略图一律让路（哪怕槽位空着也不抢跑，免得
         // 正文下一帧到达时又要多等一次缩略图栅格化）。
         if (this._queue.length > 0) return;
@@ -632,6 +1118,7 @@ export class PdfRenderWorkerHost {
         this._doc_generation++;
         this._fail_all(_cancelled_error());
         try { this._worker?.postMessage({ type: 'close' }); } catch (_) {}
+        this._notify_state('closed');
     }
 
     /** 彻底销毁（应用退出/阅读器永不再用时才需要） */
@@ -640,5 +1127,6 @@ export class PdfRenderWorkerHost {
         this.available = false;
         try { this._worker?.terminate(); } catch (_) {}
         this._worker = null;
+        this._notify_state('closed');
     }
 }

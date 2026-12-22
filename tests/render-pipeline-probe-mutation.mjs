@@ -20,6 +20,8 @@ const SOURCE_HELPER = 'tests/_reader-source.mjs';
 const TREES = [
     'src/modules/pdf/document_reader.js',
     'src/modules/pdf/render-worker-host.js',
+    'src/modules/pdf/render-lanes.js',
+    'src/modules/pdf/render-worker.js',
     'src/modules/pdf/pdf-password.js',
 ];
 const READER_DIR = 'src/modules/pdf/reader';
@@ -124,7 +126,9 @@ const M = [
         file: 'src/modules/pdf/reader/cache.js',
         from: '            if (pd?.is_visible || idx === this.active_page_index) continue;',
         to: '            if (false) continue;',
-        expect: '3.11',
+        // 单条超预算时两轮兜底都会驱逐可见页，看不出差别；3.11c 用「预算够一条、
+        // 一条可见一条不可见」区分第一轮是否先跳过可见页。
+        expect: '3.11c',
     },
     {
         label: 'borrow 刷新 LRU（缩略图挤掉正文回访页）',
@@ -150,8 +154,10 @@ const M = [
     {
         label: '跨文档残留按新文档编码进 L2',
         file: 'src/modules/pdf/reader/cache.js',
-        from: '            if (victim && victim.pm === this.page_manager) this._bitmap_l2_capture(idx, victim);',
-        to: '            if (victim) this._bitmap_l2_capture(idx, victim);',
+        // 驱逐逻辑收敛到 evict_one 后，归属校验随之搬入；锚点只盯住 pm 校验本身，
+        // 不绑它前面的其它条件（该文件由别的 slice 维护，条件还在演化）。
+        from: 'victim.pm === this.page_manager) this._bitmap_l2_capture(idx, victim);',
+        to: 'true) this._bitmap_l2_capture(idx, victim);',
         expect: '4.7',
     },
     {
@@ -166,7 +172,7 @@ const M = [
     {
         label: '活动页不再直通 48ms 节流',
         file: 'src/modules/pdf/reader/render.js',
-        from: '        const is_active_real = !is_prerender && !is_placeholder &&\n            page_data.is_visible && page_index === this.active_page_index;',
+        from: '        const is_active_real = !is_prerender && !is_placeholder &&\n            page_data.is_visible && page_index === this.active_page_index &&\n            !this.is_drawing;',
         to: '        const is_active_real = false;',
         expect: '5.2',
     },
@@ -206,11 +212,18 @@ const M = [
         expect: '6.4',
     },
     {
-        label: '挂起字节上限把唯一一条也丢掉',
+        label: '挂起字节上限不再执行（唯一一条也留下）',
         file: 'src/modules/pdf/reader/render.js',
-        from: '               (this._dr_deferred_commit_bytes() > max_bytes && this._deferred_commits.size > 1)) {',
-        to: '               (this._dr_deferred_commit_bytes() > max_bytes)) {',
+        from: '               this._dr_deferred_commit_bytes() > max_bytes) {',
+        to: '               false) {',
         expect: '6.7',
+    },
+    {
+        label: '空白可见页的唯一写入者被上限挤掉时不提交（留下白屏）',
+        file: 'src/modules/pdf/reader/render.js',
+        from: '            if (job && job.page_data?.is_visible && !(job.page_data.pdf_render_css_width > 0) &&',
+        to: '            if (false && job.page_data?.is_visible && !(job.page_data.pdf_render_css_width > 0) &&',
+        expect: '6.7g',
     },
     {
         label: '丢弃挂起任务不区分预渲染',
@@ -307,6 +320,60 @@ const M = [
         to: '        if (true) {',
         expect: '9.28',
     },
+    {
+        label: '字节闸门挡住正文时不抢占在途预渲染（4K 实际并发 1，翻页等整份后台栅格化）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: '            if (!is_thumb && !is_prerender && (this._inflight.size >= this._max_inflight || byte_blocked)) {',
+        to: '            if (!is_thumb && !is_prerender && this._inflight.size >= this._max_inflight) {',
+        expect: '9.33',
+    },
+    {
+        label: '字节闸门不再豁免空在途（单页超上限永远不派发）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: '        return this._max_inflight_bytes > 0 && this._inflight.size > 0 &&',
+        to: '        return this._max_inflight_bytes > 0 &&',
+        expect: '9.48',
+    },
+    {
+        label: '_drain 不再执行字节闸门（4K 两条在途 = 156MB）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: `            if (this._max_inflight_bytes > 0 && this._inflight.size > 0 &&
+                this._byte_gate_blocked(item.est_bytes)) {`,
+        to: `            if (false && this._inflight.size > 0 &&
+                this._byte_gate_blocked(item.est_bytes)) {`,
+        expect: '9.37',
+    },
+    {
+        label: '在途位图完成后不释放字节额度（闸门永久卡死）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: '        if (bytes) this._inflight_bytes = Math.max(0, this._inflight_bytes - bytes);',
+        to: '        if (false) this._inflight_bytes = Math.max(0, this._inflight_bytes - bytes);',
+        expect: '9.36b',
+    },
+    {
+        label: '清空在途表时字节账本不归零（worker 崩溃一次就永久卡住闸门）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: `        // 在途表已清空：字节账本一并归零（否则一次 worker 崩溃就永久卡住字节闸门）
+        this._inflight_bytes = 0;`,
+        to: '        // 在途表已清空：字节账本一并归零（否则一次 worker 崩溃就永久卡住字节闸门）',
+        expect: '9.47',
+    },
+    {
+        label: '合流已取消的在途请求被抢占段重复取消',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: `                if (preempt_id == null) {
+                    for (const [id, p] of this._inflight) {
+                        if (id === coalesced_inflight_id) continue;
+                        if (p.is_prerender) preempt_id = id; // Map 迭代序=插入序，取最新
+                    }
+                }`,
+        to: `                if (preempt_id == null) {
+                    for (const [id, p] of this._inflight) {
+                        if (p.is_prerender) preempt_id = id; // Map 迭代序=插入序，取最新
+                    }
+                }`,
+        expect: '9.50',
+    },
 
     /* ── 空闲预载 ── */
     {
@@ -324,6 +391,192 @@ const M = [
         expect: '10.4',
     },
 
+    /* ── 渲染线程内存账本 / 有界重启 ── */
+    {
+        label: '画布账本字节上限失效（pdf.js 临时画布可无限堆）',
+        file: 'src/modules/pdf/render-worker.js',
+        from: '            if (canvas_used + need > this.cap_bytes || total_used + need > this.cap_total_bytes) {',
+        to: '            if (false) {',
+        expect: '12.18',
+    },
+    {
+        label: '临时画布条数上限失效（大量小画布绕开字节账本）',
+        file: 'src/modules/pdf/render-worker.js',
+        from: '            if (this.temp_records.size >= this.temp_max) {',
+        to: '            if (false) {',
+        expect: '12.16',
+    },
+    {
+        label: '整页请求不做尺寸校验就分配画布',
+        file: 'src/modules/pdf/render-worker.js',
+        from: '        admit_page(width, height) {\n            this.check_size(width, height);',
+        to: '        admit_page(width, height) {',
+        expect: '12.33',
+    },
+    {
+        label: '崩溃后永久禁用（不做有界重启）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: '        if (crashes >= this._max_crashes_in_window) {',
+        to: '        if (false) {',
+        expect: '13.13',
+    },
+    {
+        label: '崩溃后不设退避（立刻重建、崩溃-重启抖动）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: '            this._restart_not_before = now + this._restart_backoff_ms * (2 ** (crashes - 1));',
+        to: '            this._restart_not_before = 0;',
+        expect: '13.9',
+    },
+    {
+        label: '崩溃不着文档代号（在途 open 把文档钉成永久失败）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: '        this._doc_generation += 1;',
+        to: '        this._doc_generation += 0;',
+        expect: '13.20',
+    },
+    {
+        label: '字节闸门不再触发可见页抢占（可见页排在预渲染之后）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: '            const byte_blocked = !is_thumb && !is_prerender && this._byte_gate_blocked(est_bytes);',
+        to: '            const byte_blocked = false;',
+        expect: '14.2',
+    },
+    {
+        label: '解析页缓存不再按近邻窗口丢弃投机条目',
+        file: 'src/modules/pdf/render-worker.js',
+        from: '                    if (Math.abs(num - current_page_num) <= radius) continue;',
+        to: '                    if (true) continue;',
+        expect: '12.59',
+    },
+    {
+        label: '响应发送失败后不补发等价错误（宿主请求永久悬着）',
+        file: 'src/modules/pdf/render-worker.js',
+        from: '            if (fallback) {',
+        to: '            if (false) {',
+        expect: '12.54',
+    },
+    {
+        label: '发送失败的位图不释放（永久常驻位图内存）',
+        file: 'src/modules/pdf/render-worker.js',
+        from: '                    if (!sent) { try { bitmap.close(); } catch (_) {} }',
+        to: '                    if (false) { try { bitmap.close(); } catch (_) {} }',
+        expect: '12.56b',
+    },
+    {
+        label: '全局兜底不再注册 error 监听',
+        file: 'src/modules/pdf/render-worker.js',
+        from: "self.addEventListener?.('error', (e) => {",
+        to: "self.addEventListener?.('noop-error', (e) => {",
+        expect: '12.74',
+    },
+    {
+        label: '整页池上限放大到能常驻 8K 整页（投机保留）',
+        file: 'src/modules/pdf/render-worker.js',
+        from: '                    max_bytes: memory?.pool_max_bytes || 32 * 1024 * 1024,',
+        to: '                    max_bytes: 512 * 1024 * 1024,',
+        expect: '12.63',
+    },
+
+    /* ── 看门狗 / GPU 上下文丢失 / 迟到的 open ── */
+    {
+        label: '派发不挂渲染看门狗（永不回复的请求永久占用槽位与字节账本）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: "        this._arm_watchdog(p, 'render', this._render_timeout_ms);",
+        to: '',
+        expect: '15.3',
+    },
+    {
+        label: '超时不向 worker 发 cancel',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: "        if (kind === 'render' && entry.reqId != null) {",
+        to: '        if (false) {',
+        expect: '15.5',
+    },
+    {
+        label: '宽限期到期不拒绝调用方（请求永久悬着）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: '        entry.reject(err);',
+        to: '',
+        expect: '15.3',
+    },
+    {
+        label: '宽限期到期不重启无响应的线程',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: "        this._on_worker_down('watchdog: ' + kind + ' timeout');",
+        to: '        void 0;',
+        expect: '15.6',
+    },
+    {
+        label: 'open 不挂看门狗（open 串行链可永久卡住）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: "        this._arm_watchdog(entry, 'open', this._open_timeout_ms);",
+        to: '',
+        expect: '15.10',
+    },
+    {
+        label: 'measure 不挂看门狗（measure 车道永久悬着）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: "                    this._arm_watchdog(p, 'measure', this._render_timeout_ms);",
+        to: '',
+        expect: '15.27',
+    },
+    {
+        label: 'measure 排队无上限（后台回填可无界堆积）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: '            if (this._measure_queue.length >= this._measure_queue_max) {',
+        to: '            if (false) {',
+        expect: '15.49',
+    },
+    {
+        label: '超时后 cancel 得到确认却被当成普通取消（页面永远停在占位）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: '                    const err = p.timed_out && msg.cancelled',
+        to: '                    const err = false && msg.cancelled',
+        expect: '15.42',
+    },
+    {
+        label: 'GPU 失败后不降 DPR 重试',
+        file: 'src/modules/pdf/reader/render.js',
+        from: '                                if (!gpu_retry_used && this._is_gpu_render_error(err)',
+        to: '                                if (false && this._is_gpu_render_error(err)',
+        expect: '15.33',
+    },
+    {
+        label: 'GPU 失败对已有内容的页也重试（折腾画面）',
+        file: 'src/modules/pdf/reader/render.js',
+        from: '                                    && attempt_dpr > 0.5 && !(page_data.pdf_render_css_width > 0)) {',
+        to: '                                    && attempt_dpr > 0.5) {',
+        expect: '15.36',
+    },
+    {
+        label: 'GPU 重试失败后仍按全分辨率回主线程',
+        file: 'src/modules/pdf/reader/render.js',
+        from: '                                target_dpr = Math.max(0.5, Math.min(target_dpr, attempt_dpr));',
+        to: '                                target_dpr = target_dpr;',
+        expect: '15.39',
+    },
+    {
+        label: '上下文丢失不再分类为 gpu（当普通 other 处理）',
+        file: 'src/modules/pdf/render-worker.js',
+        from: '                    const gpu = !cancelled && !tooLarge && !memoryErr &&',
+        to: '                    const gpu = false && !cancelled && !tooLarge && !memoryErr &&',
+        expect: '12.80',
+    },
+    {
+        label: 'close 后迟到的 open 仍安装文档（复活已关闭文档）',
+        file: 'src/modules/pdf/render-worker.js',
+        from: '                if (my_gen !== (self.__vp_doc_generation || 0)) {',
+        to: '                if (false) {',
+        expect: '12.84',
+    },
+    {
+        label: '被取代的 open 不销毁刚打开的文档（泄漏）',
+        file: 'src/modules/pdf/render-worker.js',
+        from: '                    try { await opened_doc.destroy(); } catch (_) {}',
+        to: '',
+        expect: '12.85',
+    },
+
     /* ── 密码 ── */
     {
         label: '错误缓存密码不再标记 incorrect',
@@ -338,6 +591,36 @@ const M = [
         from: '            if (pwd) cache.set(opts.file_path, pwd);',
         to: '            if (false) cache.set(opts.file_path, pwd);',
         expect: '11.3',
+    },
+
+    /* ── 双渲染车道 ── */
+    {
+        label: 'worker 接受任意大的车道预算（不再夹回单 worker 上限）',
+        file: 'src/modules/pdf/render-worker.js',
+        from: '                return Math.min(cur, max, n);',
+        to: '                return n;',
+        expect: '16.3b',
+    },
+    {
+        label: '预渲染被路由回显示车道',
+        file: 'src/modules/pdf/render-lanes.js',
+        from: '        const host = this._prefetch;\n        if (!host) {',
+        to: '        const host = null;\n        if (!host) {',
+        expect: '16.6',
+    },
+    {
+        label: '预取派发不看显示车道需求',
+        file: 'src/modules/pdf/render-lanes.js',
+        from: '        if (this._display_busy()) return false;',
+        to: '        if (false) return false;',
+        expect: '16.8',
+    },
+    {
+        label: '字节路径也创建预取车道',
+        file: 'src/modules/pdf/render-lanes.js',
+        from: '        const url = pdfDoc?._vpPdfUrl;\n        return typeof url === \'string\' && /^http:\\/\\/127\\.0\\.0\\.1:\\d+\\//.test(url);',
+        to: '        return true;',
+        expect: '16.10',
     },
 ];
 

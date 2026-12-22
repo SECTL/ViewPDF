@@ -23,6 +23,8 @@ const COPY = [
     'src/modules/pdf/reader',
     'src/modules/pdf/document_reader.js',
     'src/modules/pdf/document_loader.js',
+    'src/modules/pdf/render-lanes.js',
+    'src/modules/pdf/render-worker-host.js',
     'src/modules/canvas/resolution-controller.js',
     'src/modules/canvas/overlay-manager.js',
     'tests/_reader-source.mjs',
@@ -54,13 +56,10 @@ const M = [
         to: 'let bytes = 0;',
         expect: 'D3 快照在途时新任务被总量封顶',
     },
-    {
-        label: '手势期放回后不再重新封顶',
-        file: 'src/modules/pdf/reader/render.js',
-        from: '                    this._dr_enforce_deferred_cap();\n                    return;',
-        to: '                    return;',
-        expect: 'D4 快照放回后总持有量不翻倍',
-    },
+    // 原「手势期放回后不再重新封顶」变异已删除：挂起上限改为无例外后，入表时
+    // 的强制封顶已经保证「快照 + 表 ≤ 上限」，放回处的再封顶是可证明冗余的
+    // 安全网（表 ≤ 上限 − 入表时的快照 ≤ 上限 − 放回时的快照）。删掉它不再
+    // 改变任何可观测行为，留着只会是一条永远抓不到东西的变异。
     {
         label: '挂起提交的字节上限变成无限',
         file: 'src/modules/pdf/reader/render.js',
@@ -69,11 +68,14 @@ const M = [
         expect: 'D3 快照在途时新任务被总量封顶',
     },
     {
-        label: '翻页预渲染不再检查单页是否装得下',
+        // 预渲染预算现在由两处共同把关（_prerender_fits_budget 与导航窗口的
+        // 选页循环），单独短路其中一处已不再改变行为。直接把预算变成无上限，
+        // 考的仍是同一条不变量：装不下的整页预渲染一页都不派发。
+        label: '翻页预渲染不再检查单页是否装得下（预算无上限）',
         file: 'src/modules/pdf/reader/pages-render.js',
-        from: 'if (bytes > budget) continue;',
-        to: 'if (false) continue;',
-        expect: 'C2 装不下的整页预渲染一页都不派发',
+        from: '        return Math.floor(cache * PRERENDER_CACHE_SHARE);',
+        to: '        return Infinity;',
+        expect: 'C2',
     },
     {
         label: 'document_loader 的动态 import 相对错目录',
@@ -88,6 +90,36 @@ const M = [
         from: 'want.target_dpr = _pdf_hard_limit_dpr(\n            want.css_w, this._get_page_aspect(page_data), want.target_dpr);',
         to: 'want.target_dpr = want.target_dpr;',
         expect: 'H1 长页被硬上限夹住',
+    },
+    {
+        // 渲染线程不可用时把 8K 整页（82.4M px）原样丢给主线程 = 应用冻结。
+        // 变异去掉「宿主已死/本页刚失败」的判定，上限整条失效。
+        label: '渲染线程不可用时不再夹主线程回退上限（8K 整页同步栅格化）',
+        file: 'src/modules/pdf/reader/render.js',
+        from: '        if (!host_dead && !(page_cap > 0)) return want;',
+        to: '        if (true) return want;',
+        expect: 'G1',
+    },
+    {
+        label: '阅读器直接摸车道内部字段（绕过门面）',
+        file: 'src/modules/pdf/reader/sidebar.js',
+        from: '        if (!this._render_host?.available) return;',
+        to: '        if (!this._render_host?._display?.available) return;',
+        expect: 'DL1',
+    },
+    {
+        label: '_ensure_render_host 退回单 worker 类（车道拆分失效）',
+        file: 'src/modules/pdf/reader/render-hosts.js',
+        from: '                    this._render_host = new m.PdfRenderLaneManager(',
+        to: '                    this._render_host = new m.PdfRenderWorkerHost(',
+        expect: 'DL2',
+    },
+    {
+        label: '门面不可用时不再夹主线程回退上限',
+        file: 'src/modules/pdf/reader/render.js',
+        from: '        if (!host_dead && !(page_cap > 0)) return want;',
+        to: '        if (true) return want;',
+        expect: 'DL3',
     },
 ];
 

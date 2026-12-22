@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 const HARNESS = 'tests/worker-source-bytes.mjs';
-const FILES = ['src/main.js', 'src/modules/pdf/render-worker-host.js'];
+const FILES = ['src/main.js', 'src/modules/pdf/render-worker-host.js', 'src/modules/pdf/render-lanes.js'];
 const ORIG = Object.fromEntries(FILES.map(f => [f, fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n')]));
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wsb-mut-'));
@@ -75,8 +75,14 @@ const M = [
     {
         label: 'postMessage 不再带 transfer list',
         file: 'src/modules/pdf/render-worker-host.js', expect: 'postMessage 仍带 transfer list',
-        from: "type: 'open', id, data: bytes,\n                    ...(useSystemFonts ? { useSystemFonts: true } : {}),\n                }, [bytes.buffer]);",
-        to: "type: 'open', id, data: bytes,\n                    ...(useSystemFonts ? { useSystemFonts: true } : {}),\n                });",
+        from: "type: 'open', id, data: bytes,\n                ...(useSystemFonts ? { useSystemFonts: true } : {}),\n                ...(budget ? { memoryBudget: budget } : {}),\n            }, [bytes.buffer]);",
+        to: "type: 'open', id, data: bytes,\n                ...(useSystemFonts ? { useSystemFonts: true } : {}),\n                ...(budget ? { memoryBudget: budget } : {}),\n            });",
+    },
+    {
+        label: '字节路径也创建预取车道（原始字节被二次消费）',
+        file: 'src/modules/pdf/render-lanes.js', expect: '字节路径不创建预取车道',
+        from: '        const url = pdfDoc?._vpPdfUrl;\n        return typeof url === \'string\' && /^http:\\/\\/127\\.0\\.0\\.1:\\d+\\//.test(url);',
+        to: '        return true;',
     },
     {
         label: '回退路径不再复制 getData 结果',
@@ -88,6 +94,12 @@ const M = [
         file: 'src/modules/pdf/render-worker-host.js', expect: 'postMessage 失败时恢复原始字节',
         from: '            // 回写它会在下次打开时把空 buffer 当完整来源投递，把文档永久钉成失败。\n            if (from_source && bytes.byteLength > 0) {',
         to: '            // 回写它会在下次打开时把空 buffer 当完整来源投递，把文档永久钉成失败。\n            if (false) {',
+    },
+    {
+        label: 'open 等待者不挂看门狗（open 串行链可永久卡住）',
+        file: 'src/modules/pdf/render-worker-host.js', expect: 'open 无响应时有界返回且不残留等待者',
+        from: "        this._arm_watchdog(entry, 'open', this._open_timeout_ms);",
+        to: '',
     },
 ];
 

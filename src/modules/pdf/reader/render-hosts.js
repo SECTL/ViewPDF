@@ -14,9 +14,19 @@ const render_hosts_methods = {
             return this._render_host.available ? this._render_host : null;
         }
         if (!this._render_host_loading) {
-            this._render_host_loading = import('../render-worker-host.js')
-                .then(m => {
-                    this._render_host = new m.PdfRenderWorkerHost();
+            // 两跳都要显式保留：渲染宿主是每车道实现，车道管理器是门面。
+            // worker-module-graph 依赖这条链（reader → render-hosts → render-worker-host）。
+            this._render_host_loading = Promise.all([
+                import('../render-worker-host.js'),
+                import('../render-lanes.js'),
+            ])
+                .then(([hostMod, m]) => {
+                    // 双渲染 worker 门面：显示车道（可见页/占位/force/缩略图）+
+                    // 预取车道（预渲染/measure，首屏之后懒创建）。阅读器只调用门面 API，
+                    // 不需要知道车道存在；单 worker 的 PdfRenderWorkerHost 仍是每车道实现。
+                    this._render_host = new m.PdfRenderLaneManager({
+                        HostClass: hostMod.PdfRenderWorkerHost,
+                    });
                     return this._render_host.available ? this._render_host : null;
                 })
                 .catch(e => {

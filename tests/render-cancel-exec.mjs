@@ -11,6 +11,13 @@ import { read_reader_source } from './_reader-source.mjs';
 const DR = read_reader_source();
 const RW = fs.readFileSync('src/modules/pdf/render-worker.js', 'utf8');
 
+// 侧边栏尺寸常量从源码里解析，不在测试里重抄一份（改了源码守卫要跟着动）。
+const SIDEBAR_THUMB_MAX_W = Number(/const SIDEBAR_THUMB_MAX_W = (\d+)/.exec(DR)?.[1]);
+const SIDEBAR_ITEM_MAX_H = Number(/const SIDEBAR_ITEM_MAX_H = (\d+)/.exec(DR)?.[1]);
+const SIDEBAR_ITEM_DEFAULT_ASPECT = Number(/const SIDEBAR_ITEM_DEFAULT_ASPECT = ([\d.]+)/.exec(DR)?.[1]);
+const SIDEBAR_THUMB_MAX_DEV_PIXELS = Number(/const SIDEBAR_THUMB_MAX_DEV_PIXELS = ([^;]+);/.exec(DR)?.[1]
+  ?.replace(/\s/g, '').split('*').reduce((a, b) => a * Number(b), 1));
+
 let pass = 0, fail = 0;
 const eq = (label, got, want) => {
   const good = Object.is(got, want);
@@ -68,6 +75,16 @@ function extractMethod(src, name) {
   }
   if (start < 0) return null;
   return lines.slice(start + 1, end).join('\n');
+}
+
+/** 从拼接源码里取方法体，配 scope 里的常量重新编译成函数（仓库惯用做法）。 */
+function methodFromSource(name, params = [], scope = {}) {
+  const body = extractMethod(DR, name);
+  if (body == null) throw new Error('找不到方法 ' + name);
+  const keys = Object.keys(scope);
+  const outer = new Function(...keys,
+    'return function(' + params.join(', ') + '){\n' + body + '\n}');
+  return outer(...keys.map(k => scope[k]));
 }
 
 // ===== 1. 整页主线程渲染：force 取消旧任务 =====
@@ -170,10 +187,16 @@ function extractMethod(src, name) {
         return ((own + (this._page_rotation | 0)) % 360 + 360) % 360;
       },
     };
+    // 真实方法从源码切出来，不重写一份尺寸公式（重写份永远会和源码一致地错）。
+    r._sidebar_thumb_canvas_size = methodFromSource('_sidebar_thumb_canvas_size', ['css_w', 'aspect'], {
+      SIDEBAR_ITEM_MAX_H,
+      SIDEBAR_ITEM_DEFAULT_ASPECT,
+      SIDEBAR_THUMB_MAX_DEV_PIXELS,
+    }).bind(r);
     const sandboxWindow = { ResolutionController: { calc_ui_dpr: () => 1 } };
     const thumb = new Function('window', 'URL', 'SIDEBAR_THUMB_MAX_W', 'SIDEBAR_ITEM_DEFAULT_ASPECT',
       'return async function (page_index, canvas){\n' + body + '\n}')(
-      sandboxWindow, { createObjectURL: () => 'blob:x' }, 240, 0.70710678);
+      sandboxWindow, { createObjectURL: () => 'blob:x' }, SIDEBAR_THUMB_MAX_W, SIDEBAR_ITEM_DEFAULT_ASPECT);
     const p = thumb.call(r, 0, canvas);
     await tick();
     eq('缩略图任务已创建', tasks.length, 1);

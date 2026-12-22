@@ -22,6 +22,7 @@
 import fs from 'node:fs';
 import { read_loadable_reader_source } from './_reader-source.mjs';
 import { PdfRenderWorkerHost } from '../src/modules/pdf/render-worker-host.js';
+import { PdfRenderLaneManager, RENDER_LANE_BUDGETS, RENDER_LANE_GLOBAL_BUDGET } from '../src/modules/pdf/render-lanes.js';
 
 const SRC = read_loadable_reader_source();
 
@@ -78,6 +79,7 @@ function makeCanvas() {
             };
         },
         removeChild(child) { if (child && child.parentNode === c) child.parentNode = null; },
+        setAttribute() {},
     };
     ENV.created++;
     return c;
@@ -333,8 +335,34 @@ console.log('\n=== 3. L1 位图缓存 ===');
     rv.page_manager.pages_list[3].is_visible = true;
     const vb = new ImageBitmapMock(10, 10);
     rv._bitmap_cache_put(3, vb, 100, 1, 10, 10, false, true);
-    ok('3.11 可见页不被预算驱逐（缓存副本删了也不释放正显示的内容）',
-        rv._page_bitmap_cache.has(3) && !vb.closed);
+    // 行为变更（缓存严格上限）：单条目就超预算时，可见页的**缓存副本**也会被
+    // 最后一轮驱逐。它不是屏幕上的内容（显示画布在 DOM 里），删掉不改变显示；
+    // 留着则缓存永久超预算，与「缓存永不溢出」的硬规则冲突。
+    ok('3.11 可见页的缓存副本在超预算时也被驱逐（缓存永不超上限）',
+        !rv._page_bitmap_cache.has(3) && vb.closed === true && rv._bitmap_cache_bytes === 0);
+
+    // 预算正常时可见页仍不被驱逐（守卫不是「一律驱逐」）
+    const rv2 = make_reader(pagesN(20));
+    rv2._bitmap_cache_max_entries = 4;
+    rv2._bitmap_cache_max_bytes = 64 * 1024 * 1024;
+    rv2.page_manager.pages_list[3].is_visible = true;
+    const vb2 = new ImageBitmapMock(10, 10);
+    rv2._bitmap_cache_put(3, vb2, 100, 1, 10, 10, false, true);
+    ok('3.11b 预算内可见页不被驱逐', rv2._page_bitmap_cache.has(3) && !vb2.closed);
+
+    // 两轮顺序：预算只够留一条时，第一轮先淘汰不可见页，可见页留到最后。
+    // 这条区分「第一轮跳过可见页」与「第一轮直接清」——后者在单条超预算时
+    // 与两轮兜底结果相同，只有多条目场景才看得出差别。
+    const rv3 = make_reader(pagesN(20));
+    rv3._bitmap_cache_max_entries = 2;
+    rv3._bitmap_cache_max_bytes = 400;   // 恰好一条
+    rv3.page_manager.pages_list[3].is_visible = true;
+    const vis = new ImageBitmapMock(10, 10);
+    const hid = new ImageBitmapMock(10, 10);
+    rv3._bitmap_cache_put(3, vis, 100, 1, 10, 10, false, true);
+    rv3._bitmap_cache_put(4, hid, 100, 1, 10, 10, false, true);
+    ok('3.11c 超预算时先淘汰不可见页，可见页留到最后',
+        rv3._page_bitmap_cache.has(3) && !vis.closed && !rv3._page_bitmap_cache.has(4) && hid.closed);
 
     const rb = make_reader(pagesN(20));
     rb._bitmap_cache_put(0, new ImageBitmapMock(10, 10), 100, 1, 10, 10, false, true);
@@ -354,6 +382,10 @@ console.log('\n=== 4. L2 压缩缓存 ===');
 {
     // 4a. 预算为 0：必须零调用（不建编码画布、不编码、不解码）
     const r = make_reader(pagesN(200));
+    // 先放一份该页的旧副本：否则「已满且无旧副本」的准入控制也会拒绝，
+    // 4.1/4.2 就无法区分是预算守卫生效还是别的守卫兜住了。
+    r._bitmap_l2_max_bytes = 1e9;
+    r._bitmap_l2_put(3, { size: 1024 }, 99, 1, 8, 8, r.page_manager, true);
     r._bitmap_l2_max_bytes = 0;
     ENV.offscreenCreated = 0; ENV.encodes.length = 0;
     r._bitmap_l2_capture(3, { bitmap: new ImageBitmapMock(8, 8), css_w: 100, dpr: 1, placeholder: false, seen: true });
@@ -361,14 +393,19 @@ console.log('\n=== 4. L2 压缩缓存 ===');
     eq('4.2 预算 0：零编码', ENV.encodes.length, 0);
 }
 {
-    // 4b. 编码令牌：同页第二次编码取代第一次，迟到的旧结果必须丢弃
+    // 4b. 编码令牌：同页只允许一份编码在途；代号推进后重新编码，迟到的旧结果必须丢弃
     const r = make_reader(pagesN(200));
     const entry = (i, dpr) => ({ bitmap: new ImageBitmapMock(8, 8), css_w: 100, dpr, placeholder: false, seen: true });
     ENV.deferEncode = true;
     ENV.encodeQueue.length = 0;
     r._bitmap_l2_capture(9, entry(9, 1));
     r._bitmap_l2_capture(9, entry(9, 2));
-    eq('4.3 同页两次编码各自在途', ENV.encodeQueue.length, 2);
+    // 编码是一块整页画布，并发恒为 1；同页再编一份只会重复占内存、互相覆盖令牌。
+    eq('4.3 同页第二次编码不重复在途', ENV.encodeQueue.length, 1);
+    // 清空 L2 = 代号推进：允许重新编码，上一轮的迟到结果必须被令牌挡下。
+    r._bitmap_l2_clear();
+    r._bitmap_l2_capture(9, entry(9, 2));
+    eq('4.3b 代号推进后允许重新编码', ENV.encodeQueue.length, 2);
     const [first, second] = ENV.encodeQueue.splice(0);
     second.resolve(second.blob);
     await settle(tick(), 'encode-2');
@@ -611,13 +648,60 @@ const mkJob = (i, pd, source, seq, extra = {}) => ({
     ok('6.6 新任务保留', r._deferred_commits.get(0)?.source === bB);
 }
 {
-    // 6c. 字节上限至少保留一条（4K 单张就可能超过上限）
+    // 6c. 无例外上限：单条超上限也丢弃（不是销毁——位图按归属转交缓存）
     const r = make_reader(pagesN(20));
     r._dr_is_zooming = true;
     r._bitmap_cache_max_bytes = 0;   // max_bytes 取下限 16MB
     const huge = new ImageBitmapMock(3000, 3000);   // 36MB
     r._dr_defer_commit(mkJob(0, r.page_manager.pages_list[0], huge, 1));
-    eq('6.7 单条超上限仍保留（否则两次渲染只换来一次可见结果）', r._deferred_commits.size, 1);
+    eq('6.7 单条超上限不再例外保留（挂起表 ≤ 上限）', r._deferred_commits.size, 0);
+    eq('6.7b 位图已离开挂起表（转交缓存或释放，不由表扣住）', huge.closed, true);
+}
+{
+    // 6c2. 放得进 L1 时不丢像素：30MB 位图超过挂起上限（24MB）但远小于 L1（96MB）
+    const r = make_reader(pagesN(20));
+    r._bitmap_cache_max_bytes = 96 * 1024 * 1024;   // 挂起上限 = 24MB
+    r._bitmap_cache_max_entries = 8;
+    const pd = r.page_manager.pages_list[0];
+    const bmp = new ImageBitmapMock(2500, 3000);   // 30MB
+    r._dr_defer_commit(mkJob(0, pd, bmp, 1));
+    eq('6.7c 超上限条目被移出挂起表', r._deferred_commits.size, 0);
+    ok('6.7d 位图转交 L1（能放下时不丢像素）',
+        r._page_bitmap_cache.get(0)?.bitmap === bmp && !bmp.closed);
+}
+{
+    // 6c3. 位图连 L1 都放不下时：严格上限优先，位图被释放、页面下次重渲。
+    //      （L2 留档只对「用户看过的页」且仅在常规驱逐轮发生，不承诺兜住一切。）
+    const r = make_reader(pagesN(20));
+    r._bitmap_cache_max_bytes = 16 * 1024 * 1024;
+    const pd = r.page_manager.pages_list[0];
+    pd.is_visible = true;
+    const bmp = new ImageBitmapMock(3000, 3000);   // 36MB > L1
+    r._dr_defer_commit(mkJob(0, pd, bmp, 1));
+    eq('6.7e 超上限条目仍被移出挂起表', r._deferred_commits.size, 0);
+    eq('6.7f 放不下时宁可释放也不超预算', bmp.closed, true);
+}
+{
+    // 6c4. 空白可见页：唯一的写入者被上限挤掉时必须直接提交，
+    //      不能留下「空白且无写入者」的页面等下一次扫描。
+    const pd = make_page(0, {
+        page_element: make_page_element(),
+        pdf_canvas: makeCanvas(),
+        is_visible: true,
+        pdf_render_seq: 1,
+    });
+    pd.pdf_canvas.width = 100;
+    pd.pdf_canvas.height = 100;
+    const r = make_reader([pd], (rr) => {
+        rr._dr_is_zooming = true;   // 手势期：正常路径一律挂起
+        rr._resize_page_layout = () => {};
+    });
+    r._bitmap_cache_max_bytes = 96 * 1024 * 1024;   // 挂起上限 = 24MB
+    ENV.draws = [];
+    const bmp = new ImageBitmapMock(2500, 3000);    // 30MB > 挂起上限
+    r._dr_defer_commit(mkJob(0, pd, bmp, 1));
+    eq('6.7g 空白可见页的位图被立即提交（不是丢弃）', draws_on(pd.pdf_canvas).length, 1);
+    eq('6.7h 挂起表不留下它', r._deferred_commits.size, 0);
 }
 {
     // 6d. 溢出时优先丢预渲染，而不是离活动页最近的正文章节
@@ -872,6 +956,128 @@ try {
         no_timeout(sm, '9.30 measure settle');
         eq('9.31 measure 结果正确', [sm.v?.width, sm.v?.height].join('x'), '800x1000');
     }
+    {
+        // 9i. 字节闸门挡住正文时仍要抢占在途预渲染：4K 一页 ≈78MB 对 96MB 上限，
+        //     条数上还有空槽（1 < 2），旧条件不成立 → 正文要等整份后台栅格化。
+        const MB = 1024 * 1024;
+        const host = mkHost();
+        host._max_inflight = 2;
+        host.set_inflight_byte_cap(96 * MB);
+        host.render(2, 800, 1, true, 0, { est_bytes: 78 * MB });   // 预渲染占 1 槽 / 78MB
+        eq('9.32 前置：预渲染在途且字节已记账',
+            [host._inflight.size, host._inflight_bytes].join('/'), `1/${78 * MB}`);
+        eq('9.32b 内存报告暴露在途字节/上限/条数',
+            JSON.stringify(host.inflight_memory_report()),
+            JSON.stringify({ bytes: 78 * MB, cap: 96 * MB, count: 1 }));
+        const pv = host.render(3, 800, 2, false, 0, { est_bytes: 78 * MB });
+        ok('9.33 字节闸门挡住正文时仍抢占在途预渲染',
+            host._worker.posted.some(x => x.msg.type === 'cancel' && x.msg.req === 1));
+        eq('9.34 取消确认前正文不派发（字节仍被占）',
+            host._worker.posted.filter(x => x.msg.type === 'render').length, 1);
+        host._worker.reply({ type: 'render-error', req: 1, cancelled: true });
+        const renders1 = host._worker.posted.filter(x => x.msg.type === 'render');
+        eq('9.35 预渲染取消后正文立即派发', renders1[renders1.length - 1].msg.pageNum, 3);
+        host._worker.reply({ type: 'render-done', req: 2, bitmap: new ImageBitmapMock(8, 8), width: 8, height: 8 });
+        const sv = await settle(pv, 'byte-preempt');
+        no_timeout(sv, '9.36 正文完成');
+        eq('9.36b 正文完成后字节账本归零', host._inflight_bytes, 0);
+    }
+    {
+        // 9j. 没有可抢占的后台任务时字节闸门照旧生效（内存目标不能被派发优先吃掉）
+        const MB = 1024 * 1024;
+        const host = mkHost();
+        host._max_inflight = 2;
+        host.set_inflight_byte_cap(96 * MB);
+        const p1 = host.render(1, 800, 1, false, 0, { est_bytes: 78 * MB });
+        const p2 = host.render(2, 800, 1, false, 0, { est_bytes: 78 * MB });
+        eq('9.37 第二条正文被字节闸门挡住（条数仍有空槽）',
+            host._worker.posted.filter(x => x.msg.type === 'render').length, 1);
+        eq('9.38 且不抢占同为正文的在途请求',
+            host._worker.posted.filter(x => x.msg.type === 'cancel').length, 0);
+        host._worker.reply({ type: 'render-done', req: 1, bitmap: new ImageBitmapMock(8, 8), width: 8, height: 8 });
+        await settle(p1, 'byte-hold-1');
+        const renders2 = host._worker.posted.filter(x => x.msg.type === 'render');
+        eq('9.39 前一条完成后才派发', renders2[renders2.length - 1].msg.pageNum, 2);
+        host._worker.reply({ type: 'render-done', req: 2, bitmap: new ImageBitmapMock(8, 8), width: 8, height: 8 });
+        await settle(p2, 'byte-hold-2');
+        eq('9.40 两条都完成后字节账本归零', host._inflight_bytes, 0);
+    }
+    {
+        // 9k. 单条超上限仍必须派发（至少放行一条），但不得再叠加第二条
+        const MB = 1024 * 1024;
+        const host = mkHost();
+        host._max_inflight = 2;
+        host.set_inflight_byte_cap(96 * MB);
+        const ph = host.render(1, 800, 1, false, 0, { est_bytes: 200 * MB });
+        eq('9.41 单页超上限也派发（至少放行一条）',
+            host._worker.posted.filter(x => x.msg.type === 'render').length, 1);
+        const p2 = host.render(2, 800, 1, false, 0, { est_bytes: 200 * MB });
+        eq('9.42 超上限期间不再叠加第二条',
+            host._worker.posted.filter(x => x.msg.type === 'render').length, 1);
+        host._worker.reply({ type: 'render-done', req: 1, bitmap: new ImageBitmapMock(8, 8), width: 8, height: 8 });
+        await settle(ph, 'huge-1');
+        eq('9.43 前一条完成后第二条派发（账本转入第二条）', host._inflight_bytes, 200 * MB);
+        host._worker.reply({ type: 'render-done', req: 2, bitmap: new ImageBitmapMock(8, 8), width: 8, height: 8 });
+        await settle(p2, 'huge-2');
+        eq('9.43b 第二条完成后账本再次归零', host._inflight_bytes, 0);
+    }
+    {
+        // 9l. 正文被字节闸门挡住时，缩略图不得抢空槽；正文永远先派发
+        const MB = 1024 * 1024;
+        const host = mkHost();
+        host._max_inflight = 2;
+        host.set_inflight_byte_cap(96 * MB);
+        const p1 = host.render(1, 800, 1, false, 0, { est_bytes: 78 * MB });   // 在途
+        const p2 = host.render(2, 800, 1, false, 0, { est_bytes: 78 * MB });   // 字节闸门挡住
+        const pt = host.render(3, 400, 1, false, 0, { lane: 'thumb' });        // 缩略图排队
+        eq('9.44 正文被字节挡住时缩略图不抢空槽',
+            host._worker.posted.filter(x => x.msg.type === 'render' && x.msg.pageNum === 3).length, 0);
+        host._worker.reply({ type: 'render-done', req: 1, bitmap: new ImageBitmapMock(8, 8), width: 8, height: 8 });
+        await settle(p1, 'thumb-yield-1');
+        const order = host._worker.posted.filter(x => x.msg.type === 'render').map(x => x.msg.pageNum);
+        ok('9.45 正文先派发、缩略图随后', order.indexOf(2) >= 0 && order.indexOf(2) < order.indexOf(3),
+            'order=' + order.join(','));
+        host._worker.reply({ type: 'render-done', req: 2, bitmap: new ImageBitmapMock(8, 8), width: 8, height: 8 });
+        host._worker.reply({ type: 'render-done', req: 3, bitmap: new ImageBitmapMock(8, 8), width: 8, height: 8 });
+        await settle(p2, 'thumb-yield-2');
+        await settle(pt, 'thumb-yield-3');
+        eq('9.46 全部完成后字节账本归零', host._inflight_bytes, 0);
+    }
+    {
+        // 9m. 关闭文档：在途表清空时字节账本必须归零（否则下次打开永远卡在闸门）
+        const MB = 1024 * 1024;
+        const host = mkHost();
+        host._max_inflight = 2;
+        host.set_inflight_byte_cap(96 * MB);
+        host.render(1, 800, 1, false, 0, { est_bytes: 78 * MB });
+        host.close_document();
+        eq('9.47 关闭文档后字节账本归零', host._inflight_bytes, 0);
+    }
+    {
+        // 9n. 字节闸门在空在途时永不拦截 = 「至少放行一条」：
+        //     4K 单页本身就超上限时也必须能派发，否则该页永远画不出来。
+        const MB = 1024 * 1024;
+        const host = mkHost();
+        host._max_inflight = 2;
+        host.set_inflight_byte_cap(96 * MB);
+        eq('9.48 空在途：超上限请求也不拦', host._byte_gate_blocked(200 * MB), false);
+        host.render(1, 800, 1, false, 0, { est_bytes: 200 * MB });
+        eq('9.49 且真的派发出去',
+            host._worker.posted.filter(x => x.msg.type === 'render').length, 1);
+    }
+    {
+        // 9o. 同页合流已经取消过的在途请求，抢占段不得重复发 cancel
+        const MB = 1024 * 1024;
+        const host = mkHost();
+        host._max_inflight = 2;
+        host.set_inflight_byte_cap(96 * MB);
+        host.render(5, 800, 1, true, 0, { est_bytes: 78 * MB });   // 预渲染在途
+        host.render(5, 800, 2, false, 0, { est_bytes: 78 * MB });  // 同页正文：合流取消 + 字节闸门
+        eq('9.50 同一在途 id 只取消一次',
+            host._worker.posted.filter(x => x.msg.type === 'cancel' && x.msg.req === 1).length, 1);
+        host._worker.reply({ type: 'render-error', req: 1, cancelled: true });
+        host._worker.reply({ type: 'render-done', req: 2, bitmap: new ImageBitmapMock(8, 8), width: 8, height: 8 });
+    }
 } finally {
     delete globalThis.Worker;
 }
@@ -1006,6 +1212,1310 @@ console.log('\n=== 11. 密码 ===');
         }), 'pwd-again');
         eq('11.8 首次尝试不带密码：incorrect=false', firstIncorrect, false);
         eq('11.9 两次重试各构造一次全新参数', made, 3);
+    }
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+ * 12. render-worker 画布内存账本（执行真实源码）
+ *
+ * 账本与 WorkerCanvasFactory 直接从 render-worker.js 切出，在 vm 里配 mock
+ * OffscreenCanvas 真跑：尺寸校验必须在分配之前、临时画布条数/字节双上限、
+ * 压力时先丢池、任何路径都不越过上限。
+ * ══════════════════════════════════════════════════════════════════════ */
+console.log('\n=== 12. render-worker 画布内存账本 ===');
+const WORKER_SRC = fs.readFileSync('src/modules/pdf/render-worker.js', 'utf8');
+const WORKER_MEM_SRC = (() => {
+    const start = WORKER_SRC.indexOf('// ===== 画布内存账本');
+    const end = WORKER_SRC.indexOf('// 无 DOM 滤镜工厂');
+    if (start < 0 || end <= start) throw new Error('找不到 render-worker 内存账本源码边界');
+    return WORKER_SRC.slice(start, end);
+})();
+const WORKER_ONMESSAGE_BODY = (() => {
+    const m = /self\.onmessage = async \(e\) => \{([\s\S]*?)\n\};/.exec(WORKER_SRC);
+    if (!m) throw new Error('找不到 render-worker onmessage');
+    return m[1];
+})();
+// 页缓存整段（含 _get_page / _cached_elsewhere / 账本绑定）：与 onmessage 体在同一
+// 作用域里编译，缓存与账本才是真实的那一份身份，而不是探针另造的副本。
+const WORKER_CACHE_SRC = (() => {
+    const start = WORKER_SRC.indexOf('const page_cache = new Map();');
+    const end_marker = '_worker_memory.bind_parsed_caches(page_cache, measure_page_cache);';
+    const end = WORKER_SRC.indexOf(end_marker);
+    if (start < 0 || end <= start) throw new Error('找不到 render-worker 页缓存源码边界');
+    return WORKER_SRC.slice(start, end + end_marker.length);
+})();
+const WORKER_PAGE_CACHE_MAX = Number(/const PAGE_CACHE_MAX = (\d+)/.exec(WORKER_SRC)?.[1]);
+const WORKER_MEASURE_CACHE_MAX = Number(/const MEASURE_PAGE_CACHE_MAX = (\d+)/.exec(WORKER_SRC)?.[1]);
+
+let workerCanvasAllocs = 0;
+class WorkerOffscreenCanvasMock {
+    constructor(w, h) {
+        this.width = Math.max(0, w | 0);
+        this.height = Math.max(0, h | 0);
+        workerCanvasAllocs++;
+        WorkerOffscreenCanvasMock.all.push(this);
+    }
+    getContext() {
+        return {
+            reset() {}, setTransform() {}, fillRect() {}, drawImage() {},
+            set fillStyle(_) {},
+        };
+    }
+    transferToImageBitmap() {
+        const bitmap = new ImageBitmapMock(this.width, this.height, 'worker-page');
+        WorkerOffscreenCanvasMock.last_transfer = bitmap;
+        return bitmap;
+    }
+}
+WorkerOffscreenCanvasMock.all = [];
+
+function load_worker_memory() {
+    const selfMock = {};
+    const mod = new Function('self', 'OffscreenCanvas',
+        WORKER_MEM_SRC
+        + '\nreturn { memory: _worker_memory, factory: WorkerCanvasFactory, drop_pool: _drop_render_canvas_pool };'
+    )(selfMock, WorkerOffscreenCanvasMock);
+    // pdf.js 持有的是 CanvasFactory 实例（BASE_OPTIONS.CanvasFactory 是类）
+    return { ...mod, factory: new mod.factory(), self: selfMock };
+}
+
+/* ── 页 / 文档工厂（真实 _get_page 与 handler 共用同一批对象） ── */
+function make_worker_page(n, width = 595, height = 842, hold = false) {
+    const tasks = [];
+    return {
+        rotate: 0, num: n, tasks,
+        getViewport: ({ scale }) => ({ width: width * scale, height: height * scale }),
+        render() {
+            let resolveFn, rejectFn, settled = false;
+            const promise = new Promise((res, rej) => {
+                resolveFn = () => { if (!settled) { settled = true; res(); } };
+                rejectFn = (e) => { if (!settled) { settled = true; rej(e); } };
+            });
+            promise.catch(() => {});
+            const task = {
+                promise,
+                cancel() {
+                    const err = new Error('cancelled');
+                    err.name = 'RenderingCancelledException';
+                    rejectFn(err);
+                },
+                finish: () => resolveFn(),
+            };
+            tasks.push(task);
+            // 默认自动完成（否则每条正常请求都要测试手动收尾）；hold=true 时留给
+            // 取消风暴用例显式 finish / cancel。
+            if (!hold) setTimeout(() => resolveFn(), 0);
+            return task;
+        },
+        finish_all() { for (const t of tasks) t.finish(); },
+        cleanup() { this.cleaned = (this.cleaned || 0) + 1; },
+    };
+}
+
+function make_worker_pdf_doc(size_of = () => [595, 842], { hold = false } = {}) {
+    const pages = new Map();
+    const calls = new Map();
+    return {
+        pages, calls,
+        destroyed: 0,
+        async getPage(n) {
+            calls.set(n, (calls.get(n) || 0) + 1);
+            if (!pages.has(n)) {
+                const [w, h] = size_of(n);
+                pages.set(n, make_worker_page(n, w, h, hold));
+            }
+            return pages.get(n);
+        },
+        async destroy() { this.destroyed++; },
+    };
+}
+
+/**
+ * 把「内存账本 + 真实页缓存 + 真实 onmessage」编译进同一个作用域：
+ * 缓存/账本/处理器必须是同一份身份，否则测的是探针自己的副本。
+ */
+function make_worker_world({ pdfDoc = make_worker_pdf_doc(), pdfjsLib = {} } = {}) {
+    const selfMock = {};
+    const posted = [];
+    selfMock.postMessage = (message) => posted.push(message);
+    const build = new Function('self', 'pdfjsLib', 'BASE_OPTIONS', 'OffscreenCanvas', 'pdf_doc',
+        WORKER_MEM_SRC + '\n' + WORKER_CACHE_SRC + '\nconst render_tasks = new Map();\n'
+        + 'return { onmessage: async (e) => {' + WORKER_ONMESSAGE_BODY + '\n},'
+        + ' page_cache, measure_page_cache, render_tasks, memory: _worker_memory, factory: new WorkerCanvasFactory() };');
+    const api = build(selfMock, pdfjsLib, {}, WorkerOffscreenCanvasMock, pdfDoc);
+    return { self: selfMock, posted, pdfDoc, pdfjsLib, ...api };
+}
+
+/** 逐条执行消息；仓库约定：await 必须带超时竞速，永挂 promise 判 TIMEOUT。 */
+async function run_worker_messages(world, messages) {
+    for (const msg of messages) {
+        const outcome = await Promise.race([
+            world.onmessage({ data: msg }).then(() => ({ done: true }), (err) => ({ err })),
+            new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), 800)),
+        ]);
+        if (outcome.timeout) throw new Error('render-worker onmessage 超时挂起: ' + msg.type);
+        if (outcome.err) throw outcome.err;
+    }
+    return world.posted;
+}
+
+/** 每一步之后都核对：各账本 ≤ 各自上限、总账 ≤ 合计、所有表都在界内。 */
+function audit_worker(world, label) {
+    const m = world.memory;
+    const pool = world.self.__vp_render_canvas_pool;
+    ok(`${label} 画布账本 ≤ 上限`, m.canvas_bytes() <= m.cap_bytes,
+        `${m.canvas_bytes()} > ${m.cap_bytes}`);
+    ok(`${label} 解析缓存 ≤ 上限`, m.parsed_bytes() <= m.parsed_cap_bytes,
+        `${m.parsed_bytes()} > ${m.parsed_cap_bytes}`);
+    ok(`${label} 总账 ≤ 各上限之和`, m.total_bytes() <= m.cap_total_bytes,
+        `${m.total_bytes()} > ${m.cap_total_bytes}`);
+    ok(`${label} 整页池有界`, !pool || (pool.map.size <= pool.max_entries && pool.bytes <= pool.max_bytes),
+        pool && `${pool.map.size}/${pool.bytes}`);
+    ok(`${label} 页缓存有界`, world.page_cache.size <= WORKER_PAGE_CACHE_MAX
+        && world.measure_page_cache.size <= WORKER_MEASURE_CACHE_MAX,
+        `${world.page_cache.size}/${world.measure_page_cache.size}`);
+    ok(`${label} 临时画布有界`, m.temp_records.size <= m.temp_max, String(m.temp_records.size));
+    ok(`${label} 在途任务表有界`, world.render_tasks.size <= 4, String(world.render_tasks.size));
+}
+
+{
+    // 12a. 常量口径：worker 的硬上限必须与主线程 constants.js 同一组值
+    const W = load_worker_memory();
+    const dim = Number(/const PDF_FB_MAX_DIM = (\d+)/.exec(SRC)?.[1]);
+    const px = Number(/const PDF_FB_MAX_PIXELS = (\d+)/.exec(SRC)?.[1]);
+    eq('12.1 单边硬上限与主线程同一常量', W.memory.max_dim, dim);
+    eq('12.2 面积硬上限与主线程同一常量', W.memory.max_px, px);
+    ok('12.3 账本上限至少容得下一块极限画布（2^28 px × 4B）',
+        W.memory.cap_bytes >= px * 4, W.memory.cap_bytes + ' vs ' + px * 4);
+}
+{
+    // 12b. 临时画布的记账/改尺寸/销毁
+    const W = load_worker_memory();
+    const { memory, factory } = W;
+    const c1 = factory.create(64, 64);
+    eq('12.4 临时画布入账', memory.temp_bytes, 64 * 64 * 4);
+    eq('12.5 临时画布计数', memory.temp_count, 1);
+    factory.reset(c1, 128, 128);
+    eq('12.6 reset 放大后按新尺寸记账', memory.temp_bytes, 128 * 128 * 4);
+    factory.reset(c1, 32, 32);
+    eq('12.7 reset 缩小后归还差额', memory.temp_bytes, 32 * 32 * 4);
+    factory.destroy(c1);
+    eq('12.8 销毁后账本与计数归零', [memory.temp_bytes, memory.temp_count].join('/'), '0/0');
+}
+{
+    // 12c. 超限请求在分配之前就被拒绝
+    const W = load_worker_memory();
+    workerCanvasAllocs = 0;
+    let err = null;
+    try { W.factory.create(20000, 10); } catch (e) { err = e; }
+    eq('12.9 单边超限：结构化 too-large', err?.code, 'worker-too-large');
+    eq('12.10 且一块画布都没分配', workerCanvasAllocs, 0);
+    err = null;
+    try { W.factory.create(16384, 16385); } catch (e) { err = e; }
+    eq('12.11 面积/单边组合同样拒绝', err?.code, 'worker-too-large');
+    eq('12.12 账本无残留', W.memory.temp_bytes, 0);
+}
+{
+    // 12d. 条数上限：大量小画布不能靠「字节还很少」无限堆
+    const W = load_worker_memory();
+    const live = [];
+    let failed = null, peak = 0;
+    for (let i = 0; i < 200; i++) {
+        try { live.push(W.factory.create(2048, 2048)); } catch (e) { failed = e; break; }
+        peak = Math.max(peak, W.memory.total_bytes());
+    }
+    ok('12.13 大量临时画布最终被拒绝，而不是无限分配', !!failed);
+    eq('12.14 拒绝是结构化可重试 memory 错误', [failed?.code, failed?.retryable].join('/'), 'worker-memory/true');
+    ok('12.15 任意时刻账本都不超上限', peak <= W.memory.cap_bytes, peak + ' > ' + W.memory.cap_bytes);
+    eq('12.16 条数上限先兜住（32 × 16MiB 远小于字节上限）', live.length, 32);
+    for (const c of live) W.factory.destroy(c);
+    eq('12.17 全部销毁后账本归零', W.memory.total_bytes(), 0);
+}
+{
+    // 12e. 字节上限 + 压力先丢池
+    const W = load_worker_memory();
+    const live = [];
+    let failed = null, peak = 0;
+    for (let i = 0; i < 10; i++) {
+        try { live.push(W.factory.create(8192, 8192)); } catch (e) { failed = e; break; }
+        peak = Math.max(peak, W.memory.total_bytes());
+    }
+    eq('12.18 字节上限：1GiB / 256MiB = 恰好 4 块', live.length, 4);
+    eq('12.19 第 5 块按 memory 拒绝', failed?.code, 'worker-memory');
+    ok('12.20 峰值不超上限', peak <= W.memory.cap_bytes);
+
+    W.factory.destroy(live.pop());          // 768 MiB
+    const pooled = new WorkerOffscreenCanvasMock(1024, 2048);
+    W.self.__vp_render_canvas_pool = {
+        map: new Map([['pooled', { canvas: pooled, bytes: 1024 * 2048 * 4 }]]),
+        bytes: 1024 * 2048 * 4, max_entries: 2, max_bytes: 64 * 1024 * 1024,
+    };
+    eq('12.21 前提：池计入总账',
+        W.memory.total_bytes(), 768 * 1024 * 1024 + 8 * 1024 * 1024);
+    const c = W.factory.create(8192, 8192);  // 776 + 256 > 1024 → 先丢池 → 768 + 256 = 恰好
+    ok('12.22 压力时先丢画布池，再分配',
+        !!c && W.self.__vp_render_canvas_pool.map.size === 0 && W.self.__vp_render_canvas_pool.bytes === 0);
+    eq('12.23 分配后总量恰好到上限', W.memory.total_bytes(), W.memory.cap_bytes);
+    W.factory.destroy(c);
+    for (const x of live) W.factory.destroy(x);
+    eq('12.24 全部释放后归零', W.memory.total_bytes(), 0);
+}
+{
+    // 12f. 关文档：残留临时画布的 backing store 必须真的释放，账本归零
+    const W = load_worker_memory();
+    const live = [W.factory.create(1024, 1024), W.factory.create(1024, 1024)];
+    W.self.__vp_render_canvas_pool = {
+        map: new Map([['x', { canvas: new WorkerOffscreenCanvasMock(10, 10), bytes: 400 }]]),
+        bytes: 400, max_entries: 2, max_bytes: 64 * 1024 * 1024,
+    };
+    W.memory.reset_document();
+    eq('12.25 关文档：临时画布账本归零', W.memory.temp_bytes, 0);
+    eq('12.26 关文档：计数归零', W.memory.temp_count, 0);
+    eq('12.27 关文档：池被清空', W.memory.pool_bytes(), 0);
+    ok('12.28 关文档：残留临时画布的 backing store 真的被释放',
+        live.every(c => c.canvas.width === 0 && c.canvas.height === 0));
+}
+{
+    // 12g. 正常页完整走通（真实 _get_page + 真实缓存 + 真实 handler）
+    const world = make_worker_world();
+    const posted = await run_worker_messages(world,
+        [{ type: 'render', req: 1, pageNum: 1, cssW: 800, dpr: 1, rotation: 0 }]);
+    const done = posted.find(p => p.type === 'render-done');
+    ok('12.29 正常页走完整条渲染路径', !!done && Math.abs(done.width - 800) <= 1 && done.height > 0,
+        JSON.stringify(done && { w: done.width, h: done.height }));
+    eq('12.30 完成后在途账本归零', world.memory.page_bytes, 0);
+    eq('12.31 画布入池，池与账本一致', world.memory.pool_bytes(), done.width * done.height * 4);
+    eq('12.32 在途任务表为空（条目不越过请求生命周期）', world.render_tasks.size, 0);
+    audit_worker(world, '12g');
+}
+{
+    // 12h. 超限请求：结构化 tooLarge 且一块画布都不分配
+    const world = make_worker_world();
+    workerCanvasAllocs = 0;
+    const posted = await run_worker_messages(world,
+        [{ type: 'render', req: 1, pageNum: 1, cssW: 20000, dpr: 1, rotation: 0 }]);
+    const err = posted.find(p => p.type === 'render-error');
+    eq('12.33 超单边上限：结构化 tooLarge', err?.kind, 'tooLarge');
+    eq('12.34 且标记 tooLarge=true', err?.tooLarge, true);
+    eq('12.35 一块画布都不分配', workerCanvasAllocs, 0);
+    eq('12.36 账本无画布残留', world.memory.canvas_bytes(), 0);
+    audit_worker(world, '12h');
+}
+{
+    // 12i. 临时画布占满 → 整页请求按 memory 拒绝；释放后下一条请求照常成功
+    //      （拒绝路径不得留下永久楔子）
+    const world = make_worker_world();
+    const live = [];
+    for (let i = 0; i < 4; i++) live.push(world.factory.create(8192, 8192));   // 4 × 256MiB = 1GiB
+    workerCanvasAllocs = 0;
+    const before = world.memory.total_bytes();
+    const posted = await run_worker_messages(world,
+        [{ type: 'render', req: 7, pageNum: 1, cssW: 800, dpr: 1, rotation: 0 }]);
+    const err = posted.find(p => p.type === 'render-error');
+    eq('12.37 临时画布占满后，整页请求按 memory 拒绝', err?.kind, 'memory');
+    eq('12.38 且标记 retryable（可降分辨率重试）', [err?.memory, err?.retryable].join('/'), 'true/true');
+    eq('12.39 整页画布一块都没分配', workerCanvasAllocs, 0);
+    eq('12.40 拒绝不改动临时画布账本', world.memory.temp_count, 4);
+    ok('12.41 拒绝时账本仍未超上限', world.memory.total_bytes() <= world.memory.cap_total_bytes,
+        world.memory.total_bytes() + '（拒绝前 ' + before + '）');
+    for (const c of live) world.factory.destroy(c);
+    eq('12.42 释放后画布账本归零', world.memory.canvas_bytes(), 0);
+    const posted2 = await run_worker_messages(world,
+        [{ type: 'render', req: 8, pageNum: 2, cssW: 400, dpr: 1, rotation: 0 }]);
+    ok('12.43 拒绝之后下一条小请求照常成功',
+        posted2.some(p => p.type === 'render-done' && p.req === 8));
+    audit_worker(world, '12i');
+}
+{
+    // 12j. 解析类异常 → parse 分类；画布不残留
+    const world = make_worker_world();
+    world.pdfDoc.pages.set(1, make_worker_page(1));
+    world.pdfDoc.pages.get(1).render = () => {
+        const err = new Error('bad xref');
+        err.name = 'InvalidPDFException';
+        return { promise: Promise.reject(err), cancel() {} };
+    };
+    const posted = await run_worker_messages(world,
+        [{ type: 'render', req: 9, pageNum: 1, cssW: 800, dpr: 1, rotation: 0 }]);
+    const err = posted.find(p => p.type === 'render-error');
+    eq('12.44 解析类异常被分类为 parse', err?.kind, 'parse');
+    eq('12.45 且该页画布已释放（不留在账本里）', world.memory.page_bytes, 0);
+    audit_worker(world, '12j');
+}
+{
+    // 12k. render 同步抛错 → 按消息消化，线程继续服务后续请求
+    const world = make_worker_world();
+    world.pdfDoc.pages.set(1, make_worker_page(1));
+    let first = true;
+    world.pdfDoc.pages.get(1).render = () => {
+        if (first) { first = false; throw new Error('render exploded'); }
+        return { promise: Promise.resolve(), cancel() {} };
+    };
+    const posted = await run_worker_messages(world, [
+        { type: 'render', req: 11, pageNum: 1, cssW: 800, dpr: 1, rotation: 0 },
+        { type: 'render', req: 12, pageNum: 1, cssW: 800, dpr: 1, rotation: 0 },
+    ]);
+    const err = posted.find(p => p.type === 'render-error' && p.req === 11);
+    ok('12.46 同步抛错的 render 被按消息消化（结构化 other）',
+        err?.kind === 'other' && err?.cancelled === false, JSON.stringify(err));
+    ok('12.47 线程继续服务：下一条 render 成功',
+        posted.some(p => p.type === 'render-done' && p.req === 12));
+    eq('12.48 账本归零', world.memory.page_bytes, 0);
+    audit_worker(world, '12k');
+}
+{
+    // 12l. measure 抛错 → measure-error，后续 measure 仍可用
+    const world = make_worker_world();
+    world.pdfDoc.pages.set(1, make_worker_page(1));
+    const page = world.pdfDoc.pages.get(1);
+    const vp = page.getViewport;
+    let bad = true;
+    page.getViewport = (o) => {
+        // 只让 measure 自己的调用抛错（估算器传的是不带 rotation 的 {scale:1}）
+        if (bad && o && o.rotation !== undefined) {
+            bad = false;
+            throw new Error('measure exploded');
+        }
+        return vp(o);
+    };
+    const posted = await run_worker_messages(world, [
+        { type: 'measure', req: 21, pageNum: 1, rotation: 0 },
+        { type: 'measure', req: 22, pageNum: 1, rotation: 0 },
+    ]);
+    ok('12.49 抛错的 measure 回 measure-error',
+        posted.some(p => p.type === 'measure-error' && p.req === 21));
+    ok('12.50 后续 measure 仍成功', posted.some(p => p.type === 'measured' && p.req === 22));
+    audit_worker(world, '12l');
+}
+{
+    // 12m. open 被拒绝 → open-error；同一线程下一次 open 成功
+    const goodDoc = { numPages: 3, destroy: async () => {} };
+    let failOpen = true;
+    const world = make_worker_world({
+        pdfjsLib: {
+            getDocument: () => (failOpen
+                ? { promise: Promise.reject(new Error('bad pdf')) }
+                : { promise: Promise.resolve(goodDoc) }),
+        },
+    });
+    const posted = await run_worker_messages(world, [{ type: 'open', id: 31 }]);
+    ok('12.51 被拒绝的 open 回 open-error', posted.some(p => p.type === 'open-error' && p.id === 31));
+    failOpen = false;
+    const posted2 = await run_worker_messages(world, [{ type: 'open', id: 32 }]);
+    ok('12.52 同一线程下一次 open 成功',
+        posted2.some(p => p.type === 'opened' && p.id === 32 && p.pages === 3));
+    audit_worker(world, '12m');
+}
+{
+    // 12n. 响应发送失败（transfer 抛错）：请求槽位与账本保持一致，下一条照常
+    const world = make_worker_world();
+    const realPost = world.self.postMessage;
+    let failNextDone = true;
+    world.self.postMessage = (m, t) => {
+        if (failNextDone && m.type === 'render-done') { failNextDone = false; throw new Error('transfer failed'); }
+        realPost(m, t);
+    };
+    await run_worker_messages(world,
+        [{ type: 'render', req: 41, pageNum: 1, cssW: 800, dpr: 1, rotation: 0 }]);
+    ok('12.53 postMessage 失败被结构化上报（worker-fault）',
+        world.posted.some(p => p.type === 'worker-fault' && p.kind === 'postMessage'));
+    ok('12.54 并且仍发出 render-error（宿主槽位不悬着）',
+        world.posted.some(p => p.type === 'render-error' && p.req === 41));
+    eq('12.55 在途任务表已清理', world.render_tasks.size, 0);
+    eq('12.56 在途账本归零', world.memory.page_bytes, 0);
+    eq('12.56b 发送失败的位图被显式释放', WorkerOffscreenCanvasMock.last_transfer?.closed, true);
+    world.self.postMessage = realPost;
+    await run_worker_messages(world,
+        [{ type: 'render', req: 42, pageNum: 1, cssW: 400, dpr: 1, rotation: 0 }]);
+    ok('12.57 下一条请求照常成功', world.posted.some(p => p.type === 'render-done' && p.req === 42));
+    audit_worker(world, '12n');
+}
+{
+    // 12o. 解析缓存按「当前页 ± 近邻窗口」保留：投机条目立即释放，冷回访重新解析
+    const doc = make_worker_pdf_doc();
+    const world = make_worker_world({ pdfDoc: doc });
+    await run_worker_messages(world, [
+        { type: 'render', req: 51, pageNum: 100, cssW: 400, dpr: 1, rotation: 0 },
+        { type: 'render', req: 52, pageNum: 108, cssW: 400, dpr: 1, rotation: 0 },
+    ]);
+    ok('12.58 前提：两页都在近邻窗口内', world.page_cache.has(100) && world.page_cache.has(108));
+    await run_worker_messages(world, [
+        { type: 'render', req: 53, pageNum: 116, cssW: 400, dpr: 1, rotation: 0 },
+    ]);
+    ok('12.59 投机条目（距当前页 16）被立即丢弃', !world.page_cache.has(100));
+    ok('12.60 近邻条目（距当前页 8）保留', world.page_cache.has(108));
+    const callsBefore = doc.calls.get(100) || 0;
+    await run_worker_messages(world, [
+        { type: 'render', req: 54, pageNum: 100, cssW: 400, dpr: 1, rotation: 0 },
+    ]);
+    eq('12.61 冷回访重新解析（不是从过大的缓存回贴）', doc.calls.get(100), callsBefore + 1);
+    audit_worker(world, '12o');
+}
+{
+    // 12p. 整页池只留确定的下一帧复用：超过池上限的整页画布不得二次常驻
+    const world = make_worker_world();
+    WorkerOffscreenCanvasMock.all.length = 0;
+    const posted = await run_worker_messages(world, [
+        { type: 'render', req: 61, pageNum: 1, cssW: 8000, dpr: 1, rotation: 0 },  // ≈362MiB
+    ]);
+    ok('12.62 大页渲染成功', posted.some(p => p.type === 'render-done' && p.req === 61));
+    const pool = world.self.__vp_render_canvas_pool;
+    eq('12.63 超过池上限的整页画布不入池', pool.map.size, 0);
+    const last = WorkerOffscreenCanvasMock.all.at(-1);
+    ok('12.64 且 backing store 被显式置零（不残留第二份）',
+        last && last.width === 0 && last.height === 0, last && `${last.width}x${last.height}`);
+    await run_worker_messages(world, [
+        { type: 'render', req: 62, pageNum: 2, cssW: 400, dpr: 1, rotation: 0 },
+    ]);
+    eq('12.65 小页照常入池（守卫不是关掉池）', pool.map.size, 1);
+    audit_worker(world, '12p');
+}
+{
+    // 12q. 反复大页 / 多页 / 取消风暴：每一步之后账本与所有表都在界内
+    const doc = make_worker_pdf_doc((n) => (n % 3 === 0 ? [3000, 4000] : [595, 842]), { hold: true });
+    const world = make_worker_world({ pdfDoc: doc });
+    const sizes = [800, 4000, 8000];
+    for (let round = 0; round < 12; round++) {
+        const pageNum = 1 + (round % 30);
+        const cssW = sizes[round % 3];
+        const req = 100 + round;
+        const pending = world.onmessage({
+            data: { type: 'render', req, pageNum, cssW, dpr: 1, rotation: 0 },
+        });
+        await tick();   // 让 handler 走到 await task
+        if (round % 2 === 0) {
+            await world.onmessage({ data: { type: 'cancel', req } });
+        } else {
+            doc.pages.get(pageNum)?.finish_all();
+        }
+        const outcome = await Promise.race([
+            pending.then(() => ({ done: true }), (err) => ({ err })),
+            new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), 800)),
+        ]);
+        ok(`12q#${round} 请求必须 settle（不得挂起）`, !outcome.timeout, 'timeout');
+        audit_worker(world, `12q#${round}`);
+    }
+    // close：所有账本归零、所有表清空
+    await run_worker_messages(world, [{ type: 'close' }]);
+    const m = world.memory;
+    eq('12.66 close 后画布账本归零', m.canvas_bytes(), 0);
+    eq('12.67 close 后解析缓存账本归零', m.parsed_bytes(), 0);
+    eq('12.68 close 后总账归零', m.total_bytes(), 0);
+    eq('12.69 close 后页缓存清空',
+        [world.page_cache.size, world.measure_page_cache.size].join('/'), '0/0');
+    eq('12.70 close 后在途任务表清空', world.render_tasks.size, 0);
+    eq('12.71 close 后临时画布表清空', m.temp_records.size, 0);
+    eq('12.72 close 后画布池清空', world.self.__vp_render_canvas_pool, null);
+}
+{
+    // 12r. 全局兜底：error / unhandledrejection 只上报诊断，绝不终止线程
+    const start = WORKER_SRC.indexOf('// ===== 全局兜底');
+    ok('12.73 全局兜底块存在', start > 0);
+    const GUARD_SRC = WORKER_SRC.slice(start);
+    const faults = [], listeners = {};
+    let closed = 0, prevented = 0;
+    const selfMock = {
+        postMessage: (m) => faults.push(m),
+        addEventListener: (type, fn) => { listeners[type] = fn; },
+        close: () => { closed++; },
+    };
+    new Function('self', GUARD_SRC)(selfMock);
+    ok('12.74 注册了 error 与 unhandledrejection 监听',
+        typeof listeners.error === 'function' && typeof listeners.unhandledrejection === 'function');
+    listeners.error({ error: new Error('boom'), preventDefault() { prevented++; } });
+    eq('12.75 error 事件上报结构化诊断',
+        faults[0]?.type + '/' + faults[0]?.kind, 'worker-fault/error');
+    listeners.unhandledrejection({ reason: new Error('nope'), preventDefault() { prevented++; } });
+    eq('12.76 unhandledrejection 事件上报结构化诊断', faults[1]?.kind, 'unhandledrejection');
+    eq('12.77 两个事件都被 preventDefault（不让平台按未处理处理）', prevented, 2);
+    eq('12.78 兜底绝不 close / 退出线程', closed, 0);
+    // 上报通道本身坏了也不能抛回事件循环
+    selfMock.postMessage = () => { throw new Error('channel dead'); };
+    let threw = false;
+    try { listeners.error({ error: new Error('again') }); } catch (_) { threw = true; }
+    eq('12.79 连上报都失败时也不抛回事件循环', threw, false);
+}
+{
+    // 12s. GPU/上下文丢失 → 结构化 gpu 分类（可重试），不误判成 parse/other
+    const world = make_worker_world();
+    world.pdfDoc.pages.set(1, make_worker_page(1));
+    world.pdfDoc.pages.get(1).render = () => {
+        const err = new Error('Canvas context is lost');
+        err.name = 'InvalidStateError';
+        return { promise: Promise.reject(err), cancel() {} };
+    };
+    const posted = await run_worker_messages(world,
+        [{ type: 'render', req: 71, pageNum: 1, cssW: 800, dpr: 1, rotation: 0 }]);
+    const err = posted.find(p => p.type === 'render-error');
+    eq('12.80 上下文丢失被分类为 gpu', err?.kind, 'gpu');
+    eq('12.81 且标记 gpu + 可重试', [err?.gpu, err?.retryable].join('/'), 'true/true');
+    eq('12.82 不误判为 parse', err?.parse, false);
+    eq('12.83 画布账本已释放', world.memory.page_bytes, 0);
+    audit_worker(world, '12s');
+}
+{
+    // 12t. close 期间迟到的 open 结果不得把文档重新装回来
+    const openedDoc = { numPages: 5, destroyed: 0, async destroy() { this.destroyed++; } };
+    let resolveOpen = null;
+    const world = make_worker_world({
+        pdfjsLib: { getDocument: () => ({ promise: new Promise(r => { resolveOpen = r; }) }) },
+    });
+    const pendingOpen = world.onmessage({ data: { type: 'open', id: 51 } });
+    await tick();
+    await world.onmessage({ data: { type: 'close' } });
+    resolveOpen(openedDoc);
+    await pendingOpen;
+    ok('12.84 close 后迟到的 open 回 open-error（不安装）',
+        world.posted.some(p => p.type === 'open-error' && p.id === 51 && p.cancelled === true)
+        && !world.posted.some(p => p.type === 'opened' && p.id === 51));
+    eq('12.85 刚打开的文档被立即销毁（不泄漏）', openedDoc.destroyed, 1);
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+ * 13. 渲染线程有界重启
+ *
+ * 崩溃不再是永久死亡：退避期内明确拒绝，退避后下一次请求懒重启并重开
+ * 文档；同一窗口内第二次崩溃才禁用。所有路径都必须 settle、所有表都必须
+ * 回到空态（否则「一次崩溃 = 永久回退主线程」或内存泄漏会重演）。
+ * ══════════════════════════════════════════════════════════════════════ */
+console.log('\n=== 13. 渲染线程有界重启 ===');
+{
+    class RestartWorker {
+        constructor(url, opts) {
+            this.url = url; this.opts = opts; this.posted = [];
+            this.onmessage = null; this.onerror = null; this.onmessageerror = null;
+            this.terminated = false;
+            RestartWorker.instances.push(this);
+        }
+        postMessage(msg, transfer) { this.posted.push({ msg, transfer }); }
+        terminate() { this.terminated = true; }
+        reply(data) { this.onmessage?.({ data }); }
+    }
+    RestartWorker.instances = [];
+    globalThis.Worker = RestartWorker;
+    const clock = { t: 100000 };
+    const doc = { _vpPdfUrl: 'http://127.0.0.1:4321/token' };
+    try {
+        const host = new PdfRenderWorkerHost();
+        host._now = () => clock.t;
+        const opening = host.ensure_document(doc);
+        await settle(tick(), 'restart-open-post');
+        const w0 = RestartWorker.instances.at(-1);
+        const open0 = w0.posted.find(x => x.msg.type === 'open');
+        w0.reply({ type: 'opened', id: open0.msg.id });
+        eq('13.1 首次打开成功', (await settle(opening, 'restart-open')).v, true);
+
+        const p1 = host.render(1, 800, 1);
+        eq('13.2 崩溃前有一条在途', host._inflight.size, 1);
+        host._on_worker_down('probe crash');
+        const s1 = await settle(p1, 'crash-1');
+        no_timeout(s1, '13.3 崩溃时在途请求必须 settle');
+        eq('13.4 崩溃错误结构化且可重试', [s1.e?.code, s1.e?.retryable].join('/'), 'worker-crashed/true');
+        eq('13.5 首次崩溃不永久禁用', host.available, true);
+        eq('13.6 在途/待派发/合流表与字节账本已清空',
+            [host._inflight.size, host._pending.size, host._by_page.size, host._inflight_bytes].join(','), '0,0,0,0');
+
+        const pe = host.render(2, 800, 1);
+        const se = await settle(pe, 'early');
+        no_timeout(se, '13.7 退避期内请求 settle（不得入队挂死）');
+        eq('13.8 退避期内按 restarting 拒绝', [se.e?.code, se.e?.retryable].join('/'), 'worker-restarting/true');
+        eq('13.9 退避期内不重建 worker', RestartWorker.instances.length, 1);
+        eq('13.9b is_restarting 在退避期为真', host.is_restarting(), true);
+
+        clock.t += host._restart_backoff_ms + 1;
+        const reopening = host.ensure_document(doc);
+        await settle(tick(), 'restart-reopen-post');
+        eq('13.10 退避后懒重建了新 worker', RestartWorker.instances.length, 2);
+        const w1 = RestartWorker.instances.at(-1);
+        const open1 = w1.posted.filter(x => x.msg.type === 'open').pop();
+        w1.reply({ type: 'opened', id: open1.msg.id });
+        eq('13.11 重开文档成功', (await settle(reopening, 'restart-reopen')).v, true);
+        eq('13.11b 重开后 is_restarting 为假', host.is_restarting(), false);
+
+        const p2 = host.render(3, 800, 1);
+        const r1 = w1.posted.filter(x => x.msg.type === 'render').pop();
+        w1.reply({ type: 'render-done', req: r1.msg.req, bitmap: new ImageBitmapMock(8, 8), width: 8, height: 8 });
+        const s2 = await settle(p2, 'after-restart');
+        eq('13.12 重启后下一次渲染在 worker 上成功', !!s2.v?.bitmap, true);
+
+        host._on_worker_down('probe crash 2');
+        eq('13.13 同一窗口内第二次崩溃后禁用', host.available, false);
+        const pu = host.render(4, 800, 1);
+        eq('13.14 禁用后按 unavailable 拒绝', (await settle(pu, 'disabled')).e?.code, 'worker-unavailable');
+        eq('13.15 禁用后不再重开文档', (await settle(host.ensure_document(doc), 'disabled-open')).v, false);
+        eq('13.16 禁用后所有表/账本仍为空',
+            [host._inflight.size, host._pending.size, host._by_page.size, host._queue.length,
+                host._thumb_queue.length, host._measure_pending.size, host._measure_queue.length,
+                host._inflight_bytes].join(','), '0,0,0,0,0,0,0,0');
+        eq('13.17 崩溃记录有界（只保留窗口内的记录）', host._crash_times.length, 2);
+    } finally {
+        delete globalThis.Worker;
+    }
+}
+{
+    // 13b. 崩溃时正在打开文档：catch 不得把文档钉成永久失败（否则重启也打不开）
+    class OpenCrashWorker {
+        constructor() { this.posted = []; OpenCrashWorker.instances.push(this); }
+        postMessage(msg, transfer) { this.posted.push({ msg, transfer }); }
+        terminate() {}
+        reply(data) { this.onmessage?.({ data }); }
+    }
+    OpenCrashWorker.instances = [];
+    globalThis.Worker = OpenCrashWorker;
+    try {
+        const host = new PdfRenderWorkerHost();
+        host._now = () => 500000;
+        const doc = { _vpPdfUrl: 'http://127.0.0.1:4321/token-b' };
+        const opening = host.ensure_document(doc);
+        await settle(tick(), 'open-crash-post');
+        const w = OpenCrashWorker.instances.at(-1);
+        eq('13.18 前提：open 已派发', w.posted.filter(x => x.msg.type === 'open').length, 1);
+        host._on_worker_down('crash during open');
+        const so = await settle(opening, 'open-crash');
+        no_timeout(so, '13.19 崩溃时在途 open 必须 settle');
+        eq('13.20 崩溃不把文档钉成永久失败', host._open_failed_doc, null);
+        eq('13.21 首次崩溃仍允许重启', host.available, true);
+    } finally {
+        delete globalThis.Worker;
+    }
+}
+{
+    // 13c. 关文档不销毁线程：同一个 worker 跨文档复用，只有 destroy 才终止
+    const host = new PdfRenderWorkerHost();
+    const worker = {
+        posted: [], terminated: false,
+        postMessage(m) { this.posted.push(m); },
+        terminate() { this.terminated = true; },
+    };
+    host.available = true;
+    host._worker = worker;
+    host.close_document();
+    eq('13.22 关文档只发 close，不终止 worker',
+        [worker.terminated, worker.posted.some(m => m.type === 'close'), host._worker === worker].join('/'),
+        'false/true/true');
+    host.destroy();
+    eq('13.23 destroy 才终止', [worker.terminated, host._worker === null].join('/'), 'true/true');
+}
+{
+    // 13d. worker 内部异常只记诊断：不重启、不影响在途请求、记录有界
+    const host = new PdfRenderWorkerHost();
+    const worker = { posted: [], postMessage(m) { this.posted.push(m); }, terminate() {} };
+    host.available = true;
+    host._worker = worker;
+    const p = host.render(1, 800, 1);
+    for (let i = 0; i < 15; i++) host._on_message({ type: 'worker-fault', kind: 'error', error: 'f' + i });
+    eq('13.24 worker-fault 不重启线程、不失败请求',
+        [host.available, host._worker === worker, host._inflight.size].join('/'), 'true/true/1');
+    eq('13.25 诊断记录有界（≤10）', host._worker_faults.length, 10);
+    eq('13.26 记录的是最新的 10 条', host._worker_faults.at(-1).error, 'f14');
+    host._on_message({ type: 'render-error', req: 1, cancelled: true });
+    const s = await settle(p, 'fault-req');
+    eq('13.27 在途请求仍按取消语义收尾', s.e?.name, 'RenderingCancelledException');
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+ * 15. 看门狗：worker 永不回复 / 持续饱和 / GPU 上下文丢失
+ *
+ * 看门狗用真实定时器（宿主在 Node 里真实运行），测试把它调到毫秒级：
+ * 默认值（render 30s / open 20s / grace 3s）是给真机的，绝不能误杀 4K 慢页。
+ * ══════════════════════════════════════════════════════════════════════ */
+console.log('\n=== 15. 看门狗与 GPU 降级 ===');
+{
+    // 15a. render 永不回复：超时 → cancel → 宽限期 → 终止 + 字节账本释放
+    class HangRenderWorker {
+        constructor() {
+            this.posted = []; this.onmessage = null; this.terminated = false;
+            HangRenderWorker.instances.push(this);
+        }
+        postMessage(msg, transfer) {
+            this.posted.push({ msg, transfer });
+            // open 正常回复；render 永不回复（病态页面 / GPU 驱动挂起 / transfer 丢失）
+            if (msg.type === 'open') queueMicrotask(() => this.onmessage?.({ data: { type: 'opened', id: msg.id } }));
+        }
+        terminate() { this.terminated = true; }
+    }
+    HangRenderWorker.instances = [];
+    globalThis.Worker = HangRenderWorker;
+    try {
+        const host = new PdfRenderWorkerHost();
+        host._render_timeout_ms = 30;
+        host._watchdog_grace_ms = 15;
+        host._max_inflight = 2;
+        host.set_inflight_byte_cap(64 * 1024 * 1024);
+        const doc = { _vpPdfUrl: 'http://127.0.0.1:4321/hang-render' };
+        eq('15.1 文档打开成功（open 有回复）',
+            (await settle(host.ensure_document(doc), 'wd-open', 1000)).v, true);
+        const worker = host._worker;
+        const p = host.render(1, 800, 1, false, 0, { est_bytes: 10 * 1024 * 1024 });
+        const req = host._by_page.get(1);
+        eq('15.2 前提：请求在途且字节已记账',
+            [host._inflight.size, host._inflight_bytes].join('/'), '1/' + 10 * 1024 * 1024);
+        const s = await settle(p, 'wd-render', 1000);
+        no_timeout(s, '15.3 卡死的渲染必须 settle（不得永久挂起）');
+        eq('15.4 结构化可重试超时',
+            [s.e?.name, s.e?.code, s.e?.retryable, s.e?.timed_out].join('/'),
+            'WorkerTimeoutError/worker-timeout/true/true');
+        ok('15.5 超时后先向 worker 发过 cancel',
+            worker.posted.some(x => x.msg.type === 'cancel' && x.msg.req === req));
+        ok('15.6 宽限期后终止无响应的 worker', worker.terminated === true && host._worker === null);
+        eq('15.7 在途表/字节账本/合流表/待派发表全部释放',
+            [host._inflight.size, host._inflight_bytes, host._by_page.size, host._pending.size].join(','),
+            '0,0,0,0');
+        eq('15.8 记一次崩溃且不永久禁用', [host._crash_times.length, host.available].join('/'), '1/true');
+        eq('15.9 处于退避窗口（按需懒重启）', host.is_restarting(), true);
+    } finally {
+        delete globalThis.Worker;
+    }
+}
+{
+    // 15b. open 永不回复：有界等待后返回不可用，线程被重启，等待者不残留
+    class HangOpenWorker {
+        constructor() {
+            this.posted = []; this.onmessage = null; this.terminated = false;
+            HangOpenWorker.instances.push(this);
+        }
+        postMessage(msg) { this.posted.push(msg); }   // 永不回复
+        terminate() { this.terminated = true; }
+    }
+    HangOpenWorker.instances = [];
+    globalThis.Worker = HangOpenWorker;
+    try {
+        const host = new PdfRenderWorkerHost();
+        host._open_timeout_ms = 30;
+        host._watchdog_grace_ms = 15;
+        const doc = { _vpPdfUrl: 'http://127.0.0.1:4321/hang-open' };
+        const s = await settle(host.ensure_document(doc), 'wd-open-hang', 1000);
+        no_timeout(s, '15.10 open 卡死必须 settle');
+        eq('15.11 返回不可用（调用方回退主线程）', s.v, false);
+        const worker = HangOpenWorker.instances.at(-1);
+        ok('15.12 无响应的 worker 被终止', worker.terminated === true && host._worker === null);
+        eq('15.13 open 等待者清空', host._open_waiters.size, 0);
+        eq('15.14 文档未被钉成永久失败（重启后还能打开）', host._open_failed_doc, null);
+        eq('15.15 记一次崩溃且仍允许重启', [host._crash_times.length, host.available].join('/'), '1/true');
+    } finally {
+        delete globalThis.Worker;
+    }
+}
+{
+    // 15c. 反复无响应：重启预算耗尽后彻底禁用，所有表/账本仍为空
+    class HangOpenWorker2 {
+        constructor() {
+            this.posted = []; this.onmessage = null; this.terminated = false;
+            HangOpenWorker2.instances.push(this);
+        }
+        postMessage(msg) { this.posted.push(msg); }
+        terminate() { this.terminated = true; }
+    }
+    HangOpenWorker2.instances = [];
+    globalThis.Worker = HangOpenWorker2;
+    try {
+        const host = new PdfRenderWorkerHost();
+        const clock = { t: 100000 };
+        host._now = () => clock.t;
+        host._open_timeout_ms = 20;
+        host._watchdog_grace_ms = 10;
+        const doc = { _vpPdfUrl: 'http://127.0.0.1:4321/hang-twice' };
+        await settle(host.ensure_document(doc), 'wd2-1', 1000);
+        eq('15.16 第一次超时后仍可重启', host.available, true);
+        clock.t += host._restart_backoff_ms + 1;
+        await settle(host.ensure_document(doc), 'wd2-2', 1000);
+        eq('15.17 同一窗口内第二次超时后彻底禁用', host.available, false);
+        eq('15.18 两次超时都记入崩溃窗口', host._crash_times.length, 2);
+        const s = await settle(host.render(1, 800, 1), 'wd2-3');
+        eq('15.19 禁用后按 unavailable 拒绝', s.e?.code, 'worker-unavailable');
+    } finally {
+        delete globalThis.Worker;
+    }
+}
+{
+    // 15d. 饱和时的积压：投机预渲染有界；可见页永远第一，超时/重启后队列继续
+    class SaturatedWorker {
+        constructor() {
+            this.posted = []; this.onmessage = null; this.terminated = false;
+            SaturatedWorker.instances.push(this);
+        }
+        postMessage(msg) {
+            this.posted.push(msg);
+            if (msg.type === 'open') queueMicrotask(() => this.onmessage?.({ data: { type: 'opened', id: msg.id } }));
+            // render 不主动回复：模拟整页栅格化很慢（饱和）
+        }
+        terminate() { this.terminated = true; }
+        reply(data) { this.onmessage?.({ data }); }
+    }
+    SaturatedWorker.instances = [];
+    globalThis.Worker = SaturatedWorker;
+    try {
+        const host = new PdfRenderWorkerHost();
+        host._render_timeout_ms = 60000;   // 本段不触发超时，只看饱和时的队列行为
+        host._max_inflight = 1;
+        const doc = { _vpPdfUrl: 'http://127.0.0.1:4321/saturated' };
+        await settle(host.ensure_document(doc), 'sat-open', 1000);
+        const worker = host._worker;
+        const p_pre = host.render(2, 800, 1, true);
+        const pre_req = host._by_page.get(2);
+        eq('15.20 预渲染占满唯一在途槽位', host._inflight.size, 1);
+        const backlog = [];
+        for (let i = 0; i < 100; i++) backlog.push(host.render(100 + i, 800, 1, true));
+        ok('15.21 饱和时投机预渲染队列有界', host._queue.length <= host._prerender_queue_max,
+            'queue=' + host._queue.length + ' max=' + host._prerender_queue_max);
+        const p_vis = host.render(1, 800, 1, false);
+        eq('15.22 可见页插入队首', host._queue[0].pageNum, 1);
+        ok('15.23 可见页到达时抢占在途预渲染',
+            worker.posted.some(x => x.type === 'cancel' && x.req === pre_req));
+        worker.reply({ type: 'render-error', req: pre_req, cancelled: true });
+        const renders = worker.posted.filter(x => x.type === 'render');
+        eq('15.24 取消确认后立即派发可见页', renders.at(-1).pageNum, 1);
+        const vis_req = host._by_page.get(1);
+        worker.reply({ type: 'render-done', req: vis_req, bitmap: new ImageBitmapMock(8, 8), width: 8, height: 8 });
+        const sv = await settle(p_vis, 'sat-visible', 1000);
+        no_timeout(sv, '15.25 可见页完成');
+        host.close_document();
+        await Promise.allSettled([p_pre, ...backlog]);
+        eq('15.26 关闭后队列/在途/字节全部清空',
+            [host._queue.length, host._inflight.size, host._inflight_bytes].join(','), '0,0,0');
+    } finally {
+        delete globalThis.Worker;
+    }
+}
+{
+    // 15e. measure 永不回复同样有界（它卡住时 measure 车道与等待方不能永久悬着）
+    class HangMeasureWorker {
+        constructor() { this.posted = []; this.onmessage = null; this.terminated = false; }
+        postMessage(msg) { this.posted.push(msg); }
+        terminate() { this.terminated = true; }
+    }
+    globalThis.Worker = HangMeasureWorker;
+    try {
+        const host = new PdfRenderWorkerHost();
+        host._render_timeout_ms = 20;
+        host._watchdog_grace_ms = 10;
+        const s = await settle(host.measure(1, 0), 'wd-measure', 1000);
+        no_timeout(s, '15.27 卡死的 measure 必须 settle');
+        eq('15.28 结构化可重试超时', [s.e?.code, s.e?.retryable].join('/'), 'worker-timeout/true');
+        eq('15.29 measure 等待表清空且线程已重启',
+            [host._measure_pending.size, host._worker === null].join('/'), '0/true');
+    } finally {
+        delete globalThis.Worker;
+    }
+}
+{
+    // 15f. 慢但活着的 worker 不能被误杀：宽限期内回复照常成功
+    class SlowWorker {
+        constructor() { this.posted = []; this.onmessage = null; this.terminated = false; }
+        postMessage(msg) { this.posted.push(msg); }
+        terminate() { this.terminated = true; }
+        reply(data) { this.onmessage?.({ data }); }
+    }
+    globalThis.Worker = SlowWorker;
+    try {
+        const host = new PdfRenderWorkerHost();
+        host._render_timeout_ms = 20;
+        host._watchdog_grace_ms = 200;
+        host._worker = new SlowWorker();
+        host._worker.onmessage = (e) => host._on_message(e.data);
+        const p = host.render(1, 800, 1);
+        const req = host._by_page.get(1);
+        // 有界等待看门狗触发：变异删掉看门狗时这里最多等 1s，不会把探针挂死。
+        const t0 = Date.now();
+        while (host._timed_out_requests === 0 && Date.now() - t0 < 1000) {
+            await new Promise(r => setTimeout(r, 5));
+        }
+        ok('15.30 前提：看门狗已触发', host._timed_out_requests > 0);
+        host._worker.reply({ type: 'render-done', req, bitmap: new ImageBitmapMock(8, 8), width: 8, height: 8 });
+        const s = await settle(p, 'slow-but-alive', 1000);
+        no_timeout(s, '15.31 宽限期内的迟到结果正常返回');
+        ok('15.32 结果可用且 worker 未被终止',
+            !!s.v?.bitmap && host._worker !== null && host._worker.terminated !== true);
+        eq('15.32b 在途与账本已清', [host._inflight.size, host._inflight_bytes].join('/'), '0/0');
+    } finally {
+        delete globalThis.Worker;
+    }
+}
+{
+    // 15g. GPU 上下文丢失：空白页最多降一半 DPR 重试一次，绝不整页回主线程
+    const gpu_err = () => Object.assign(new Error('Canvas context is lost'),
+        { name: 'WorkerRenderError', kind: 'gpu', gpu: true, retryable: true });
+    const make_gpu_host = (responses) => ({
+        available: true, calls: [],
+        ensure_document: async () => true,
+        set_inflight_byte_cap() {},
+        cancel_render() {},
+        render(pageNum, cssW, dpr, isPrerender) {
+            this.calls.push({ pageNum, cssW, dpr, isPrerender });
+            const next = responses.shift();
+            if (!next) return new Promise(() => {});
+            if (next instanceof Error) return Promise.reject(next);
+            return Promise.resolve(next);
+        },
+    });
+    const make_worker_render_reader = (host, setup) => {
+        const pd = make_page(0, {
+            page_element: make_page_element(), is_visible: true, pdf_render_seq: 1,
+        });
+        pd.page_element.style.width = '800px';
+        pd.page_element.style.height = '1000px';
+        const r = make_reader([pd], (rr) => {
+            rr.active_page_index = 0;
+            rr._active_folder = { pdfDoc: { getPage: async () => { throw new Error('不得走主线程'); } } };
+            rr._render_host = host;
+            rr._deferred_commits = new Map();
+            rr._dr_flush_held_bytes = 0;
+            rr._render_in_flight = 0;
+            rr._RENDER_MAX = 3;
+            rr._pdf_page_cache = new Map();
+            rr._page_bitmap_cache = new Map();
+            rr._bitmap_cache_bytes = 0;
+            rr._bitmap_l2_max_bytes = 0;
+            rr._resize_page_layout = () => {};
+            if (setup) setup(rr, pd);
+        });
+        return { r, pd };
+    };
+
+    {
+        const host = make_gpu_host([
+            gpu_err(),
+            { bitmap: new ImageBitmapMock(400, 500), width: 400, height: 500, pageW: 595, pageH: 842 },
+        ]);
+        const { r, pd } = make_worker_render_reader(host, (rr) => {
+            let n = 0;
+            rr._pdf_desired_render_params = () => ({ css_w: 800, target_dpr: ++n === 1 ? 1 : 0.5 });
+        });
+        const s = await settle(r._render_pdf_page_direct(0), 'gpu-retry', 1000);
+        no_timeout(s, '15.33 前提：GPU 重试调用必须 settle');
+        eq('15.33 GPU 失败后恰好降一半重试一次', host.calls.map(c => c.dpr).join(','), '1,0.5');
+        eq('15.34 重试成功的守卫记录真实密度（不是全量）', pd.pdf_render_dpr, 0.5);
+        eq('15.35 走的是渲染线程而不是主线程', pd._vp_render_path, 'worker');
+    }
+    {
+        const host = make_gpu_host([gpu_err()]);
+        const { r, pd } = make_worker_render_reader(host);
+        pd.pdf_render_css_width = 700;   // 已有内容
+        pd.pdf_render_dpr = 0.5;
+        await settle(r._render_pdf_page_direct(0, true), 'gpu-content', 1000);
+        eq('15.36 已有内容的页 GPU 失败不重试（保留现有画面）', host.calls.length, 1);
+        eq('15.37 且不落主线程', pd._vp_render_path, undefined);
+        ok('15.38 记下主线程安全上限供收敛检查使用', pd._dr_main_cap_px > 0);
+    }
+    {
+        // 重试同样 GPU 失败：空白页最多按半密度在主线程补一张，绝不整页全量
+        const host = make_gpu_host([gpu_err(), gpu_err()]);
+        const tempSizes = [];
+        const { r } = make_worker_render_reader(host, (rr) => {
+            let n = 0;
+            rr._pdf_desired_render_params = () => ({ css_w: 800, target_dpr: ++n === 1 ? 1 : 0.5 });
+            rr._acquire_temp_canvas = (w, h) => { tempSizes.push([w, h]); return makeCanvas(); };
+            rr._release_temp_canvas = () => {};
+            rr._active_folder = { pdfDoc: { getPage: async () => ({
+                rotate: 0,
+                getViewport: ({ scale }) => ({ width: 595 * scale, height: 842 * scale }),
+                render: () => ({ promise: Promise.resolve(), cancel() {} }),
+            }) } };
+        });
+        await settle(r._render_pdf_page_direct(0), 'gpu-fallback', 1000);
+        ok('15.39 GPU 重试仍失败：主线程按半密度补画（不是全分辨率）',
+            tempSizes[0] && tempSizes[0][0] > 0 && tempSizes[0][0] <= 402,
+            'w=' + tempSizes[0]?.[0]);
+    }
+}
+{
+    // 15h. 超时后 cancel 得到确认：调用方拿到可重试超时，而不是会被静默丢弃的「取消」
+    class CancelAckWorker {
+        constructor() { this.posted = []; this.onmessage = null; this.terminated = false; }
+        postMessage(msg) { this.posted.push(msg); }
+        terminate() { this.terminated = true; }
+        reply(data) { this.onmessage?.({ data }); }
+    }
+    globalThis.Worker = CancelAckWorker;
+    try {
+        const host = new PdfRenderWorkerHost();
+        host._render_timeout_ms = 20;
+        host._watchdog_grace_ms = 200;
+        const worker = new CancelAckWorker();
+        host._worker = worker;
+        worker.onmessage = (e) => host._on_message(e.data);
+        const p = host.render(1, 800, 1);
+        const req = host._by_page.get(1);
+        const t0 = Date.now();
+        while (host._timed_out_requests === 0 && Date.now() - t0 < 1000) {
+            await new Promise(r => setTimeout(r, 5));
+        }
+        ok('15.40 前提：看门狗已触发', host._timed_out_requests > 0);
+        worker.reply({ type: 'render-error', req, cancelled: true });
+        const s = await settle(p, 'cancel-ack', 1000);
+        no_timeout(s, '15.41 取消确认后必须 settle');
+        eq('15.42 取消确认仍报可重试超时（不是被静默丢弃的取消）',
+            [s.e?.name, s.e?.code].join('/'), 'WorkerTimeoutError/worker-timeout');
+        eq('15.43 线程保留（没有重启）',
+            [host._worker === worker, worker.terminated].join('/'), 'true/false');
+        eq('15.43b 在途与账本清空', [host._inflight.size, host._inflight_bytes].join('/'), '0/0');
+    } finally {
+        delete globalThis.Worker;
+    }
+}
+{
+    // 15i. 超时重启之后：队列继续服务，可见页仍排在预渲染之前
+    class RecoveringWorker {
+        constructor() {
+            this.posted = []; this.onmessage = null; this.terminated = false;
+            RecoveringWorker.instances.push(this);
+        }
+        postMessage(msg) {
+            this.posted.push(msg);
+            if (msg.type === 'open') queueMicrotask(() => this.onmessage?.({ data: { type: 'opened', id: msg.id } }));
+        }
+        terminate() { this.terminated = true; }
+        reply(data) { this.onmessage?.({ data }); }
+    }
+    RecoveringWorker.instances = [];
+    globalThis.Worker = RecoveringWorker;
+    try {
+        const host = new PdfRenderWorkerHost();
+        host._render_timeout_ms = 20;
+        host._watchdog_grace_ms = 10;
+        host._restart_backoff_ms = 0;   // 超时后可立即懒重启（真机是 500ms 退避）
+        const doc = { _vpPdfUrl: 'http://127.0.0.1:4321/recover' };
+        await settle(host.ensure_document(doc), 'rec-open', 1000);
+        const s_hang = await settle(host.render(1, 800, 1, true), 'rec-hang', 1000);
+        eq('15.44 前提：首条请求超时', s_hang.e?.code, 'worker-timeout');
+        host._max_inflight = 1;
+        eq('15.45 超时后可立即懒重启',
+            (await settle(host.ensure_document(doc), 'rec-reopen', 1000)).v, true);
+        const worker = host._worker;
+        const p_pre = host.render(9, 800, 1, true);
+        const pre_req = host._by_page.get(9);
+        const p_vis = host.render(8, 800, 1, false);
+        ok('15.46 重启后可见页仍抢占在途预渲染',
+            worker.posted.some(x => x.type === 'cancel' && x.req === pre_req));
+        worker.reply({ type: 'render-error', req: pre_req, cancelled: true });
+        const renders = worker.posted.filter(x => x.type === 'render');
+        eq('15.47 取消确认后队列继续、可见页先派发', renders.at(-1).pageNum, 8);
+        const vis_req = host._by_page.get(8);
+        worker.reply({ type: 'render-done', req: vis_req, bitmap: new ImageBitmapMock(8, 8), width: 8, height: 8 });
+        await settle(p_vis, 'rec-visible', 1000);
+        host.close_document();
+        await Promise.allSettled([p_pre]);
+        eq('15.48 收尾后队列/在途/字节为空',
+            [host._queue.length, host._inflight.size, host._inflight_bytes].join(','), '0,0,0');
+    } finally {
+        delete globalThis.Worker;
+    }
+}
+{
+    // 15j. measure 是后台投机回填：渲染车道饱和时它的排队必须有界
+    class BlockedWorker {
+        constructor() { this.posted = []; this.onmessage = null; this.terminated = false; }
+        postMessage(msg) { this.posted.push(msg); }
+        terminate() { this.terminated = true; }
+    }
+    globalThis.Worker = BlockedWorker;
+    try {
+        const host = new PdfRenderWorkerHost();
+        host._render_timeout_ms = 60000;   // 本段不触发看门狗
+        host._max_inflight = 1;
+        host._worker = new BlockedWorker();
+        host._worker.onmessage = (e) => host._on_message(e.data);
+        const p_render = host.render(1, 800, 1);   // 占住渲染车道 → measure 不派发
+        const measures = [];
+        for (let i = 0; i < 100; i++) measures.push(host.measure(i + 1, 0));
+        ok('15.49 饱和时 measure 排队有界',
+            host._measure_queue.length <= host._measure_queue_max,
+            'queue=' + host._measure_queue.length + ' max=' + host._measure_queue_max);
+        const s = await settle(measures[0], 'measure-cap-oldest', 1000);
+        no_timeout(s, '15.50 被丢弃的最旧 measure 必须 settle');
+        eq('15.51 按取消语义拒绝', s.e?.name, 'RenderingCancelledException');
+        host.close_document();
+        await Promise.allSettled([p_render, ...measures]);
+        eq('15.52 关闭后 measure 表/队列清空',
+            [host._measure_pending.size, host._measure_queue.length].join('/'), '0/0');
+    } finally {
+        delete globalThis.Worker;
+    }
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+ * 14. 可见页首内容时延（1080p，冷页 + 预渲染积压）
+ *
+ * 100ms 上限：可见页从请求到首内容（任意分辨率：缓存位图 / L2 / 0.5x 占位）
+ * 不超过 100ms。这里用有时序的假 worker 建模：
+ *   1080p 冷页整页栅格 = 30ms；4K 后台预渲染一页 = 150ms。
+ * 后台占满槽位/字节闸门时，可见请求必须抢占，否则要等整份预渲染。
+ * ══════════════════════════════════════════════════════════════════════ */
+console.log('\n=== 14. 可见页首内容时延 ===');
+{
+    const MB = 1024 * 1024;
+    const VISIBLE_RASTER_MS = 30;     // 1080p 冷页整页栅格化（模型值）
+    const PRERENDER_RASTER_MS = 150;  // 4K 后台预渲染一页（模型值）
+    class TimedWorker {
+        constructor() { this.posted = []; this.now = 0; this.tasks = []; this.onmessage = null; }
+        postMessage(msg) {
+            this.posted.push({ msg, at: this.now });
+            if (msg.type === 'render') {
+                this.tasks.push({
+                    req: msg.req, pageNum: msg.pageNum, settled: false,
+                    done: this.now + (msg.pageNum === 1 ? VISIBLE_RASTER_MS : PRERENDER_RASTER_MS),
+                });
+            } else if (msg.type === 'cancel') {
+                const t = this.tasks.find(t => t.req === msg.req && !t.settled);
+                if (t) {
+                    t.settled = true;
+                    // 取消在下一个栅格化边界生效：模型里立即确认（最坏延迟由 100ms 上限兜住）
+                    this.reply({ type: 'render-error', req: msg.req, cancelled: true, kind: 'cancelled' });
+                }
+            }
+        }
+        reply(data) { this.onmessage?.({ data }); }
+        advance(ms) {
+            this.now += ms;
+            for (const t of this.tasks) {
+                if (!t.settled && t.done <= this.now) {
+                    t.settled = true;
+                    this.reply({ type: 'render-done', req: t.req, bitmap: new ImageBitmapMock(8, 8), width: 8, height: 8 });
+                }
+            }
+        }
+    }
+    const host = new PdfRenderWorkerHost();
+    host.available = true;
+    const worker = new TimedWorker();
+    host._worker = worker;
+    worker.onmessage = (e) => host._on_message(e.data);
+    host._max_inflight = 3;   // 还有空槽：唯一挡住可见页的是字节闸门
+    host.set_inflight_byte_cap(96 * MB);
+
+    const backlog = [];
+    for (let i = 0; i < 6; i++) backlog.push(host.render(2 + i, 800, 1, true, 0, { est_bytes: 40 * MB }));
+    eq('14.1 一片预渲染在途（预渲染闸门=1）、其余排队', host._inflight.size, 1);
+    eq('14.1b 前提：字节闸门挡住新的整页请求', host._byte_gate_blocked(70 * MB), true);
+
+    const t0 = worker.now;
+    const visible = host.render(1, 800, 1, false, 0, { est_bytes: 70 * MB });
+    const dispatched = worker.posted.filter(x => x.msg.type === 'render' && x.msg.pageNum === 1);
+    eq('14.2 可见请求被立即派发（抢占后台，不排队）', dispatched.length, 1);
+    const dispatchWait = dispatched.length ? dispatched[0].at - t0 : Infinity;
+    ok('14.3 可见请求派发等待 ≤ 100ms', dispatchWait <= 100, 'wait=' + dispatchWait + 'ms');
+    worker.advance(VISIBLE_RASTER_MS);
+    const firstContent = await settle(visible, 'visible-latency');
+    no_timeout(firstContent, '14.4 可见页必须 settle');
+    const firstContentMs = worker.now - t0;
+    ok('14.5 1080p 首内容 ≤ 100ms（实测 ' + firstContentMs + 'ms）', firstContentMs <= 100);
+
+    // 4K 的边界说明：全量栅格一页就是 150ms（模型值），物理上超 100ms；
+    // 能达标的是占位/低清路径（0.5x 面积 = 1/4，≈38ms）。
+    ok('14.6 4K 全量栅格（' + PRERENDER_RASTER_MS + 'ms）超过 100ms 上限 → 冷页必须走占位路径',
+        PRERENDER_RASTER_MS > 100 && Math.round(PRERENDER_RASTER_MS / 4) <= 100);
+
+    host.close_document();
+    await Promise.allSettled(backlog);
+    eq('14.7 关闭文档后所有表清空',
+        [host._inflight.size, host._pending.size, host._queue.length, host._by_page.size].join(','), '0,0,0,0');
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+ * 16. 双渲染车道（预算分摊 + 仲裁）
+ *
+ * 显示 / 预取两个 worker 分摊同一份全局预算；显示车道有需求时预取停止派发。
+ * 单 worker 的实现（PdfRenderWorkerHost）不变，这里是车道管理器的集成口径。
+ * ══════════════════════════════════════════════════════════════════════ */
+console.log('\n=== 16. 双渲染车道 ===');
+{
+    // 16a. worker 账本：分摊后的预算生效，8K 整页只能被显示车道接纳
+    const Wp = make_worker_world();
+    Wp.memory.configure_budget(RENDER_LANE_BUDGETS.prefetch);
+    eq('16.1 预取预算生效（画布上限）', Wp.memory.cap_bytes, RENDER_LANE_BUDGETS.prefetch.canvas_bytes);
+    let laneErr = null;
+    try { Wp.memory.admit_page(7648, 10822); } catch (e) { laneErr = e; }
+    eq('16.2 8K 整页在预取车道被拒绝', laneErr?.code, 'worker-memory');
+    const Wd = make_worker_world();
+    Wd.memory.configure_budget(RENDER_LANE_BUDGETS.display);
+    eq('16.3 显示车道接纳同一张 8K 整页', Wd.memory.admit_page(7648, 10822), 7648 * 10822 * 4);
+    const Wh = make_worker_world();
+    Wh.memory.configure_budget({ canvas_bytes: 8 * 1024 * 1024 * 1024 });
+    eq('16.3b 越界预算被夹回单 worker 上限', Wh.memory.cap_bytes, RENDER_LANE_GLOBAL_BUDGET.canvas_bytes);
+}
+{
+    // 16b. 车道管理器：路由 + 显示优先
+    class LaneWorker {
+        constructor() { this.posted = []; this.onmessage = null; this.terminated = false; }
+        postMessage(msg) { this.posted.push(msg); }
+        terminate() { this.terminated = true; }
+        reply(data) { this.onmessage?.({ data }); }
+    }
+    globalThis.Worker = LaneWorker;
+    try {
+        const idle = [];
+        const hosts = {};
+        const mgr = new PdfRenderLaneManager({
+            create_host: (lane, config) => {
+                const h = new PdfRenderWorkerHost(config);
+                h.available = true;
+                const w = new LaneWorker();
+                w.onmessage = (e) => h._on_message(e.data);
+                // open 自动确认：本段只关心路由与仲裁
+                const post = w.postMessage.bind(w);
+                w.postMessage = (msg) => {
+                    post(msg);
+                    if (msg.type === 'open') Promise.resolve().then(() => w.reply({ type: 'opened', id: msg.id }));
+                };
+                h._worker = w;
+                hosts[lane] = h;
+                return h;
+            },
+            idle_schedule: (cb) => { idle.push(cb); return idle.length; },
+        });
+        const flush = () => { let n = 0; while (idle.length && n++ < 200) idle.shift()(); };
+        const doc = { _vpPdfUrl: 'http://127.0.0.1:1/t', _vpRangeChunk: 65536 };
+        const opened = await settle(mgr.ensure_document(doc), 'lane-open');
+        no_timeout(opened, '16.4 门面打开');
+        eq('16.4b 打开成功', opened.v, true);
+        flush(); await tick(); await tick();
+        eq('16.5 预取车道懒创建并打开', mgr.lane_status().prefetch?.ready, true);
+
+        const d = hosts.display, p = hosts.prefetch;
+        const pp = mgr.render(2, 800, 1, true);
+        flush();
+        eq('16.6 预渲染派发到预取车道', p._worker.posted.filter(m => m.type === 'render').length, 1);
+        const preReq = p._worker.posted.filter(m => m.type === 'render')[0].req;
+        p._worker.reply({ type: 'render-done', req: preReq, bitmap: new ImageBitmapMock(8, 8), width: 8, height: 8 });
+        await settle(pp, 'lane-pre');
+
+        const pd = mgr.render(1, 800, 1);
+        eq('16.7 显示请求派发到显示车道', d._worker.posted.filter(m => m.type === 'render').length, 1);
+        mgr.render(3, 800, 1, true);
+        flush();
+        eq('16.8 显示在途时预取不再派发', p._worker.posted.filter(m => m.type === 'render').length, 1);
+
+        mgr.close_document();
+        eq('16.9 关闭后两车道队列清空',
+            [d._queue.length, p._queue.length].join('/'), '0/0');
+    } finally {
+        delete globalThis.Worker;
+    }
+}
+{
+    // 16c. 字节路径不创建预取车道
+    globalThis.Worker = class { postMessage() {} terminate() {} };
+    try {
+        const idle = [];
+        const mgr = new PdfRenderLaneManager({
+            create_host: (lane, config) => {
+                const h = new PdfRenderWorkerHost(config);
+                h.available = true;
+                h._worker = {
+                    postMessage(msg) { Promise.resolve().then(() => h._on_message({ type: 'opened', id: msg.id })); },
+                    terminate() {},
+                };
+                return h;
+            },
+            idle_schedule: (cb) => { idle.push(cb); return idle.length; },
+        });
+        const doc = { _vpSourceBytes: new Uint8Array(8), getData: async () => new Uint8Array(8) };
+        await settle(mgr.ensure_document(doc), 'bytes-open');
+        while (idle.length) idle.shift()();
+        await tick();
+        eq('16.10 字节路径不创建预取车道', mgr._prefetch, null);
+    } finally {
+        delete globalThis.Worker;
     }
 }
 

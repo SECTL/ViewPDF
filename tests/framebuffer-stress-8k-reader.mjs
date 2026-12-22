@@ -30,6 +30,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { read_loadable_reader_source, read_reader_source, reader_files } from './_reader-source.mjs';
+import { PdfRenderLaneManager } from '../src/modules/pdf/render-lanes.js';
 
 const ROOT = process.cwd();
 const RAW = read_reader_source(ROOT);
@@ -132,6 +133,8 @@ function read_number_const(name) {
 }
 const DOM_VIRTUALIZE_MIN_PAGES = read_number_const('DOM_VIRTUALIZE_MIN_PAGES');
 const BITMAP_L2_MAX_SOURCE_BYTES = read_number_const('BITMAP_L2_MAX_SOURCE_BYTES');
+// 渲染线程不可用时主线程回退的像素上限：从源码解析，不在探针里重抄。
+const MAIN_THREAD_SAFE_RASTER_PIXELS = read_number_const('MAIN_THREAD_SAFE_RASTER_PIXELS');
 if (!(PAGE_COUNT > DOM_VIRTUALIZE_MIN_PAGES)) throw new Error('固定文档必须大于虚拟化阈值');
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -443,6 +446,10 @@ function make_world(env, display_dpr) {
         cancelIdleCallback: (id) => env.cancelIdleCallback(id),
         matchMedia: () => ({ addEventListener() {} }),
         __experimentalTextLayer: false,
+        // E 段考察的正是 L2 编码上限（8K 整页跳过 / 普通页照常编码）。
+        // L2 是默认关闭的开发者实验开关，不打开的话 _bitmap_l2_capture 首行
+        // 就短路，E2~E5 全部变成永真。下面的 apply_perf_tier 据此下发预算。
+        __devL2BitmapCache: true,
         main_invalidate_stroke_geometry_caches: () => {},
         __tile: { created: 0, rebuilds: 0, strokes: 0, destroyed: 0 },
     };
@@ -797,8 +804,35 @@ async function main() {
                 r._pdf_desired_render_params(idx, pd, false).target_dpr, 1);
         }
 
+        // ── G. 渲染线程不可用：主线程回退的安全像素上限 ──────────────────
+        // 8K 整页 82.4M px 若整块丢给主线程同步栅格化，就是整个应用冻结
+        // （叠加显示画布与位图缓存后还极易 OOM）。渲染线程不可用时必须夹住，
+        // 且夹取要能被收敛检查看到（否则低清提交 → 每帧重渲）。
+        {
+            w.host.available = false;
+            const pd = w.pages[ACTIVE_PAGE];
+            const want = r._pdf_desired_render_params(ACTIVE_PAGE, pd, false);
+            const gw = page_w(want.css_w, want.target_dpr);
+            const gh = page_h(want.css_w, want.target_dpr);
+            ok('G1 渲染线程不可用时 8K 整页被安全像素上限夹住',
+                gw * gh <= MAIN_THREAD_SAFE_RASTER_PIXELS * 1.01,
+                `${gw}x${gh} = ${(gw * gh / 1e6).toFixed(1)} Mpx dpr=${want.target_dpr} cap=${MAIN_THREAD_SAFE_RASTER_PIXELS}`);
+            ok('G2 仍保留可用清晰度（不低于占位档 0.5x）', want.target_dpr >= 0.5, String(want.target_dpr));
+            ok('G3 夹取后仍不超帧缓冲硬上限',
+                gw <= MAX_CANVAS_DIM && gh <= MAX_CANVAS_DIM && gw * gh <= MAX_CANVAS_PIXELS);
+            const small = r._pdf_apply_main_thread_cap(pd, { css_w: 1888, target_dpr: 1 });
+            eq('G4 1080p 常规页不受安全上限影响', small.target_dpr, 1);
+            w.host.available = true;
+            eq('G5 渲染线程恢复后立即回到全量目标',
+                r._pdf_desired_render_params(ACTIVE_PAGE, pd, false).target_dpr, 1);
+        }
+
         // ── A. 首屏：多图页 + 1000 笔，主线程路径（含临时画布） ──────────
         w.host.available = false;   // 强制主线程 pdf.js 路径
+        // 主线程回退的期望尺寸由安全像素上限决定（不再是 8K 下无上限的 1x）。
+        const mainWant = r._pdf_desired_render_params(ACTIVE_PAGE, w.pages[ACTIVE_PAGE], false);
+        const mainW = page_w(mainWant.css_w, mainWant.target_dpr);
+        const mainH = page_h(mainWant.css_w, mainWant.target_dpr);
         // 多页：活动页与两侧各一页，全部走真实 pdf.js 渲染 mock（每页 50 个图片 XObject）
         for (const idx of [ACTIVE_PAGE - 1, ACTIVE_PAGE, ACTIVE_PAGE + 1]) {
             await r._on_page_visible(idx);
@@ -814,9 +848,9 @@ async function main() {
             .map(i => w.pages[i].page_element.children.filter(c => c.tagName === 'CANVAS').length);
         ok('A3 每页只有一块页画布（多图不逐图申请画布）', canvasCounts.every(n => n === 1),
             'canvases=' + canvasCounts.join(','));
-        eq('A4 首屏提交尺寸 = ceil(css_w×1) × 按 A4 比例的高',
+        eq('A4 首屏提交尺寸 = 安全上限夹取后的 (css_w, dpr) 对应尺寸',
             w.commits.length > 0 ? [w.commits[0].w, w.commits[0].h].join('x') : 'none',
-            [fullW, fullH].join('x'));
+            [mainW, mainH].join('x'));
         audit(w, 'A', { pageBytes });
 
         // 1000 笔的缩放补偿路径（窗口宽度变化时逐笔改写坐标）
@@ -835,6 +869,9 @@ async function main() {
 
         // ── B. 渲染线程路径 + 连续缩放（含 0.25 谷：占位 0.5x） ──────────
         w.host.available = true;
+        // B 段只考察渲染线程路径的提交：A 段的主线程回退尺寸（安全上限夹取）
+        // 不属于 {全量, 占位} 这个集合，留着会把 B2 变成对上一段的断言。
+        w.commits.length = 0;
         {
             let prev = r.dr_scale;
             for (const scale of [0.5, 0.25, 1.5, 3, 1.2]) {
@@ -1087,6 +1124,46 @@ async function main() {
             + `峰值位图 ${(env.peakLiveBitmapBytes / 1048576).toFixed(1)} MiB，`
             + `提交位图 ${per_dpr[dpr].commitSizes.join(' ') || '无'}，`
             + `硬上限违规 ${env.violations.length}`);
+    }
+
+    /* ── 双渲染车道门面契约（2026-12）──────────────────────────────────
+     * 显示 / 预取拆成两个 worker 之后，阅读器必须只经门面 API 使用渲染线程：
+     * 任何一处直接摸车道内部字段，都会在拆分或重启时静默失效。
+     * 这里同时执行真实方法验证「门面不可用 → 主线程安全上限仍生效」。 */
+    console.log('\n=== 双渲染车道门面契约 ===');
+    {
+        const FACADE = new Set([
+            'available', 'ensure_document', 'render', 'measure', 'cancel_render',
+            'cancel_thumb', 'cancel_queued_prerenders', 'set_throttled',
+            'set_inflight_byte_cap', 'inflight_memory_report', 'is_restarting',
+            'close_document', 'destroy', '_open_failed_doc',
+        ]);
+        const used = new Map();
+        for (const f of reader_files()) {
+            const text = fs.readFileSync(f, 'utf8');
+            for (const m of text.matchAll(/_render_host\??\.(\w+)/g)) {
+                used.set(m[1], (used.get(m[1]) || 0) + 1);
+            }
+        }
+        const leaked = [...used.keys()].filter(k => !FACADE.has(k));
+        ok('DL1 阅读器只使用渲染门面 API（不摸车道内部）', leaked.length === 0,
+            leaked.join(','));
+
+        const rh = fs.readFileSync(path.join(ROOT, 'src/modules/pdf/reader/render-hosts.js'), 'utf8');
+        ok('DL2 _ensure_render_host 构造双车道门面（单 worker 类仍是每车道实现）',
+            rh.includes("import('../render-lanes.js')")
+            && rh.includes('new m.PdfRenderLaneManager('));
+
+        const env2 = make_env();
+        const w2 = make_world(env2, 1);
+        const mgr = new PdfRenderLaneManager({ create_host: () => ({ available: true }) });
+        mgr._display.available = false;   // 显示车道不可用 = 门面不可用
+        w2.reader._render_host = mgr;
+        const pd = w2.reader.page_manager.pages_list[ACTIVE_PAGE]
+            || w2.reader.page_manager.pages_list[0];
+        const want = w2.reader._pdf_apply_main_thread_cap(pd, { css_w: BASE_W, target_dpr: 2 });
+        ok('DL3 门面不可用时主线程 24M px 安全上限仍生效', want.target_dpr < 2,
+            'dpr=' + want.target_dpr);
     }
 
     // ── 汇总 ────────────────────────────────────────────────────────────

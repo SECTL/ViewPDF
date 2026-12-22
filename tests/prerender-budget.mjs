@@ -9,6 +9,7 @@
  * 用法：node tests/prerender-budget.mjs
  */
 import { PdfRenderWorkerHost } from '../src/modules/pdf/render-worker-host.js';
+import { PdfRenderLaneManager } from '../src/modules/pdf/render-lanes.js';
 
 let pass = 0, fail = 0;
 const failures = [];
@@ -106,6 +107,65 @@ console.log('\n=== 6. 换目标时保留仍需要的页 ===');
     host.cancel_queued_prerenders(new Set([1]));   // 页索引 1 = 页码 2
     eq('保留集合里的页仍在队列', host._queue.map(it => it.pageNum).join(','), '2');
     eq('保留集合外的排队预渲染全部取消', host._queue.every(it => it.is_prerender), true);
+}
+
+/* ══════════ 7. 双车道：预渲染不再占用显示车道的槽位 ══════════ */
+console.log('\n=== 7. 双车道槽位隔离 ===');
+class FakeWorker {
+    constructor() { this.posted = []; this.onmessage = null; }
+    postMessage(m) { this.posted.push(m); }
+    terminate() {}
+    reply(data) { this.onmessage?.({ data }); }
+}
+globalThis.Worker = FakeWorker;
+const mkLane = () => {
+    const idle = [];
+    const hosts = {};
+    const mgr = new PdfRenderLaneManager({
+        create_host: (lane, config) => {
+            const h = new PdfRenderWorkerHost(config);
+            h.available = true;
+            h._worker = new FakeWorker();
+            h._worker.onmessage = (e) => h._on_message(e.data);
+            hosts[lane] = h;
+            return h;
+        },
+        idle_schedule: (cb) => { idle.push(cb); return idle.length; },
+    });
+    const flush = () => { let n = 0; while (idle.length && n++ < 200) idle.shift()(); };
+    return { mgr, hosts, flush };
+};
+const replyOpen = (worker) => {
+    const open = worker.posted.filter(m => m.type === 'open').pop();
+    worker.reply({ type: 'opened', id: open.id });
+};
+{
+    const ctx = mkLane();
+    const doc = { _vpPdfUrl: 'http://127.0.0.1:9999/t', _vpRangeChunk: 65536 };
+    const opened = ctx.mgr.ensure_document(doc);
+    await new Promise(r => setTimeout(r, 0));
+    replyOpen(ctx.hosts.display._worker);
+    eq('7.1 显示车道打开', await opened, true);
+    ctx.flush();
+    await new Promise(r => setTimeout(r, 0));
+    replyOpen(ctx.hosts.prefetch._worker);
+    await new Promise(r => setTimeout(r, 0)); await new Promise(r => setTimeout(r, 0));
+    eq('7.2 预取车道就绪', ctx.mgr.lane_status().prefetch.ready, true);
+    eq('7.3 预取车道排队上限收窄到 8', ctx.hosts.prefetch._prerender_queue_max, 8);
+
+    ctx.mgr.render(1, 900, 1, true);   // 预渲染先在预取车道跑起来
+    ctx.flush();
+    eq('7.4 前置：预取在途 1', ctx.hosts.prefetch._inflight.size, 1);
+
+    ctx.mgr.render(2, 900, 1, false);  // 可见页 1
+    ctx.mgr.render(3, 900, 1, false);  // 可见页 2（显示上限 2）
+    eq('7.5 预取在途时显示仍能占满 2 个槽位', ctx.hosts.display._inflight.size, 2);
+    eq('7.6 显示队列没有被预取项污染', ctx.hosts.display._queue.length, 0);
+
+    for (let i = 10; i < 20; i++) ctx.mgr.render(i, 900, 1, true);
+    eq('7.7 预取排队被上限截断（不是无限积压）', ctx.hosts.prefetch._queue.length <= 8,
+        true);
+    eq('7.8 显示车道依然不受影响', ctx.hosts.display._inflight.size, 2);
 }
 
 console.log('');

@@ -57,7 +57,7 @@ const M = [
     {
         label: 'flush 撞手势门重新挂起（同一任务被提交两次）',
         expect: '手势期不提交',
-        from: '                if (!job.is_placeholder && job.cacheable &&\n                    typeof ImageBitmap !== \'undefined\' && job.source instanceof ImageBitmap &&\n                    this._dr_renders_paused()) {\n                    for (; i < jobs.length; i++) {',
+        from: '                if (!job.is_placeholder && job.cacheable &&\n                    typeof ImageBitmap !== \'undefined\' && job.source instanceof ImageBitmap &&\n                    (this._dr_renders_paused() || this.is_drawing)) {\n                    for (; i < jobs.length; i++) {',
         to: '                if (false) {\n                    for (; i < jobs.length; i++) {',
     },
     {
