@@ -76,5 +76,96 @@ ok('批注缓存 id 在会话内锁定（早返回守卫存在）',
 ok('缓存 id 锁定发生在 md5 之前判定',
     cacheIdBody.indexOf('_annotations_cache_id') < cacheIdBody.indexOf('fileMd5'));
 
+// ===== Word 导入：原生路径只取 MD5，不搬整份字节 =====
+// 原生转换命令按路径自己读文件，前端只需要 MD5。旧写法走 main_load_pdf_bytes：
+// file_read_with_hash 把整份 Word 文件经 IPC 搬进前端，随后 nativeRead 分支又把
+// 它整个丢掉。main_read_word_source 把「只取哈希」和「回退才取字节」收在一处。
+const MAIN = fs.readFileSync('src/main.js', 'utf8');
+function extractTopLevelFn(src, signature) {
+    const start = src.indexOf(signature);
+    if (start < 0) throw new Error('找不到函数: ' + signature);
+    let depth = 0, end = -1;
+    for (let i = src.indexOf('{', start); i < src.length; i++) {
+        if (src[i] === '{') depth++;
+        else if (src[i] === '}') { depth--; if (depth === 0) { end = i; break; } }
+    }
+    if (end < 0) throw new Error('函数体未闭合: ' + signature);
+    return src.slice(start, end + 1);
+}
+const wordReadBody = extractTopLevelFn(MAIN, 'async function main_read_word_source(filePath) {');
+const eq = (label, got, want) => ok(
+    label + `  got=${JSON.stringify(got)} want=${JSON.stringify(want)}`, Object.is(got, want));
+
+function run_word_read({ tauri, invoke, load }) {
+    const calls = [];
+    const window = tauri ? { __TAURI__: { core: { invoke: (...a) => { calls.push(a); return invoke(...a); } } } } : {};
+    let loads = 0;
+    const load_fn = async (...a) => { loads++; return load(...a); };
+    const fn = new Function('window', 'main_load_pdf_bytes', 'console',
+        wordReadBody + '\nreturn main_read_word_source;')(
+        window, load_fn, { warn() {} });
+    return { fn, calls: () => calls, loads: () => loads };
+}
+
+{
+    const MD5 = '0123456789abcdef0123456789abcdef';
+    // 1. 原生路径：只发一次 file_hash_compute，不读整份文件
+    {
+        const sentinel = Uint8Array.of(0xEE);   // 回退路径若被走到，会把这个当字节返回
+        const h = run_word_read({
+            tauri: true,
+            invoke: (cmd) => (cmd === 'file_hash_compute' ? MD5 : Promise.reject(new Error('unexpected ' + cmd))),
+            load: async () => ({ bytes: sentinel, md5: MD5, native: true }),
+        });
+        const r = await h.fn('a.docx');
+        ok('Word 原生路径返回 md5 且不带字节',
+            r.md5 === MD5 && r.bytes !== sentinel && r.nativeRead === true);
+        eq('Word 原生路径只发一次哈希 IPC', h.calls().length, 1);
+        eq('Word 原生路径调用 file_hash_compute', h.calls()[0][0], 'file_hash_compute');
+        eq('Word 原生路径不发 file_read_with_hash', h.calls().some(c => c[0] === 'file_read_with_hash'), false);
+        eq('Word 原生路径不读整份字节', h.loads(), 0);
+    }
+    // 2. 哈希失败：回退原来的字节读取（旧转换命令需要字节）
+    {
+        const bytes = Uint8Array.of(1, 2, 3);
+        const h = run_word_read({
+            tauri: true,
+            invoke: () => { throw new Error('hash boom'); },
+            load: async () => ({ bytes, md5: MD5, native: false }),
+        });
+        const r = await h.fn('a.docx');
+        ok('哈希失败回退字节读取', r.bytes === bytes && r.md5 === MD5 && r.nativeRead === false);
+        eq('哈希失败只回退一次', h.loads(), 1);
+    }
+    // 3. 哈希返回非法值：同样回退，不能把垃圾当 md5
+    {
+        const bytes = Uint8Array.of(9);
+        const h = run_word_read({
+            tauri: true,
+            invoke: () => 'not-a-hash',
+            load: async () => ({ bytes, md5: MD5, native: true }),
+        });
+        const r = await h.fn('a.docx');
+        ok('非法哈希值回退字节读取', r.bytes === bytes && r.md5 === MD5);
+    }
+    // 4. 非 Tauri 环境：直接走回退
+    {
+        const bytes = Uint8Array.of(7);
+        const h = run_word_read({
+            tauri: false,
+            invoke: () => { throw new Error('no invoke'); },
+            load: async () => ({ bytes, md5: MD5, native: false }),
+        });
+        const r = await h.fn('a.docx');
+        ok('非 Tauri 环境走回退', r.bytes === bytes && r.md5 === MD5);
+    }
+    // 5. 接线：Word 分支必须用这个入口，helper 之外只剩来源 helper 一处整份读取
+    ok('Word 分支使用 main_read_word_source',
+        /const source = await main_read_word_source\(filePath\);/.test(MAIN));
+    const outsideWordHelper = MAIN.replace(wordReadBody, '');
+    eq('Word 分支之外只剩 main_get_pdf_source 一处 await main_load_pdf_bytes',
+        (outsideWordHelper.match(/await main_load_pdf_bytes\(/g) || []).length, 1);
+}
+
 console.log(`\n==== ${pass} passed, ${fail} failed ====`);
 process.exitCode = fail ? 1 : 0;

@@ -1,6 +1,11 @@
 // lib.rs — ViewPDF Rust 后端
 // Tauri IPC 命令注册入口，集成了图像处理、设置管理、文件转换、更新检测等核心模块
 
+// settings_defaults 是一整条 serde_json::json! 字面量（近百个键），宏展开按嵌套深度
+// 递归；默认上限 128 已不够（v0.7.5 新增三个开发者实验键后实测触顶）。这里只放宽
+// 宏展开上限，不改变任何运行时行为。
+#![recursion_limit = "256"]
+
 use tauri::{Manager, Emitter};
 use tauri::ipc::Response;
 
@@ -1182,9 +1187,16 @@ fn app_confirm_close(app: tauri::AppHandle) {
 #[tauri::command]
 fn app_close_dialog_mode(app: tauri::AppHandle) {
     CLOSE_DIALOG_MODE.store(true, Ordering::SeqCst);
+    // 兜底线程只武装一次：每次关闭尝试都调本命令，不设防就每点一次 X 多一个
+    // 睡 10 分钟的线程。已有兜底在等时复用它即可 —— 它到点的判据
+    // （CLOSE_CONFIRMED）对后来者同样成立，而最早到期时间本来就是最保守的。
+    if CLOSE_WATCHDOG_ARMED.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let app_handle = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(600));
+        CLOSE_WATCHDOG_ARMED.store(false, Ordering::SeqCst);
         if !CLOSE_CONFIRMED.load(Ordering::SeqCst) {
             log::warn!("app-close 询问对话框 10 分钟未确认，强制关闭主窗口");
             CLOSE_CONFIRMED.store(true, Ordering::SeqCst);
@@ -1527,6 +1539,8 @@ static CLOSE_CONFIRMED: AtomicBool = AtomicBool::new(false);
 /// 远超 6 秒保存兜底。前端弹窗前调用 app_close_dialog_mode 置位，
 /// 6 秒兜底计时器据此让位给对话框专用的 10 分钟长兜底。
 static CLOSE_DIALOG_MODE: AtomicBool = AtomicBool::new(false);
+/// 10 分钟长兜底线程是否已武装（见 app_close_dialog_mode）。
+static CLOSE_WATCHDOG_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// 冷启动时通过文件关联传入的文件路径。
 /// 不能靠 setup() 里定时 emit("file-opened")：那一刻前端 WebView 可能还没注册
@@ -2023,7 +2037,9 @@ fn config_backup_corrupted(config_path: &std::path::Path) {
 fn config_fetch_default() -> serde_json::Value {
     serde_json::json!({
         "language": "zh-CN",
-        "frameRateMode": "adaptive",
+        // 帧率模式默认 high：与 src/main.js 的 DRAW_CONFIG.frameRateMode 和
+        // src/oobe.js 的 state.frameRateMode 保持一致，三处默认值必须同步修改。
+        "frameRateMode": "high",
         "dprLimit": 2,
         "dynamicDprEnabled": true,
         "momentumEnabled": true,
@@ -2077,6 +2093,12 @@ fn config_fetch_default() -> serde_json::Value {
         // 仅用于性能测试。只在 developerMode 开启时生效；放进 defaults 才能
         // 吃到 config_validate_and_merge 的 bool 类型校验。
         "devHighPressureMode": false,
+        // 实验性渲染开关（默认关闭）：L2 位图缓存 / 批注预加载 / 画布冷备。
+        // 与 devHighPressureMode 同理，放进 defaults 才能吃到
+        // config_validate_and_merge 的 bool 类型校验。
+        "devL2BitmapCache": false,
+        "devAnnotationPreload": false,
+        "devCanvasSpill": false,
         "penMinWidthRatio": 0.2,
         "lastOpenDoc": null,
         "restoreLastDoc": true,
@@ -2464,6 +2486,43 @@ mod config_tests {
         assert_eq!(cfg, defaults);
         assert!(recovered.is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "没有变化就不该写盘");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 配置锁的并发压力：8 线程 × 20 次「读 → 改 → 写」。
+    ///
+    /// 每次都必须在 config_lock 内完成整个读改写，最终文件一个键都不能少。
+    /// 去掉锁（或只锁读、不锁写）后，后写者会拿旧快照覆盖前写者，键就会丢。
+    #[test]
+    fn concurrent_read_modify_write_under_config_lock_loses_no_keys() {
+        let (dir, path) = temp_config("concurrent");
+        std::fs::write(&path, "{}").unwrap();
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..20 {
+                        let _guard = config_lock();
+                        let mut v: serde_json::Value = std::fs::read_to_string(&p)
+                            .ok()
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        v[format!("k{}_{}", t, i)] = serde_json::json!(i);
+                        std::fs::write(&p, serde_json::to_string(&v).unwrap()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in threads {
+            h.join().unwrap();
+        }
+        let final_v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let missing: Vec<String> = (0..8)
+            .flat_map(|t| (0..20).map(move |i| format!("k{}_{}", t, i)))
+            .filter(|k| final_v.get(k).is_none())
+            .collect();
+        assert!(missing.is_empty(), "并发保存丢了 {} 个键: {:?}", missing.len(), missing);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3942,7 +4001,21 @@ fn office_detect_linux() -> OfficeDetectionResult {
 }
 
 #[tauri::command]
-fn office_detect_all() -> OfficeDetectionResult {
+async fn office_detect_all() -> OfficeDetectionResult {
+    // 同步命令跑在主线程上：这里要起 PowerShell / COM 探测进程（每个 300ms~1s+），
+    // 必须离开主线程与 tokio worker。与 office_check_runtime 同一模式。
+    tauri::async_runtime::spawn_blocking(office_detect_all_blocking)
+        .await
+        .unwrap_or(OfficeDetectionResult {
+            has_word: false,
+            has_wps: false,
+            has_libreoffice: false,
+            recommended: OfficeSoftware::None,
+        })
+}
+
+/// 真正的探测逻辑（阻塞）。已在阻塞线程池里的调用方（Word 转换）直接用它。
+fn office_detect_all_blocking() -> OfficeDetectionResult {
     #[cfg(target_os = "windows")]
     {
         office_detect_windows()
@@ -4094,7 +4167,7 @@ fn office_convert_docx_impl(file_data: &[u8], file_name: &str, file_md5: &str, a
 
     println!("Word 转换缓存未命中，开始转换...");
 
-    let detection = office_detect_all();
+    let detection = office_detect_all_blocking();
     println!("推荐使用: {:?}", detection.recommended);
 
     let temp_docx_path = word_cache.join(format!("{}.docx", file_md5));

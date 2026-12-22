@@ -64,6 +64,9 @@ function makeEnv() {
         // 注入成「记一条 dialog」的假实现，别让执行型 harness 在变异触发的
         // catch 分支里因 ReferenceError 直接崩掉——那样守卫根本跑不到。
         main_report_open_error: (t, d) => calls.dialogs.push([t, d]),
+        // 流登记归还是失败路径上的新依赖：不注入的话，变异触发的 catch 分支
+        // 会因 ReferenceError 直接崩掉，守卫根本跑不到（与 main_report_open_error 同理）。
+        main_release_pdf_stream() {},
         is_password_error: () => false,
         main_update_loading_progress() {},
         window: {

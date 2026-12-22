@@ -35,8 +35,8 @@ const M = [
     {
         label: '后台哈希 promise 不再返回',
         file: 'src/main.js', expect: '所有后台哈希 promise 都 settle',
-        from: 'return { url, size, chunkSize: pdfjs_range_chunk(size), hashPromise, fingerprintPromise };',
-        to: 'return { url, size, chunkSize: pdfjs_range_chunk(size), fingerprintPromise };',
+        from: 'return { url, size, chunkSize: pdfjs_range_chunk(size), hashPromise, fingerprintPromise, streamPath: filePath };',
+        to: 'return { url, size, chunkSize: pdfjs_range_chunk(size), fingerprintPromise, streamPath: filePath };',
     },
     {
         label: '采样指纹不再归一化（原始对象直接进 folder）',
@@ -47,8 +47,8 @@ const M = [
     {
         label: '来源不再返回指纹 promise（打开时拿不到内容 id）',
         file: 'src/main.js', expect: '合法路径拿到归一化后的采样指纹',
-        from: 'return { url, size, chunkSize: pdfjs_range_chunk(size), hashPromise, fingerprintPromise };',
-        to: 'return { url, size, chunkSize: pdfjs_range_chunk(size), hashPromise };',
+        from: 'return { url, size, chunkSize: pdfjs_range_chunk(size), hashPromise, fingerprintPromise, streamPath: filePath };',
+        to: 'return { url, size, chunkSize: pdfjs_range_chunk(size), hashPromise, streamPath: filePath };',
     },
     {
         label: 'panelSettle 两帧宽度判定失效（宽度一直在变也当稳定）',

@@ -467,6 +467,100 @@ ok('Word 优先按路径转换，字节命令只在回退分支',
     && /: await invoke\('office_convert_docx_to_pdf_bytes'/.test(MAIN)
     && /if \(!nativeRead\) fileDataForConvert = Array\.from\(uint8Array\)/.test(MAIN));
 
+// ===== 流登记的所有权：关闭标签 / 打开失败必须归还（执行型） =====
+// PDF_STREAM 在 Rust 侧按路径常驻，只登记不归还 = 每打开过一个文件就多一条到
+// 进程退出。这里把真实函数切出来跑，而不是用正则猜它的控制流。
+{
+    const mainRaw = fs.readFileSync('src/main.js', 'utf8');
+    const body = mainRaw.match(/function main_release_pdf_stream\(streamPath\) \{[\s\S]*?\n\}/)?.[0] || '';
+    ok('main_release_pdf_stream 函数体定位成功', !!body);
+    if (body) {
+        const make = (fileList) => {
+            const calls = [];
+            const win = {
+                __TAURI__: {
+                    core: {
+                        invoke: (cmd, args) => { calls.push({ cmd, args }); return Promise.resolve(); },
+                    },
+                },
+            };
+            const fn = new Function('state', 'window', body + '\nreturn main_release_pdf_stream;')({ fileList }, win);
+            return { fn, calls };
+        };
+        {
+            const { fn, calls } = make([]);
+            fn('C:\\a.pdf');
+            ok('最后一个使用者关闭时归还流登记',
+                calls.length === 1 && calls[0].cmd === 'file_stream_stop' && calls[0].args.path === 'C:\\a.pdf');
+        }
+        {
+            const { fn, calls } = make([{ _streamPath: 'C:\\a.pdf' }]);
+            fn('C:\\a.pdf');
+            ok('另一个标签仍持有同一路径时不归还', calls.length === 0);
+        }
+        {
+            const { fn, calls } = make([{ reloadPath: 'C:\\a.pdf' }]); // 导入中的占位标签
+            fn('C:\\a.pdf');
+            ok('同路径的占位标签也算使用者', calls.length === 0);
+        }
+        {
+            const { fn, calls } = make([{ _streamPath: 'C:\\b.pdf' }]);
+            fn('C:\\a.pdf');
+            ok('不同路径的标签不阻止归还', calls.length === 1);
+        }
+        {
+            const { fn, calls } = make([]);
+            fn(null); fn(undefined); fn('');
+            ok('没有登记路径时什么都不做', calls.length === 0);
+        }
+        {
+            const win = {}; // 非 Tauri 环境：没有 __TAURI__
+            const fn = new Function('state', 'window', body + '\nreturn main_release_pdf_stream;')({ fileList: [] }, win);
+            let threw = null;
+            try { fn('C:\\x.pdf'); } catch (e) { threw = e; }
+            ok('非 Tauri 环境不抛（invoke 缺失时整链可选）', threw === null);
+        }
+        {
+            const win = { __TAURI__: { core: { invoke: () => Promise.reject(new Error('gone')) } } };
+            const fn = new Function('state', 'window', body + '\nreturn main_release_pdf_stream;')({ fileList: [] }, win);
+            let threw = null;
+            try { fn('C:\\x.pdf'); } catch (e) { threw = e; }
+            ok('归还失败被吞掉（不能把关闭流程弄崩）', threw === null);
+        }
+    }
+    // 接线：关闭标签 / 打开失败都要走它
+    const closeAt = mainRaw.indexOf('async function main_close_tab(');
+    const closeFn = strip(closeAt >= 0 ? mainRaw.slice(closeAt, closeAt + 2500) : '');
+    ok('关闭标签时归还流登记', /main_release_pdf_stream\(folder\?\._streamPath\)/.test(closeFn));
+    ok('打开失败时归还流登记（两条 finally 各一处）',
+        (mainRaw.match(/if \(!streamOwned\) main_release_pdf_stream\(registeredStreamPath\);/g) || []).length === 2);
+    ok('标签记录自己的流路径（Word 转换产物 / PDF 各一处）',
+        (mainRaw.match(/_streamPath: registeredStreamPath,/g) || []).length === 2);
+    ok('来源 helper 把登记路径一起返回', /streamPath: filePath/.test(mainRaw));
+}
+
+// ===== Rust 侧并发 / 生命周期封顶 =====
+// 没有上限时异常客户端能让连接线程与缓冲无界累积；accept 一次失败就 break 会让
+// 整个流服务永久停摆；thread::spawn 失败会 panic 掉 accept 线程。
+ok('流服务对并发连接封顶（线程与缓冲不得无界累积）',
+    /MAX_CONCURRENT_CONNECTIONS: usize = \d+/.test(STREAM)
+    && /CONNECTIONS\.try_acquire\(\)/.test(STREAM)
+    && /impl Drop for ConnectionSlot/.test(STREAM)
+    && /fetch_sub\(1, Ordering::AcqRel\)/.test(STREAM));
+ok('accept 单次失败不再打死监听（连续失败才放弃）',
+    // 锚在 ensure_listener 函数体内：测试代码里也有 `Err(_) => break` 的读循环，
+    // 整份源码做否定断言会被它顶住（守卫永远红）。
+    (() => {
+        const fn = STREAM.match(/fn ensure_listener\(\)[\s\S]*?\n\}/)?.[0] || '';
+        return /MAX_CONSECUTIVE_ACCEPT_ERRORS/.test(fn)
+            && /if accept_errors >= MAX_CONSECUTIVE_ACCEPT_ERRORS/.test(fn)
+            && !/Err\(_\) => break/.test(fn);
+    })());
+ok('连接线程创建失败不 panic（Builder::spawn + 错误处理）',
+    /if let Err\(e\) = spawned/.test(STREAM));
+ok('token 登记失败会回滚（不留无人能摘的条目）',
+    /if let Ok\(mut m\) = tokens\(\)\.lock\(\) \{\s*m\.remove\(&token\);\s*\}/.test(STREAM));
+
 // ===== 3. 执行式：Rust 测试向量 vs node:crypto =====
 const vectors = [...MD5.matchAll(/\(\s*(\d+),\s*"([\da-f]{32})"\s*\)/g)]
     .map(m => [Number(m[1]), m[2]]);

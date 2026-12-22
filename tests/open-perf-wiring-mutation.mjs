@@ -7,14 +7,18 @@ import { execFileSync } from 'node:child_process';
 import { read_reader_source } from './_reader-source.mjs';
 
 const HARNESS = 'tests/open-perf-wiring.mjs';
-const SRC = 'src/modules/pdf/document_reader.js';
+const READER_SRC = 'src/modules/pdf/document_reader.js';
+const MAIN_SRC = 'src/main.js';
 const ORIG = read_reader_source();
+const MAIN_ORIG = fs.readFileSync(MAIN_SRC, 'utf8');
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'open-perf-mut-'));
 fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
 fs.copyFileSync(HARNESS, path.join(tmpDir, HARNESS));
 fs.copyFileSync('tests/_reader-source.mjs', path.join(tmpDir, 'tests', '_reader-source.mjs'));
-const dst = path.join(tmpDir, SRC);
+const dst = path.join(tmpDir, READER_SRC);
 fs.mkdirSync(path.dirname(dst), { recursive: true });
+fs.writeFileSync(dst, ORIG, 'utf8');
+fs.writeFileSync(path.join(tmpDir, MAIN_SRC), MAIN_ORIG, 'utf8');
 
 const M = [
     {
@@ -65,20 +69,37 @@ const M = [
         expect: '批注缓存 id 在会话内锁定',
         from: 'if (folder._annotations_cache_id) return folder._annotations_cache_id;', to: '',
     },
+    {
+        label: 'Word 分支绕过 helper 直接整份读取',
+        file: MAIN_SRC,
+        expect: 'Word 分支使用 main_read_word_source',
+        from: 'const source = await main_read_word_source(filePath);',
+        to: 'const source = await main_load_pdf_bytes(filePath);',
+    },
+    {
+        label: 'Word 原生路径改回搬字节（file_read_with_hash）',
+        file: MAIN_SRC,
+        expect: 'Word 原生路径返回 md5 且不带字节',
+        from: "const md5 = await core.invoke('file_hash_compute', { path: filePath });",
+        to: "const md5 = await core.invoke('file_read_with_hash', { path: filePath });",
+    },
 ];
 
 let pass = 0, fail = 0;
 for (const m of M) {
-    const hits = ORIG.split(m.from).length - 1;
+    const rel = m.file || READER_SRC;
+    const orig = rel === MAIN_SRC ? MAIN_ORIG : ORIG;
+    const dstFile = path.join(tmpDir, rel);
+    const hits = orig.split(m.from).length - 1;
     if (hits !== 1) { fail++; console.log('FAIL  [' + m.label + '] 锚点出现 ' + hits + ' 次'); continue; }
-    fs.writeFileSync(dst, ORIG.replace(m.from, m.to), 'utf8');
+    fs.writeFileSync(dstFile, orig.replace(m.from, m.to), 'utf8');
     let out = '';
     try { out = execFileSync(process.execPath, [HARNESS], { cwd: tmpDir, encoding: 'utf8', timeout: 60000 }); }
     catch (e) { out = (e.stdout || '') + (e.stderr || ''); }
     const caught = out.split('\n').some(l => l.startsWith('FAIL') && l.includes(m.expect));
     if (caught) { pass++; console.log('PASS  ' + m.label); }
     else { fail++; console.log('FAIL  [' + m.label + '] 没抓到（预期 ' + m.expect + '）'); }
-    fs.writeFileSync(dst, ORIG, 'utf8');
+    fs.writeFileSync(dstFile, orig, 'utf8');
 }
 fs.rmSync(tmpDir, { recursive: true, force: true });
 console.log('\n==== ' + pass + ' passed, ' + fail + ' failed ====');

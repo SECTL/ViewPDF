@@ -39,6 +39,66 @@ const KEEPALIVE_IDLE_SECS: u64 = 30;
 const KEEPALIVE_MAX_REQUESTS: u32 = 200;
 /// 零拷贝单次发送上限（TransmitFile 的字节数是 u32）。
 const ZERO_COPY_CHUNK: u64 = 8 * 1024 * 1024;
+/// 同时服务的连接上限。每条连接是一个线程（默认 2MB 栈，普通复制路径还会拿
+/// 1MB 读缓冲），没有上限时异常客户端（连上不断开、不断连）能让线程与缓冲
+/// 无限累积。本地客户端只有 pdf.js，正常是个位数连接；64 足够用，也把异常
+/// 情况挡在门外。超限的连接直接关掉，accept 线程继续服务。
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+/// accept 连续失败多少次后才放弃监听（此时监听器是真坏了）。
+/// 单次失败（客户端 RST、句柄瞬时不足）必须继续 accept：早先这里直接 break，
+/// 之后整个进程再也不 accept，新连接只能堆在 backlog 里等到超时，表现为文档打不开。
+const MAX_CONSECUTIVE_ACCEPT_ERRORS: u32 = 100;
+
+/// 连接槽位计数器。
+///
+/// 独立成类型（而不是裸的静态原子）：单测可以用独立实例验证「封顶 / 归还 /
+/// RAII」三条不变量，不必和并行运行的其它测试抢全局计数。
+struct ConnLimiter {
+    active: AtomicUsize,
+    max: usize,
+}
+
+impl ConnLimiter {
+    const fn new(max: usize) -> Self {
+        Self { active: AtomicUsize::new(0), max }
+    }
+
+    /// 申请一个槽位；达到上限返回 None（调用方负责关掉这条连接）。
+    fn try_acquire(&self) -> Option<ConnectionSlot<'_>> {
+        // CAS 循环而不是 fetch_add + 回退：只有真正越过上限的那次会失败，
+        // 不会出现「先加到 65 再减回来」的瞬时越界。
+        let mut cur = self.active.load(Ordering::Relaxed);
+        loop {
+            if cur >= self.max {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(ConnectionSlot { limiter: self }),
+                Err(now) => cur = now,
+            }
+        }
+    }
+
+    fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+}
+
+/// RAII 槽位：连接线程正常结束或 panic，Drop 都会归还计数。
+struct ConnectionSlot<'a> {
+    limiter: &'a ConnLimiter,
+}
+
+impl Drop for ConnectionSlot<'_> {
+    fn drop(&mut self) {
+        self.limiter.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 全进程连接计数：accept 线程申请，连接线程 Drop 归还。
+static CONNECTIONS: ConnLimiter = ConnLimiter::new(MAX_CONCURRENT_CONNECTIONS);
 
 /// 一个已登记文件的全局记录：accept 出来的连接线程按 token 找到它。
 struct FileEntry {
@@ -93,21 +153,56 @@ fn ensure_listener() -> Result<u16, String> {
     thread::Builder::new()
         .name("vp-pdf-stream".into())
         .spawn(move || {
+            let mut accept_errors: u32 = 0;
             for stream in listener.incoming() {
-                match stream {
+                let stream = match stream {
                     Ok(stream) => {
-                        // 关键：accept 出来的 socket **必须显式设回阻塞**。
-                        // Windows 上子 socket 会继承 listener 的非阻塞标志，
-                        // 写出循环在 socket 缓冲区填满后会立刻拿到 WouldBlock
-                        // → 提前 return → 连接带着未写完的 body 关闭 →
-                        // Chromium 报 ERR_CONTENT_LENGTH_MISMATCH（200/206 都中招，
-                        // 192MB 满量流必现，小文件因缓冲区吸收而侥幸通过）。
-                        let _ = stream.set_nonblocking(false);
-                        thread::spawn(move || {
-                            let _ = handle_client(stream);
-                        });
+                        accept_errors = 0;
+                        stream
                     }
-                    Err(_) => break, // 监听器错误：不再 accept（进程仍可继续，连接全部失败）
+                    Err(e) => {
+                        // 一次 accept 失败不能让整个流服务永久停摆（见常量注释）。
+                        // 连续失败太多才认定监听器真的坏了；退避避免空转。
+                        accept_errors += 1;
+                        if accept_errors >= MAX_CONSECUTIVE_ACCEPT_ERRORS {
+                            log::error!(
+                                "[pdf-stream] accept 连续失败 {} 次，停止监听: {}",
+                                accept_errors, e
+                            );
+                            break;
+                        }
+                        log::warn!("[pdf-stream] accept 失败（第 {} 次），继续监听: {}", accept_errors, e);
+                        thread::sleep(std::time::Duration::from_millis(20));
+                        continue;
+                    }
+                };
+                // 关键：accept 出来的 socket **必须显式设回阻塞**。
+                // Windows 上子 socket 会继承 listener 的非阻塞标志，
+                // 写出循环在 socket 缓冲区填满后会立刻拿到 WouldBlock
+                // → 提前 return → 连接带着未写完的 body 关闭 →
+                // Chromium 报 ERR_CONTENT_LENGTH_MISMATCH（200/206 都中招，
+                // 192MB 满量流必现，小文件因缓冲区吸收而侥幸通过）。
+                let _ = stream.set_nonblocking(false);
+                // 并发封顶：拿不到槽位只关这一条连接，accept 线程继续。
+                let Some(slot) = CONNECTIONS.try_acquire() else {
+                    log::warn!(
+                        "[pdf-stream] 并发连接已达上限 {}（当前 {}），拒绝新连接",
+                        MAX_CONCURRENT_CONNECTIONS, CONNECTIONS.active()
+                    );
+                    drop(stream);
+                    continue;
+                };
+                // 用 Builder 而不是 thread::spawn：后者在线程创建失败时 panic，
+                // 会把 accept 线程整个带走。失败只丢这一条连接（闭包连同
+                // slot/stream 一起被丢弃，槽位自动归还）。
+                let spawned = thread::Builder::new()
+                    .name("vp-pdf-conn".into())
+                    .spawn(move || {
+                        let _slot = slot;
+                        let _ = handle_client(stream);
+                    });
+                if let Err(e) = spawned {
+                    log::warn!("[pdf-stream] 连接线程创建失败: {}", e);
                 }
             }
         })
@@ -166,7 +261,17 @@ impl PdfStreamServer {
             handles: AtomicUsize::new(1),
         });
         tokens().lock().map_err(|e| e.to_string())?.insert(token.clone(), Arc::clone(&entry));
-        by_path().lock().map_err(|e| e.to_string())?.insert(path.clone(), token.clone());
+        // 第二步失败必须回滚第一步：否则 token 表里留下一条没有句柄的登记，
+        // 永远没人能摘掉它（Drop 只在构造成功后才存在）。
+        if let Err(e) = by_path()
+            .lock()
+            .map(|mut m| { m.insert(path.clone(), token.clone()); })
+        {
+            if let Ok(mut m) = tokens().lock() {
+                m.remove(&token);
+            }
+            return Err(e.to_string());
+        }
         Ok(Self {
             url: format!("http://127.0.0.1:{}/{}/document.pdf", port, token),
             total: size,
@@ -808,6 +913,132 @@ mod tests {
         }
         assert!(got <= 1024, "不能凭空造字节: {}", got);
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// 连接槽位：封顶、归还、RAII。
+    ///
+    /// 用独立实例而不是全局计数：连接线程在其它测试里并发跑，全局计数不可断言。
+    /// 第 4 个申请必须被拒绝，否则「线程/缓冲无界累积」这条就不存在了；
+    /// Drop 必须归还，否则 reject 之后永远不再有新连接。
+    #[test]
+    fn connection_slots_are_capped_and_returned() {
+        let limiter = ConnLimiter::new(3);
+        let a = limiter.try_acquire().expect("第 1 个槽位");
+        let b = limiter.try_acquire().expect("第 2 个槽位");
+        let c = limiter.try_acquire().expect("第 3 个槽位");
+        assert_eq!(limiter.active(), 3);
+        assert!(limiter.try_acquire().is_none(), "达到上限后必须拒绝");
+
+        drop(b);
+        assert_eq!(limiter.active(), 2, "Drop 必须归还计数");
+        let d = limiter.try_acquire().expect("归还后必须能再拿");
+        assert!(limiter.try_acquire().is_none());
+
+        drop((a, c, d));
+        assert_eq!(limiter.active(), 0, "全部 Drop 后归零");
+        assert!(limiter.try_acquire().is_some(), "归零后重新可用");
+    }
+
+    /// 生产上限必须是一个合理的小数字：0 会让服务永远拒绝连接，
+    /// 过大等于没有封顶。
+    #[test]
+    fn production_connection_limit_is_sane() {
+        assert!(MAX_CONCURRENT_CONNECTIONS >= 8, "pdf.js 本身会并发多条连接");
+        assert!(MAX_CONCURRENT_CONNECTIONS <= 256, "上限必须是有限的小数字");
+    }
+
+    /// 超长请求头（无 `\r\n\r\n` 终止符）：读取必须有界。
+    ///
+    /// 客户端发 64KB 垃圾并**保持连接不关**。有上限时服务端读满 MAX_HEADER_BYTES
+    /// 就停止累积、当作一个畸形请求收尾（404/405 后关闭）；没有上限时它会继续等
+    /// 终止符，直到 30s 读超时才放弃。判据是**耗时**而不是响应内容：
+    /// 服务端关闭时接收缓冲里还有未读字节，Windows 会发 RST，客户端可能连响应
+    /// 都收不到（真机语义，不是测试问题）——但「几毫秒内收尾」与「等 30s」不会骗人。
+    #[test]
+    fn oversized_request_header_is_bounded_and_connection_closed() {
+        let path = sample_file(1024);
+        let srv = PdfStreamServer::start(&path).unwrap();
+        let mut s = TcpStream::connect(hostport(srv.url())).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+
+        let junk = vec![b'a'; 64 * 1024];
+        s.write_all(&junk).unwrap();
+        // 故意不 shutdown 写端：服务端不能等 EOF 才响应。
+
+        let t0 = std::time::Instant::now();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(_) => break, // RST / 读超时：都意味着服务端已收尾（或没有）
+            }
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "没有在读满上限后立即收尾（耗时 {:?}，无上限时会等到 30s 读超时）", elapsed
+        );
+        // 收到响应时必须是明确的拒绝，不能是一个「成功」的 200/206。
+        if !out.is_empty() {
+            let head = String::from_utf8_lossy(&out);
+            assert!(
+                head.starts_with("HTTP/1.1 404") || head.starts_with("HTTP/1.1 405"),
+                "畸形请求应为 404/405，实际: {}", &head[..head.len().min(80)]
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// 反复打开/关闭：登记表必须逐次摘干净（token 与 path 两条映射都不残留）。
+    ///
+    /// 只断言自己的 token/path：其它测试并发登记别的文件，全局表大小不是判据。
+    /// 这是 Drop 的精确摘除（含 handles 计数）的回归守卫。
+    #[test]
+    fn repeated_open_close_leaves_no_registration_behind() {
+        for i in 0..40u64 {
+            let path = sample_file(256 + i as usize);
+            let srv = PdfStreamServer::start(&path).unwrap();
+            let token = url_token(srv.url()).to_string();
+            let (st, _) = request(srv.url(), &token, Some("bytes=0-15"), false);
+            assert!(st.contains("206"), "第 {} 轮: {}", i, st);
+            drop(srv);
+            let token_left = tokens().lock().map(|m| m.contains_key(&token)).unwrap_or(false);
+            let path_left = by_path().lock().map(|m| m.contains_key(&path)).unwrap_or(false);
+            assert!(!token_left, "第 {} 轮: 句柄关闭后 token 登记必须摘除", i);
+            assert!(!path_left, "第 {} 轮: 句柄关闭后 path 映射必须摘除", i);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// 并发 start/drop：同路径共享登记时，先关的句柄不能摘掉别人的，最后一个必须摘干净。
+    #[test]
+    fn concurrent_open_close_keeps_registry_consistent() {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..8 {
+                        let path = sample_file(64);
+                        let a = PdfStreamServer::start(&path).unwrap();
+                        let b = PdfStreamServer::start(&path).unwrap();
+                        assert_eq!(url_token(a.url()), url_token(b.url()), "同路径共享 token");
+                        let token = url_token(b.url()).to_string();
+                        drop(a);
+                        // b 还活着：URL 必须仍然可用
+                        let (st, _) = request(b.url(), &token, Some("bytes=0-7"), false);
+                        assert!(st.contains("206"), "先关的句柄把共享登记摘掉了: {}", st);
+                        drop(b);
+                        let left = tokens().lock().map(|m| m.contains_key(&token)).unwrap_or(false);
+                        assert!(!left, "最后一个句柄关闭后 token 必须摘除");
+                        let _ = std::fs::remove_file(&path);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 
     /// 从 `http://127.0.0.1:<port>/<token>/document.pdf` 里取 token
