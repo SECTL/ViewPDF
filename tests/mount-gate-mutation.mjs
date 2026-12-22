@@ -81,10 +81,18 @@ const M = [
     expect: '全项目不再有 _mark_motion',
     from: '    _mount_allowed_offscreen(page_index) {',
     to: '    _mark_motion() { this._dr_last_motion_t = performance.now(); }\n\n    _mount_allowed_offscreen(page_index) {',
+  },
+  {
     label: '虚拟化阈值从 100 改成 0（所有文档都虚拟化）',
     expect: '虚拟化阈值 100 页',
     from: 'const DOM_VIRTUALIZE_MIN_PAGES = 100;',
     to: 'const DOM_VIRTUALIZE_MIN_PAGES = 0;',
+  },
+  {
+    label: '扫描循环退回逐页调用 _dom_virtualize（每帧数百次重复判定）',
+    expect: '可见性扫描只取一次虚拟化判定',
+    from: 'if (!virtualize && !page_data.page_element) continue;',
+    to: 'if (!this._dom_virtualize() && !page_data.page_element) continue;',
   },
   {
     label: '包裹窗口从 50 退回 8',

@@ -20,6 +20,10 @@ import { read_reader_source_from_env } from './_reader-source.mjs';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
+// 被抠出的方法体里会读 window.__devAnnotationPreload（开发者实验开关），
+// 探针默认打开它以便测量预加载本身。
+globalThis.window = { __devAnnotationPreload: true };
+
 const SRC = read_reader_source_from_env();
 
 // 源码断言前剥注释：本仓库的注释会点名被断言的标识符。

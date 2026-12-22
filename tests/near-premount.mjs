@@ -37,7 +37,8 @@ ok('每帧限挂 2 页（摊薄成本）',
 ok('近邻预挂不受 mount gate 阻挡（直接放上去）',
   /this\._ensure_page_element\(idx\);/.test(SRC));
 ok('仅虚拟化时预挂（非虚拟化已全建）',
-  /if \(this\._dom_virtualize\(\) && this\._zoom_wrapper && nearest_page >= 0\)/.test(SRC));
+  /const virtualize = this\._dom_virtualize\(\)/.test(SRC) &&
+  /if \(virtualize && this\._zoom_wrapper && nearest_page >= 0\)/.test(SRC));
 
 console.log('');
 console.log('==== ' + pass + ' passed, ' + fail + ' failed ====');

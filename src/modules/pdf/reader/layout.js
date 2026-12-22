@@ -596,6 +596,10 @@ const layout_methods = {
             // 而一页往往只有几笔批注。空块不申请 backing store（懒分配），
             // 有内容的块照常按 DPR 栅格化，显示结果逐像素不变。
             lazyCanvasAlloc: true,
+            // 单页常驻像素硬上限 = 档位画布预算（跨页总量同预算，见
+            // _enforce_annotation_canvas_budget）。超限时 TileRenderer 先丢底图
+            // 缓存/画布池，再降不可见瓦片，最后才降可见瓦片的清晰度。
+            maxBytes: this._canvas_budget_bytes,
             // 关键：关掉 diag_content_ratio 的 GPU 回读（默认已是关，这里显式
             // 传入以表明意图）。不传则由 TileRenderer.diag_enabled 决定。
             diagEnabled: this._diag_verbose
@@ -828,6 +832,8 @@ const layout_methods = {
 
         // 无笔画时跳过全量重建，减少 GPU 开销（skipBaseCache=true 时 tiles 只有笔画内容）
         if (page_data.stroke_history.length === 0) {
+            this._enforce_annotation_canvas_budget?.(page_index);
+            this._enforce_canvas_budget?.();
             return;
         }
 
@@ -840,6 +846,62 @@ const layout_methods = {
             page: page_index + 1,
             ...page_data.tile_renderer.diag_content_ratio()
         });
+        this._enforce_annotation_canvas_budget?.(page_index);
+        // 瓦片网格刚分配/复用完毕：跨页画布预算立即收敛一次，不再等位图缓存
+        // put 的 1s 节流（见 cache.js:_enforce_canvas_budget）。本方法是
+        // _init_page_tiles 两条出口（骨架复用 / 完整重建）与批注恢复的共同落点，
+        // 也就是笔迹画布真正申请 backing store 的唯一位置。幂等：未超预算即返回。
+        this._enforce_canvas_budget?.();
+    },
+
+    /**
+     * 批注瓦片总字节的硬预算（跨页）。
+     *
+     * 单页上限由 TileRenderer 自己保证；这里管的是**所有页加起来**不超过
+     * 档位的画布预算（_canvas_budget_bytes）。cache.js 的预算执行只在位图
+     * 缓存 put 时节流跑一次、且只把不可见页降到 1x（降不下去就放弃），
+     * 而批注层的增长点是 _render_page_strokes（初始化/重建），它根本不经过
+     * 那条路径。所以在这一层再守一道：超预算时从**最远的不可见页**开始整页
+     * 回收（_destroy_page_tiles 会显式归还 backing store、四叉树与画布池），
+     * 页再次可见时由 _on_page_visible 的正常初始化路径重建。
+     *
+     * 可见页 / 活动页永不主动回收：那是用户正在看的内容，宁可短暂超预算
+     * 也不能白屏；它们的总量已被单页上限约束。
+     *
+     * @returns {number} 实际释放的字节
+     */
+    _enforce_annotation_canvas_budget(exclude_index = -1) {
+        const max = this._canvas_budget_bytes || 0;
+        if (!(max > 0)) return 0;
+        const pages = this.page_manager?.pages_list || [];
+        let total = 0;
+        const holders = [];
+        for (let i = 0; i < pages.length; i++) {
+            const pd = pages[i];
+            const tr = pd?.tile_renderer;
+            if (!tr || typeof tr.estimate_bytes !== 'function') continue;
+            const bytes = tr.estimate_bytes();
+            if (bytes <= 0) continue;
+            total += bytes;
+            holders.push({ i, pd, bytes });
+        }
+        if (total <= max) return 0;
+
+        const center = this.active_page_index >= 0 ? this.active_page_index : 0;
+        // 远的先回收：近邻页是翻页目标，留着它们命中率高。
+        holders.sort((a, b) => Math.abs(b.i - center) - Math.abs(a.i - center));
+        let released = 0;
+        for (const h of holders) {
+            if (total <= max) break;
+            if (h.pd.is_visible || h.i === center || h.i === exclude_index) continue;
+            this._destroy_page_tiles(h.i);
+            total -= h.bytes;
+            released += h.bytes;
+        }
+        if (released > 0) {
+            this._dr_diag('budget-reclaim', { released, remaining: total, max });
+        }
+        return released;
     },
 
     async _render_all_strokes(bounds) {

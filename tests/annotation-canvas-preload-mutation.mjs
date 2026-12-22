@@ -109,10 +109,28 @@ const M = [
         this._pages_with_tiles.delete(page_index);`,
   },
   {
-    label: '预加载只在全量扫描（停稳）里跑，运动补扫不跑',
-    expect: '预加载在运动中（visible_only 补扫）也执行，不挂在收尾扫描的条件上',
-    from: '        this._dr_preload_near_annotation_layers(\n            nearest_page >= 0 ? nearest_page : this.active_page_index, dir);',
-    to: '        if (!this._dr_scan_visible_only) this._dr_preload_near_annotation_layers(\n            nearest_page >= 0 ? nearest_page : this.active_page_index, dir);',
+    label: '运动期/补扫仍收敛窗口（闸门被绕过）',
+    expect: '运动中不建骨架',
+    from: '        if (this._dr_annotation_motion_active() || this._dr_scan_visible_only) {',
+    to: '        if (false) {',
+  },
+  {
+    label: 'visible_only 补扫仍收敛窗口',
+    expect: 'visible_only 扫描不建骨架',
+    from: '        if (this._dr_annotation_motion_active() || this._dr_scan_visible_only) {',
+    to: '        if (this._dr_annotation_motion_active()) {',
+  },
+  {
+    label: '开发者开关被绕过（关闭时仍预加载）',
+    expect: '开关关闭：预加载集合清空',
+    from: '        if (window.__devAnnotationPreload !== true) {',
+    to: '        if (false) {',
+  },
+  {
+    label: '开关关闭时不收回已有骨架',
+    expect: '开关关闭：页上的骨架全部摘除',
+    from: '                this._dr_preload_shutdown();\n',
+    to: '',
   },
   {
     label: '把窗口 N 调成 99',

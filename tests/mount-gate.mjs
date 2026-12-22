@@ -210,6 +210,20 @@ const run = () => {
     ok('三档 wrapper_keep_distance 统一 50', (tierBlock.match(/wrapper_keep_distance: 50/g) || []).length === 3);
   }
 
+  // ===== 11. 可见性扫描的每帧判据只取一次 =====
+  // 扫描循环逐页读 _dom_virtualize()（内含 window.state 与页数读取）。每次扫描
+  // 只应取一次；退回逐页调用在长文档/缩小态是每帧数百次纯重复。
+  {
+    const at = SRC.indexOf('_check_page_visibility(options) {');
+    ok('_check_page_visibility 可定位', at > 0);
+    const end = SRC.indexOf('\n    },', at);
+    ok('方法体闭合可定位', end > at);
+    const body = stripComments(SRC.slice(at, end));
+    eq('可见性扫描只取一次虚拟化判定（不逐页调用）',
+      (body.match(/_dom_virtualize\(\)/g) || []).length, 1);
+    ok('取到的判定真的被循环使用', /if \(!virtualize && !page_data\.page_element\) continue;/.test(body));
+  }
+
   console.log('\n==== ' + pass + ' passed, ' + fail + ' failed ====');
   if (fail) process.exitCode = 1;
 };

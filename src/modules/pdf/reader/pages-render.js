@@ -13,6 +13,20 @@ import { NAV_PRERENDER_DISTANCE } from './constants.js';
 const PRERENDER_CACHE_SHARE = 0.5;
 
 /**
+ * 预渲染串行闸门的等待上限。
+ *
+ * 每次 `_prerender_page` 派发都在闸门上占一个等待位：翻页邻域一次 ±10（最多
+ * 21 页）、idle 队列与紧急泵各一条。渲染线程每页数十到数百毫秒，长翻页 burst
+ * 里「旧批还没排空、新批又进来」时等待链会持续增长 —— 每项都是一个待兑现的
+ * 渲染意图（闭包 + 页码），而其中绝大多数在轮到时早已过期。
+ *
+ * 预渲染是**投机工作**：所有调用方都对拒绝做了 catch，超限按取消语义拒绝
+ * 只会让它少做一页，绝不会影响正文（正文不经过这道闸门）。宁可少预渲染，
+ * 也不让等待链无界增长。
+ */
+const PRERENDER_GATE_MAX_WAITERS = 32;
+
+/**
  * 批注层临近预加载（只针对**有笔迹**的页）。
  *
  * 窗口 N = 2：阅读器一屏通常 1~2 页，以视口中心页为圆心 ±2 页正好覆盖
@@ -27,6 +41,11 @@ const ANNOTATION_PRELOAD_SPAN = 2;
 const ANNOTATION_PRELOAD_MAX = 3;
 
 const pages_render_methods = {
+    // 闸门等待上限随方法一起安装到原型上：方法体在测试里被单独切出执行时
+    // 拿不到模块作用域常量，读实例字段才能既保持单一来源又可被测试注入
+    // （与 motion.js 的 _dr_momentum_max_speed 同一约定）。
+    _dr_prerender_waiters_max: PRERENDER_GATE_MAX_WAITERS,
+
     /** 手动检查每页是否在视口中（用 offsetTop 数学推算，避免 getBoundingClientRect 布局抖动）
      *
      *  @param {{visible_only?: boolean}} [options] - visible_only：运动中的补扫。
@@ -41,6 +60,11 @@ const pages_render_methods = {
         // 执行（flip-hidden-release / reader-blank-page），块内不能引用方法参数。
         this._dr_scan_visible_only = options?.visible_only === true;
         if (!this._scroll_container || !this.page_manager || !this._zoom_wrapper) return;
+        // 每帧都读的判据只取一次：扫描循环逐页调用它们，而函数本身每次都要读
+        // window.state / 页数 / 实例字段。文档页数在一次同步扫描内不可能变化。
+        const visible_only = this._dr_scan_visible_only;
+        const virtualize = this._dom_virtualize();
+        const prerender_enabled = this._prerender_enabled;
 
         // 安全网：页数变化（惰性加载/动态增页）时重算布局，保证 _page_positions.total
         // 与 _cached_top 覆盖全部页，移动边界与可见性扫描坐标不脱节。
@@ -141,7 +165,7 @@ const pages_render_methods = {
                 if (!page_data) continue;
                 // 虚拟化下远页可能已卸载（page_element 为 null），但缓存坐标仍有效，
                 // 必须继续扫描以在滚回视口时重新挂载；非虚拟化时无卸载，保持原守卫
-                if (!this._dom_virtualize() && !page_data.page_element) continue;
+                if (!virtualize && !page_data.page_element) continue;
 
                 const page_top = page_tops[i] ?? 0;
                 const page_h = page_heights[i] ?? 0;
@@ -152,7 +176,7 @@ const pages_render_methods = {
                 const visual_top = wrapper_top + page_top * s;
                 const visual_bottom = wrapper_top + page_bottom * s;
 
-                if (this._dr_scan_visible_only) {
+                if (visible_only) {
                     // 运动中的补扫只服务可见页：页顶越过视口下沿后不可能再有
                     // 可见页，提前收手。否则每次补扫都要走完整个预渲染窗口
                     // （缩小到 0.25x 时上百页），也正是缩放期 page_visit 的来源。
@@ -166,7 +190,7 @@ const pages_render_methods = {
                     visible_pages.push(i);
                     cur_visible.add(i);
                     this._on_page_visible(i);
-                } else if (!this._dr_scan_visible_only && is_in_prerender_range && this._prerender_enabled) {
+                } else if (!visible_only && is_in_prerender_range && prerender_enabled) {
                     prerender_pages.push(i);
                     // hidden 不在此处调用：窗口外的页永远扫不到、窗口内的页会被
                     // 每帧无条件 hidden（重置清理定时器）——统一由扫描后的差集处理
@@ -234,9 +258,11 @@ const pages_render_methods = {
         // 留档，回翻零栅格化；在运动中摘掉画布，缩回去时就是整页白屏。
         const prev_visible = this._dr_prev_visible;
         if (this._dr_scan_visible_only || this._dr_flip_anim_timer !== null) {
-            this._dr_prev_visible = prev_visible
-                ? new Set([...prev_visible, ...cur_visible])
-                : cur_visible;
+            // 就地并入：运动补扫在缩放期每 33ms 一次，展开成数组再新建 Set
+            // 是每帧一次 O(可见页数) 的分配。_dr_prev_visible 只有本方法与
+            // _prerender_for_navigation 的遍历会读，没有持有旧引用的读者。
+            if (prev_visible) for (const i of cur_visible) prev_visible.add(i);
+            this._dr_prev_visible = prev_visible || cur_visible;
         } else {
             if (prev_visible) {
                 for (const i of prev_visible) {
@@ -250,7 +276,7 @@ const pages_render_methods = {
         // 翻页/小幅滑动时它们已在文档树里，不必等进入视口才现场建 canvas（卡顿源）。
         // 不走 _mount_allowed_offscreen 门控——那是为「远离视口的大量空壳页」设计的；
         // 这里只挂 10 页近邻且每帧至多 2 页，成本可控，正是「直接放上去」的诉求。
-        if (this._dom_virtualize() && this._zoom_wrapper && nearest_page >= 0) {
+        if (virtualize && this._zoom_wrapper && nearest_page >= 0) {
             let mounted = 0;
             // 交替向前/向后，保证两侧同时被覆盖（最多 2 帧挂满前后各 5 页）
             for (const step of [1, -1]) {
@@ -338,26 +364,44 @@ const pages_render_methods = {
             this._pending_far_target = -1;
         }
 
-        // 批注层临近预加载（只针对有笔迹页）：不等页进入视口，在每一帧可见性
-        // 扫描（含运动中的 visible_only 补扫）里收敛一次窗口。放在 active 页
+        // 批注层临近预加载（只针对有笔迹页）：不等页进入视口，在停稳的可见性
+        // 扫描里收敛一次窗口（运动期/补扫在方法内部跳过）。放在 active 页
         // 同步之后：中心页与本帧方向都已确定。
         this._dr_preload_near_annotation_layers(
             nearest_page >= 0 ? nearest_page : this.active_page_index, dir);
 
         // 去抖文档级 cleanup（滚动停止约 3 秒后释放 PDF.js 内部缓存）
-        const active_folder = this._get_active_folder();
-        if (active_folder?.pdfDoc?.cleanup) {
-            if (this._doc_cleanup_timer !== null) {
-                clearTimeout(this._doc_cleanup_timer);
+        this._dr_arm_doc_cleanup();
+    },
+
+    /**
+     * 去抖文档级 cleanup：滚动/翻页停止约 3 秒后释放 PDF.js 内部缓存。
+     *
+     * 本方法每次可见性扫描都会被调用（滚动手势下 33ms 一次），所以热路径只能
+     * 后移截止时间，不能 clear+重建定时器 —— 旧实现每次调用都分配一个新 Timer
+     * 并重排宿主定时器堆。定时器只在没有在途时创建一次；到期时若截止时间又被
+     * 推后，就按剩余时间续排（与 _dr_set_zooming 同一口径）。
+     */
+    _dr_arm_doc_cleanup() {
+        const folder = this._get_active_folder();
+        if (!folder?.pdfDoc?.cleanup) return;
+        this._doc_cleanup_deadline = performance.now() + 3000;
+        if (this._doc_cleanup_timer !== null) return;
+        const finish = () => {
+            const remain = this._doc_cleanup_deadline - performance.now();
+            if (remain > 0) {
+                this._doc_cleanup_timer = setTimeout(finish, remain);
+                return;
             }
-            this._doc_cleanup_timer = setTimeout(() => {
-                this._doc_cleanup_timer = null;
-                try {
-                    // cleanup() 返回 Promise，悬空调用在内部取消渲染时会抛 Uncaught
-                    active_folder.pdfDoc.cleanup()?.catch?.(() => {});
-                } catch (_) {}
-            }, 3000);
-        }
+            this._doc_cleanup_timer = null;
+            // 落点再取当前文档：等待期间可能切过标签，不保留旧文件夹引用
+            const active = this._get_active_folder();
+            try {
+                // cleanup() 返回 Promise，悬空调用在内部取消渲染时会抛 Uncaught
+                active?.pdfDoc?.cleanup?.()?.catch?.(() => {});
+            } catch (_) {}
+        };
+        this._doc_cleanup_timer = setTimeout(finish, 3000);
     },
 
     /**
@@ -379,8 +423,9 @@ const pages_render_methods = {
         if (!pending || pending.size === 0) return;
         const pages = this.page_manager?.pages_list;
         if (!pages) return;
-        // 先拷贝再遍历：解析成功会从集合里删除条目
-        for (const i of [...pending]) {
+        // 边遍历边删是安全的（Set 迭代器跳过已删除项，且本循环内不会有新增）：
+        // 每帧分配一份快照在滚动热路径上纯属 GC 压力。
+        for (const i of pending) {
             const pd = pages[i];
             if (!pd || !pd.is_visible) { pending.delete(i); continue; }
             if (pd.is_tiles_initialized) { pending.delete(i); continue; }
@@ -393,7 +438,8 @@ const pages_render_methods = {
     },
 
     /**
-     * 批注层临近预加载的窗口收敛（每次可见性扫描跑一次，含运动中的补扫）。
+     * 批注层临近预加载的窗口收敛（每次可见性扫描调用，但只在停稳的全量扫描里
+     * 真正工作；开发者实验开关关闭时整段不工作，见方法体）。
      *
      * 只碰**有笔迹**的页（判据在 _dr_preload_annotation_layer），空笔迹页永远
      * 不会因预加载而分配画布。窗口以视口中心页为圆心前后各 N 页，数量上限 K。
@@ -405,9 +451,32 @@ const pages_render_methods = {
      *
      * 成本：骨架 = TileRenderer + 懒分配网格信息，不栅格化笔迹（那一步留给
      * 页进入视口后的 _init_page_tiles 复用分支）。每帧最多新增 K 页、且集合
-     * 已满时零新增，所以运动中调用也便宜。
+     * 已满时零新增；运动期不收敛，避免在建骨架时同步读布局。
      */
     _dr_preload_near_annotation_layers(center, dir) {
+        // 开发者实验开关（默认关）：接线在别处，这里只读全局。
+        // 关闭时预加载没有任何收益（骨架 = 整页网格 info + 容器写入），已建的
+        // 骨架也必须现在收回：只停止新增会让旧骨架永久占着网格与小池。
+        // 每次扫描都会调到这里，已经收干净时就别重复写字段（默认关闭是常态）。
+        if (window.__devAnnotationPreload !== true) {
+            if (this._dr_preload_sig !== null ||
+                (this._dr_annotation_preload_set?.size || 0) > 0 ||
+                (this._dr_preload_pool?.size || 0) > 0) {
+                this._dr_preload_shutdown();
+            }
+            return;
+        }
+        // 运动期不收敛窗口（拖拽/滚动/惯性/捏合/翻页动画，判据见
+        // _dr_annotation_motion_active）。建骨架要写容器尺寸、建整网格 info，
+        // 而行进中每帧都在写 transform；它此前还会在 resize_grid 里同步读布局
+        // （get_visible_keys → getBoundingClientRect），一次读就把整帧布局强制
+        // 出来。停稳后的第一帧扫描会把窗口一次补齐。visible_only 是运动中的
+        // 补扫（缩放/拖拽），同理跳过。
+        if (this._dr_annotation_motion_active() || this._dr_scan_visible_only) {
+            // 条件解除后同一个窗口必须重跑一遍（不能命中早退签名）。
+            this._dr_preload_sig = null;
+            return;
+        }
         const preload = this._dr_annotation_preload_set;
         const pages = this.page_manager?.pages_list;
         if (!preload || !pages || center < 0 || center >= pages.length) return;
@@ -558,6 +627,26 @@ const pages_render_methods = {
         if (!pool || pool.size === 0) return;
         for (const entry of pool.values()) entry.renderer.destroy();
         pool.clear();
+    },
+
+    /**
+     * 开发者实验开关关闭时的收回：骨架全部销毁、小池清空、窗口签名复位。
+     *
+     * 不能走 _dr_preload_pool_put：小池只服务于「下一次预加载」，开关关着就没有
+     * 下一次，入池等于把空网格永久挂住。这里与关文档同一口径地销毁。
+     */
+    _dr_preload_shutdown() {
+        const preload = this._dr_annotation_preload_set;
+        if (preload && preload.size > 0) {
+            const pages = this.page_manager?.pages_list;
+            for (const i of [...preload]) {
+                if (pages?.[i]?._dr_annotation_preloaded) this._destroy_page_tiles(i);
+            }
+            preload.clear();
+        }
+        this._dr_preload_pool_clear();
+        this._dr_preload_sig = null;
+        this._dr_preload_sig_epoch = -1;
     },
 
     /** 主动预加载 keep_distance 范围内的图片（避免滚动到时白屏） */
@@ -821,6 +910,14 @@ const pages_render_methods = {
             gate.busy = true;
             return Promise.resolve(gate.gen);
         }
+        // 严格上限：等待链只装「已派发但还没轮到」的投机预渲染。超过上限按
+        // 取消语义拒绝（调用方全部 catch），见 PRERENDER_GATE_MAX_WAITERS。
+        const max = this._dr_prerender_waiters_max ?? PRERENDER_GATE_MAX_WAITERS;
+        if (gate.waiters.length >= max) {
+            const err = new Error('prerender gate full');
+            err.name = 'RenderingCancelledException';
+            return Promise.reject(err);
+        }
         return new Promise((resolve, reject) => gate.waiters.push({ resolve, reject }));
     },
 
@@ -962,6 +1059,8 @@ const pages_render_methods = {
         // 21 页 ≈724MiB > 96MiB，多栅格化的每一页都在驱逐另一页（包括刚离场的
         // 回访页），用户到达时反而几乎无页可命中。
         const budget = this._prerender_byte_budget();
+        // L1 的硬上限（不是份额）：单页例外只能在整块缓存装得下时使用。
+        const cache_bytes = this._bitmap_cache_max_bytes || 0;
         const selected = new Set();
         if (Number.isFinite(budget)) {
             const in_window = new Set(prerender_indices);
@@ -972,11 +1071,20 @@ const pages_render_methods = {
                 for (const idx of (d === 0 ? [target_index] : [target_index + dir * d, target_index - dir * d])) {
                     if (!in_window.has(idx)) continue;
                     const bytes = this._estimate_page_bitmap_bytes(idx, this.page_manager.pages_list[idx], true);
-                    // 单页就超过整个份额：派发只会被下一次 put 立刻驱逐
-                    // （8K 整页 ≈316MiB > balanced 48MiB 份额），却要付一次整页
-                    // 栅格化 + 一块整页画布 + 一次整页提交。预算判定的目的正是
-                    // 不发这种页；下面的「无条件派发」只对装得下的页有意义。
-                    if (bytes > budget) continue;
+                    // 单页就超过整个份额：份额是「多页常驻」的软分配，不是硬上限。
+                    // 4K 整页（≈78MiB）> balanced 份额（48MiB）时，若照旧跳过，
+                    // 整个 ±10 窗口一页都选不中（预取机制在 4K 上等于不存在），
+                    // 每次翻页都只能现场整页栅格化（4K 实测 2.4–4.9 s）。
+                    // 允许**恰好一页**超份额：它正是用户即将翻到的页；L1 的硬上限
+                    // 仍未突破（下面的 bytes <= cache_bytes），代价只是窗口内其余
+                    // 投机页被挤出 L1。
+                    if (bytes > budget) {
+                        if (selected.size === 0 && bytes <= cache_bytes) {
+                            selected.add(idx);
+                            used += bytes;
+                        }
+                        continue;
+                    }
                     // 最近的一页无条件派发：预算再紧也要保证翻页有一个就绪邻页
                     if (selected.size > 0 && used + bytes > budget) { done = true; break; }
                     selected.add(idx);
@@ -1228,14 +1336,12 @@ const pages_render_methods = {
         const el = page_data?.page_element;
         if (!el) return null;
         want = want || this._pdf_desired_render_params(page_index, page_data, false);
-        return [
-            want.css_w, want.target_dpr,
-            this._page_rotation | 0,
-            this._get_page_base_width(),
-            this._open_prerender_locked ? 1 : 0,
-            this._cache_ready ? 1 : 0,
-            page_data.render_mode || '',
-        ].join('|');
+        // 模板字符串而非数组 + join：本方法每个可见页每次扫描都会跑，
+        // 数组分配是纯 GC 压力（字符串内容完全相同）。
+        return want.css_w + '|' + want.target_dpr + '|' + (this._page_rotation | 0) + '|' +
+            this._get_page_base_width() + '|' +
+            (this._open_prerender_locked ? 1 : 0) + '|' +
+            (this._cache_ready ? 1 : 0) + '|' + (page_data.render_mode || '');
     },
 
     _on_page_visible(page_index) {
@@ -1268,6 +1374,12 @@ const pages_render_methods = {
         // （手势门控跳过渲染、在途承诺被合流取消、挂起提交被字节上限丢弃）。此时
         // 页面仍是空白且没有任何写入者，早退会把白屏钉死到下一次缩放/旋转改变 key
         // 为止。所以只有「已有达标内容，或已有在途/挂起的写入者」才允许早退。
+        //
+        // 期望参数只算一次：下面的升清判定与这里读的是同一组输入，唯一可能在
+        // 中途变化的是页盒宽（_ensure_page_runtime_dom / _resize_page_layout 会
+        // 改写它），所以记下当时的 style.width，未变就复用。
+        let vis_want = null;
+        let vis_box_w = '';
         if (page_data.render_mode === 'pdfjs') {
             const want = this._pdf_desired_render_params(page_index, page_data, false);
             const key = this._page_vis_key(page_index, page_data, want);
@@ -1278,6 +1390,8 @@ const pages_render_methods = {
                 (has_content || page_data.pdf_render_promise ||
                  this._dr_has_pending_commit(page_index))) return;
             page_data._vis_key = key;
+            vis_want = want;
+            vis_box_w = page_data.page_element?.style?.width || '';
         } else {
             page_data._vis_key = null;
         }
@@ -1350,7 +1464,14 @@ const pages_render_methods = {
             // 1x 远景预渲染）时用 force 接管——取消低清任务立即按目标 DPR 重渲染，
             // 翻到两页中间即开始变清晰，无需等完全翻过去；已达标（含在途的全量
             // DPR 预渲染）则保持非 force，避免取消-重启抖动
-            const want = this._pdf_desired_render_params(page_index, page_data, false);
+            //
+            // 页盒宽是本函数唯一的可变输入（上面可能刚被 _ensure_page_runtime_dom
+            // 或 _resize_page_layout 改写）：style.width 未变就复用入口算好的期望，
+            // 不再重复一遍 DPR 分级 + 上限夹取。
+            const want = (vis_want && vis_box_w && parseFloat(vis_box_w) > 0 &&
+                page_data.page_element.style.width === vis_box_w)
+                ? vis_want
+                : this._pdf_desired_render_params(page_index, page_data, false);
             const inflight = page_data.pdf_render_promise ? page_data.pdf_render_inflight : null;
             const have_w = inflight ? inflight.css_w : (page_data.pdf_render_css_width || 0);
             const have_dpr = inflight ? (inflight.dpr || 0) : (page_data.pdf_render_dpr || 0);

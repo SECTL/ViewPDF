@@ -9,8 +9,9 @@
  *  - 窗口：以视口中心页为圆心前后各 N 页（N = ANNOTATION_PRELOAD_SPAN），
  *    并发骨架数上限 K（ANNOTATION_PRELOAD_MAX）；
  *  - 方向优先：运动中只铺方向前方，方向反转时旧侧整体让路；
- *  - 运动中也预加载（不等停稳），但只建骨架：TileRenderer + 懒分配网格，
- *    不栅格化笔迹、不标记已初始化；
+ *  - 开发者实验开关（window.__devAnnotationPreload）默认关；关闭时整段不工作，
+ *    已建骨架全部收回、小池清空、签名复位；
+ *  - 只在运动停稳后收敛窗口：运动期/visible_only 补扫跳过（建骨架会同步读布局）；
  *  - 页进入视口时复用骨架，最终批注渲染指令与不预加载逐项相等；
  *  - 关文档/切标签后预加载集合清空。
  *
@@ -18,6 +19,10 @@
  * 变异后的拼接源码，变异测试靠它证明每条守卫都能失败。
  */
 import { read_reader_source_from_env } from './_reader-source.mjs';
+
+// 被抠出的方法体里会读 window.__devAnnotationPreload（开发者实验开关）。
+// 生产默认是 false，这里默认打开以便验证预加载本身；开关相关的断言会临时改它。
+globalThis.window = { __devAnnotationPreload: true };
 
 const SRC = read_reader_source_from_env();
 
@@ -80,6 +85,7 @@ const destroyAllTiles = compile('_destroy_all_tiles');
 const poolTake = compile('_dr_preload_pool_take', ['page_index', 'page_data']);
 const poolPut = compile('_dr_preload_pool_put', ['page_index', 'page_data', 'ANNOTATION_PRELOAD_MAX']);
 const poolClear = compile('_dr_preload_pool_clear');
+const preloadShutdown = compile('_dr_preload_shutdown');
 
 for (const [name, fn] of [
   ['_dr_annotation_motion_active', motionActive],
@@ -91,6 +97,7 @@ for (const [name, fn] of [
   ['_render_page_strokes', renderPageStrokes],
   ['_destroy_page_tiles', destroyPageTiles],
   ['_destroy_all_tiles', destroyAllTiles],
+  ['_dr_preload_shutdown', preloadShutdown],
 ]) {
   eq('抠出 ' + name + '（是函数）', typeof fn, 'function');
 }
@@ -99,7 +106,7 @@ eq('从源码解析到 ANNOTATION_PRELOAD_MAX', typeof MAX, 'number');
 {
   const functionsOk = [
     motionActive, canvasAllowed, preloadNear, preloadLayer, releaseLayer,
-    initPageTiles, renderPageStrokes, destroyPageTiles, destroyAllTiles,
+    initPageTiles, renderPageStrokes, destroyPageTiles, destroyAllTiles, preloadShutdown,
   ].every((fn) => typeof fn === 'function');
   if (!functionsOk || typeof SPAN !== 'number' || typeof MAX !== 'number') {
     console.log('\n抠方法/常量失败，后续断言全部失去意义');
@@ -249,6 +256,7 @@ function makeReader(pages, { motion = false, cacheReady = true } = {}) {
   r._dr_preload_pool_take = function (i, pd) { return poolTake.call(this, i, pd); };
   r._dr_preload_pool_put = function (i, pd) { return poolPut.call(this, i, pd, MAX); };
   r._dr_preload_pool_clear = function () { return poolClear.call(this); };
+  r._dr_preload_shutdown = function () { return preloadShutdown.call(this); };
   r._dr_resolve_empty_annotation = function (pd) {
     if (!pd || !Array.isArray(pd.stroke_history) || !this._cache_ready) return false;
     resolves.push(pd.index);
@@ -353,16 +361,60 @@ console.log('\n=== 5. 方向反转 ===');
   ok('反转后数量仍 ≤ K', backward.length <= MAX);
 }
 
-// ══════════ 6. 运动中触发（不是只在停稳后） ══════════
-console.log('\n=== 6. 运动中预加载 ===');
+// ══════════ 6. 运动期：不收敛窗口（建骨架会同步读布局） ══════════
+console.log('\n=== 6. 运动中不收敛窗口 ===');
 {
   const pages = Array.from({ length: 10 }, (_, i) => makePage(i, { strokes: strokes(i) }));
   const r = makeReader(pages, { motion: true });
   ok('前提：运动判据为真', motionActive.call(r) === true);
   r._dr_preload_near_annotation_layers(5, 1);
-  ok('运动中照样预加载前方页', !!pages[6].tile_renderer && !!pages[7].tile_renderer);
-  ok('运动中预加载的骨架同样不栅格化',
+  ok('运动中不建骨架（不等停稳就不该碰布局）',
+    pages[6].tile_renderer === null && pages[7].tile_renderer === null);
+  eq('运动中预加载集合为空', r._dr_annotation_preload_set.size, 0);
+  eq('运动中签名作废（停稳后同一窗口必须重跑）', r._dr_preload_sig, null);
+
+  // 停稳：同一窗口立刻补齐
+  r._dr_renders_paused = () => false;
+  r._dr_preload_near_annotation_layers(5, 1);
+  ok('停稳后同一窗口补齐骨架', !!pages[6].tile_renderer && !!pages[7].tile_renderer);
+  ok('停稳后骨架同样不栅格化',
     pages[6].tile_renderer.rebuildCount === 0 && pages[7].tile_renderer.rebuildCount === 0);
+}
+
+// ══════════ 6b. visible_only（运动中的补扫）不收敛窗口 ══════════
+console.log('\n=== 6b. visible_only 补扫不收敛 ===');
+{
+  const pages = Array.from({ length: 10 }, (_, i) => makePage(i, { strokes: strokes(i) }));
+  const r = makeReader(pages);
+  r._dr_scan_visible_only = true;
+  r._dr_preload_near_annotation_layers(5, 1);
+  ok('visible_only 扫描不建骨架',
+    pages[6].tile_renderer === null && pages[7].tile_renderer === null);
+  r._dr_scan_visible_only = false;
+  r._dr_preload_near_annotation_layers(5, 1);
+  ok('恢复全量扫描后正常预加载', !!pages[6].tile_renderer);
+}
+
+// ══════════ 6c. 开发者实验开关关闭：全部收回 ══════════
+console.log('\n=== 6c. 开发者开关关闭 ===');
+{
+  const pages = Array.from({ length: 10 }, (_, i) => makePage(i, { strokes: strokes(i) }));
+  const r = makeReader(pages);
+  r._dr_preload_near_annotation_layers(5, 1);    // 预加载 6、7
+  ok('前提：集合非空', r._dr_annotation_preload_set.size > 0);
+  // 小池里塞一条空骨架：真实池由 _dr_preload_pool_put 填充，这里只验证收回语义。
+  const pooledRenderer = { destroyed: false, destroy() { this.destroyed = true; } };
+  r._dr_preload_pool.set(9, { renderer: pooledRenderer, w: 800, h: 1132 });
+
+  window.__devAnnotationPreload = false;
+  r._dr_preload_near_annotation_layers(5, -1);
+  eq('开关关闭：预加载集合清空', r._dr_annotation_preload_set.size, 0);
+  eq('开关关闭：骨架小池清空', r._dr_preload_pool.size, 0);
+  eq('开关关闭：窗口签名复位', r._dr_preload_sig, null);
+  ok('开关关闭：页上的骨架全部摘除',
+    pages.every((p) => p.tile_renderer === null && p._dr_annotation_preloaded === false));
+  ok('开关关闭：池里的骨架已销毁', pooledRenderer.destroyed === true);
+  window.__devAnnotationPreload = true;
 }
 
 // ══════════ 7. 进入视口：复用骨架、只栅格化一次、输出等价 ══════════
@@ -371,7 +423,7 @@ console.log('\n=== 7. 复用与等价性 ===');
   const run = (withPreload) => {
     const pages = Array.from({ length: 6 }, (_, i) =>
       makePage(i, { strokes: i === 0 ? [] : strokes(i, i === 2 ? 2 : 3) }));
-    const r = makeReader(pages, { motion: true });
+    const r = makeReader(pages);
     if (withPreload) {
       r._dr_preload_near_annotation_layers(1, 1);   // 预加载 2、3
       r._dr_preload_near_annotation_layers(2, 1);   // 窗口前移：3、4
@@ -396,7 +448,7 @@ console.log('\n=== 7. 复用与等价性 ===');
     JSON.stringify(pre.filter((x) => x.cmd).map((x) => x.rebuilds)), JSON.stringify([1, 1]));
   {
     const pages = Array.from({ length: 6 }, (_, i) => makePage(i, { strokes: strokes(i) }));
-    const r = makeReader(pages, { motion: true });
+    const r = makeReader(pages);
     r._dr_preload_near_annotation_layers(1, 1);
     pages[2].is_visible = true;
     r._init_page_tiles(2);
@@ -409,7 +461,7 @@ console.log('\n=== 7. 复用与等价性 ===');
   {
     // 预加载后窗口 resize：网格尺寸不匹配 → 骨架作废、按新尺寸重建
     const pages = Array.from({ length: 6 }, (_, i) => makePage(i, { strokes: strokes(i) }));
-    const r = makeReader(pages, { motion: true });
+    const r = makeReader(pages);
     r._dr_preload_near_annotation_layers(1, 1);
     const old = pages[2].tile_renderer;
     ok('前提：页 2 已有预加载骨架', !!old);
@@ -428,7 +480,7 @@ console.log('\n=== 8. 可见页排除 ===');
 {
   const pages = Array.from({ length: 10 }, (_, i) => makePage(i, { strokes: strokes(i) }));
   pages[6].is_visible = true;
-  const r = makeReader(pages, { motion: true });
+  const r = makeReader(pages);
   r._dr_preload_near_annotation_layers(5, 1);
   ok('可见页 6 不因预加载建骨架', pages[6].tile_renderer === null);
   ok('不可见页 7 正常预加载', !!pages[7].tile_renderer);
@@ -457,8 +509,30 @@ console.log('\n=== 10. 源码接线 ===');
   const scanBody = src.slice(scanAt, src.indexOf('_dr_settle_annotation_layers() {', scanAt));
   const preloadCall = 'this._dr_preload_near_annotation_layers(';
   ok('可见性扫描调用预加载', scanBody.includes(preloadCall));
-  ok('预加载在运动中（visible_only 补扫）也执行，不挂在收尾扫描的条件上',
-    !/if \(!this\._dr_scan_visible_only\)[^\n]*_dr_preload_near_annotation_layers/.test(scanBody));
+
+  // 开关/运动闸门都在 _dr_preload_near_annotation_layers 内部（而不是调用点）：
+  // 所有入口（扫描、测试、其它补扫）自动受同一判据约束。
+  const nearAt = src.indexOf('_dr_preload_near_annotation_layers(center, dir) {');
+  ok('_dr_preload_near_annotation_layers 可定位', nearAt > 0);
+  const nearBody = src.slice(nearAt, src.indexOf('_dr_preload_pool_take(page_index, page_data) {', nearAt));
+  const devGateAt = nearBody.indexOf('window.__devAnnotationPreload !== true');
+  const spanAt = nearBody.indexOf('const span =');
+  ok('预加载先检查开发者实验开关', devGateAt >= 0);
+  ok('开关检查在任何窗口工作之前', devGateAt >= 0 && spanAt > devGateAt);
+  ok('运动期/visible_only 补扫跳过窗口收敛',
+    /if \(this\._dr_annotation_motion_active\(\) \|\| this\._dr_scan_visible_only\)/.test(nearBody));
+  const motionGateAt = nearBody.indexOf('if (this._dr_annotation_motion_active() || this._dr_scan_visible_only) {');
+  const motionBlock = motionGateAt >= 0
+    ? nearBody.slice(motionGateAt, nearBody.indexOf('}', motionGateAt))
+    : '';
+  ok('跳过时作废签名（停稳后同一窗口重跑）', motionBlock.includes('_dr_preload_sig = null;'));
+
+  const shutAt = src.indexOf('_dr_preload_shutdown() {');
+  ok('_dr_preload_shutdown 可定位', shutAt > 0);
+  const shutBody = src.slice(shutAt, src.indexOf('_preload_nearby_images(', shutAt));
+  ok('开关关闭后骨架走销毁路径', shutBody.includes('_destroy_page_tiles(i)'));
+  ok('开关关闭后小池清空', shutBody.includes('_dr_preload_pool_clear()'));
+  ok('开关关闭后不把骨架放进小池', !shutBody.includes('_dr_preload_pool_put('));
 
   const preloadAt = src.indexOf('_dr_preload_annotation_layer(page_index) {');
   ok('_dr_preload_annotation_layer 可定位', preloadAt > 0);
