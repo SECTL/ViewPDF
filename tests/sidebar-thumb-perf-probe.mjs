@@ -69,12 +69,19 @@ const CAP = Number(/const SIDEBAR_THUMB_MAX_W = (\d+)/.exec(DR)?.[1]);
 const DEFAULT_ASPECT = Number(/const SIDEBAR_ITEM_DEFAULT_ASPECT = ([\d.]+)/.exec(DR)?.[1]);
 const HD_MIN = Number(/const SIDEBAR_THUMB_HD_MIN_DPR = (\d+)/.exec(DR)?.[1]);
 const HD_MAX = Number(/const SIDEBAR_THUMB_HD_MAX_DPR = (\d+)/.exec(DR)?.[1]);
+const ITEM_MAX_H = Number(/const SIDEBAR_ITEM_MAX_H = (\d+)/.exec(DR)?.[1]);
+const MAX_DEV_PX = Number(/const SIDEBAR_THUMB_MAX_DEV_PIXELS = ([^;]+);/.exec(DR)?.[1]
+    ?.replace(/\s/g, '').split('*').reduce((a, b) => a * Number(b), 1));
 const ARCH_BYTES = Number(/const SIDEBAR_THUMB_ARCHIVE_MAX_BYTES = ([^;]+);/.exec(DR)?.[1]
     ?.replace(/\s/g, '').split('*').reduce((a, b) => a * Number(b), 1));
 const ARCH_ENTRIES = Number(/const SIDEBAR_THUMB_ARCHIVE_MAX_ENTRIES = (\d+)/.exec(DR)?.[1]);
-ok('高清/二级缓存常量可解析',
-    CAP > 0 && DEFAULT_ASPECT > 0 && HD_MIN >= 2 && HD_MAX >= HD_MIN && ARCH_BYTES > 0 && ARCH_ENTRIES > 0,
-    `cap=${CAP} hd=${HD_MIN}..${HD_MAX} arch=${ARCH_BYTES}B/${ARCH_ENTRIES}`);
+// 预取/保留半径：只留可见或紧邻的页
+const KEEP_R = Number(/const SIDEBAR_THUMB_KEEP_RADIUS = (\d+)/.exec(DR)?.[1]);
+ok('高清/二级缓存/像素预算常量可解析',
+    CAP > 0 && DEFAULT_ASPECT > 0 && HD_MIN >= 2 && HD_MAX >= HD_MIN &&
+    ITEM_MAX_H > 0 && MAX_DEV_PX > 0 && ARCH_BYTES > 0 && ARCH_ENTRIES > 0 &&
+    KEEP_R >= 1,
+    `cap=${CAP} hd=${HD_MIN}..${HD_MAX} maxH=${ITEM_MAX_H} px=${MAX_DEV_PX} arch=${ARCH_BYTES}B/${ARCH_ENTRIES} keep=${KEEP_R}`);
 
 /* ══════════ 显示宽度（CSS 只读推导，与 sharpness 同一口径） ══════════ */
 
@@ -112,7 +119,7 @@ function makeBitmap(world, w, h) {
 }
 
 /** 缩略图画布：width/height 是访问器，backing store 的每次真实（重）分配都记账 */
-function makeCanvas(world, { clientWidth = 0, cssW = null, itemWidth = 0 } = {}) {
+function makeCanvas(world, { clientWidth = 0, cssW = null, itemWidth = 0, defer_blob = false } = {}) {
     const ctx = {
         fillStyle: '', imageSmoothingEnabled: false, imageSmoothingQuality: 'low', calls: [],
         setTransform(...a) { this.calls.push(['setTransform', ...a]); },
@@ -137,6 +144,7 @@ function makeCanvas(world, { clientWidth = 0, cssW = null, itemWidth = 0 } = {})
         toBlob(cb, type, quality) {
             world.encode_count++;
             world.encode_px += canvas.width * canvas.height;
+            if (defer_blob) { canvas.pending_blob = cb; return; }
             cb(world.null_blob ? null : { tag: 'blob', size: world.blob_size });
         },
         ctx,
@@ -147,11 +155,16 @@ function makeCanvas(world, { clientWidth = 0, cssW = null, itemWidth = 0 } = {})
             w = v;
             world.canvas_bytes += w * h * 4;
             world.max_canvas_w = Math.max(world.max_canvas_w || 0, v);
+            world.max_canvas_area = Math.max(world.max_canvas_area || 0, w * h);
         },
     });
     Object.defineProperty(canvas, 'height', {
         get: () => h,
-        set: (v) => { h = v; world.canvas_bytes += w * h * 4; },
+        set: (v) => {
+            h = v;
+            world.canvas_bytes += w * h * 4;
+            world.max_canvas_area = Math.max(world.max_canvas_area || 0, w * h);
+        },
     });
     return canvas;
 }
@@ -161,11 +174,24 @@ function makeWorld({ display_dpr = 2, hd = true, archive_max = ARCH_BYTES, blob_
         display_dpr, hd, archive_max, blob_size, null_blob: false,
         render_dispatches: 0, render_px: 0,
         draw_calls: 0, draw_px: 0,
-        canvas_bytes: 0, max_canvas_w: 0,
+        canvas_bytes: 0, max_canvas_w: 0, max_canvas_area: 0,
         encode_count: 0, encode_px: 0,
         bitmap_closes: 0,
         resets: 0, src_set: 0,
         created: [], revoked: [],
+    };
+    // 图片页缩略图路径的依赖：<img> 在 src 赋值后异步触发 onload，
+    // document.createElement('canvas') 交出延迟编码的画布（便于在编码中途制造竞态）。
+    world.Image = class MockImage {
+        constructor() { this.naturalWidth = 800; this.naturalHeight = 1000; this.decoding = ''; }
+        set src(v) { this._src = v; queueMicrotask(() => this.onload?.()); }
+        get src() { return this._src; }
+    };
+    world.doc = {
+        createElement(tag) {
+            if (tag === 'canvas') return (world.last_canvas = makeCanvas(world, { defer_blob: true }));
+            return { style: {}, dataset: {}, classList: { add() {}, remove() {} } };
+        },
     };
     world.RC = {
         calc_ui_dpr: (scale = 1, cap = 2) => Math.min(world.display_dpr * (scale || 1), cap),
@@ -176,15 +202,15 @@ function makeWorld({ display_dpr = 2, hd = true, archive_max = ARCH_BYTES, blob_
     return world;
 }
 
-/** 40 页文档（aspect 0.7），默认每 5 页有一张正文整页位图可复用 */
-function makeReader(world, { pages = 40, cache_max = 30, bitmaps_every = 5 } = {}) {
+/** 40 页文档（默认 aspect 0.7），默认每 5 页有一张正文整页位图可复用 */
+function makeReader(world, { pages = 40, cache_max = 30, bitmaps_every = 5, aspect = 0.7 } = {}) {
     const host = {
         available: true, calls: [],
         async ensure_document() { return true; },
         async render(pageNum, cssW, dpr, isPrerender, rotation, opts) {
             world.render_dispatches++;
             const w = Math.ceil(cssW * dpr);
-            const h = Math.ceil(cssW * dpr / 0.7);
+            const h = Math.ceil(cssW * dpr / aspect);
             world.render_px += w * h;
             host.calls.push({ pageNum, cssW, dpr, opts });
             return { bitmap: makeBitmap(world, w, h), width: w, height: h };
@@ -192,7 +218,7 @@ function makeReader(world, { pages = 40, cache_max = 30, bitmaps_every = 5 } = {
     };
     const pm = {
         pages_list: Array.from({ length: pages }, (_, i) => ({
-            page_num: i + 1, render_mode: 'pdfjs', aspect_ratio: 0.7,
+            page_num: i + 1, render_mode: 'pdfjs', aspect_ratio: aspect,
             sidebar_thumbnail_loading: false, _thumb_retry: 0,
         })),
     };
@@ -235,20 +261,29 @@ function makeReader(world, { pages = 40, cache_max = 30, bitmaps_every = 5 } = {
     const scope = {
         SIDEBAR_THUMB_MAX_W: CAP,
         SIDEBAR_ITEM_DEFAULT_ASPECT: DEFAULT_ASPECT,
+        SIDEBAR_ITEM_MAX_H: ITEM_MAX_H,
+        SIDEBAR_THUMB_MAX_DEV_PIXELS: MAX_DEV_PX,
         SIDEBAR_THUMB_HD_MIN_DPR: HD_MIN,
         SIDEBAR_THUMB_HD_MAX_DPR: HD_MAX,
         SIDEBAR_THUMB_ARCHIVE_MAX_BYTES: ARCH_BYTES,
         SIDEBAR_THUMB_ARCHIVE_MAX_ENTRIES: ARCH_ENTRIES,
+        SIDEBAR_THUMB_KEEP_RADIUS: KEEP_R,
         URL: world.url,
         window: world.win,
+        document: world.doc,
+        Image: world.Image,
     };
     const M = (name, params = []) => methodFromSource(name, params, scope).bind(r);
     r._bitmap_cache_borrow = methodFromSource('_bitmap_cache_borrow', ['page_index']).bind(r);
     r._sidebar_thumb_dpr = M('_sidebar_thumb_dpr');
+    r._sidebar_thumb_canvas_size = M('_sidebar_thumb_canvas_size', ['css_w', 'aspect']);
+    r._sidebar_make_image_thumb = M('_sidebar_make_image_thumb', ['page_index', 'src', 'thumb_el']);
     r._sidebar_thumb_archive = M('_sidebar_thumb_archive');
     r._sidebar_thumb_archive_has = M('_sidebar_thumb_archive_has', ['page_index']);
     r._sidebar_thumb_archive_put = M('_sidebar_thumb_archive_put', ['page_index', 'url']);
     r._sidebar_thumb_archive_take = M('_sidebar_thumb_archive_take', ['page_index']);
+    r._sidebar_thumb_keep_window = M('_sidebar_thumb_keep_window');
+    r._sidebar_thumb_archive_prune = M('_sidebar_thumb_archive_prune', ['keep']);
     r._sidebar_revoke_thumb_url = M('_sidebar_revoke_thumb_url', ['url']);
     r._sidebar_thumbnail_cache_evict = M('_sidebar_thumbnail_cache_evict');
     r._release_sidebar_thumbnail_cache = M('_release_sidebar_thumbnail_cache');
@@ -269,9 +304,9 @@ const weighted = (w) => w.render_px * WEIGHTS.render + w.draw_px * WEIGHTS.draw
 
 /* ══════════ 1. A：高清档分辨率 ══════════ */
 
-async function single_entry({ display_dpr, hd, bitmap = false }) {
+async function single_entry({ display_dpr, hd, bitmap = false, aspect }) {
     const world = makeWorld({ display_dpr, hd });
-    const r = makeReader(world, { pages: 1, bitmaps_every: bitmap ? 5 : 0 });
+    const r = makeReader(world, { pages: 1, bitmaps_every: bitmap ? 5 : 0, aspect });
     const canvas = makeCanvas(world, { clientWidth: DISPLAY_W });
     await r._load_page_sidebar_thumbnail(0, canvas);
     return { world, r, canvas };
@@ -279,7 +314,7 @@ async function single_entry({ display_dpr, hd, bitmap = false }) {
 
 console.log('=== 1. 高清档分辨率（backing / 显示宽） ===');
 {
-    for (const dpr of [1, 2, 3]) {
+    for (const dpr of [1, 2, 3, 4]) {
         const { canvas } = await single_entry({ display_dpr: dpr, hd: true });
         const want = Math.min(HD_MAX, Math.max(HD_MIN, dpr));
         ok(`显示 DPR=${dpr}：高清档 backing = 显示宽 × ${want}`,
@@ -307,6 +342,43 @@ console.log('=== 1. 高清档分辨率（backing / 显示宽） ===');
         ok('倍率跟随 ResolutionController 的显示 DPR',
             a.canvas.width > b.canvas.width, `${a.canvas.width} vs ${b.canvas.width}`);
     }
+}
+
+/* ══════════ 1b. 设备像素预算与高度夹取 ══════════ */
+
+console.log('\n=== 1b. 设备像素预算与高度夹取（DPR 4） ===');
+{
+    // DPR=2 时新旧倍率恰好相等，面积上限只有在高分屏上才量得到。
+    // A4 在 DPR4 是 1120×1600 = 1.79M，仍在预算内：分辨率不得被压低。
+    const a4 = await single_entry({ display_dpr: 4, hd: true });
+    ok('DPR=4：A4 达到显示宽 ×4（预算内不压低）',
+        a4.canvas.width === Math.ceil(DISPLAY_W * 4),
+        `backing=${a4.canvas.width} want=${Math.ceil(DISPLAY_W * 4)}`);
+
+    // 长页 aspect 0.2：不夹取时 CSS 高 1400，DPR4 就是 1120×5600 ≈ 6.2M px。
+    const long = await single_entry({ display_dpr: 4, hd: true, aspect: 0.2 });
+    ok('长页高度夹到条目上限（不再按 1400 CSS 高栅格化）',
+        long.canvas.height <= Math.ceil(ITEM_MAX_H * 4) + 1,
+        `h=${long.canvas.height} max=${Math.ceil(ITEM_MAX_H * 4)}`);
+    ok('长页画布面积不超过设备像素预算（含取整余量）',
+        long.canvas.width * long.canvas.height <= MAX_DEV_PX * 1.01,
+        `area=${long.canvas.width * long.canvas.height} budget=${MAX_DEV_PX}`);
+    ok('长页倍率仍不低于 1x（压低有下限）',
+        long.canvas.width >= DISPLAY_W, `w=${long.canvas.width} display=${DISPLAY_W}`);
+
+    // DPR=2：预算不触发，只有高度夹取生效（普通 A4 页一像素不变，见第 1 节）。
+    const long2 = await single_entry({ display_dpr: 2, hd: true, aspect: 0.2 });
+    ok('DPR=2：长页高度同样夹到条目上限',
+        long2.canvas.height === Math.ceil(ITEM_MAX_H * 2),
+        `h=${long2.canvas.height} want=${Math.ceil(ITEM_MAX_H * 2)}`);
+
+    // 极低配置：即使设置里开着高清，画布也必须恒 1x（helper 不得绕过 _sidebar_thumb_dpr）
+    const world_x = makeWorld({ display_dpr: 4, hd: true });
+    const r_x = makeReader(world_x, { pages: 1 });
+    r_x._extreme_low_spec = true;
+    const c_x = makeCanvas(world_x, { clientWidth: DISPLAY_W });
+    await r_x._load_page_sidebar_thumbnail(0, c_x);
+    ok('极低配置：高清档被压回 1x', c_x.width === DISPLAY_W, `backing=${c_x.width}`);
 }
 
 /* ══════════ 2. 画质：平滑质量 / 装入框等价 ══════════ */
@@ -385,8 +457,8 @@ const CACHE_MAX = TIER_CACHE_MAX.length === 3 ? TIER_CACHE_MAX[1] : 30;
 const SESSION = [];
 for (let s = 0; s < 7; s++) SESSION.push(...(s % 2 === 0 ? range(0, 39) : range(39, 0)));
 
-async function run_session(archive_max) {
-    const world = makeWorld({ archive_max });
+async function run_session(archive_max, display_dpr = 2) {
+    const world = makeWorld({ archive_max, display_dpr });
     const r = makeReader(world, { cache_max: CACHE_MAX });
     for (const i of SESSION) {
         const canvas = makeCanvas(world, { clientWidth: DISPLAY_W });
@@ -450,6 +522,21 @@ console.log(`  台账 优化后: render=${optimized.world.render_dispatches}  dr
     ok('会话的 LRU 上限是 balanced 档真实值', CACHE_MAX > 0 && CACHE_MAX <= 30, `cache_max=${CACHE_MAX}`);
 }
 
+{
+    // DPR 2 时新旧倍率相等，分辨率/面积上限的提升只能在 DPR4 会话里量到。
+    const baseline4 = await run_session(0, 4);
+    const optimized4 = await run_session(ARCH_BYTES, 4);
+    ok('DPR=4 会话：加权工作量仍 ≤ 基线的 50%',
+        optimized4.score <= baseline4.score * 0.5,
+        `optimized=${Math.round(optimized4.score)} baseline=${Math.round(baseline4.score)} ratio=${(optimized4.score / baseline4.score).toFixed(3)}`);
+    ok('DPR=4 会话：画布达到显示宽 ×4（A4 不触发预算）',
+        optimized4.world.max_canvas_w === Math.ceil(DISPLAY_W * 4),
+        `max=${optimized4.world.max_canvas_w} want=${Math.ceil(DISPLAY_W * 4)}`);
+    ok('DPR=4 会话：每张画布面积不超过设备像素预算',
+        optimized4.world.max_canvas_area <= MAX_DEV_PX * 1.01,
+        `maxArea=${optimized4.world.max_canvas_area} budget=${MAX_DEV_PX}`);
+}
+
 /* ══════════ 4. 二级缓存的字节预算 ══════════ */
 
 console.log('\n=== 4. 二级缓存预算 ===');
@@ -474,6 +561,51 @@ console.log('\n=== 4. 二级缓存预算 ===');
     r0._sidebar_thumb_archive().max_bytes = 0;
     const kept = r0._sidebar_thumb_archive_put(0, 'blob:off');
     ok('预算为 0 时不保留（基线开关语义）', kept === false && !r0._sidebar_thumb_archive_has(0));
+}
+
+/* ══════════ 4b. 极低配置关闭二级缓存 ══════════ */
+
+console.log('\n=== 4b. 极低配置的二级缓存预算 ===');
+{
+    const world = makeWorld();
+    const r = makeReader(world, { pages: 2 });
+    r._extreme_low_spec = true;
+    ok('极低配置：二级缓存预算为 0',
+        r._sidebar_thumb_archive().max_bytes === 0, `max=${r._sidebar_thumb_archive().max_bytes}`);
+    r._extreme_low_spec = false;
+    ok('退出极低配置：恢复进入前的预算',
+        r._sidebar_thumb_archive().max_bytes === ARCH_BYTES,
+        `max=${r._sidebar_thumb_archive().max_bytes}`);
+}
+
+/* ══════════ 4c. 驱逐侧的 DOM 工作只在条目仍被缓存时发生 ══════════ */
+
+console.log('\n=== 4c. 驱逐侧复位（滚动路径零查询） ===');
+{
+    const world = makeWorld();
+    const r = makeReader(world, { pages: 2 });
+    let queried = 0;
+    const doc = {
+        querySelector() { queried++; return null; },
+        createElement() {
+            return {
+                className: '', dataset: {}, setAttribute() {},
+                classList: { add() {} }, replaceWith() {},
+            };
+        },
+    };
+    r._sidebar_reset_thumb_for_reload = methodFromSource('_sidebar_reset_thumb_for_reload',
+        ['page_index'], { document: doc }).bind(r);
+    r._sidebar_reset_thumb_for_reload(0);
+    ok('条目不在缓存：不做全侧边栏查询', queried === 0, `queried=${queried}`);
+
+    let replaced = 0;
+    const thumb = { replaceWith() { replaced++; }, classList: { add() {} } };
+    const item = { dataset: { thumb_src: '1' }, querySelector: () => thumb, classList: { add() {} } };
+    r._sidebar_item_cache.set(0, item);
+    r._sidebar_reset_thumb_for_reload(0);
+    ok('条目在缓存：照常复位（占位画布替换 + 清 thumb_src）',
+        replaced === 1 && item.dataset.thumb_src === undefined, `replaced=${replaced}`);
 }
 
 /* ══════════ 5. 入队口与预取的二级缓存接线 ══════════ */
@@ -501,20 +633,170 @@ console.log('\n=== 5. 入队 / 预取接线 ===');
     const r2 = makeReader(w2, { pages: 40 });
     r2.is_open = true;
     r2.active_page_index = 5;
+    r2._dr_nav_dir = 1;
     r2._sidebar_prefetch_idle = null;
     r2._sidebar_prefetch_window = null;
     r2._schedule_sidebar_thumb_prefetch = () => {};
+    r2._sidebar_prefetch_retry = () => {};
+    r2._dr_renders_paused = () => false;
+    r2._dr_flipping_rapidly = () => false;
+    r2._dr_momentum_active = false;
+    r2._sidebar_prefetch_should_yield = methodFromSource('_sidebar_prefetch_should_yield').bind(r2);
+    r2._sidebar_thumb_item_stale = methodFromSource('_sidebar_thumb_item_stale', ['it']).bind(r2);
     r2._sidebar_thumb_enqueue = (i) => { (w2.prefetch = w2.prefetch || []).push(i); };
     r2._sidebar_thumb_archive().entries.set(4, { url: 'blob:a', bytes: 1 });
     r2._sidebar_thumb_archive().entries.set(6, { url: 'blob:b', bytes: 1 });
-    const pump = new Function('NAV_PRERENDER_DISTANCE', 'SIDEBAR_THUMB_MAX_W', 'document',
+    // 半径从源码解析（不是本地再写一份）：改常量本测试必须能红
+    const pump = new Function('SIDEBAR_THUMB_KEEP_RADIUS', 'SIDEBAR_THUMB_MAX_W', 'document',
         'return function(){\n' + extractMethod(DR, '_pump_sidebar_thumb_prefetch') + '\n};')(
-        10, CAP, { getElementById: () => null, createElement: () => ({ className: '', dataset: {} }) });
+        KEEP_R, CAP, { getElementById: () => null, createElement: () => ({ className: '', dataset: {} }) });
     pump.call(r2);
     ok('预取跳过二级缓存里已有的页',
         !(w2.prefetch || []).includes(4) && !(w2.prefetch || []).includes(6),
         JSON.stringify(w2.prefetch));
     ok('预取仍然入队没有缓存的页', (w2.prefetch || []).includes(5), JSON.stringify(w2.prefetch));
+    ok('预取窗口只有当前页 ±1（不再 ±NAV_PRERENDER_DISTANCE）',
+        [4, 5, 6].every(i => r2._sidebar_prefetch_window.has(i)) &&
+        !r2._sidebar_prefetch_window.has(15),
+        `window=${JSON.stringify([...r2._sidebar_prefetch_window])}`);
+    ok('窗口外的旧预取项立即失效（不留在队列里空等）',
+        r2._sidebar_thumb_item_stale({
+            gen: r2._sidebar_thumb_gen, page_index: 15,
+            page: r2.page_manager.pages_list[15], prefetch: true,
+        }) === true);
+    ok('窗口内的预取项仍有效',
+        r2._sidebar_thumb_item_stale({
+            gen: r2._sidebar_thumb_gen, page_index: 5,
+            page: r2.page_manager.pages_list[5], prefetch: true,
+        }) === false);
+    // 连续翻页 20 次：窗口每次重建，队列不会累积（每次最多 3 页）
+    let max_window = 0;
+    for (let c = 6; c < 26; c++) {
+        r2.active_page_index = c;
+        pump.call(r2);
+        max_window = Math.max(max_window, r2._sidebar_prefetch_window.size);
+    }
+    ok('翻页风暴中预取窗口始终有界（≤ 2×半径+1）', max_window <= 2 * KEEP_R + 1,
+        `max_window=${max_window}`);
+
+    // 预取总派发量：静止时整窗填满即停（不再自我续期）
+    const w4 = makeWorld();
+    const r4 = makeReader(w4, { pages: 40 });
+    r4.is_open = true;
+    r4.active_page_index = 5;
+    r4._dr_nav_dir = 1;
+    r4._sidebar_prefetch_idle = null;
+    r4._schedule_sidebar_thumb_prefetch = () => {};
+    r4._sidebar_prefetch_retry = () => {};
+    r4._dr_renders_paused = () => false;
+    r4._dr_flipping_rapidly = () => false;
+    r4._dr_momentum_active = false;
+    r4._sidebar_prefetch_should_yield = methodFromSource('_sidebar_prefetch_should_yield').bind(r4);
+    r4._sidebar_thumb_enqueue = (i) => {
+        r4._sidebar_thumb_queued.add(i);
+        (w4.prefetch = w4.prefetch || []).push(i);
+    };
+    for (let k = 0; k < 10; k++) pump.call(r4);
+    ok('静止预取只派发当前页 ±1（3 页）后停止',
+        JSON.stringify(w4.prefetch) === JSON.stringify([5, 6, 4]),
+        JSON.stringify(w4.prefetch));
+}
+
+/* ══════════ 5b. 预取让路：正文渲染忙时不预取 ══════════ */
+
+console.log('\n=== 5b. 预取让路于正文渲染 ===');
+{
+    const world = makeWorld();
+    const r = makeReader(world, { pages: 40 });
+    r.is_open = true;
+    r.active_page_index = 5;
+    r._dr_renders_paused = () => false;
+    r._dr_flipping_rapidly = () => false;
+    r._dr_momentum_active = false;
+    r._sidebar_prefetch_should_yield = methodFromSource('_sidebar_prefetch_should_yield').bind(r);
+
+    ok('静止且无在途渲染：不挡预取', r._sidebar_prefetch_should_yield() === false);
+    r._dr_renders_paused = () => true;
+    ok('滑动/缩放手势窗口内：预取让路', r._sidebar_prefetch_should_yield() === true);
+    r._dr_renders_paused = () => false;
+    r._dr_momentum_active = true;
+    ok('惯性期：预取让路', r._sidebar_prefetch_should_yield() === true);
+    r._dr_momentum_active = false;
+    r._dr_flipping_rapidly = () => true;
+    ok('连点翻页期：预取让路', r._sidebar_prefetch_should_yield() === true);
+    r._dr_flipping_rapidly = () => false;
+    const vis = r.page_manager.pages_list[5];
+    vis.is_visible = true;
+    vis.pdf_render_promise = Promise.resolve();
+    ok('可见页渲染在途：预取让路', r._sidebar_prefetch_should_yield() === true);
+    vis.pdf_render_promise = null;
+    ok('可见页渲染完成后恢复', r._sidebar_prefetch_should_yield() === false);
+}
+
+/* ══════════ 5c. 保留策略：只留可见/紧邻 ══════════ */
+
+console.log('\n=== 5c. 保留策略（二级缓存只留可见/紧邻） ===');
+{
+    const world = makeWorld();
+    const r = makeReader(world, { pages: 40 });
+    r.active_page_index = 20;
+    r._sidebar_rendered_range = null;
+    const arch = r._sidebar_thumb_archive();
+    for (let i = 0; i < 40; i++) {
+        const url = 'blob:keep-' + i;
+        (r._sidebar_thumb_blob_bytes ??= new Map()).set(url, 1024);
+        arch.entries.set(i, { url, bytes: 1024 });
+        arch.bytes += 1024;
+    }
+    const keep = r._sidebar_thumb_keep_window();
+    ok('保留窗口 = 当前页 ±1',
+        keep.size === 3 && [19, 20, 21].every(i => keep.has(i)) &&
+        !keep.has(18) && !keep.has(22),
+        `keep=${JSON.stringify([...keep])}`);
+    const dropped = r._sidebar_thumb_archive_prune(keep);
+    ok('预算远未用满时也按窗口裁剪（不是只有超预算才丢）',
+        dropped === 37 && arch.entries.size === 3,
+        `dropped=${dropped} left=${arch.entries.size}`);
+    ok('近处条目幸存', [19, 20, 21].every(i => arch.entries.has(i)));
+    ok('窗口外 URL 全部撤销',
+        [0, 5, 18, 22, 39].every(i => world.revoked.includes('blob:keep-' + i)) &&
+        !world.revoked.includes('blob:keep-20'),
+        JSON.stringify(world.revoked.slice(0, 5)));
+    ok('窗口外条目全部复位成待加载（不留破图）', world.resets === 37, `resets=${world.resets}`);
+    ok('字节账本同步扣减', arch.bytes === 3 * 1024, `bytes=${arch.bytes}`);
+
+    // 冷回访：窗口外的页不再命中过大的缓存，必须重新渲染
+    const cold = makeCanvas(world, { clientWidth: DISPLAY_W });
+    const renders_before = world.render_dispatches;
+    await r._load_page_sidebar_thumbnail(1, cold);
+    ok('冷回访（窗口外）重新渲染，不命中残留缓存',
+        world.render_dispatches === renders_before + 1,
+        `renders=${renders_before} -> ${world.render_dispatches}`);
+
+    // 近处回访：二级缓存命中，零渲染
+    const near = makeCanvas(world, { clientWidth: DISPLAY_W });
+    const srcs_before = world.src_set;
+    await r._load_page_sidebar_thumbnail(21, near);
+    ok('紧邻页回访命中二级缓存（零渲染、照常贴图）',
+        world.render_dispatches === renders_before + 1 && world.src_set === srcs_before + 1,
+        `renders=${world.render_dispatches} src_set=${world.src_set}`);
+
+    // 正在显示的条目（connected + 已贴图）即使在窗口外也不能撤：撤了就是破图
+    const w3 = makeWorld();
+    const r3 = makeReader(w3, { pages: 40 });
+    r3.active_page_index = 20;
+    r3._sidebar_rendered_range = null;
+    const shown = { isConnected: true, dataset: { thumb_src: '1' } };
+    r3._sidebar_item_cache.set(35, shown);
+    ok('仍在显示的条目被保留（不是投机）', r3._sidebar_thumb_keep_window().has(35));
+    shown.isConnected = false;
+    ok('条目摘除后不再保留', !r3._sidebar_thumb_keep_window().has(35));
+
+    // 侧边栏渲染窗口（虚拟列表挂载范围）同样属于「可见」
+    r3._sidebar_rendered_range = [28, 36];
+    const kw = r3._sidebar_thumb_keep_window();
+    ok('渲染窗口内的页被保留', kw.has(28) && kw.has(35) && !kw.has(27) && !kw.has(36),
+        `keep=${JSON.stringify([...kw])}`);
 }
 
 /* ══════════ 6. 字节账本只有一个出口（源码计数） ══════════ */
@@ -527,6 +809,54 @@ console.log('\n=== 6. 字节账本接线 ===');
         `create=${creates} record=${records}`);
     ok('撤销统一走 _sidebar_revoke_thumb_url（预算账本同步清）',
         /_sidebar_revoke_thumb_url\(url\) \{[\s\S]{0,200}revokeObjectURL\(url\);[\s\S]{0,100}delete\(url\);/.test(DR));
+}
+
+/* ══════════ 7. 竞态：编码期间同页被别的路径填充 ══════════ */
+
+console.log('\n=== 7. 竞态写入（复用路径） ===');
+{
+    const world = makeWorld();
+    const r = makeReader(world, { pages: 2, bitmaps_every: 5 });
+    const canvas = makeCanvas(world, { clientWidth: DISPLAY_W, defer_blob: true });
+    const p = r._sidebar_apply_page_bitmap_thumb(0, canvas);
+    // 编码还没完成：worker 路径/入队口先为同页填了更新的 URL
+    r._sidebar_thumbnail_cache.set(0, 'blob:newer');
+    canvas.pending_blob({ tag: 'blob', size: 4096 });
+    const handled = await p;
+    ok('竞态：不覆盖更新的缓存',
+        handled === true && r._sidebar_thumbnail_cache.get(0) === 'blob:newer',
+        `handled=${handled} cache=${r._sidebar_thumbnail_cache.get(0)}`);
+    ok('竞态：落后的 URL 被撤销（不泄漏）',
+        world.created.length === 1 && world.revoked.includes(world.created[0]),
+        `created=${JSON.stringify(world.created)} revoked=${JSON.stringify(world.revoked)}`);
+    ok('竞态：字节账本同步清掉',
+        !r._sidebar_thumb_blob_bytes?.has(world.created[0]),
+        `ledger=${JSON.stringify([...(r._sidebar_thumb_blob_bytes || new Map()).keys()])}`);
+    ok('竞态：条目贴的是更新的 URL', canvas.src === 'blob:newer', `src=${canvas.src}`);
+}
+
+console.log('\n=== 7b. 竞态写入（图片页缩略图路径） ===');
+{
+    const world = makeWorld();
+    const r = makeReader(world, { pages: 2 });
+    const thumb = makeCanvas(world, { clientWidth: DISPLAY_W });
+    const p = r._sidebar_make_image_thumb(0, 'file:///scan.png', thumb);
+    // 等 <img> onload 的微任务链走到 toBlob（延迟编码）
+    for (let k = 0; k < 8 && !world.last_canvas?.pending_blob; k++) await Promise.resolve();
+    ok('前置：图片页缩略图已进入编码阶段', !!world.last_canvas?.pending_blob);
+    // 编码还没完成：worker 路径/入队口先为同页填了更新的 URL
+    r._sidebar_thumbnail_cache.set(0, 'blob:newer');
+    world.last_canvas.pending_blob({ tag: 'blob', size: 4096 });
+    const url = await p;
+    ok('图片页竞态：不覆盖更新的缓存',
+        url === 'blob:newer' && r._sidebar_thumbnail_cache.get(0) === 'blob:newer',
+        `url=${url} cache=${r._sidebar_thumbnail_cache.get(0)}`);
+    ok('图片页竞态：落后的 URL 被撤销（不泄漏）',
+        world.created.length === 1 && world.revoked.includes(world.created[0]),
+        `created=${JSON.stringify(world.created)} revoked=${JSON.stringify(world.revoked)}`);
+    ok('图片页竞态：字节账本同步清掉',
+        !r._sidebar_thumb_blob_bytes?.has(world.created[0]),
+        `ledger=${JSON.stringify([...(r._sidebar_thumb_blob_bytes || new Map()).keys()])}`);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

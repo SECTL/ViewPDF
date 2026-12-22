@@ -281,6 +281,40 @@ console.log('\n=== 5. 队列及时清理 + 离场前后缓冲 ===');
         !m2._sidebar_thumb_queue.some(it => it.page_index === 5));
 }
 
+console.log('\n=== 6. 高压：400 页滚动风暴仍单飞、有界、可作废 ===');
+{
+    const N = 400;
+    const m = mockReader(N);
+    const mk = (i) => ({ dataset: { page: String(i) }, isConnected: true });
+    const order = [];
+    for (let i = 0; i < N; i++) order.push((i * 37) % N);   // 非顺序滚动（37 与 400 互素）
+    for (const i of order) m._sidebar_thumb_enqueue(i, mk(i));
+    ok('一次滚过 400 页：队列按页去重，恰好 N-1 条（在途 1）',
+        m._sidebar_thumb_queue.length === N - 1, `queue=${m._sidebar_thumb_queue.length}`);
+    ok('风暴中仍单飞', m.maxActive === 1 && m.active === 1, `maxActive=${m.maxActive}`);
+
+    const qlen = m._sidebar_thumb_queue.length;
+    for (let i = 0; i < N; i += 7) m._sidebar_thumb_enqueue(i, mk(i));
+    ok('重复入队不增长队列（去重集合覆盖在途与排队）',
+        m._sidebar_thumb_queue.length === qlen, `${qlen} → ${m._sidebar_thumb_queue.length}`);
+
+    // 边滚边放行：每次只放一条，drain 必须始终单飞且不重复渲染同页
+    for (let k = 0; k < 50; k++) { m.releaseAll(); await tick(); await tick(); }
+    ok('50 轮放行后仍单飞', m.maxActive === 1, `maxActive=${m.maxActive}`);
+    ok('已渲染页不重复渲染', new Set(m.loads).size === m.loads.length,
+        `loads=${m.loads.length} unique=${new Set(m.loads).size}`);
+
+    // 中途关侧边栏/旋转：旧代号的整条队列作废，只有新代号项继续
+    const loadsBefore = m.loads.length;
+    m._sidebar_thumb_reset();
+    m._sidebar_thumb_enqueue(5, mk(5));
+    m.releaseAll(); await tick(); await tick();
+    ok('reset 后旧排队项不再派活，新代号项照常加载',
+        m.loads.length === loadsBefore + 1 && m.loads[m.loads.length - 1] === 5,
+        `before=${loadsBefore} after=${m.loads.length} last=${m.loads[m.loads.length - 1]}`);
+    m.releaseAll(); await tick(); await tick();
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail) {
     console.error('FAILED:\n' + failures.map(f => '  - ' + f).join('\n'));

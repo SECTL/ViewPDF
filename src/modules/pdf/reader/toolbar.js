@@ -205,7 +205,10 @@ const toolbar_methods = {
         const minimize_btn = document.getElementById('drBtnMinimize');
         if (!minimize_btn) return;
         try {
-            const result = await window.__TAURI__?.core?.invoke('settings_fetch_all');
+            // 全屏按钮下一次读的是同一份配置：共用同一个请求，启动期只发一次 IPC
+            // （字段见 _toolbar_settings_promise）。
+            const result = await (this._toolbar_settings_promise ||=
+                window.__TAURI__?.core?.invoke('settings_fetch_all'));
             if (result?.settings?.docReaderShowMinimize === false) {
                 minimize_btn.style.display = 'none';
             }
@@ -238,7 +241,9 @@ const toolbar_methods = {
     // 与 markup 未内联 display:none 一致 —— 配置读不到不该变成"按钮不见了"。
     async _update_fullscreen_btn_visibility() {
         try {
-            const result = await window.__TAURI__?.core?.invoke('settings_fetch_all');
+            // 与最小化按钮共用同一个 settings_fetch_all 请求（启动期只发一次 IPC）。
+            const result = await (this._toolbar_settings_promise ||=
+                window.__TAURI__?.core?.invoke('settings_fetch_all'));
             this._set_fullscreen_btn_visible(result?.settings?.showFullscreenButton !== false);
         } catch (_) {
             this._set_fullscreen_btn_visible(true);
@@ -392,13 +397,20 @@ const toolbar_methods = {
 
     _update_eraser_hint_position(clientX, clientY) {
         if (!this._eraser_hint) return;
-        this._eraser_hint_pending_pos = { clientX, clientY };
+        // 复用同一个坐标对象：本方法是 pointermove 的热路径（120–240Hz），
+        // 每个事件 new 一个对象、下一帧就丢，是纯 GC 压力。scratch 常驻，
+        // pending 只在「本帧待处理」期间指向它（处理后置 null，语义不变）。
+        const pos = this._eraser_hint_pos_scratch ||
+            (this._eraser_hint_pos_scratch = { clientX: 0, clientY: 0 });
+        pos.clientX = clientX;
+        pos.clientY = clientY;
+        this._eraser_hint_pending_pos = pos;
         if (this._eraser_hint_raf_id !== null) return;
 
         this._eraser_hint_raf_id = requestAnimationFrame(() => {
             this._eraser_hint_raf_id = null;
-            if (!this._eraser_hint_pending_pos) return;
-            const pos = this._eraser_hint_pending_pos;
+            const p = this._eraser_hint_pending_pos;
+            if (!p) return;
             this._eraser_hint_pending_pos = null;
 
             // ===== 读阶段：所有 DOM 读取必须在任何样式写入之前完成 =====
@@ -427,8 +439,8 @@ const toolbar_methods = {
             }
             const base = this._eraser_hint_rect_cache;
             if (!base) return;
-            const x = pos.clientX - base.left;
-            const y = pos.clientY - base.top;
+            const x = p.clientX - base.left;
+            const y = p.clientY - base.top;
 
             // ===== 写阶段：全部集中在读之后，位移走合成层 transform =====
             // left/top 保持在 show 时写下的 0；translate3d 承担逐帧位移（GPU 合成，
@@ -550,9 +562,14 @@ const toolbar_methods = {
                 if (e.key === 'Enter') { finish(true); }
             };
             document.addEventListener('keydown', on_key);
-            // 兜底：弹窗期间若元素被外部移除（阅读器关闭等），Promise 不能悬挂
+            // 兜底：弹窗期间若元素被外部移除（阅读器关闭等），Promise 不能悬挂。
+            // 阅读器关闭时同样结算：弹窗留在 body 上时这个轮询会永久持有
+            // finish/overlay 并每 400ms 空转一次（关闭不经过本方法的任何出口）。
             const iv = setInterval(() => {
                 if (!overlay.isConnected) {
+                    clearInterval(iv);
+                    finish(false);
+                } else if (this.is_open === false) {
                     clearInterval(iv);
                     finish(false);
                 }

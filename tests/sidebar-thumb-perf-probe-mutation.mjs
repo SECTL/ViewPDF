@@ -66,7 +66,7 @@ const M = [
     {
         label: '预取不跳过已编码的页',
         expect: '预取跳过二级缓存里已有的页',
-        from: '                if (this._sidebar_thumb_archive_has?.(i)) continue;\n',
+        from: '            if (this._sidebar_thumb_archive_has?.(i)) continue;\n',
         to: '',
     },
     {
@@ -110,6 +110,93 @@ const M = [
         expect: 'URL 留在二级缓存里时条目不复位',
         from: '            if (!this._sidebar_thumb_archive_put(oldest_key, blob_url)) {\n                this._sidebar_reset_thumb_for_reload(oldest_key);\n            }',
         to: '            this._sidebar_thumb_archive_put(oldest_key, blob_url);\n            this._sidebar_reset_thumb_for_reload(oldest_key);',
+    },
+    {
+        label: '高度不再夹到条目上限（长页画布超高）',
+        expect: '长页高度夹到条目上限',
+        from: '        const css_h = Math.max(1, Math.min(SIDEBAR_ITEM_MAX_H, Math.round(css_w / a)));',
+        to: '        const css_h = Math.max(1, Math.round(css_w / a));',
+    },
+    {
+        label: '设备像素预算不再压低倍率（长页又回到数百万像素）',
+        expect: '长页画布面积不超过设备像素预算',
+        from: '        if (px > SIDEBAR_THUMB_MAX_DEV_PIXELS) {\n            dpr = Math.max(1, dpr * Math.sqrt(SIDEBAR_THUMB_MAX_DEV_PIXELS / px));\n        }',
+        to: '        if (false) {\n            dpr = Math.max(1, dpr * Math.sqrt(SIDEBAR_THUMB_MAX_DEV_PIXELS / px));\n        }',
+    },
+    {
+        label: '极低配置仍启用二级缓存',
+        expect: '极低配置：二级缓存预算为 0',
+        from: '        if (this._extreme_low_spec === true) {\n            if (arch._normal_max_bytes === undefined) arch._normal_max_bytes = arch.max_bytes;\n            arch.max_bytes = 0;',
+        to: '        if (false) {\n            if (arch._normal_max_bytes === undefined) arch._normal_max_bytes = arch.max_bytes;\n            arch.max_bytes = 0;',
+    },
+    {
+        label: '极低配置下高清仍生效（画布绕过 dpr 入口）',
+        expect: '极低配置：高清档被压回 1x',
+        from: '        if (this._extreme_low_spec === true) return 1;',
+        to: '        if (this._extreme_low_spec === true) return 4;',
+    },
+    {
+        label: '无条目时仍做全侧边栏查询（滚动路径上的 DOM 工作）',
+        expect: '条目不在缓存：不做全侧边栏查询',
+        from: '        const item = this._sidebar_item_cache.get(page_index);\n        if (!item) return;',
+        to: '        const item = this._sidebar_item_cache.get(page_index) || document.querySelector(`#drPageSidebar .dr-page-sidebar-item[data-page="${page_index}"]`);\n        if (!item) return;',
+    },
+    {
+        label: '竞态检查被删（覆盖更新的缓存）',
+        expect: '竞态：不覆盖更新的缓存',
+        // 带上该方法独有的尾巴（revoke + return true）：同形状的竞态检查在
+        // 图片页缩略图路径里也有一个，只锚首行会变成「出现 2 次」。
+        from: '        const raced_cached = this._sidebar_thumbnail_cache.get(page_index);\n        if (raced_cached !== undefined) {\n            this._sidebar_thumbnail_cache.delete(page_index);\n            this._sidebar_thumbnail_cache.set(page_index, raced_cached);\n            this._set_sidebar_thumbnail_src(thumb_el, page_index, raced_cached);\n            this._sidebar_revoke_thumb_url(blob_url);\n            return true;',
+        to: '        const raced_cached = undefined;\n        if (raced_cached !== undefined) {\n            this._sidebar_thumbnail_cache.delete(page_index);\n            this._sidebar_thumbnail_cache.set(page_index, raced_cached);\n            this._set_sidebar_thumbnail_src(thumb_el, page_index, raced_cached);\n            this._sidebar_revoke_thumb_url(blob_url);\n            return true;',
+    },
+    {
+        label: '竞态里不撤销落后的 URL（泄漏）',
+        expect: '竞态：落后的 URL 被撤销',
+        from: '            this._sidebar_revoke_thumb_url(blob_url);\n            return true;',
+        to: '            return true;',
+    },
+    {
+        label: '图片页缩略图的竞态检查被删（覆盖更新的缓存）',
+        expect: '图片页竞态：不覆盖更新的缓存',
+        from: '        const raced_cached = this._sidebar_thumbnail_cache.get(page_index);\n        if (raced_cached !== undefined) {\n            this._sidebar_thumbnail_cache.delete(page_index);\n            this._sidebar_thumbnail_cache.set(page_index, raced_cached);\n            this._sidebar_revoke_thumb_url(url);\n            return raced_cached;',
+        to: '        const raced_cached = undefined;\n        if (raced_cached !== undefined) {\n            this._sidebar_thumbnail_cache.delete(page_index);\n            this._sidebar_thumbnail_cache.set(page_index, raced_cached);\n            this._sidebar_revoke_thumb_url(url);\n            return raced_cached;',
+    },
+    // ===== 保留策略：只留可见/紧邻 =====
+    {
+        label: '预取窗口又放回 ±10（投机预取）',
+        expect: '预取窗口只有当前页 ±1',
+        from: 'const SIDEBAR_THUMB_KEEP_RADIUS = 1;',
+        to: 'const SIDEBAR_THUMB_KEEP_RADIUS = 10;',
+    },
+    {
+        label: '窗口外的旧预取项不再判失效',
+        expect: '窗口外的旧预取项立即失效',
+        from: '        if (it.prefetch) {\n            return !!(this._sidebar_prefetch_window &&\n                !this._sidebar_prefetch_window.has(it.page_index));\n        }',
+        to: '        if (it.prefetch) {\n            return false;\n        }',
+    },
+    {
+        label: '滑动期不再让路（只剩惯性/连点）',
+        expect: '滑动/缩放手势窗口内：预取让路',
+        from: '        if (this._dr_renders_paused()) return true;\n        if (this._dr_momentum_active === true) return true;',
+        to: '        if (this._dr_momentum_active === true) return true;',
+    },
+    {
+        label: '可见页在途渲染不再让路',
+        expect: '可见页渲染在途：预取让路',
+        from: '                if (p && p.is_visible && p.pdf_render_promise) return true;',
+        to: '                if (false) return true;',
+    },
+    {
+        label: '保留窗口裁剪被短路（投机条目永不丢）',
+        expect: '预算远未用满时也按窗口裁剪',
+        from: '            if (keep.has(page_index)) continue;',
+        to: '            if (true) continue;',
+    },
+    {
+        label: '正在显示的条目也被裁掉（破图）',
+        expect: '仍在显示的条目被保留',
+        from: '                if (item?.isConnected) keep.add(i);',
+        to: '                if (false) keep.add(i);',
     },
 ];
 

@@ -81,11 +81,31 @@ const M = [
         from: 'if (!content.isConnected) return;', to: '',
     },
     {
+        label: '关闭后排队的 rAF 照样重建条目（回填已释放的缓存）',
+        file: 'src/modules/pdf/document_reader.js',
+        expect: '侧边栏关闭后排队的 rAF 不再重建条目',
+        from: 'if (content.isConnected === false) return;', to: '',
+    },
+    {
         label: 'observer 又直接并发调渲染（限流被绕过 → 黑窗）',
         file: 'src/modules/pdf/document_reader.js',
         expect: 'observer 不再直接调渲染（无并发旁路）',
         from: '                    this._sidebar_thumb_enqueue(page_index, img);\n                }\n            }, {',
         to: '                    this._load_page_sidebar_thumbnail(page_index, img);\n                }\n            }, {',
+    },
+    {
+        label: '窗口变化后不再裁剪二级缓存（投机条目常驻）',
+        file: 'src/modules/pdf/document_reader.js',
+        expect: '窗口范围变化 → 重新裁剪二级缓存',
+        from: '            this._sidebar_thumb_archive_prune();\n            schedule_thumbs(!from_scroll);',
+        to: '            schedule_thumbs(!from_scroll);',
+    },
+    {
+        label: '缩略图无视空余槽位（正文占满也派发）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        expect: '正文在排队时，缩略图不抢空出来的槽位',
+        from: '        let budget = Math.min(this._thumb_max_inflight, this._max_inflight - this._inflight.size) - thumb_inflight;',
+        to: '        let budget = this._thumb_max_inflight - thumb_inflight;',
     },
 ];
 

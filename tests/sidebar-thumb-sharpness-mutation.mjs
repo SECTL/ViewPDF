@@ -76,10 +76,10 @@ const M = [
     to: "        ctx.fillStyle = '#fff';\n        // 与渲染路径同一口径：等比装入框，不裁切、不拉伸",
   },
   {
-    label: '复用路径 DPR 翻倍（像素 ×4，清晰度不靠这个换）',
+    label: '画布尺寸入口 DPR 翻倍（像素 ×4，清晰度不靠这个换）',
     expect: '加权工作量不超过基线',
-    from: '        const dpr = this._sidebar_thumb_dpr();\n        const aspect = page && page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;\n        const css_h = Math.round(css_w / aspect);',
-    to: '        const dpr = 2;\n        const aspect = page && page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;\n        const css_h = Math.round(css_w / aspect);',
+    from: '        let dpr = this._sidebar_thumb_dpr();',
+    to: '        let dpr = 2;',
   },
   {
     label: '重复绘制一遍（工作量台账翻倍）',

@@ -5,7 +5,7 @@
  * 安装到 DocumentReaderManager.prototype 上，this 语义与拆分前一致。
  */
 import { create_outline_controller } from '../outline.js';
-import { SIDEBAR_THUMB_MAX_W, SIDEBAR_ITEM_CONTENT_W, SIDEBAR_ITEM_GAP, SIDEBAR_ITEM_MIN_H, SIDEBAR_ITEM_MAX_H, SIDEBAR_ITEM_DEFAULT_ASPECT, NAV_PRERENDER_DISTANCE } from './constants.js';
+import { SIDEBAR_THUMB_MAX_W, SIDEBAR_ITEM_CONTENT_W, SIDEBAR_ITEM_GAP, SIDEBAR_ITEM_MIN_H, SIDEBAR_ITEM_MAX_H, SIDEBAR_ITEM_DEFAULT_ASPECT } from './constants.js';
 
 /**
  * 高清缩略图的倍率区间。
@@ -15,12 +15,26 @@ import { SIDEBAR_THUMB_MAX_W, SIDEBAR_ITEM_CONTENT_W, SIDEBAR_ITEM_GAP, SIDEBAR_
  *  - 显示 DPR ≤ 2 的屏幕保持原来的 2x 超采样（画质不降；DPR=2 时正好 1:1）；
  *  - DPR 3/4 的高分屏按显示密度栅格化。固定 2x 在 3x 屏上只有 2/3 密度，
  *    这正是「高清档仍然糊」的来源。
- * 上限 4 是设备像素预算：css 宽 ≤ SIDEBAR_THUMB_MAX_W(280) → 设备宽 ≤ 1120，
- * A4 面积约 1120×1586 ≈ 1.78M px，RGBA 临时画布约 7.1MB（DPR=2 时仅 1.8MB）。
+ * 上限 4 是倍率上限，面积另由 SIDEBAR_THUMB_MAX_DEV_PIXELS 兜底：
+ * css 宽 ≤ SIDEBAR_THUMB_MAX_W(280) → 设备宽 ≤ 1120，A4 面积约
+ * 1120×1586 ≈ 1.78M px，RGBA 临时画布约 7.1MB（DPR=2 时仅 1.8MB）。
  * 再高的倍率肉眼无增益，只增加栅格化与 JPEG 编码成本。
  */
 const SIDEBAR_THUMB_HD_MIN_DPR = 2;
 const SIDEBAR_THUMB_HD_MAX_DPR = 4;
+
+/**
+ * 单张缩略图的设备像素预算（宽 × 高）。
+ *
+ * 倍率上限 4 只管倍率，不管面积：长页（aspect 0.2）在 280 CSS 宽 × DPR4 时
+ * 是 1120×5600 ≈ 6.2M px（RGBA 约 24.7MB），而缩略图走的是**串行**车道，
+ * 一页的超大栅格化/编码就够让整屏缩略图排队等它。
+ *
+ * 取 2.0M 的依据：A4 在最大宽 1120、DPR4 时是 1120×1600 = 1.79M，正常页面
+ * 完全不受影响（DPR≤2 时连一半都用不到）；只有「长页 × 高倍率」这种
+ * 面积失控的组合会被压低。见 _sidebar_thumb_canvas_size。
+ */
+const SIDEBAR_THUMB_MAX_DEV_PIXELS = 2 * 1000 * 1000;
 
 /**
  * 已编码缩略图的二级缓存（archive）预算。
@@ -36,6 +50,17 @@ const SIDEBAR_THUMB_HD_MAX_DPR = 4;
  */
 const SIDEBAR_THUMB_ARCHIVE_MAX_BYTES = 8 * 1024 * 1024;
 const SIDEBAR_THUMB_ARCHIVE_MAX_ENTRIES = 240;
+
+/**
+ * 预取/保留半径：只留「可见或紧邻」的页（当前页 ±1）。
+ *
+ * 以前预取窗口是 ±NAV_PRERENDER_DISTANCE（10 屏）：文档一打开就在后台把 20 页
+ * 缩略图栅格化进缓存，即使侧边栏从未打开过。那是纯投机 —— 用户可能整场都在
+ * 看正文。现在窗口跟随当前页，方向只决定先取哪一侧；窗口外的排队项按
+ * `_sidebar_prefetch_window` 判失效，二级缓存也按同一窗口裁剪
+ * （见 `_sidebar_thumb_archive_prune`）。
+ */
+const SIDEBAR_THUMB_KEEP_RADIUS = 1;
 
 const sidebar_methods = {
     /**
@@ -349,6 +374,8 @@ const sidebar_methods = {
         this._observed_thumbs?.clear();
         this._sidebar_thumb_root = null;
         this._sidebar_last_synced_page = undefined;
+        // 侧边栏没了：保留策略退回「当前页 ±1」，渲染窗口口径作废
+        this._sidebar_rendered_range = null;
         // 关掉后继续在后台预热缩略图（下次打开即命中缓存）
         this._schedule_sidebar_thumb_prefetch();
         if (this._rotate_menu_close) {
@@ -362,8 +389,8 @@ const sidebar_methods = {
      *
      * 普通档：1x（calc_ui_dpr(1,1)，不随屏幕 DPR 翻倍）。
      * 高清档：至少「显示设备像素 1:1」，且不低于原来的 2x 超采样
-     * （倍率区间与像素预算见 SIDEBAR_THUMB_HD_* 注释）。显示 DPR 只从
-     * ResolutionController 取，本文件不自行读 devicePixelRatio。
+     * （倍率区间见 SIDEBAR_THUMB_HD_* 注释；面积上限见 _sidebar_thumb_canvas_size）。
+     * 显示 DPR 只从 ResolutionController 取，本文件不自行读 devicePixelRatio。
      * 极低配置模式（_extreme_low_spec）下恒 1x：高清档整体无效，即使设置里开着。
      *
      * 设置改动重启后生效（缓存里是本次会话的旧位图）。
@@ -380,6 +407,33 @@ const sidebar_methods = {
         }
         const rc = window.ResolutionController;
         return rc && rc.calc_ui_dpr ? rc.calc_ui_dpr(1, 1) : 1;
+    },
+
+    /**
+     * 缩略图画布尺寸（CSS 宽 + 页面比例 → 设备像素）。
+     *
+     * 所有画布尺寸计算都必须走这里（图片页、位图复用、渲染线程、主线程回退），
+     * 因为有两道上限不属于「倍率」本身：
+     *  1) 高度夹到条目上限 SIDEBAR_ITEM_MAX_H：条目高度本来就由
+     *     _sidebar_item_height_for 夹住了，画布再高只会被 CSS 裁掉，长卷轴页却要
+     *     多栅格化/编码几百万像素；
+     *  2) 设备像素预算 SIDEBAR_THUMB_MAX_DEV_PIXELS：超预算时按面积开方压低
+     *     倍率（不低于 1x），见该常量的注释。A4 在 DPR≤4 时都不会触发。
+     */
+    _sidebar_thumb_canvas_size(css_w, aspect) {
+        const a = aspect > 0 ? aspect : SIDEBAR_ITEM_DEFAULT_ASPECT;
+        const css_h = Math.max(1, Math.min(SIDEBAR_ITEM_MAX_H, Math.round(css_w / a)));
+        let dpr = this._sidebar_thumb_dpr();
+        const px = css_w * css_h * dpr * dpr;
+        if (px > SIDEBAR_THUMB_MAX_DEV_PIXELS) {
+            dpr = Math.max(1, dpr * Math.sqrt(SIDEBAR_THUMB_MAX_DEV_PIXELS / px));
+        }
+        return {
+            dpr,
+            css_h,
+            canvas_w: Math.max(1, Math.ceil(css_w * dpr)),
+            canvas_h: Math.max(1, Math.ceil(css_h * dpr)),
+        };
     },
 
     /**
@@ -472,11 +526,12 @@ const sidebar_methods = {
         let thumb_timer = null;
         // 上一次真正重建的窗口范围 + 文档代号。滚动一像素也重建整窗
         // （replaceChildren + 缩略图调度）是白白放大下面那些并发问题的元凶。
-        let last_start = -1, last_end = -1, last_gen = -1;
+        let last_start = -1, last_end = -1, last_gen = -1, last_scroll_top = -1;
         // 当前窗口内已挂到 spacer 上的条目：page_index -> element。
         // 窗口移动时只对差集做删/增，重叠部分保持不动（不重写 style.top、
         // 不重跑 _sidebar_acquire_item、不让条目缓存无谓走动）。
         let spacer = null;
+        let spacer_height = -1;
         const rendered = new Map();
 
         // 缩略图加载在滚动中先压住：每帧都发新请求会把渲染队列塞满，
@@ -497,17 +552,32 @@ const sidebar_methods = {
 
         const render_window = (from_scroll = false) => {
             render_raf = null;
+            // 侧边栏已关闭：排队的 rAF 可能在 _close_page_sidebar 之后才落地。
+            // 此时 content 已脱离文档树，继续重建窗口会重新填充刚被
+            // _release_sidebar_items 清空的条目缓存、并往游离节点上派缩略图。
+            // 用 === false 而不是 !isConnected：测试替身没有该字段。
+            if (content.isConnected === false) return;
+            // 先比滚动位置：滚动事件成串到达，rAF 合并后位置常常没变，
+            // 此时直接返回，省掉 clientHeight 的布局读与两次二分。
+            // 视口高度单独变化不会触发重算（旧实现也只在 scroll 事件里重算），
+            // 一次真实滚动必然带着新的 scrollTop 走完整路径。
+            const scroll_top = content.scrollTop;
+            if (scroll_top === last_scroll_top && this._sidebar_gen === last_gen) return;
+            last_scroll_top = scroll_top;
             const viewport_h = content.clientHeight || 480;
-            const start = Math.max(0, this._sidebar_index_at_offset(content.scrollTop) - this._sidebar_overscan);
+            const start = Math.max(0, this._sidebar_index_at_offset(scroll_top) - this._sidebar_overscan);
             const end = Math.min(
                 pages.length,
-                this._sidebar_index_at_offset(content.scrollTop + viewport_h) + 1 + this._sidebar_overscan
+                this._sidebar_index_at_offset(scroll_top + viewport_h) + 1 + this._sidebar_overscan
             );
 
             // 窗口没变就不重建：条目复用后位置/尺寸/缩略图都已就位。
             // 代号变了（旋转/换文档调过 _release_sidebar_items）必须重建，
             // 否则旧朝向的条目会一直留在屏幕上。
             if (start === last_start && end === last_end && this._sidebar_gen === last_gen) return;
+            // 渲染窗口是保留策略的「可见」口径（虚拟模式下 connected 条目即此范围）：
+            // 记下来供 _sidebar_thumb_keep_window 使用。
+            this._sidebar_rendered_range = [start, end];
             const gen_changed = this._sidebar_gen !== last_gen;
             last_start = start; last_end = end; last_gen = this._sidebar_gen;
 
@@ -515,7 +585,12 @@ const sidebar_methods = {
                 spacer = document.createElement('div');
                 spacer.className = 'dr-page-sidebar-virtual-spacer';
             }
-            spacer.style.height = `${this._sidebar_total_height}px`;
+            // 同值不重写：spacer 高度在侧边栏存续期间是常量，每次窗口滑动
+            // 都赋一次同样的字符串只会平白给样式表打脏标记。
+            if (spacer_height !== this._sidebar_total_height) {
+                spacer_height = this._sidebar_total_height;
+                spacer.style.height = `${spacer_height}px`;
+            }
 
             // 代号变化 = 旧朝向/旧文档：全部作废重建。否则只摘掉滚出窗口的。
             if (gen_changed) {
@@ -546,6 +621,9 @@ const sidebar_methods = {
             // spacer 已在树上时无需重挂（真实 DOM）。首次挂载/mock 未建模
             // parentNode 时照旧调用，保证内容容器里始终是这一个 spacer。
             if (!spacer.parentNode) content.replaceChildren(spacer);
+            // 窗口移动后：留在窗口外的已编码缩略图不再保留（保留规则见
+            // _sidebar_thumb_keep_window）。
+            this._sidebar_thumb_archive_prune();
             schedule_thumbs(!from_scroll);
         };
 
@@ -646,6 +724,12 @@ const sidebar_methods = {
         // 条目节点上画，且位图已经申请好了——黑窗的那一类竞态就发生在这里。
         this._sidebar_thumb_reset();
         this._sidebar_item_cache.clear();
+        // 度量数组是 O(页数) 的：条目都释放了就不该继续留着整份前缀和
+        // （下次打开侧边栏时 _sidebar_build_metrics 会按新文档重建）。
+        this._sidebar_offsets = null;
+        this._sidebar_heights = null;
+        this._sidebar_total_height = 0;
+        this._sidebar_rendered_range = null;
         // 旧条目全部作废：observer 的观察集合一并清空（否则它会一直持有旧节点）
         if (this._observed_thumbs) {
             for (const el of this._observed_thumbs) this._thumbnail_observer?.unobserve(el);
@@ -836,10 +920,13 @@ const sidebar_methods = {
      * 空闲时每轮最多入队 4 页；缩略图走独立车道只吃余量槽位，不抢正文渲染。
      */
     _schedule_sidebar_thumb_prefetch() {
+        // 保留策略：窗口外（既不可见也不紧邻）的已编码缩略图一律不保留。
+        // 放在最前面：无论侧边栏开没开、预取是否被让路，保留规则都要生效。
+        this._sidebar_thumb_archive_prune();
         if (!this.is_open || this._sidebar_prefetch_idle !== null) return;
-        // 连点翻页期不预取：当前页每帧都在变，预取窗口随之整批作废，而缩略图
-        // 渲染还要和正文抢渲染线程。停手后落点补扫会重新武装。
-        if (this._dr_flipping_rapidly()) return;
+        // 正文正在渲染（滑动/惯性/连点/可见页在途）：缩略图是后台优化，先让路。
+        // 让路不是永久停手：_sidebar_prefetch_retry 会在忙完后重新排队。
+        if (this._sidebar_prefetch_should_yield()) { this._sidebar_prefetch_retry(); return; }
         if (document.getElementById('drPageSidebar')) return; // 已打开：交给正常加载流程
         const run = () => {
             this._sidebar_prefetch_idle = null;
@@ -850,7 +937,44 @@ const sidebar_methods = {
             : setTimeout(run, 200);
     },
 
+    /**
+     * 正文渲染正忙时不预取缩略图。
+     *
+     * 缩略图是后台优化，而预取链的每一环都要占主线程（drawImage / JPEG 编码 /
+     * DOM 回贴）和渲染线程槽位。连续运动（拖拽/滚轮/捏合）、惯性、连点翻页都算忙；
+     * 另外只要还有可见页的渲染在途，也不插队。
+     *
+     * 此前只挡了连点翻页：滑动期间照样预取，正好与可见页的首帧争主线程。
+     * 可见页扫描放最后：运动期的前两条已经短路，静止时才做 O(页数) 的检查。
+     */
+    _sidebar_prefetch_should_yield() {
+        if (this._dr_renders_paused()) return true;
+        if (this._dr_momentum_active === true) return true;
+        if (this._dr_flipping_rapidly()) return true;
+        const pages = this.page_manager?.pages_list;
+        if (pages) {
+            for (let i = 0; i < pages.length; i++) {
+                const p = pages[i];
+                if (p && p.is_visible && p.pdf_render_promise) return true;
+            }
+        }
+        return false;
+    },
+
+    /** 让路后重新排队：忙完（或超时）再来，保证预取链不会永久断掉。 */
+    _sidebar_prefetch_retry() {
+        if (this._sidebar_prefetch_retry_timer != null) return;
+        this._sidebar_prefetch_retry_timer = setTimeout(() => {
+            this._sidebar_prefetch_retry_timer = null;
+            this._schedule_sidebar_thumb_prefetch();
+        }, 300);
+    },
+
     _cancel_sidebar_thumb_prefetch() {
+        if (this._sidebar_prefetch_retry_timer != null) {
+            clearTimeout(this._sidebar_prefetch_retry_timer);
+            this._sidebar_prefetch_retry_timer = null;
+        }
         if (this._sidebar_prefetch_idle === null) return;
         if (window.cancelIdleCallback) window.cancelIdleCallback(this._sidebar_prefetch_idle);
         else clearTimeout(this._sidebar_prefetch_idle);
@@ -860,37 +984,36 @@ const sidebar_methods = {
     _pump_sidebar_thumb_prefetch() {
         if (!this.is_open || document.getElementById('drPageSidebar')) return;
         // 后台预取只在渲染线程可用时做：没有 worker 时宁可不预取，
-        // 也不把 20 页缩略图栅格化压到主线程上（那会挤占正常操作）。
+        // 也不把缩略图栅格化压到主线程上（那会挤占正常操作）。
         if (!this._render_host?.available) return;
         const pages = this.page_manager?.pages_list || [];
         const center = this.active_page_index;
         if (center < 0 || pages.length === 0) return;
+        if (this._sidebar_prefetch_should_yield()) { this._sidebar_prefetch_retry(); return; }
 
-        // 预取窗口必须塞得进缩略图缓存，否则永远有一批页被 FIFO 淘汰后
-        // 又被下一轮重新预取：`candidates.length > 4` 恒成立 → idle 回调无限
-        // 自我续期，侧边栏关着也在持续栅格化。窗口取 cache_max/2 - 1（半宽），
-        // 保证整个窗口 ≤ cache_max - 1，全部预取完 candidates 归零。
-        const cache_max = Math.max(4, this._sidebar_thumbnail_cache_max || 30);
-        const max_d = Math.max(1, Math.min(NAV_PRERENDER_DISTANCE, Math.floor(cache_max / 2) - 1));
+        // 保留策略：只预热「一定还会被看到」的页 —— 当前页 ±1（可见或紧邻），
+        // 先取滚动方向那一侧。以前窗口是 ±NAV_PRERENDER_DISTANCE，且上限按缓存
+        // 容量放宽，等于在用户可能永远不打开侧边栏时也持续栅格化二十页。
+        // 超出窗口的排队项由 _sidebar_thumb_prune 经 _sidebar_prefetch_window 丢掉。
+        const dir = this._dr_nav_dir === -1 ? -1 : 1;
         const win = new Set();
-        for (let d = -max_d; d <= max_d; d++) {
-            const i = center + d;
-            if (i >= 0 && i < pages.length) win.add(i);
+        for (let d = 0; d <= SIDEBAR_THUMB_KEEP_RADIUS; d++) {
+            for (const side of (d === 0 ? [0] : [dir, -dir])) {
+                const i = center + side * d;
+                if (i >= 0 && i < pages.length) win.add(i);
+            }
         }
         this._sidebar_prefetch_window = win;
 
         // 由近到远收集候选：只预取 PDF 页（图片页缩略图本来就有现成 src）
         const candidates = [];
-        for (let d = 0; d <= max_d; d++) {
-            for (const i of d === 0 ? [center] : [center - d, center + d]) {
-                if (!win.has(i)) continue;
-                const page = pages[i];
-                if (!page || page.render_mode !== 'pdfjs') continue;
-                if (this._sidebar_thumbnail_cache.has(i) || this._sidebar_thumb_queued.has(i)) continue;
-                // 二级缓存里已有编码产物：预取它纯属重复栅格化
-                if (this._sidebar_thumb_archive_has?.(i)) continue;
-                candidates.push(i);
-            }
+        for (const i of win) {
+            const page = pages[i];
+            if (!page || page.render_mode !== 'pdfjs') continue;
+            if (this._sidebar_thumbnail_cache.has(i) || this._sidebar_thumb_queued.has(i)) continue;
+            // 二级缓存里已有编码产物：预取它纯属重复栅格化
+            if (this._sidebar_thumb_archive_has?.(i)) continue;
+            candidates.push(i);
         }
 
         let budget = 4;
@@ -904,8 +1027,9 @@ const sidebar_methods = {
             canvas.dataset.cssW = String(SIDEBAR_THUMB_MAX_W);
             this._sidebar_thumb_enqueue(i, canvas, true);
         }
-        // 窗口已完整塞进缓存：本窗口内没有未缓存的页时才停止续期。
-        // 仍用「> 4」是因为一轮只入队 4 页，剩余候选需要下一轮。
+        // 窗口很小（±1 最多 3 页），一轮就能全部入队；这条续期只在窗口
+        // 被调大时才需要（旧 ±NAV_PRERENDER_DISTANCE 靠它排完剩余候选）。
+        // 静止时预取链到此为止，页变了由 _update_page_indicator 重新调度。
         if (candidates.length > 4) this._schedule_sidebar_thumb_prefetch();
     },
 
@@ -918,13 +1042,10 @@ const sidebar_methods = {
         // 不再把「正文可见页」拉进来：那是正文正在栅格化的页，侧边栏缩略图
         // 跟它们抢同一个渲染线程只会拖慢首屏；其余条目由下方 IntersectionObserver
         // 按侧边栏自身视口加载（root 是 content）。
+        // 窗口里每页至多一个 thumb，所以 filter 最多命中一个元素：不需要再 sort
+        // （对 0/1 个元素 sort 恒等，比较函数里的 parseInt 纯属白算）。
         const priority_imgs = unloaded_imgs
-            .filter(img => parseInt(img.dataset.page) === this.active_page_index)
-            .sort((a, b) => {
-                const ai = parseInt(a.dataset.page);
-                const bi = parseInt(b.dataset.page);
-                return Math.abs(ai - this.active_page_index) - Math.abs(bi - this.active_page_index);
-            });
+            .filter(img => parseInt(img.dataset.page) === this.active_page_index);
 
         // 所有来源统一走 _sidebar_thumb_enqueue（单飞串行队列）。
         // 老代码这里还有一个闭包版 load_next（max_concurrent=1），但下面的
@@ -1133,7 +1254,6 @@ const sidebar_methods = {
             image.src = src;
         });
         if (!image.naturalWidth || !image.naturalHeight) return null;
-        const dpr = this._sidebar_thumb_dpr();
         // 与 PDF 缩略图同一口径：以条目实际显示宽为准，量不到（节点未上屏）才回退常量。
         // 旧代码固定用常量，一旦常量小于 CSS 拉开的宽度，浏览器就会放大整张位图。
         const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
@@ -1141,8 +1261,8 @@ const sidebar_methods = {
         const aspect = page?.aspect_ratio > 0
             ? page.aspect_ratio
             : (image.naturalWidth / image.naturalHeight) || SIDEBAR_ITEM_DEFAULT_ASPECT;
-        const canvas_w = Math.max(1, Math.ceil(css_w * dpr));
-        const canvas_h = Math.max(1, Math.ceil(Math.round(css_w / aspect) * dpr));
+        // 高度上限与设备像素预算统一在这里执行（见 _sidebar_thumb_canvas_size）
+        const { canvas_w, canvas_h } = this._sidebar_thumb_canvas_size(css_w, aspect);
         const canvas = document.createElement('canvas');
         canvas.width = canvas_w;
         canvas.height = canvas_h;
@@ -1166,6 +1286,16 @@ const sidebar_methods = {
         const url = URL.createObjectURL(blob);
         // 字节账本：二级缓存按字节设预算，编码产物的真实大小只有这里知道
         (this._sidebar_thumb_blob_bytes ??= new Map()).set(url, Number(blob.size) || 0);
+        // 编码期间同页可能已被别的路径填进缓存（worker 渲染 / 位图复用）：
+        // 不能覆盖，否则旧 URL 再无引用、只能等整体释放才撤销。
+        // 与 _sidebar_apply_page_bitmap_thumb / 渲染线程路径的 raced 检查同一口径。
+        const raced_cached = this._sidebar_thumbnail_cache.get(page_index);
+        if (raced_cached !== undefined) {
+            this._sidebar_thumbnail_cache.delete(page_index);
+            this._sidebar_thumbnail_cache.set(page_index, raced_cached);
+            this._sidebar_revoke_thumb_url(url);
+            return raced_cached;
+        }
         this._sidebar_thumbnail_cache.set(page_index, url);
         this._sidebar_thumbnail_cache_evict();
         return url;
@@ -1189,6 +1319,17 @@ const sidebar_methods = {
             return true;
         }
         if (!blob_url) return false; // 编码失败：回退渲染链路（画布内容会被覆盖）
+        // 编码期间同页已被别的路径填进缓存（worker 渲染 / 入队口命中）：不能覆盖，
+        // 否则缓存里换成后到的 URL、先前的 URL 再无人引用（要等整体释放才撤销）。
+        // 与 worker 路径的 raced 检查同一口径，区别是这里手里有一张要撤销的 URL。
+        const raced_cached = this._sidebar_thumbnail_cache.get(page_index);
+        if (raced_cached !== undefined) {
+            this._sidebar_thumbnail_cache.delete(page_index);
+            this._sidebar_thumbnail_cache.set(page_index, raced_cached);
+            this._set_sidebar_thumbnail_src(thumb_el, page_index, raced_cached);
+            this._sidebar_revoke_thumb_url(blob_url);
+            return true;
+        }
         this._sidebar_thumbnail_cache.set(page_index, blob_url);
         this._sidebar_thumbnail_cache_evict();
         this._set_sidebar_thumbnail_src(thumb_el, page_index, blob_url);
@@ -1215,11 +1356,9 @@ const sidebar_methods = {
         const page = this.page_manager.pages_list[page_index];
         const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
             Math.round(thumb_el.clientWidth || thumb_el.closest('.dr-page-sidebar-item')?.clientWidth || Number(thumb_el.dataset.cssW) || SIDEBAR_THUMB_MAX_W)));
-        const dpr = this._sidebar_thumb_dpr();
         const aspect = page && page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
-        const css_h = Math.round(css_w / aspect);
-        const canvas_w = Math.ceil(css_w * dpr);
-        const canvas_h = Math.ceil(css_h * dpr);
+        // 高度上限与设备像素预算统一在这里执行（见 _sidebar_thumb_canvas_size）
+        const { canvas_w, canvas_h } = this._sidebar_thumb_canvas_size(css_w, aspect);
         // 不放大：源位图必须覆盖目标画布，否则缩略图比矢量渲染更糊。
         if (!(bitmap.width >= canvas_w) || !(bitmap.height >= canvas_h)) return null;
         thumb_el.width = canvas_w;
@@ -1283,7 +1422,10 @@ const sidebar_methods = {
                 try {
                     const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
                         Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || Number(canvas.dataset.cssW) || SIDEBAR_THUMB_MAX_W)));
-                    const dpr = this._sidebar_thumb_dpr();
+                    const aspect = page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
+                    // 尺寸/倍率统一算：高度夹到条目上限，并按设备像素预算压低倍率。
+                    // 派发给 worker 的必须是压低后的 dpr，否则栅格化本身仍然超额。
+                    const { dpr, canvas_w, canvas_h } = this._sidebar_thumb_canvas_size(css_w, aspect);
                     // coalesce_key：缩略图是独立消费方，不能与正文共用按页合流记录
                     // （共用时它会取消正文可见页的在途渲染，而那个取消无人重试 → 空白）。
                     // lane:'thumb' 让它进宿主的缩略图专用车道（只吃余量槽位），
@@ -1303,13 +1445,8 @@ const sidebar_methods = {
                         this._set_sidebar_thumbnail_src(canvas, page_index, raced_cached);
                         return;
                     }
-                    // 降分辨率：普通档 1x（calc_ui_dpr(1,1)，不随屏幕 DPR 翻倍，那是
-                    // 4 倍像素）；高清档按显示密度栅格化（见 _sidebar_thumb_dpr）。
-                    // 框的比例跟页面自身宽高比一致，显示由 CSS 放大。
-                    const aspect = page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
-                    const css_h = Math.round(css_w / aspect);
-                    const canvas_w = Math.ceil(css_w * dpr);
-                    const canvas_h = Math.ceil(css_h * dpr);
+                    // 倍率与画布尺寸已由上面的 _sidebar_thumb_canvas_size 定好
+                    // （普通档 1x；高清档按显示密度，受设备像素预算约束）。
                     canvas.width = canvas_w;
                     canvas.height = canvas_h;
                     canvas.style.width = '100%';
@@ -1376,14 +1513,12 @@ const sidebar_methods = {
             const rot = this._page_view_rot(pdf_page);
             const base_viewport = pdf_page.getViewport({ scale: 1, rotation: rot });
             // 与渲染线程路径同口径：宽封顶 + 页面自身比例 + 普通 1x / 高清按显示密度
-            // （见 _sidebar_thumb_dpr 与模块顶部常量）
+            // （见 _sidebar_thumb_canvas_size）
             const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
                 Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || Number(canvas.dataset.cssW) || SIDEBAR_THUMB_MAX_W)));
             const aspect = page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
-            const css_h = Math.round(css_w / aspect);
-            const dpr = this._sidebar_thumb_dpr();
-            const canvas_w = Math.ceil(css_w * dpr);
-            const canvas_h = Math.ceil(css_h * dpr);
+            // 高度上限与设备像素预算统一在这里执行
+            const { canvas_w, canvas_h } = this._sidebar_thumb_canvas_size(css_w, aspect);
             const page_scale = Math.min(canvas_w / base_viewport.width, canvas_h / base_viewport.height);
             const viewport = pdf_page.getViewport({ scale: page_scale, rotation: rot });
             const offset_x = Math.round((canvas_w - viewport.width) / 2);
@@ -1527,7 +1662,18 @@ const sidebar_methods = {
                 max_entries: SIDEBAR_THUMB_ARCHIVE_MAX_ENTRIES,
             };
         }
-        return this._sidebar_thumb_archive_store;
+        // 极低配置模式：二级缓存整体关闭（内存第一）。不能只在创建时快照一次：
+        // apply_perf_tier 可在缓存已建立之后运行时切档，所以每次取用时同步。
+        // 退出该模式时恢复进入前的预算（探针/用户可能调过，不写死回常量）。
+        const arch = this._sidebar_thumb_archive_store;
+        if (this._extreme_low_spec === true) {
+            if (arch._normal_max_bytes === undefined) arch._normal_max_bytes = arch.max_bytes;
+            arch.max_bytes = 0;
+        } else if (arch._normal_max_bytes !== undefined) {
+            arch.max_bytes = arch._normal_max_bytes;
+            delete arch._normal_max_bytes;
+        }
+        return arch;
     },
 
     _sidebar_thumb_archive_has(page_index) {
@@ -1581,6 +1727,68 @@ const sidebar_methods = {
         return hit.url;
     },
 
+    /**
+     * 保留窗口：只留「一定还会被看到」的页。
+     *  - 当前页 ±1：可见或紧邻（SIDEBAR_THUMB_KEEP_RADIUS）；
+     *  - 侧边栏渲染窗口：虚拟列表当前挂载的范围，用户正看着；
+     *  - 已挂在 DOM 上的条目：编码产物正在被它引用，撤掉只会在可见时闪白。
+     *
+     * 其余一律视为投机保留。返回 null = 没有可判断的文档（调用方跳过裁剪）。
+     */
+    _sidebar_thumb_keep_window() {
+        const total = this.page_manager?.pages_list?.length || 0;
+        if (total <= 0) return null;
+        const keep = new Set();
+        const center = this.active_page_index;
+        if (center >= 0) {
+            for (let i = center - SIDEBAR_THUMB_KEEP_RADIUS; i <= center + SIDEBAR_THUMB_KEEP_RADIUS; i++) {
+                if (i >= 0 && i < total) keep.add(i);
+            }
+        }
+        const range = this._sidebar_rendered_range;
+        if (range) {
+            for (let i = Math.max(0, range[0]); i < Math.min(total, range[1]); i++) keep.add(i);
+        }
+        const items = this._sidebar_item_cache;
+        if (items) {
+            // 已挂在 DOM 上的条目不撤：它可能正显示着这张缩略图（撤 URL 再复位
+            // 就是一次可见的闪白），而且这份编码产物本来就在它的引用之下。
+            for (const [i, item] of items) {
+                if (item?.isConnected) keep.add(i);
+            }
+        }
+        return keep;
+    },
+
+    /**
+     * 二级缓存保留策略：只留可见/紧邻的页（见 `_sidebar_thumb_keep_window`）。
+     *
+     * 二级缓存的存在理由是「刚滚过的一屏滚回来时不用重栅格化」，不是无限期
+     * 记住整份文档。此前它只有字节预算（8MB / 240 条），滚过的每一页都可能
+     * 被留着，冷回访反而命中一份过大的缓存、把真实工作量藏起来。
+     * 窗口外的条目：撤销 URL；若仍有条目缓存里的 DOM 引用它，复位成待加载。
+     *
+     * 不主动初始化二级缓存存储：从未用过就没什么可裁的。
+     * @returns {number} 本次丢弃的条目数
+     */
+    _sidebar_thumb_archive_prune(keep = null) {
+        const arch = this._sidebar_thumb_archive_store;
+        if (!arch || arch.entries.size === 0) return 0;
+        keep = keep || this._sidebar_thumb_keep_window();
+        if (!keep) return 0;
+        let dropped = 0;
+        for (const [page_index, hit] of arch.entries) {
+            if (keep.has(page_index)) continue;
+            arch.entries.delete(page_index);
+            arch.bytes -= hit.bytes;
+            this._sidebar_revoke_thumb_url(hit.url);
+            // URL 真没了：仍引用它的条目必须复位成待加载，否则是破图。
+            this._sidebar_reset_thumb_for_reload(page_index);
+            dropped++;
+        }
+        return dropped;
+    },
+
     /** LRU 驱逐：超出上限时把最久未用的缩略图移交二级缓存（装不下才撤销） */
     _sidebar_thumbnail_cache_evict() {
         while (this._sidebar_thumbnail_cache.size > this._sidebar_thumbnail_cache_max) {
@@ -1607,10 +1815,10 @@ const sidebar_methods = {
      * 滚走的节点等滚回来再加载。
      */
     _sidebar_reset_thumb_for_reload(page_index) {
-        let item = this._sidebar_item_cache.get(page_index);
-        if (!item && typeof document !== 'undefined') {
-            item = document.querySelector(`#drPageSidebar .dr-page-sidebar-item[data-page="${page_index}"]`);
-        }
+        // 条目缓存是屏幕上条目的唯一来源（建项必入缓存，虚拟窗口每次复用都刷新）。
+        // 不在缓存里 = 没有任何节点引用这个 URL：驱逐发生在滚动路径的 rAF 里，
+        // 不该为此再做一次全侧边栏 querySelector + DOM 替换。
+        const item = this._sidebar_item_cache.get(page_index);
         if (!item) return;
         delete item.dataset.thumb_src;
         const thumb = item.querySelector?.('.dr-page-sidebar-thumb');

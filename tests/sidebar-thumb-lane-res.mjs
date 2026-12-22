@@ -137,16 +137,23 @@ console.log('\n=== 5. 降分辨率 ===');
     const worker_path = split_at > 0 ? thumb.slice(0, split_at) : thumb;
     const fallback_path = split_at > 0 ? thumb.slice(split_at) : '';
     ok('渲染线程路径走独立车道', /lane: 'thumb'/.test(worker_path));
-    ok('渲染线程路径的倍率统一走 _sidebar_thumb_dpr',
-        /const dpr = this\._sidebar_thumb_dpr\(\)/.test(worker_path) &&
+    ok('渲染线程路径的倍率与尺寸统一走 _sidebar_thumb_canvas_size',
+        /const \{ dpr, canvas_w, canvas_h \} = this\._sidebar_thumb_canvas_size\(css_w, aspect\)/.test(worker_path) &&
         /worker_host\.render\(\s*page\.page_num, css_w, dpr,/.test(worker_path));
     ok('缩略图不再用 16:9 框', !/css_w \* 9 \/ 16/.test(worker_path));
-    ok('渲染线程路径的框比例跟页面宽高比',
+    ok('渲染线程路径的框比例跟页面宽高比（高度由统一入口夹取）',
         /const aspect = page\.aspect_ratio > 0 \? page\.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;/.test(worker_path) &&
-        /css_h = Math\.round\(css_w \/ aspect\)/.test(worker_path));
-    ok('回退主线程路径同样走统一倍率', /const dpr = this\._sidebar_thumb_dpr\(\)/.test(fallback_path));
+        !/css_h = Math\.round\(css_w \/ aspect\)/.test(worker_path));
+    ok('回退主线程路径同样走统一尺寸入口',
+        /const \{ canvas_w, canvas_h \} = this\._sidebar_thumb_canvas_size\(css_w, aspect\)/.test(fallback_path));
     const helper = extract(DR, '_sidebar_thumb_dpr');
     ok('默认仍 1x（不按屏幕 DPR 翻倍）', /calc_ui_dpr\(1, 1\)/.test(helper));
+    // 尺寸入口必须同时执行两道上限：条目高度夹取 + 设备像素预算
+    const size_helper = extract(DR, '_sidebar_thumb_canvas_size');
+    ok('画布尺寸受条目高度上限与设备像素预算约束',
+        /Math\.min\(SIDEBAR_ITEM_MAX_H, Math\.round\(css_w \/ a\)\)/.test(size_helper) &&
+        /px > SIDEBAR_THUMB_MAX_DEV_PIXELS/.test(size_helper) &&
+        /Math\.sqrt\(SIDEBAR_THUMB_MAX_DEV_PIXELS \/ px\)/.test(size_helper));
     // 高清档 = 至少「设备像素 1:1」且不低于旧的 2x 超采样：显示 DPR 只能来自
     // ResolutionController，固定写死 2 会在 3x 屏上又退回 2/3 密度。
     ok('「缩略图高清」按显示 DPR 取倍率（不低于 2x 超采样）',
@@ -156,9 +163,9 @@ console.log('\n=== 5. 降分辨率 ===');
         /SIDEBAR_THUMB_HD_MAX_DPR/.test(helper) &&
         !/sidebarThumbHighRes === true\) return 2/.test(helper));
     ok('回退路径也封顶宽度', /Math\.min\(SIDEBAR_THUMB_MAX_W/.test(fallback_path));
-    ok('回退路径的框比例同样跟页面宽高比',
+    ok('回退路径的框比例同样跟页面宽高比（高度由统一入口夹取）',
         /const aspect = page\.aspect_ratio > 0 \? page\.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;/.test(fallback_path) &&
-        /css_h = Math\.round\(css_w \/ aspect\)/.test(fallback_path));
+        !/css_h = Math\.round\(css_w \/ aspect\)/.test(fallback_path));
     ok('整个文件里没有给缩略图用 2 档 DPR', !/calc_ui_dpr\(1, 2\)/.test(thumb));
     ok('渲染线程路径封顶宽度', /Math\.min\(SIDEBAR_THUMB_MAX_W/.test(worker_path));
 }

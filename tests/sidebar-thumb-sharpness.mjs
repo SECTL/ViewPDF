@@ -59,7 +59,13 @@ function methodFromSource(name, params = [], scope = {}) {
 
 const CAP = Number(/const SIDEBAR_THUMB_MAX_W = (\d+)/.exec(DR)?.[1]);
 const DEFAULT_ASPECT = Number(/const SIDEBAR_ITEM_DEFAULT_ASPECT = ([\d.]+)/.exec(DR)?.[1]);
+// 尺寸入口执行的两道上限：条目高度上限在 constants.js，设备像素预算在 sidebar.js
+// 的模块常量里（写成算式，按源码求值，改常量本身也会反映到执行断言）。
+const ITEM_MAX_H = Number(/const SIDEBAR_ITEM_MAX_H = (\d+)/.exec(DR)?.[1]);
+const DEV_PX_EXPR = /const SIDEBAR_THUMB_MAX_DEV_PIXELS = ([^;]+);/.exec(DR)?.[1];
+const DEV_PX = DEV_PX_EXPR ? Function('return ' + DEV_PX_EXPR)() : NaN;
 ok('栅格宽度上限常量可解析', CAP > 0 && DEFAULT_ASPECT > 0, `cap=${CAP} aspect=${DEFAULT_ASPECT}`);
+ok('高度上限与设备像素预算可解析', ITEM_MAX_H > 0 && DEV_PX > 0, `maxH=${ITEM_MAX_H} devPx=${DEV_PX}`);
 
 const CSS = fs.readFileSync('src/styles.css', 'utf8').replace(/\r\n/g, '\n');
 const THEME = fs.readFileSync('src/themes/theme.css', 'utf8').replace(/\r\n/g, '\n');
@@ -134,7 +140,9 @@ function makeCanvas({ clientWidth = 0, cssW = null, itemWidth = 0 } = {}) {
         clientWidth,
         classList: { add() {}, remove() {} },
         closest(sel) {
-            return sel === '.dr-page-sidebar-item' && itemWidth > 0 ? { clientWidth: itemWidth } : null;
+            return sel === '.dr-page-sidebar-item' && itemWidth > 0
+                ? { clientWidth: itemWidth, classList: { remove() {} }, setAttribute() {} }
+                : null;
         },
         getContext() { return ctx; },
         replaceWith(el) { canvas.replacedWith = el; },
@@ -189,6 +197,17 @@ function makeReader({ pages = 1, aspect = 0.7, url = makeURL(), real_render = fa
         _sidebar_thumb_enqueue() {},
     };
     r._bitmap_cache_borrow = methodFromSource('_bitmap_cache_borrow', ['page_index']).bind(r);
+    // 尺寸/倍率统一入口：所有画布尺寸都经过它（高度夹取 + 设备像素预算）
+    r._sidebar_thumb_canvas_size = methodFromSource('_sidebar_thumb_canvas_size',
+        ['css_w', 'aspect'],
+        {
+            SIDEBAR_ITEM_MAX_H: ITEM_MAX_H,
+            SIDEBAR_ITEM_DEFAULT_ASPECT: DEFAULT_ASPECT,
+            SIDEBAR_THUMB_MAX_DEV_PIXELS: DEV_PX,
+        }).bind(r);
+    // 竞争分支（编码期间同页已被别的路径填进缓存）要撤销手里的 URL
+    r._sidebar_revoke_thumb_url = methodFromSource('_sidebar_revoke_thumb_url',
+        ['url'], { URL: url }).bind(r);
     r._sidebar_paint_cached_bitmap = methodFromSource('_sidebar_paint_cached_bitmap',
         ['page_index', 'thumb_el'],
         { SIDEBAR_THUMB_MAX_W: CAP, SIDEBAR_ITEM_DEFAULT_ASPECT: DEFAULT_ASPECT, URL: url }).bind(r);

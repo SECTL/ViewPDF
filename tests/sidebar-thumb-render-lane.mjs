@@ -86,6 +86,47 @@ console.log('=== 1. 合流通道 ===');
     ok('缩略图通道未被误判为失败', thErr === null);
 }
 
+/* ══════════ 1b. 缩略图车道让路于正文车道（执行型） ══════════ */
+console.log('\n=== 1b. 缩略图车道让路 ===');
+{
+    // 播放次序：正文先派发，缩略图排在其后
+    const { host, posted } = mkHost();
+    const f1 = host.render(1, 400, 2, false, 0);
+    const t1 = host.render(2, 180, 1, true, 0, { coalesce_key: 'thumb' });
+    f1.catch(() => {}); t1.catch(() => {});
+    ok('正文先派发，缩略图排在其后',
+        renders(posted).map(m => m.pageNum).join(',') === '1,2',
+        'order=' + renders(posted).map(m => m.pageNum).join(','));
+
+    // 两个在途槽位都被正文占满、正文还有排队时：空出的槽位给正文，不给缩略图
+    const h2 = mkHost();
+    const a = h2.host.render(10, 400, 2, false, 0);
+    const b = h2.host.render(11, 400, 2, false, 0);
+    const t = h2.host.render(12, 180, 1, true, 0, { coalesce_key: 'thumb' });
+    const c = h2.host.render(13, 400, 2, false, 0);
+    [a, b, t, c].forEach(p => p.catch(() => {}));
+    const [aReq, bReq] = renders(h2.posted).map(m => m.req);
+    h2.posted.length = 0;
+    h2.host._on_message({ type: 'render-done', req: aReq, bitmap: null, width: 1, height: 1, pageW: 1, pageH: 1 });
+    ok('正文在排队时，缩略图不抢空出来的槽位',
+        renders(h2.posted).some(m => m.pageNum === 13) &&
+        !renders(h2.posted).some(m => m.pageNum === 12),
+        'posted=' + JSON.stringify(renders(h2.posted).map(m => m.pageNum)));
+    h2.host._on_message({ type: 'render-done', req: bReq, bitmap: null, width: 1, height: 1, pageW: 1, pageH: 1 });
+    ok('正文车道空出来后缩略图才派发',
+        renders(h2.posted).some(m => m.pageNum === 12),
+        'posted=' + JSON.stringify(renders(h2.posted).map(m => m.pageNum)));
+
+    // 缩略图队列有界：正文占满槽位时连续入队，队列不超过 在途上限 × 2
+    const h3 = mkHost();
+    h3.host.render(20, 400, 2, false, 0).catch(() => {});
+    h3.host.render(21, 400, 2, false, 0).catch(() => {});
+    for (const p of [22, 23, 24, 25, 26]) h3.host.render(p, 180, 1, true, 0, { coalesce_key: 'thumb' }).catch(() => {});
+    ok('缩略图队列有界（上限 = 在途上限 × 2）',
+        h3.host._thumb_queue.length <= h3.host._thumb_max_inflight * 2,
+        `queued=${h3.host._thumb_queue.length} cap=${h3.host._thumb_max_inflight * 2}`);
+}
+
 /* ══════════ 2. 同通道内同页合流仍然生效 ══════════ */
 console.log('\n=== 2. 同通道合流（不能被修丢） ===');
 {
@@ -137,6 +178,8 @@ console.log('\n=== 4. 虚拟侧边栏窗口 ===');
         replaceChildren() { replaceCalls++; },
     };
     const UNIFORM_H = 128;
+    let acquireCalls = 0;
+    let pruneCalls = 0;
     const self = {
         _sidebar_overscan: 8,
         // 均匀度量：这个用例只关心「窗口范围变没变」，不关心真实页比例
@@ -147,8 +190,9 @@ console.log('\n=== 4. 虚拟侧边栏窗口 ===');
             return Math.max(0, Math.min(499, Math.floor(off / UNIFORM_H)));
         },
         _sidebar_gen: 0,
-        _sidebar_acquire_item: () => ({ style: {} }),
+        _sidebar_acquire_item: () => { acquireCalls++; return { style: {} }; },
         _sidebar_apply_cached_thumb: () => {},
+        _sidebar_thumb_archive_prune: () => { pruneCalls++; },
         _setup_page_sidebar_thumbnail_loading: () => { thumbCalls++; },
     };
     const doc = { createElement: () => ({ style: {}, className: '', appendChild() {} }) };
@@ -164,14 +208,23 @@ console.log('\n=== 4. 虚拟侧边栏窗口 ===');
     fn.call(self, content, new Array(500).fill({}), 0);
     ok('首次渲染：建窗并立即补缩略图', replaceCalls === 1 && thumbCalls === 1,
         `replace=${replaceCalls} thumb=${thumbCalls}`);
+    ok('首次渲染后按窗口裁剪二级缓存保留', pruneCalls === 1, `prune=${pruneCalls}`);
 
     content._scroll(); flushRaf();
+    ok('滚动但位置没变 → 连布局读都不做（直接返回）', replaceCalls === 1);
+    ok('位置没变 → 也不重复调度缩略图', thumbCalls === 1);
+    ok('位置没变 → 不重复裁剪二级缓存', pruneCalls === 1, `prune=${pruneCalls}`);
+
+    // 位置变了但窗口范围没变（还在 overscan 余量内）：仍不能重建
+    content.scrollTop = 10; content._scroll(); flushRaf();
     ok('滚动但窗口范围没变 → 不重建 DOM', replaceCalls === 1);
     ok('窗口没变 → 也不重复调度缩略图', thumbCalls === 1);
+    ok('窗口没变 → 不重复裁剪二级缓存', pruneCalls === 1, `prune=${pruneCalls}`);
 
     content.scrollTop = 500; content._scroll(); flushRaf();
     ok('窗口范围变化 → 重建', replaceCalls === 2);
     ok('滚动中不立即加载缩略图（先压住）', thumbCalls === 1);
+    ok('窗口范围变化 → 重新裁剪二级缓存', pruneCalls === 2, `prune=${pruneCalls}`);
     fireTimers();
     ok('滚动空闲 120ms 后才补缩略图', thumbCalls === 2);
 
@@ -181,10 +234,18 @@ console.log('\n=== 4. 虚拟侧边栏窗口 ===');
 
     content.isConnected = false;  // 侧边栏被关闭
     const thumbsBeforeClose = thumbCalls;
+    const acquiresBeforeClose = acquireCalls;
+    const prunesBeforeClose = pruneCalls;
     content.scrollTop = 900; content._scroll(); flushRaf();
     fireTimers();
     ok('侧边栏关闭后空闲定时器不再往旧节点上派活', thumbCalls === thumbsBeforeClose,
         `before=${thumbsBeforeClose} after=${thumbCalls}`);
+    ok('侧边栏关闭后排队的 rAF 不再重建条目（不回填刚释放的缓存）',
+        acquireCalls === acquiresBeforeClose,
+        `before=${acquiresBeforeClose} after=${acquireCalls}`);
+    ok('侧边栏关闭后排队的 rAF 也不再裁剪（旧窗口口径已作废）',
+        pruneCalls === prunesBeforeClose,
+        `before=${prunesBeforeClose} after=${pruneCalls}`);
 }
 
 /* ══════════ 5. 源码契约（接线类） ══════════ */

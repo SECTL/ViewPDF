@@ -21,6 +21,10 @@ import { read_reader_source_from_env } from './_reader-source.mjs';
 
 const DR = read_reader_source_from_env().replace(/\r\n/g, '\n');
 
+const ITEM_MAX_H = Number(/const SIDEBAR_ITEM_MAX_H = (\d+)/.exec(DR)?.[1]);
+const MAX_DEV_PX = Number(/const SIDEBAR_THUMB_MAX_DEV_PIXELS = ([^;]+);/.exec(DR)?.[1]
+    ?.replace(/\s/g, '').split('*').reduce((a, b) => a * Number(b), 1));
+
 let pass = 0, fail = 0;
 const failures = [];
 function ok(label, cond, extra = '') {
@@ -126,12 +130,18 @@ function makeReader({ pages = 1, url = makeURL(), real_render = false } = {}) {
         _render_page_sidebar_pdf_thumbnail: async (i, el) => { r.renderCalls.push(i); },
         _set_sidebar_thumbnail_src(el, i, src) { r.srcCalls.push({ el, i, src }); el.src = src; },
         _sidebar_thumb_dpr: () => 1,
+        _sidebar_revoke_thumb_url(u) { url.revokeObjectURL(u); },
         _get_active_folder: () => ({ pdfDoc: {} }),
         _ensure_render_host: async () => r._render_host,
         _pdf_page_cache_evict() {},
         _page_view_rot: () => 0,
     };
     r._bitmap_cache_borrow = methodFromSource('_bitmap_cache_borrow', ['page_index']).bind(r);
+    r._sidebar_thumb_canvas_size = methodFromSource('_sidebar_thumb_canvas_size', ['css_w', 'aspect'], {
+        SIDEBAR_ITEM_MAX_H: ITEM_MAX_H,
+        SIDEBAR_THUMB_MAX_DEV_PIXELS: MAX_DEV_PX,
+        SIDEBAR_ITEM_DEFAULT_ASPECT: 0.707,
+    }).bind(r);
     r._sidebar_paint_cached_bitmap = methodFromSource('_sidebar_paint_cached_bitmap',
         ['page_index', 'thumb_el'],
         { SIDEBAR_THUMB_MAX_W: 240, SIDEBAR_ITEM_DEFAULT_ASPECT: 0.707, URL: url }).bind(r);
@@ -154,6 +164,25 @@ const put = (r, i, bitmap, extra = {}) => r._page_bitmap_cache.set(i, {
 });
 
 const drawCalls = (canvas) => canvas.ctx.calls.filter(c => c[0] === 'drawImage');
+
+/** 侧边栏条目/子节点的极简 DOM 替身：只为条目缓存的 LRU 压力测试服务。 */
+function makeItemEl(tag) {
+    const el = {
+        tagName: String(tag).toUpperCase(), children: [], parentNode: null,
+        dataset: {}, style: {}, className: '', textContent: '', isConnected: true,
+        classList: {
+            _s: new Set(),
+            add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); },
+            toggle(c, on) { on ? this._s.add(c) : this._s.delete(c); },
+            contains(c) { return this._s.has(c); },
+        },
+        appendChild(c) { this.children.push(c); c.parentNode = this; return c; },
+        querySelector() { return null; },
+        contains(x) { return x === this || this.children.includes(x); },
+        setAttribute() {},
+    };
+    return el;
+}
 
 /* ══════════ 1. 只读借用访问器 ══════════ */
 console.log('=== 1. _bitmap_cache_borrow ===');
@@ -356,6 +385,52 @@ console.log('\n=== 8. 代号竞态 ===');
         r._url.created.length === 1 && r._url.revoked.includes(r._url.created[0]),
         `created=${JSON.stringify(r._url.created)} revoked=${JSON.stringify(r._url.revoked)}`);
     ok('代号变更后不再派发渲染', r.renderCalls.length === 0);
+}
+
+/* ══════════ 9. 条目缓存 LRU 上限（500 页压力） ══════════ */
+// 条目 DOM 缓存是「近期会滚回来的页」的优化，必须有硬上限，且淘汰时必须把
+// 缩略图从 IntersectionObserver 的观察集合里摘掉（集合只增不减 = 越滚越涨）。
+console.log('\n=== 9. 条目缓存 LRU 上限（500 页压力） ===');
+{
+    const r = makeReader({ pages: 500 });
+    r.page_manager.current_index = 0;
+    r._sidebar_item_cache = new Map();
+    r._sidebar_item_cache_max = 50;
+    r._observed_thumbs = new Set();
+    r._thumbnail_observer = { unobserve(el) { r._observed_thumbs.delete(el); } };
+    r._sidebar_unobserve_thumb = methodFromSource('_sidebar_unobserve_thumb', ['el']).bind(r);
+    r._sidebar_forget_thumb_observers = methodFromSource('_sidebar_forget_thumb_observers', ['item']).bind(r);
+    r._prune_sidebar_item_cache = methodFromSource('_prune_sidebar_item_cache').bind(r);
+    r._create_page_sidebar_item = methodFromSource('_create_page_sidebar_item',
+        ['page', 'index', 'current_index'],
+        { document: { createElement: (tag) => makeItemEl(tag) } }).bind(r);
+    r._sidebar_item_height_for = methodFromSource('_sidebar_item_height_for', ['page'], {
+        SIDEBAR_ITEM_CONTENT_W: 280, SIDEBAR_ITEM_DEFAULT_ASPECT: 0.70710678,
+        SIDEBAR_ITEM_MIN_H: 96, SIDEBAR_ITEM_MAX_H: 720,
+    }).bind(r);
+    r._sidebar_acquire_item = methodFromSource('_sidebar_acquire_item', ['pages', 'i']).bind(r);
+
+    const pages = r.page_manager.pages_list;
+    let max_seen = 0;
+    for (let i = 0; i < pages.length; i++) {
+        const item = r._sidebar_acquire_item(pages, i);
+        const thumb = item.children[0];   // 真实流程：建项后 thumb 交给 observer
+        thumb.isConnected = true;
+        r._observed_thumbs.add(thumb);
+        max_seen = Math.max(max_seen, r._sidebar_item_cache.size);
+    }
+    ok('滚过 500 页，条目缓存从不超过上限', max_seen <= 50, `max=${max_seen} cap=50`);
+    ok('滚完恰好填满（不是无界增长）', r._sidebar_item_cache.size === 50,
+        `size=${r._sidebar_item_cache.size}`);
+    ok('被淘汰条目的缩略图已从观察集合摘除', r._observed_thumbs.size <= 50,
+        `observed=${r._observed_thumbs.size}`);
+
+    // 真 LRU：重访一页后刷新到队尾，下一轮淘汰不会先清它
+    r._sidebar_acquire_item(pages, 480);
+    ok('重访页刷新为最近使用', [...r._sidebar_item_cache.keys()].pop() === 480);
+    for (let i = 0; i < 49; i++) r._sidebar_acquire_item(pages, i);
+    ok('LRU 语义：刚重访的页仍在缓存', r._sidebar_item_cache.has(480));
+    ok('压力下仍不超上限', r._sidebar_item_cache.size <= 50, `size=${r._sidebar_item_cache.size}`);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
