@@ -90,7 +90,9 @@ function read_number_const(name) {
 }
 const DOM_VIRTUALIZE_MIN_PAGES = read_number_const('DOM_VIRTUALIZE_MIN_PAGES');
 const BITMAP_L2_MAX_SOURCE_BYTES = read_number_const('BITMAP_L2_MAX_SOURCE_BYTES');
-const DISPLAY_CANVAS_SPILL_BYTES = read_number_const('DISPLAY_CANVAS_SPILL_BYTES');
+// 冷备的字节上限已从模块常量搬进性能档位表（display_canvas_spill_bytes），
+// 生效值就是实例字段 _display_canvas_spill_max_bytes（由 apply_perf_tier 写入），
+// 运行时读取它比在探针里重抄一份档位表更可靠。条数上限仍是模块常量。
 const DISPLAY_CANVAS_SPILL_MAX_COUNT = read_number_const('DISPLAY_CANVAS_SPILL_MAX_COUNT');
 if (!(PAGE_COUNT > DOM_VIRTUALIZE_MIN_PAGES)) throw new Error('固定文档必须大于虚拟化阈值');
 
@@ -418,6 +420,11 @@ function make_world(env, opts = {}) {
         cancelIdleCallback: (id) => env.cancelIdleCallback(id),
         matchMedia: () => ({ addEventListener() {} }),
         __experimentalTextLayer: false,
+        // 本探针考察的正是 L2 与显示画布冷备：两者都是默认关闭的开发者实验
+        // 开关，不打开的话 _bitmap_l2_capture / _spill_display_canvas 首行就短路，
+        // 相关断言全部变成永真。apply_perf_tier 据此下发档位预算。
+        __devL2BitmapCache: true,
+        __devCanvasSpill: true,
         main_invalidate_stroke_geometry_caches: () => {},
         main_fetch_visible_rect: () => ({ x: 0, y: 0, width: VIEW_W, height: VIEW_H }),
         main_render_strokes_to_context: () => {},
@@ -751,6 +758,9 @@ async function main() {
     const env = make_env();
     const w = make_world(env);
     const r = w.reader;
+    // 冷备字节上限来自性能档位表（display_canvas_spill_bytes），实例字段即生效值。
+    const spillCapBytes = r._display_canvas_spill_max_bytes;
+    ok('开发者实验开关打开后冷备有字节预算（守卫不是空转）', spillCapBytes > 0, MiB(spillCapBytes) + ' MiB');
     if (env.traceCanvas) {
         env.domLog = [];
         const realAcquire = r._acquire_display_canvas.bind(r);
@@ -1158,14 +1168,22 @@ async function main() {
     // 2026-12-18（4K 内存结构轮）：瓦片层懒分配 + 渲染线程在途字节上限之后，
     // 实测 total 353.3 → 276.1 MiB、瓦片层 78.3 → 1.0 MiB、存活画布 276.2 → 199.0 MiB。
     // 下面的数字是修复后的实测值，瓦片层这一条同时由下方「≤ 一页的 1/20」正面断言。
+    //
+    // 2026-12（严格内存策略）：热池记账字节任何时刻 ≤ 上限，没有「至少一块」例外。
+    // 4K 整页（78.3MiB）> 热池（48MiB），于是整页从热池挪进冷备：pool 82.1 → 41.0 MiB、
+    // spill 41.0 → 82.1 MiB，两者之和逐字节不变（123135488）。这不是放松：下面
+    // 另有一条断言钉住 pool+spill 合计不超过旧的合计基线。
     const PEAK_BASELINE = {
         total: 289465024, liveBitmap: 83149056, liveCanvas: 208624544,
-        l1: 82100480, l2: 0, pool: 82085248, deferred: 0, tiles: 1048576, spill: 41050240,
+        l1: 82100480, l2: 0, pool: 41050240, deferred: 0, tiles: 1048576, spill: 82085248,
     };
     for (const k of Object.keys(PEAK_BASELINE)) {
         ok(`峰值钉死[${k}]：不超过基线`, peakAt60[k] <= PEAK_BASELINE[k],
             `${peakAt60[k]} > ${PEAK_BASELINE[k]}`);
     }
+    ok('峰值钉死[pool+spill]：合计不超过基线（整页只是换了归属，没有多留）',
+        peakAt60.pool + peakAt60.spill <= 41050240 + 82085248,
+        `${peakAt60.pool + peakAt60.spill} > ${41050240 + 82085248}`);
     ok('峰值确实非零（守卫不是空转）', peakAt60.total > pageBytes * 2,
         MiB(peakAt60.total) + ' MiB');
     // 瓦片层：4K 页整网格是 78.3MiB（8×11 块），懒分配后只剩命中笔迹的块。
@@ -1212,8 +1230,8 @@ async function main() {
     {
         const spill = r._display_canvas_spill || [];
         const spillBytes = spill.reduce((n, c) => n + c.width * c.height * 4, 0);
-        ok('冷备字节不超过上限', spillBytes <= DISPLAY_CANVAS_SPILL_BYTES,
-            MiB(spillBytes) + ' > ' + MiB(DISPLAY_CANVAS_SPILL_BYTES));
+        ok('冷备字节不超过上限', spillBytes <= spillCapBytes,
+            MiB(spillBytes) + ' > ' + MiB(spillCapBytes));
         ok('冷备条数不超过上限', spill.length <= DISPLAY_CANVAS_SPILL_MAX_COUNT,
             spill.length + ' > ' + DISPLAY_CANVAS_SPILL_MAX_COUNT);
         ok('冷备确实被使用过（守卫不是空转）', meter.peak.spill > 0, MiB(meter.peak.spill) + ' MiB');
@@ -1245,36 +1263,62 @@ async function main() {
             tempBytes <= r._display_canvas_pool_max_bytes, MiB(tempBytes) + ' MiB');
     }
 
-    // 5b. 显示画布池的尺寸桶在 4K 下的命中率：整页画布必须留得住
+    // 5b. 显示画布池的尺寸桶在 4K 下的命中率
+    //
+    // 严格内存策略（2026-12）：热池记账字节任何时刻 ≤ 上限，没有「至少一块」
+    // 的例外。4K 整页（78.3MiB）> balanced 热池（48MiB）→ 热池为空；本探针
+    // 打开了开发者冷备开关，整页由冷备承接，同尺寸取用仍然零重分配。
+    // 预算内的「按面积淘汰最小者」另行用小块验证。
     {
         const savedPool = r._display_canvas_pool;
         const savedBytes = r._display_canvas_pool_bytes;
+        const savedSpill = r._display_canvas_spill;
+        const savedCap = r._display_canvas_pool_max_bytes;
         r._display_canvas_pool = [];
         r._display_canvas_pool_bytes = 0;
         const full = make_canvas(env);
         full.width = fullW;
         full.height = fullH;
         r._release_display_canvas(full);
-        eq('4K 整页释放后仍在热池（字节预算至少保留一块）', r._display_canvas_pool.length, 1);
+        eq('4K 整页超过热池上限：热池一块都不留（无「至少一块」例外）',
+            r._display_canvas_pool.length, 0);
+        ok('4K 整页被冷备承接（不是淘汰后丢弃）',
+            (r._display_canvas_spill || []).includes(full));
         const got = r._acquire_display_canvas(fullW, fullH);
-        ok('同尺寸取用命中热池（零重分配）', got === full && got.width === fullW,
+        ok('同尺寸取用命中冷备（零重分配）', got === full && got.width === fullW,
             `got=${got?.width}x${got?.height}`);
-        // 再放回整页，然后释放一块 0.5x 占位：按最小者先出，占位被淘汰、整页留下。
         r._release_display_canvas(got);
         const half = make_canvas(env);
         half.width = Math.ceil(fullW / 2);
         half.height = Math.ceil(fullH / 2);
         r._release_display_canvas(half);
-        ok('0.5x 占位释放后整页画布仍在池里（按最小者先出）',
-            r._display_canvas_pool.includes(full) && !r._display_canvas_pool.includes(half),
+        ok('0.5x 占位进热池、整页留在冷备（热池不再被整页占满）',
+            r._display_canvas_pool.includes(half) && (r._display_canvas_spill || []).includes(full),
             'pool=' + r._display_canvas_pool.map((c) => `${c.width}x${c.height}`).join(','));
-        const got2 = r._acquire_display_canvas(fullW, fullH);
-        ok('再次取整页仍命中（4K 下池不是空转）', got2 === full);
+        // 预算内仍是「淘汰最小者」而不是 FIFO：20MiB 上限下 15.3+3.8+3.8 超限，
+        // 必须丢掉两块 3.8 中的一块、留下 15.3 那块。
+        r._display_canvas_pool_max_bytes = 20 * 1024 * 1024;
+        r._display_canvas_pool = [];
+        r._display_canvas_pool_bytes = 0;
+        const med = make_canvas(env);
+        med.width = 2000; med.height = 2000;
+        const s1 = make_canvas(env);
+        s1.width = 1000; s1.height = 1000;
+        const s2 = make_canvas(env);
+        s2.width = 1000; s2.height = 1000;
+        r._release_display_canvas(med);
+        r._release_display_canvas(s1);
+        r._release_display_canvas(s2);
+        ok('预算内按面积淘汰最小者（不是先入先出丢最大的）',
+            r._display_canvas_pool.includes(med) && r._display_canvas_pool.length === 2,
+            'pool=' + r._display_canvas_pool.map((c) => `${c.width}x${c.height}`).join(','));
+        r._display_canvas_pool_max_bytes = savedCap;
         // 还原：本段自建画布全部归还
-        for (const c of [full, half]) { c.width = 0; c.height = 0; }
+        for (const c of [full, half, med, s1, s2]) { c.width = 0; c.height = 0; }
         for (const c of r._display_canvas_pool) { c.width = 0; c.height = 0; }
         r._display_canvas_pool = savedPool;
         r._display_canvas_pool_bytes = savedBytes;
+        r._display_canvas_spill = savedSpill;
     }
 
     // 6. 定点：池的数量上限路径把画布交给冷备（不丢引用、也不在热路径归还）

@@ -43,7 +43,7 @@ const M = [
         file: 'src/modules/pdf/reader/cache.js',
         from: '            this._spill_display_canvas(victim);',
         to: '',
-        expect: '峰值不随页数无界增长[liveCanvas]',
+        expect: '没有任何结构持有的游离画布',
     },
     {
         label: '显示画布池数量上限淘汰不进冷备',
@@ -62,7 +62,7 @@ const M = [
     {
         label: '临时画布池不受字节预算约束',
         file: 'src/modules/pdf/reader/cache.js',
-        from: '        if (bytes > 0 && this._canvas_pool.length < this._canvas_pool_max\n            && pooled + bytes <= max_bytes) {',
+        from: '        if (bytes > 0 && this._canvas_pool.length < max_count\n            && pooled + bytes <= max_bytes) {',
         to: '        if (bytes > 0) {',
         expect: '临时画布池 ≤ 档位字节预算',
     },
@@ -78,15 +78,15 @@ const M = [
     {
         label: '解码并发不按字节封顶（多页整页位图同时解码）',
         file: 'src/modules/pdf/reader/cache.js',
-        from: 'if (decodingBytes + decodedBytes > capBytes) return false;',
-        to: 'if (false) return false;',
+        from: '            if (decodingBytes > 0 &&\n                decodingBytes + decodedBytes > (this._bitmap_l2_max_bytes || 0)) return false;',
+        to: '            if (false) return false;',
         expect: '解码位图峰值不超过 max(一页, L2 预算)',
     },
     {
         label: '运动期不暂停 L2 编码（滑行中持续 encode）',
         file: 'src/modules/pdf/reader/cache.js',
-        from: '        if (this._bitmap_l2_encoding >= encode_cap) return;\n        if (this._dr_renders_paused() && this._dr_flip_anim_timer === null) return;',
-        to: '        if (this._bitmap_l2_encoding >= encode_cap) return;',
+        from: '        if (this._dr_renders_paused() || this._dr_flip_anim_timer !== null) return;',
+        to: '        if (false) return;',
         expect: '运动期不发起 L2 编码（不分配编码画布）',
     },
     {
@@ -106,8 +106,10 @@ const M = [
     {
         label: 'L2 不按字节预算淘汰',
         file: 'src/modules/pdf/reader/cache.js',
-        from: '        while (this._bitmap_l2_bytes > this._bitmap_l2_max_bytes && this._page_bitmap_l2.size > 0) {',
-        to: '        while (false) {',
+        // 新的 _bitmap_l2_evict 是「一次收集 + 排序 + 按序删除」：首行的提前返回
+        // 就是唯一的预算判据（循环里的 break 只是同条件的二次检查）。
+        from: '        if (this._bitmap_l2_bytes <= this._bitmap_l2_max_bytes) return;',
+        to: '        if (true) return;',
         expect: 'L2 ≤ 预算',
     },
     {
@@ -132,11 +134,11 @@ const M = [
         expect: '瓦片层峰值 ≤ 一页的 1/20',
     },
     {
-        label: '显示画布池按先进先出淘汰（整页画布被占位挤掉）',
+        label: '显示画布池按先进先出淘汰（预算内丢掉最大的那块）',
         file: 'src/modules/pdf/reader/cache.js',
         from: '            for (let i = 1; i < this._display_canvas_pool.length; i++) {',
         to: '            for (let i = 1; i < 0; i++) {',
-        expect: '0.5x 占位释放后整页画布仍在池里',
+        expect: '预算内按面积淘汰最小者',
     },
 ];
 

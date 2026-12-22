@@ -104,7 +104,8 @@ function read_number_const(name) {
     return Number(new Function('"use strict"; return (' + expr + ');')());
 }
 const DOM_VIRTUALIZE_MIN_PAGES = read_number_const('DOM_VIRTUALIZE_MIN_PAGES');
-const DISPLAY_CANVAS_SPILL_BYTES = read_number_const('DISPLAY_CANVAS_SPILL_BYTES');
+// 冷备字节上限在性能档位表里（display_canvas_spill_bytes），实例字段即生效值；
+// 条数上限仍是模块常量。
 const DISPLAY_CANVAS_SPILL_MAX_COUNT = read_number_const('DISPLAY_CANVAS_SPILL_MAX_COUNT');
 if (!(PAGE_COUNT > DOM_VIRTUALIZE_MIN_PAGES)) throw new Error('固定文档必须大于虚拟化阈值');
 
@@ -445,6 +446,11 @@ function make_world(env) {
         cancelIdleCallback: (id) => env.cancelIdleCallback(id),
         matchMedia: () => ({ addEventListener() {} }),
         __experimentalTextLayer: false,
+        // 本探针要计量的正是 L2 与显示画布冷备的结构峰值：两者都是默认关闭的
+        // 开发者实验开关，不打开的话相关结构恒为空、断言永真。档位预算由
+        // make_world 里的 apply_perf_tier 据此下发。
+        __devL2BitmapCache: true,
+        __devCanvasSpill: true,
         main_invalidate_stroke_geometry_caches: () => {},
         main_fetch_visible_rect: () => ({ x: 0, y: 0, width: VIEW_W, height: VIEW_H }),
         main_render_strokes_to_context: () => {},
@@ -804,12 +810,15 @@ async function main() {
     const env = make_env();
     const w = make_world(env);
     const r = w.reader;
+    // 冷备字节上限来自性能档位表（display_canvas_spill_bytes），实例字段即生效值。
+    const spillCapBytes = r._display_canvas_spill_max_bytes;
 
     const fullW = page_w(BASE_W, 1), fullH = page_h(BASE_W, 1);
     const pageBytes = fullW * fullH * 4;
     console.log(`L1 ${MiB(r._bitmap_cache_max_bytes)} MiB，L2 ${MiB(r._bitmap_l2_max_bytes)} MiB，` +
         `池 ${MiB(r._display_canvas_pool_max_bytes)} MiB，挂起上限 ${MiB(r._dr_deferred_cap_bytes())} MiB，` +
-        `瓦片预算 ${MiB(r._canvas_budget_bytes)} MiB，冷备 ${MiB(DISPLAY_CANVAS_SPILL_BYTES)} MiB`);
+        `瓦片预算 ${MiB(r._canvas_budget_bytes)} MiB，冷备 ${MiB(spillCapBytes)} MiB`);
+    ok('开发者实验开关打开后冷备有字节预算（守卫不是空转）', spillCapBytes > 0, MiB(spillCapBytes) + ' MiB');
 
     // 先让首屏真正渲染一页，建立基线（打开文档的那一帧）
     await r._on_page_visible(ACTIVE_PAGE);
@@ -949,8 +958,8 @@ async function main() {
         peakAt60.pool <= Math.max(r._display_canvas_pool_max_bytes, pageBytes),
         `${MiB(peakAt60.pool)} > ${MiB(Math.max(r._display_canvas_pool_max_bytes, pageBytes))} MiB`);
     ok('冷备字节峰值 ≤ 冷备字节上限',
-        peakAt60.spill <= DISPLAY_CANVAS_SPILL_BYTES,
-        `${MiB(peakAt60.spill)} > ${MiB(DISPLAY_CANVAS_SPILL_BYTES)} MiB`);
+        peakAt60.spill <= spillCapBytes,
+        `${MiB(peakAt60.spill)} > ${MiB(spillCapBytes)} MiB`);
     ok('冷备条数 ≤ 冷备条数上限',
         (r._display_canvas_spill || []).length <= DISPLAY_CANVAS_SPILL_MAX_COUNT,
         `${(r._display_canvas_spill || []).length} > ${DISPLAY_CANVAS_SPILL_MAX_COUNT}`);
