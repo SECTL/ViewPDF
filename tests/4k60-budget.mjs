@@ -504,9 +504,26 @@ check('C3 惯性 tick 方法体内没有任何 DOM 几何读取',
     !/getBoundingClientRect|offsetTop|offsetHeight|clientHeight|clientWidth|offsetWidth/.test(momentum_body));
 
 // 4.4 运动中的可见集并集必须复用 Set，不得每帧 new Set([...a, ...b])。
-check('C4 运动中可见集并集复用同一个 Set（不每帧展开数组重建）',
-    /if \(prev_visible\) for \(const i of cur_visible\) prev_visible\.add\(i\);/.test(PAGES_RENDER_SRC) &&
-    !/new Set\(\[\.\.\.prev_visible/.test(PAGES_RENDER_SRC));
+// 合并后（Beta6）的写法是 if (!prev_visible) { this._dr_prev_visible = cur_visible; }
+// else { for (const i of cur_visible) prev_visible.add(i); }，与旧的一行式
+// if (prev_visible) for (...) add(i) 语义相同：都是原地合并。判据只看这段
+// 合并代码，两种写法都接受，但该段内出现任何 new Set / 数组展开即失败。
+{
+    const merge_start = PAGES_RENDER_SRC.indexOf('const prev_visible = this._dr_prev_visible;');
+    const merge_add = merge_start >= 0
+        ? PAGES_RENDER_SRC.indexOf('prev_visible.add(i);', merge_start) : -1;
+    const merge_block = merge_add > 0
+        ? PAGES_RENDER_SRC.slice(merge_start, merge_add + 'prev_visible.add(i);'.length)
+        : '';
+    const merges_in_place =
+        /if \(!prev_visible\) \{\s*this\._dr_prev_visible = cur_visible;\s*\} else \{\s*for \(const i of cur_visible\) prev_visible\.add\(i\);/
+            .test(merge_block) ||
+        /if \(prev_visible\) for \(const i of cur_visible\) prev_visible\.add\(i\);/.test(merge_block);
+    check('C4 运动中可见集并集复用同一个 Set（不每帧展开数组重建）',
+        merges_in_place &&
+        !/new Set\(/.test(merge_block) && !/\[\.\.\.prev_visible/.test(merge_block) &&
+        !/new Set\(\[\.\.\.prev_visible/.test(PAGES_RENDER_SRC));
+}
 
 // 4.5 文字选择层：同几何只建一次，离屏即拆。
 check('C5 文字选择层按几何幂等（同页同尺寸同旋转不重建）',

@@ -22,6 +22,8 @@ const FILES = [
     'src/modules/pdf/render-worker.js',
     'src/modules/pdf/render-worker-host.js',
     'src/modules/pdf/render-lanes.js',
+    // render-worker-host.js 打开链路探针的静态 import（默认关闭时零开销）
+    'src/modules/perf/open-trace.js',
 ];
 for (const rel of FILES) {
     const to = path.join(tmpDir, rel);
@@ -46,11 +48,11 @@ const M = [
     {
         label: '整页画布完成后不归还账本',
         file: WORKER,
-        from: '                    const bitmap = canvas.transferToImageBitmap();\n'
-            + '                    // 先释放账本再入池：同一块位图不能在账本里被算两次\n'
+        // transferToImageBitmap 现在带失败回退（try/catch），锚点不能再跨过那段；
+        // 以「注释 + 释放行」定位成功路径上的唯一一次归还。
+        from: '                    // 先释放账本再入池：同一块位图不能在账本里被算两次\n'
             + '                    if (memory && admitted) { memory.release_page(admitted); admitted = 0; }',
-        to: '                    const bitmap = canvas.transferToImageBitmap();\n'
-            + '                    // 先释放账本再入池：同一块位图不能在账本里被算两次\n'
+        to: '                    // 先释放账本再入池：同一块位图不能在账本里被算两次\n'
             + '                    if (false && memory && admitted) { memory.release_page(admitted); admitted = 0; }',
         expect: '完成后在途整页账本归零',
     },

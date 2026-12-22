@@ -171,7 +171,10 @@ const M = [
     {
         label: '窗口外的旧预取项不再判失效',
         expect: '窗口外的旧预取项立即失效',
-        from: '        if (it.prefetch) {\n            return !!(this._sidebar_prefetch_window &&\n                !this._sidebar_prefetch_window.has(it.page_index));\n        }',
+        // 合并后（Beta6）写成「无窗口 或 不在窗口」两段式：无窗口 = 预取已被
+        // 手势/关闭取消，同样必须判失效。不变式不变：只有仍在窗口里的预取项
+        // 才允许留在队列里。
+        from: '        if (it.prefetch) {\n            // 无窗口 = 预取已被手势/关闭取消（见 drain 的让出点），一律视为失效\n            return !this._sidebar_prefetch_window ||\n                !this._sidebar_prefetch_window.has(it.page_index);\n        }',
         to: '        if (it.prefetch) {\n            return false;\n        }',
     },
     {

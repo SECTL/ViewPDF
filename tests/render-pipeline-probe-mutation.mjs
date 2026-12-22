@@ -368,20 +368,22 @@ const M = [
         expect: '9.47',
     },
     {
-        label: '合流已取消的在途请求被抢占段重复取消',
+        // 合流取代在途请求时必须向 worker 发 cancel：否则旧请求继续栅格化，
+        // 与新请求重复做同一份工作（9.50 数 cancel 次数）。
+        label: '合流不向 worker 取消在途旧请求',
         file: 'src/modules/pdf/render-worker-host.js',
-        from: `                if (preempt_id == null) {
-                    for (const [id, p] of this._inflight) {
-                        if (id === coalesced_inflight_id) continue;
-                        if (p.is_prerender) preempt_id = id; // Map 迭代序=插入序，取最新
-                    }
-                }`,
-        to: `                if (preempt_id == null) {
-                    for (const [id, p] of this._inflight) {
-                        if (p.is_prerender) preempt_id = id; // Map 迭代序=插入序，取最新
-                    }
-                }`,
+        from: `                    try { this._worker?.postMessage({ type: 'cancel', req: prev_id }); } catch (_) {}`,
+        to: `                    void 0;`,
         expect: '9.50',
+    },
+    {
+        // 旧请求必须当场按取消语义 reject（不等 worker 回复）：不拒绝时调用方
+        // 永远挂着，9.1 的 settle 会超时。
+        label: '合流不拒绝旧请求（调用方永久挂起）',
+        file: 'src/modules/pdf/render-worker-host.js',
+        from: `                    old.reject(_cancelled_error());`,
+        to: `                    void 0;`,
+        expect: '9.1',
     },
 
     /* ── 空闲预载 ── */

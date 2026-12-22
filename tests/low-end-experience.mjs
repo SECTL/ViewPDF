@@ -96,13 +96,16 @@ const EXTREME_LOW_SPEC = read_const(SRC, 'EXTREME_LOW_SPEC');
 const PREMOUNT_NEAR_PAGES = 5;
 const HIGH_MEMORY_PRELOAD_MULT = 3;
 const apply_tier_src = slice_method(SRC, 'apply_perf_tier');
+// 聚合纹理预算上限：apply_perf_tier 会用它对 L1/L2/显示池/瓦片四项按比例缩放，
+// 所以沙箱必须注入**源码真值**（从 constants.js 解析），不能本地重抄。
+const TEXTURE_BUDGET_CAP_BYTES = read_const(SRC, 'TEXTURE_BUDGET_CAP_BYTES');
 function make_apply_tier(win) {
     return new Function(
         'RENDER_PERF_TIERS', 'RENDER_PERF_TIER_NAMES', 'PREMOUNT_NEAR_PAGES',
-        'HIGH_MEMORY_PRELOAD_MULT', 'EXTREME_LOW_SPEC', 'window',
+        'HIGH_MEMORY_PRELOAD_MULT', 'EXTREME_LOW_SPEC', 'TEXTURE_BUDGET_CAP_BYTES', 'window',
         'return ({' + apply_tier_src + '}).apply_perf_tier;'
     )(RENDER_PERF_TIERS, RENDER_PERF_TIER_NAMES, PREMOUNT_NEAR_PAGES,
-        HIGH_MEMORY_PRELOAD_MULT, EXTREME_LOW_SPEC, win);
+        HIGH_MEMORY_PRELOAD_MULT, EXTREME_LOW_SPEC, TEXTURE_BUDGET_CAP_BYTES, win);
 }
 
 function make_tier_reader() {
@@ -191,6 +194,18 @@ make_apply_tier({ __devL2BitmapCache: true, __devCanvasSpill: true }).call(rDevO
     eq('A2d high-memory mode off by default', rLow._high_memory_mode, false);
     eq('A2e extreme-low overlay off in a plain low session', rLow._extreme_low_spec, false);
     ok('A2f premount window ≤ constant', rLow._premount_near_pages <= PREMOUNT_NEAR_PAGES);
+    // 聚合纹理上限（TEXTURE_BUDGET_CAP_BYTES）只在四项之和超过它时按比例缩放。
+    // 它必须容得下 low 档的四项，否则低端机的 L1/L2/显示池/瓦片会被整体压小，
+    // 而 A1/A2（逐项 ≤ 档位值）对此毫无察觉。
+    const low_texture_sum = RENDER_PERF_TIERS.low.bitmap_cache_bytes
+        + rLow._bitmap_l2_max_bytes
+        + RENDER_PERF_TIERS.low.display_canvas_pool_bytes
+        + RENDER_PERF_TIERS.low.canvas_budget_bytes;
+    ok('A2g aggregate texture cap does not clip the low tier',
+        TEXTURE_BUDGET_CAP_BYTES >= low_texture_sum
+        && rLow._texture_budget_total_bytes === low_texture_sum,
+        'cap=' + TEXTURE_BUDGET_CAP_BYTES + ' sum=' + low_texture_sum
+        + ' effective=' + rLow._texture_budget_total_bytes);
 }
 
 /* 声明常驻字节总账：档位字段（含 L2/冷备的默认 0） + 渲染 worker 两条车道的
@@ -277,7 +292,7 @@ function make_cache_method(name) {
 
 const CACHE_METHODS = [
     '_acquire_temp_canvas', '_sum_canvas_bytes', '_temp_canvas_pool_max_bytes', '_release_temp_canvas',
-    '_acquire_display_canvas', '_spill_display_canvas', '_release_display_canvas',
+    '_acquire_display_canvas', '_wipe_display_canvas', '_spill_display_canvas', '_release_display_canvas',
     '_bitmap_cache_get', '_bitmap_cache_peek', '_bitmap_cache_borrow', '_bitmap_cache_put',
     '_bitmap_cache_delete', '_collect_tile_bytes', '_destroy_page_tiles_strict',
     '_enforce_canvas_budget', '_bitmap_cache_evict', '_bitmap_cache_clear',
@@ -391,6 +406,12 @@ const get_base_width = make_method(SRC, '_get_page_base_width');
 const get_aspect = make_method(SRC, '_get_page_aspect');
 const flip_rapidly = make_method(SRC, '_dr_flipping_rapidly');
 const renders_paused = make_method(SRC, '_dr_renders_paused');
+// 合并后 _check_page_visibility 改为经 _refresh_stale_page_positions 刷新位置缓存
+// （虚拟化下必须真正 _compute_page_layout，运动中则延后）。C 的桩必须提供它，
+// 否则整段扫描执行不起来。
+const refresh_positions = make_method(SRC, '_refresh_stale_page_positions');
+// 合并后可见页按距视口中心由近到远驱动（当前页先拿到渲染资源）。
+const order_visible = make_method(SRC, '_order_visible_by_priority');
 
 const dvMatch = /this\._dom_virtualize = \(\) => \{([\s\S]*?)\n        \};/.exec(SRC);
 if (!dvMatch) throw new Error('C: _dom_virtualize arrow not found');
@@ -432,6 +453,9 @@ function make_scan_env(page_count, active_page) {
         },
         _compute_page_layout() { stats.layout++; },
         _apply_page_positions() {},
+        _refresh_stale_page_positions: refresh_positions,
+        _order_visible_by_priority: order_visible,
+        _dr_motion_active: () => false,
         _dr_diag_sentinel() {},
         _dr_diag() {},
         _dr_transform_changed: false,

@@ -23,6 +23,9 @@ const COPY = [
     'src/modules/pdf/render-lanes.js',
     'src/modules/pdf/render-worker-host.js',
     'src/modules/pdf/maintenance-worker-host.js',
+    // 合并后 render-worker-host.js 引入了 open-trace（../perf/open-trace.js）：
+    // 副本缺少它时整个 harness 在 import 阶段就崩，所有变异都会被误报为「没抓到」。
+    'src/modules/perf',
 ];
 for (const rel of COPY) {
     const from = path.join(ROOT, rel);
@@ -57,6 +60,13 @@ const M = [
         from: 'canvas_budget_bytes: 96 * 1024 * 1024,',
         to: 'canvas_budget_bytes: 320 * 1024 * 1024,',
         expect: 'A3 total declared',
+    },
+    {
+        label: '聚合纹理上限小于 low 档四项之和（低端机预算被整体压小）',
+        file: CONSTANTS,
+        from: 'export const TEXTURE_BUDGET_CAP_BYTES = 1024 * 1024 * 1024;',
+        to: 'export const TEXTURE_BUDGET_CAP_BYTES = 1024 * 1024;',
+        expect: 'A2g aggregate texture cap',
     },
     {
         label: '预取车道预算被放大（越过全局分摊上限）',
@@ -133,8 +143,9 @@ const M = [
     {
         label: 'L2 预算永远为 0（开关打开也不生效）',
         file: PERF,
-        from: '            && !this._extreme_low_spec) ? l2_cap : 0;',
-        to: '            && !this._extreme_low_spec) ? 0 : 0;',
+        // 合并后该项写成一行（聚合纹理上限那段也在同一方法里）。
+        from: '(l2_enabled && !this._extreme_low_spec) ? l2_cap : 0;',
+        to: '(l2_enabled && !this._extreme_low_spec) ? 0 : 0;',
         expect: 'E2b dev switches really add',
     },
 ];

@@ -705,25 +705,39 @@ async function run_coalescing_lane(lane) {
     eq(`E 合流：被取代的在途请求恰好一次 cancel（${lane}）`, count_cancels(worker, req1), 1);
     const req2 = host._by_page.get(5);
     ok(`E 合流：合流键指向最新请求（${lane}）`, req2 !== req1);
-    eq(`E 合流：新请求在旧请求确认前不派发（${lane}）`,
-        posted(worker, 'render').filter((x) => x.msg.pageNum === 5).length, 1);
-    worker.reply({ type: 'render-error', req: req1, cancelled: true });
+    // 新语义（origin/main Beta6 的「合流/取消立即释放槽位」）：旧在途请求被移出
+    // 在途表、看门狗结算、向 worker 发 cancel 之后，槽位当场让给新请求，不再等
+    // worker 的 render-error 确认。旧请求的迟到回复无人接收（位图会被显式关闭）。
+    // 仍须钉住两件事：每个被取代者恰好一次 cancel，且相同参数不重复派发。
+    eq(`E 合流：新请求立即派发（槽位即时释放，不等旧请求确认）（${lane}）`,
+        posted(worker, 'render').filter((x) => x.msg.pageNum === 5).length, 2);
+    {
+        const seq = worker.posted.map((x) => x.msg);
+        const cancel_i = seq.findIndex((m) => m.type === 'cancel' && m.req === req1);
+        const render_i = seq.findIndex((m) => m.type === 'render' && m.req === req2);
+        ok(`E 合流：cancel 先于新请求派发（${lane}）`,
+            cancel_i >= 0 && render_i >= 0 && cancel_i < render_i,
+            `cancel@${cancel_i} render@${render_i}`);
+    }
     const s1 = await settle(p1, 'coalesce-1-' + lane);
-    eq(`E 合流：被取代的请求按取消语义 settle（${lane}）`,
+    eq(`E 合流：被取代的请求按取消语义 settle（不等 worker 确认）（${lane}）`,
         s1.e?.name, 'RenderingCancelledException');
-    eq(`E 合流：取消确认后新请求才派发（${lane}）`,
+    worker.reply({ type: 'render-error', req: req1, cancelled: true });
+    eq(`E 合流：旧请求迟到确认不触发重复派发（${lane}）`,
         posted(worker, 'render').filter((x) => x.msg.pageNum === 5).length, 2);
     eq(`E 合流：同页同参数不重复派发（${lane}）`, count_duplicate_dispatches(worker), 0);
 
-    // ---- E2. 参数快速变化：在途取代恰好一次 cancel，排队取代直接拒绝 ----
+    // ---- E2. 参数快速变化：每次取代在途请求恰好一次 cancel ----
+    // 槽位立即释放后，取代总是发生在「在途」而不是「排队」：排队态只在并发上限
+    // 被别的页占满时出现，这里单页连续改参，每一条都被立即派发。
     const p3 = host.render(5, 900, 1);          // 取代在途 req2
     eq(`E 快速改参：在途取代恰好一次 cancel（${lane}）`, count_cancels(worker, req2), 1);
     const req3 = host._by_page.get(5);
-    const p4 = host.render(5, 1000, 1);         // 取代排队 req3
-    eq(`E 快速改参：排队取代不发 cancel（无可取消的任务）（${lane}）`, count_cancels(worker, req3), 0);
+    const p4 = host.render(5, 1000, 1);         // 取代在途 req3（已立即派发）
+    eq(`E 快速改参：再次取代仍恰好一次 cancel（${lane}）`, count_cancels(worker, req3), 1);
     const req4 = host._by_page.get(5);
-    const p5 = host.render(5, 1100, 1);         // 取代排队 req4
-    eq(`E 快速改参：再次排队取代仍不发 cancel（${lane}）`, count_cancels(worker, req4), 0);
+    const p5 = host.render(5, 1100, 1);         // 取代在途 req4（已立即派发）
+    eq(`E 快速改参：第三次取代仍恰好一次 cancel（${lane}）`, count_cancels(worker, req4), 1);
     eq(`E 快速改参：合流表始终只有一个键（${lane}）`, host._by_page.size, 1);
     eq(`E 快速改参：在途不超过并发上限（${lane}）`, host._inflight.size <= host._max_inflight, true);
     worker.reply({ type: 'render-error', req: req2, cancelled: true });

@@ -4,7 +4,7 @@
  * 直接实例化**真实的** PdfRenderWorkerHost（假 Worker 只记录 postMessage），
  * 逐条驱动调度并断言记账不变量。这些行为只有跑起来才看得见：
  *  - 同页合流：旧请求作废，但旧请求晚到时绝不能反过来取消新请求（seq 守卫）；
- *  - 在途合流：向 worker 发 cancel，等 render-error 后槽位才释放、新请求才派发；
+ *  - 在途合流：向 worker 发 cancel 后槽位立即释放、新请求直接派发（不等 render-error）；
  *  - 抢占：可见页到达且槽位满 → 先牺牲缩略图，再牺牲最新预渲染；
  *  - 队列上限：只按预渲染计数，被丢的请求按取消语义拒绝且清 _by_page；
  *  - 字节闸门：在途位图超上限时让出派发，但至少放行一条；
@@ -237,18 +237,32 @@ const isCancelled = (s) => s.error?.name === 'RenderingCancelledException';
     eq('迟到回复后字节账本归零', h._inflight_bytes, 0);
 }
 
-// ===== 9. worker 崩溃：全部在途按取消拒绝，之后快速失败 =====
+// ===== 9. worker 崩溃：在途按结构化错误拒绝，首次崩溃有界重启而非永久禁用 =====
+// 有界重启是本分支的既定语义（AGENTS.md：每车道 60s 内两次才禁用）：
+// 一次崩溃就 available=false 会让之后每一页都回退主线程全分辨率栅格化。
 {
     const h = mkHost();
     h._max_inflight = 2;
     const a = track(h.render(1, 800, 1));
     h._on_worker_down('boom');
     await flush();
-    ok('在途请求按取消拒绝', isCancelled(a));
-    eq('宿主标记不可用', h.available, false);
+    ok('在途请求按崩溃语义拒绝（可重试）',
+        a.error?.name === 'WorkerCrashedError' && a.error?.retryable === true,
+        a.error?.name);
+    eq('首次崩溃不永久禁用（退避后按需重启）', h.available, true);
+    eq('崩溃后登记了重启等待', h._restart_not_before > 0, true);
     let err = null;
     await h.render(2, 800, 1).catch((e) => { err = e; });
-    ok('之后的新请求快速失败', err instanceof Error && !err.name.startsWith('Rendering'));
+    ok('退避期间的新请求快速失败（可重试）',
+        err instanceof Error && err.name === 'WorkerRestartingError', err?.name);
+    // 同一时间窗内第二次崩溃 → 彻底禁用（此后不再重启）。
+    h._worker = new FakeWorker();
+    h._on_worker_down('boom again');
+    await flush();
+    eq('同一窗口内第二次崩溃后禁用', h.available, false);
+    let err2 = null;
+    await h.render(3, 800, 1).catch((e) => { err2 = e; });
+    ok('禁用后新请求快速失败', err2 instanceof Error && !err2.name.startsWith('Rendering'), err2?.name);
 }
 
 // ===== 10. 渲染线程打开失败：本会话内快速失败（不再反复投递字节） =====

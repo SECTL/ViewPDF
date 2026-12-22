@@ -102,7 +102,8 @@ const MUTATIONS = [
     {
         label: '运动中可见集并集退回展开数组重建',
         file: 'src/modules/pdf/reader/pages-render.js',
-        from: '            if (prev_visible) for (const i of cur_visible) prev_visible.add(i);\n            this._dr_prev_visible = prev_visible || cur_visible;',
+        // 合并后是 if/else 两段式原地合并；变异回退成每帧展开数组重建。
+        from: '            if (!prev_visible) {\n                this._dr_prev_visible = cur_visible;\n            } else {\n                for (const i of cur_visible) prev_visible.add(i);\n            }',
         to: '            this._dr_prev_visible = prev_visible ? new Set([...prev_visible, ...cur_visible]) : cur_visible;',
         expect: 'C4',
     },

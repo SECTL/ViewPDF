@@ -52,7 +52,7 @@ const M = [
         label: '字节闸门失效',
         expect: '第二页因字节上限让出',
         from: `            if (this._max_inflight_bytes > 0 && this._inflight.size > 0 &&
-                this._inflight_bytes + (item.est_bytes || 0) > this._max_inflight_bytes) {
+                this._byte_gate_blocked(item.est_bytes)) {
                 break;
             }`,
         to: `            if (false) {
@@ -74,7 +74,7 @@ const M = [
     },
     {
         label: 'worker 崩溃不拒绝在途请求',
-        expect: '在途请求按取消拒绝',
+        expect: '在途请求按崩溃语义拒绝',
         from: `        for (const p of this._inflight.values()) p.reject(err);`,
         to: `        // mutated`,
     },
@@ -83,7 +83,8 @@ const M = [
         expect: '只投递过一次打开消息',
         from: `            console.warn('[render-worker-host] 文档投递失败，回退主线程渲染:', e);
             // 超时不钉死文档：worker 可能只是慢，下次仍可再试。
-            if (e?.name !== 'RenderTimeoutError' && gen === this._doc_generation) {
+            if (e?.name !== 'RenderTimeoutError' && e?.name !== 'WorkerTimeoutError'
+                && gen === this._doc_generation) {
                 this._open_failed_doc = pdfDoc;
             }`,
         to: `            console.warn('[render-worker-host] 文档投递失败，回退主线程渲染:', e);`,
@@ -91,21 +92,11 @@ const M = [
     {
         label: '旧 inflight 请求不释放槽位（新请求饿死）',
         expect: '新请求立即被派发（不再排队）',
-        from: `                } else if (this._inflight.has(prev_id)) {
-                    // 旧请求已派发给 worker：立即让出槽位给新请求，不要等 worker 回复。
-                    // worker 可能卡死、或正在 _get_page 阶段（cancel 会被静默丢弃），
-                    // 否则旧请求会永久占住 max_inflight 槽位，新请求无法派发，页面白屏。
-                    const old = this._inflight.get(prev_id);
+        from: `                    const old = this._inflight.get(prev_id);
                     this._inflight.delete(prev_id);
-                    this._release_inflight_bytes(old);
-                    if (this._by_page.get(old.key) === prev_id) this._by_page.delete(old.key);
-                    old.reject(_cancelled_error());
-                    try { this._worker?.postMessage({ type: 'cancel', req: prev_id }); } catch (_) {}
-                }`,
-        to: `                } else if (this._inflight.has(prev_id)) {
-                    // mutated: 旧请求保留，不释放槽位
-                    try { this._worker?.postMessage({ type: 'cancel', req: prev_id }); } catch (_) {}
-                }`,
+                    this._release_inflight_bytes(old);`,
+        to: `                    const old = this._inflight.get(prev_id);
+                    this._release_inflight_bytes(old);`,
     },
     {
         label: 'cancel_render 释放槽位后不补发排队请求',
