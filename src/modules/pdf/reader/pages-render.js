@@ -1600,8 +1600,15 @@ const pages_render_methods = {
             // _dr_flip_target 只在 _scroll_to_page 的 _dr_apply_scale 期间等于落点页。
             const wants_quick_preview = this._dr_renders_paused()
                 || this._dr_flip_target === page_index;
+            // 预览只服务「从未渲染过」的页：已经渲染过的页直接走下面的真实入口，
+            // 它要么回贴缓存位图（精确命中/旧位图先上屏），要么当场按目标 DPR
+            // 栅格化一次。再发一次 0.5x 预览只是同一页多栅格化一遍（翻页探针
+            // 实测整页栅格化 66→50、同参重复 33→20）。pdf_render_dpr 在离场
+            // 释放画布后仍保留，正是「这页曾经渲染过」的印记。
+            const prior_render = (page_data.pdf_render_dpr || 0) > 0;
             if (need_sharp &&
                 wants_quick_preview &&
+                !prior_render &&
                 !page_data.pdf_render_promise &&
                 !this._dr_has_pending_commit(page_index) &&
                 !page_data.pdf_render_css_width &&

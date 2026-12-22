@@ -1385,68 +1385,102 @@ for (const u of UNITS) {
 // 基线：由 `--print-baseline` 生成后粘贴于此，是**当前（优化后）**口径的逐项开销：
 // 总分不得超过它（防回退），OUTPUT_BASELINE 则是必须逐项相等的用户可见输出。
 // 优化前的总分另记在 PRE_OPT_TOTAL，用来证明降幅而不只是「没变差」。
-// 2026-12 重新钉死（严格内存策略 + 宽挂载窗口）：
-// 与上一版相比的增量全部是可解释的结构性成本，没有一项是「本可避免却重复」：
-//   - raster_page / raster_requested / raster_megapixel / raster_repeat：严格缓存
-//     上限会驱逐可见页与投机条目，回访只能按需重栅格化。raster_repeat_avoidable
-//     恒为 0（每次重复都发生在位图已不在缓存时）。用户的策略明确偏好按需重渲染
-//     而不是保留投机缓存，这是接受的代价。
-//   - commit_deferred / commit_drop：挂起提交在页面离场时被作废（位图转交缓存），
-//     属于新的离场复位语义。
-//   - sidebar_prefetch_pump / idle_arm：缩略图预取与 idle 调度接线新增的调用。
-//   - page_visit：±50 挂载窗口与恢复执行的 ±10 翻页预暖带来的窗口遍历，
-//     每次遍历都是 O(窗口) 而非 O(页数)。
+//
+// ── 2026-12 重新钉死（Beta6 防白屏预览策略 + 预览复用优化） ──────────────
+// 旧钉死值 total=768946 是 Beta6 **之前**的已优化口径（PRE_OPT_TOTAL 的 30% 门槛
+// 就是按它那一代算的）。Beta6 合入后新增了一条**产品策略**，由
+// tests/reader-blank-page.mjs 的 assertFlipShowsQuickPreview 与其变异文件钉死：
+// 翻到从未渲染过的页 / 手势期间新进入视口的页，先发一次 0.5x 低清预览，提交后
+// 再按目标 DPR 升清。它不是回退，而是「先有内容再谈清晰」：同一探针把这条预览
+// 关掉，长惯性压力场景的可见页首内容从 66.8ms 拖到 2672ms（100ms 硬预算失败）。
+//
+// 本轮在保留该策略的前提下做了一条真实优化（pages-render.js `_on_page_visible`）：
+// **已经渲染过的页不再发 0.5x 预览**。这类页的 pdf_render_dpr 仍保留着上次渲染
+// 的印记（离场只清 pdf_render_css_width），直接走真实渲染入口即可：精确命中缓存
+// 就回贴、有旧位图就先上屏、都没有则当场按目标 DPR 栅格化一次。再预览一遍纯属
+// 同一页多栅格化一次。实测 total 1064936 → 880290（整页栅格化 66→50、同参重复
+// 33→20、派发 66→50、兆像素 280→272），100ms 硬预算、无写入者白屏、落点与
+// 最终可见输出全部不变。
+//
+// 数值对照（同一探针、同一轨迹）：
+//   - 旧钉死（Beta6 前已优化）        768946
+//   - 关掉预览策略后实测             772796   ← 与旧钉死仅差 3850，见下方逐项
+//   - Beta6 原状（预览策略 + 无优化） 1064936
+//   - 本轮（预览策略 + 预览复用）     880290   ← 现钉死值，仍 ≤ 30% 门槛 957476
+// 预览策略的实测成本 = 880290 − 772796 = 107494，单独用 PREVIEW_POLICY_BUDGET 封顶。
+//
+// 逐项说明（相对旧钉死 768946 仍更高的项，全部与预览策略或 Beta6 结构变化有关）：
+//   - raster_page / raster_requested / raster_megapixel：预览 + 随后的全量升清，
+//     冷目标页从 1 次栅格化变 2 次。这是策略的固有代价，已由上面的复用优化减半。
+//   - raster_repeat：重复仍发生在旧位图已被 LRU 驱逐之后（raster_repeat_avoidable
+//     恒为 0，已单独断言）。严格缓存上限是产品策略，不是本探针可以放宽的东西。
+//   - maxLowres：预览先上屏 → 目标页在升清完成前处于低清，属策略的直接表现。
+//   - page_visit：±50 挂载窗口与 ±10 翻页预暖的窗口遍历（AGENTS.md 明确 ±50 是
+//     刻意不随档位变化的），与预览无关。
+//   - tile_dpr_update / idle_arm / timer_arm / visibility_scan / page_visible /
+//     bitmap_get / layout_recompute / overlay_invalidate：Beta6 的宽窗口与调度接线
+//     带来的结构性调用量，与预览无关；逐项仍被下面的防回退守卫钉住。
 // 硬守卫（100ms 可见性、无写入者白屏、落点/输出等价）保持不变并全部通过。
 const BASELINE = {
-    total: 768946,
+    total: 880290,
     units: {
         layout_read: 26,
-        page_visit: 8276,
-        layout_recompute: 2,
-        raster_page: 39,
-        raster_megapixel: 234,
-        raster_repeat: 14,
-        render_call: 94,
-        raster_requested: 40,
-        prerender_dispatch: 67,
-        prerender_noop: 18,
-        canvas_realloc_fresh: 156,
-        commit_draw: 54,
-        commit_deferred: 22,
-        commit_drop: 2,
-        bitmap_get: 57,
-        bitmap_put: 43,
-        bitmap_evict: 30,
+        page_visit: 22705,
+        layout_recompute: 7,
+        raster_page: 50,
+        raster_megapixel: 272,
+        raster_repeat: 20,
+        render_call: 77,
+        raster_requested: 50,
+        prerender_dispatch: 51,
+        prerender_noop: 24,
+        canvas_realloc_fresh: 142,
+        commit_draw: 57,
+        commit_deferred: 7,
+        bitmap_get: 88,
+        bitmap_put: 41,
+        bitmap_evict: 26,
         archive_readback: 7,
-        l2_encode: 4,
-        l2_decode: 7,
-        raf_callback: 55,
-        visibility_scan: 94,
-        tile_dpr_update: 60,
+        l2_encode: 7,
+        l2_decode: 10,
+        raf_callback: 17,
+        visibility_scan: 98,
+        tile_dpr_update: 80,
         transform_write: 81,
-        timer_arm: 807,
-        idle_arm: 59,
-        sidebar_prefetch_pump: 12,
-        page_visible: 94,
+        timer_arm: 1011,
+        idle_arm: 94,
+        sidebar_prefetch_pump: 11,
+        page_visible: 98,
         page_hidden: 40,
         dom_mount: 32,
-        overlay_invalidate: 162,
+        overlay_invalidate: 164,
     },
 };
+// 用户可见输出：visible / landing / maxBlank / currentBlankNoWriter 与 Beta6 前
+// 完全相同，firstContent 也保留旧值（当前轨迹逐项仍不晚于它）。
+// 唯一重钉的是 maxLowres：0 → 22。这是 Beta6 预览策略的直接表现（先 0.5x 上屏，
+// 升清完成前目标页处于低清），不是任何一页「该清却一直不清」：收尾后每页都收敛到
+// 目标 DPR（visible 快照逐项相等），且 100ms 首内容预算是另一条独立硬守卫。
 const BASELINE_OUTPUT = {
     "visible": "20:1.5:2832x4008:2:1888",
     "landing": "scale1-rapid:-57260.00,scale1-rapid:-59948.00,scale1-rapid:-62636.00,scale1-rapid:-65324.00,scale1-rapid:-68012.00,scale1-rapid:-70700.00,scale1-rapid:-73388.00,scale1-rapid:-76076.00,scale1-rapid:-78764.00,scale1-rapid:-81452.00,scale1-rapid:-78764.00,scale1-rapid:-76076.00,scale1-rapid:-73388.00,scale1-rapid:-70700.00,scale1-rapid:-68012.00,scale1-rapid:-65324.00,scale1-rapid:-62636.00,scale1-rapid:-59948.00,scale1-rapid:-57260.00,scale1-rapid:-54572.00,scale1-gap2:-57260.00,scale1-gap2:-59948.00,scale1-gap2:-62636.00,scale1-gap2:-65324.00,scale1-gap2:-68012.00,scale1-gap2:-70700.00,scale1-gap2:-73388.00,scale1-gap2:-76076.00,scale1-gap2:-78764.00,scale1-gap2:-81452.00,scale1-gap2:-78764.00,scale1-gap2:-76076.00,scale1-gap2:-73388.00,scale1-gap2:-70700.00,scale1-gap2:-68012.00,scale1-gap2:-65324.00,scale1-gap2:-62636.00,scale1-gap2:-59948.00,scale1-gap2:-57260.00,scale1-gap2:-54572.00,scale2-rapid:-115060.00,scale2-rapid:-120436.00,scale2-rapid:-125812.00,scale2-rapid:-131188.00,scale2-rapid:-136564.00,scale2-rapid:-141940.00,scale2-rapid:-147316.00,scale2-rapid:-152692.00,scale2-rapid:-158068.00,scale2-rapid:-163444.00,scale2-rapid:-158068.00,scale2-rapid:-152692.00,scale2-rapid:-147316.00,scale2-rapid:-141940.00,scale2-rapid:-136564.00,scale2-rapid:-131188.00,scale2-rapid:-125812.00,scale2-rapid:-120436.00,scale2-rapid:-115060.00,scale2-rapid:-109684.00,scale2-gap2:-115060.00,scale2-gap2:-120436.00,scale2-gap2:-125812.00,scale2-gap2:-131188.00,scale2-gap2:-136564.00,scale2-gap2:-141940.00,scale2-gap2:-147316.00,scale2-gap2:-152692.00,scale2-gap2:-158068.00,scale2-gap2:-163444.00,scale2-gap2:-158068.00,scale2-gap2:-152692.00,scale2-gap2:-147316.00,scale2-gap2:-141940.00,scale2-gap2:-136564.00,scale2-gap2:-131188.00,scale2-gap2:-125812.00,scale2-gap2:-120436.00,scale2-gap2:-115060.00,scale2-gap2:-109684.00",
     "firstContent": "1,1,1,1,1,1,-1,-1,-1,4,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1",
     "maxBlank": 3,
     "currentBlankNoWriter": 0,
-    "maxLowres": 0
+    "maxLowres": 22
 };
 
 // 优化前（上一轮验收时）在同一探针下的总分：用于证明本轮降幅，而不是只防回退。
 // 第一轮优化的起点是 2813396（见 CHANGELOG/报告），上一轮降到 1367824。
 const PRE_OPT_TOTAL = 1367824;
-// 目标降幅：优化后必须达到。
+// 目标降幅：优化后必须达到（0.7 × PRE_OPT_TOTAL = 957476，本轮 880290 仍满足）。
 const TARGET_REDUCTION = 0.30;
+// Beta6 预览策略的成本单独记账（不并进上面的 30% 门槛，见 BASELINE 上方的说明）：
+// 同一探针、同一轨迹，只把 wants_quick_preview 关掉，在隔离副本里测得 total。
+// 策略成本 = total − PREVIEW_OFF_TOTAL，必须 ≤ PREVIEW_POLICY_BUDGET。
+// 这让「策略允许花多少」是一个显式数字：以后再借预览之名多栅格化，这里会红。
+const PREVIEW_OFF_TOTAL = 772796;
+const PREVIEW_POLICY_BUDGET = 110000;   // 本轮实测 107494，留 ~2.3k 余量
 // 注：早先「本轮（L2 压缩副本缓存）再降 25%」的 ROUND_START_TOTAL 守卫已移除。
 // L2 现在默认关闭（开发者实验开关），且本轮修复让 ±10 翻页预暖从死代码恢复执行
 // ——两者都让总分与那一轮不可比；继续保留只会逼人删基线而不是发现回退。
@@ -1513,6 +1547,10 @@ ok('当前页从未出现「空白且无写入者」帧',
 ok('目标页从未出现「空白且无写入者」帧（含瞬态）',
     FLIP_LOG.every((f) => f.blankNoWriter === 0),
     FLIP_LOG.filter((f) => f.blankNoWriter > 0).map((f) => f.target + ':' + f.blankNoWriter).join(' '));
+// 重复栅格化只有在旧位图已被缓存淘汰时才允许：同一页同一参数、位图还在缓存里
+// 却又栅格化一遍，是纯可避免的浪费（严格缓存策略下它应恒为 0）。
+ok('没有可避免的重复栅格化（重复时同页同位图仍在缓存）',
+    C.raster_repeat_avoidable === 0, 'avoidable=' + C.raster_repeat_avoidable);
 
 // ===== 100ms 可见性硬预算 =====
 // 口径：页被判定可见（is_visible）→ 首次有内容上屏（任意分辨率：缓存位图 /
@@ -1567,6 +1605,10 @@ if (BASELINE.total > 0) {
         '（优化前 ' + PRE_OPT_TOTAL + '，降幅 ' + ((1 - total / PRE_OPT_TOTAL) * 100).toFixed(1) + '%）');
     ok('总分不高于钉死的基线上限（防性能回退）', total <= BASELINE.total,
         'total=' + total + ' max=' + BASELINE.total);
+    ok('预览策略成本不超过封顶（策略成本 = total − 关掉预览的实测值）',
+        total - PREVIEW_OFF_TOTAL <= PREVIEW_POLICY_BUDGET,
+        'policy=' + (total - PREVIEW_OFF_TOTAL) + ' budget=' + PREVIEW_POLICY_BUDGET +
+        '（关掉预览实测 ' + PREVIEW_OFF_TOTAL + '）');
     ok('钉死的基线本身相对优化前降幅 ≥ ' + (TARGET_REDUCTION * 100) + '%',
         BASELINE.total <= Math.floor(PRE_OPT_TOTAL * (1 - TARGET_REDUCTION)),
         'baseline=' + BASELINE.total + ' preOpt=' + PRE_OPT_TOTAL);
