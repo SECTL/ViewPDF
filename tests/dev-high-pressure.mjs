@@ -411,27 +411,42 @@ const PIXEL_FIELDS = ['raster_max_dev_w', 'motion_dpr_max', 'bitmap_cache_bytes'
 const applyNoWin = makeApply(undefined);  // 无 window：零回归路径
 const applyF1 = makeApply({ ResolutionController: { device_pixel_factor: () => 1 } });
 const applyF2 = makeApply({ ResolutionController: { device_pixel_factor: () => 2 } });
+const applyL2On = makeApply({
+  ResolutionController: { device_pixel_factor: () => 2 },
+  __devL2BitmapCache: true,
+});
+
+// L2 位图缓存受实验开关门控（默认关闭 → 预算 0），不再是档位原值。
+const tierWant = (k, tier, pressure) => {
+  if (k === 'bitmap_l2_bytes') return 0;
+  const base = T[tier][k];
+  return pressure === 2 && PIXEL_FIELDS.includes(k) ? base * 2 : base;
+};
 
 for (const tier of NAMES) {
   {
     const r = mkReader(true); applyNoWin.call(r, tier);
-    const wrong = Object.entries(FIELD).filter(([k, f]) => r[f] !== T[tier][k]).map(([k]) => k);
+    const wrong = Object.entries(FIELD).filter(([k, f]) => r[f] !== tierWant(k, tier, 1)).map(([k]) => k);
     eq(tier + ' 无 window：全部字段 = 档位原值（零回归）', wrong.join(','), '');
   }
   {
     const r = mkReader(true); applyF1.call(r, tier);
-    const wrong = Object.entries(FIELD).filter(([k, f]) => r[f] !== T[tier][k]).map(([k]) => k);
+    const wrong = Object.entries(FIELD).filter(([k, f]) => r[f] !== tierWant(k, tier, 1)).map(([k]) => k);
     eq(tier + ' 系数=1：全部字段 = 档位原值（零回归）', wrong.join(','), '');
   }
   {
     const r = mkReader(true); applyF2.call(r, tier);
-    const wrong = Object.entries(FIELD).filter(([k, f]) => {
-      const want = PIXEL_FIELDS.includes(k) ? T[tier][k] * 2 : T[tier][k];
-      return r[f] !== want;
-    }).map(([k]) => k);
+    const wrong = Object.entries(FIELD).filter(([k, f]) => r[f] !== tierWant(k, tier, 2)).map(([k]) => k);
     eq(tier + ' 系数=2：设备像素字段 ×2，窗口/计数不变', wrong.join(','), '');
     eq(tier + ' 系数=2：档位镜像不变', r.render_perf_tier, tier);
   }
+}
+{
+  const off = mkReader(true); applyF1.call(off, 'balanced');
+  const on = mkReader(true); applyL2On.call(on, 'balanced');
+  eq('L2 实验开关默认关闭：L2 预算 = 0', off._bitmap_l2_max_bytes, 0);
+  eq('L2 实验开关开启：L2 预算 = 档位值 × 设备像素系数',
+    on._bitmap_l2_max_bytes, T.balanced.bitmap_l2_bytes * 2);
 }
 {
   const r = mkReader(true); applyF2.call(r, 'balanced', false, true);
@@ -510,6 +525,111 @@ console.log('\n--- 8. 设置保存与回放 ---');
     /developer\.highPressureMode'/.test(dev) && /developer\.highPressureModeHint'/.test(dev));
 }
 
+/* ══════════ 8b. 实验性渲染开关：执行 developer-options 构造/回显/保存 ══════════ */
+console.log('\n--- 8b. 实验性渲染开关（执行型）---');
+{
+  // 最小 DOM：_devEl 只用 createElement / createTextNode / appendChild /
+  // setAttribute / addEventListener / replaceChildren；getElementById 在已建好的树里按 id 查。
+  class MockEl {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.children = [];
+      this.listeners = {};
+      this.style = {};
+      this.attrs = {};
+      this.id = '';
+      this.className = '';
+      this.textContent = '';
+      this.checked = false;
+      this.value = '';
+    }
+    appendChild(c) { this.children.push(c); return c; }
+    replaceChildren(...nodes) { this.children = nodes; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    dispatch(type) { (this.listeners[type] || []).forEach((fn) => fn()); }
+    walk(out = []) {
+      out.push(this);
+      for (const c of this.children) if (c instanceof MockEl) c.walk(out);
+      return out;
+    }
+  }
+  const page = new MockEl('div');
+  page.id = 'pageDevOptions';
+  const doc = {
+    createElement: (tag) => new MockEl(tag),
+    createTextNode: (t) => ({ text: String(t) }),
+    getElementById: (id) => page.walk().find((n) => n.id === id) || null,
+  };
+  const saved = [];
+  const win = {
+    i18n: { format_translate: (k) => k },
+    settings_save_all_local: (patch) => { saved.push(patch); return Promise.resolve(true); },
+  };
+  const sandbox = { window: win, document: doc, console, setTimeout, clearTimeout };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(read('src/modules/developer/developer-options.js'), sandbox, { filename: 'developer-options.js' });
+  const show = sandbox.developer_options_show_main;
+  const load = sandbox.developer_options_load;
+  ok('developer-options 暴露 show_main / load', typeof show === 'function' && typeof load === 'function');
+
+  const ids = ['devL2BitmapCacheToggle', 'devAnnotationPreloadToggle', 'devCanvasSpillToggle'];
+  show(0.4, 4, true, 60, 30, false, false, { devL2BitmapCache: true, devAnnotationPreload: false, devCanvasSpill: true });
+  eq('三个实验性开关都已构造', ids.map((id) => !!doc.getElementById(id)).join(','), 'true,true,true');
+  eq('回显按传入值（开/关/开）', ids.map((id) => doc.getElementById(id).checked).join(','), 'true,false,true');
+  const nodes = page.walk();
+  const badges = nodes.filter((n) => n.className === 'sp-exp-badge');
+  eq('每个开关各带一个「实验性」徽标', badges.length, 3);
+  eq('徽标文案走 developer.experimental', badges.every((b) => b.textContent === 'developer.experimental'), true);
+  const hintTexts = nodes.filter((n) => n.className === 'sp-setting-hint').map((n) => n.textContent);
+  const missingHints = ['developer.l2BitmapCacheHint', 'developer.annotationPreloadHint', 'developer.canvasSpillHint']
+    .filter((k) => !hintTexts.includes(k));
+  eq('三个说明文案都经 i18n 渲染', missingHints.join(','), '');
+
+  doc.getElementById('devL2BitmapCacheToggle').checked = false;
+  doc.getElementById('devL2BitmapCacheToggle').dispatch('change');
+  doc.getElementById('devAnnotationPreloadToggle').checked = true;
+  doc.getElementById('devAnnotationPreloadToggle').dispatch('change');
+  doc.getElementById('devCanvasSpillToggle').checked = false;
+  doc.getElementById('devCanvasSpillToggle').dispatch('change');
+  eq('三个开关分别保存到自己的 Rust 键',
+    JSON.stringify(saved), JSON.stringify([
+      { devL2BitmapCache: false }, { devAnnotationPreload: true }, { devCanvasSpill: false },
+    ]));
+
+  win.__TAURI__ = { core: { invoke: () => Promise.resolve({ settings: {} }) } };
+  await load();
+  eq('缺键时三个实验开关都关闭（只认显式 true）',
+    ids.map((id) => doc.getElementById(id).checked).join(','), 'false,false,false');
+}
+
+/* ══════════ 8c. 实验性渲染开关：init / main 的全局镜像与重放 ══════════ */
+console.log('\n--- 8c. 实验性渲染开关：init / main 接线 ---');
+{
+  const pairs = [
+    ['__devL2BitmapCache', 'devL2BitmapCache'],
+    ['__devAnnotationPreload', 'devAnnotationPreload'],
+    ['__devCanvasSpill', 'devCanvasSpill'],
+  ];
+  const init = stripComments(read('src/init.js'));
+  for (const [g, k] of pairs) {
+    ok('init.js 回放 ' + k + '（只认显式 true）',
+      init.includes('window.' + g + ' = settings.' + k + ' === true;'));
+  }
+  ok('init.js 在 apply_perf_tier 之前写好三个镜像',
+    init.indexOf('window.__devCanvasSpill') >= 0 &&
+    init.indexOf('window.__devCanvasSpill') < init.indexOf('apply_perf_tier'));
+
+  const main = stripComments(read('src/main.js'));
+  for (const [g, k] of pairs) {
+    ok('main.js settings-changed 同步 ' + k + '（只认显式 true）',
+      main.includes('window.' + g + ' = settings.' + k + ' === true;'));
+  }
+  ok('main.js 任一实验开关变化时重放档位预算',
+    /settings\.devL2BitmapCache !== undefined \|\| settings\.devAnnotationPreload !== undefined\s*\|\| settings\.devCanvasSpill !== undefined[\s\S]{0,1200}?apply_perf_tier\?\.\(/.test(main));
+}
+
 /* ══════════ 9. Rust 默认值与 9 个语言包 ══════════ */
 console.log('\n--- 9. Rust 默认值与语言包 ---');
 {
@@ -520,6 +640,39 @@ console.log('\n--- 9. Rust 默认值与语言包 ---');
   ok('默认值表含 devHighPressureMode 且默认 false（新配置不会默认开启）',
     !!defaults && /"devHighPressureMode":\s*false/.test(defaults[0]));
   ok('developerMode 默认值仍是 false', !!defaults && /"developerMode":\s*false/.test(defaults[0]));
+  for (const k of ['devL2BitmapCache', 'devAnnotationPreload', 'devCanvasSpill']) {
+    ok('默认值表含 ' + k + ' 且默认 false',
+      !!defaults && new RegExp('"' + k + '":\\s*false').test(defaults[0]));
+  }
+  // 帧率模式默认值三处同源：Rust defaults / main.js DRAW_CONFIG / OOBE 初始 state。
+  ok('frameRateMode 默认值与 DRAW_CONFIG / OOBE 同为 high',
+    !!defaults && /"frameRateMode":\s*"high"/.test(defaults[0]));
+  ok('main.js DRAW_CONFIG.frameRateMode 默认 high',
+    /frameRateMode:\s*'high'/.test(stripComments(read('src/main.js'))));
+  ok('oobe.js 初始 frameRateMode 为 high',
+    /frameRateMode:\s*'high'/.test(stripComments(read('src/oobe.js'))));
+}
+{
+  // 实验性渲染开关的全部 i18n 键：缺键时 format_translate 返回键名本身，
+  // 界面上会出现字面量而不是报错，所以必须逐语言包检查。
+  const localeDir = path.join(ROOT, 'src/locales');
+  const files = fs.readdirSync(localeDir).filter((f) => f.endsWith('.json')).sort();
+  const keys = ['experimental', 'l2BitmapCache', 'l2BitmapCacheHint',
+    'annotationPreload', 'annotationPreloadHint', 'canvasSpill', 'canvasSpillHint'];
+  const missing = [];
+  for (const f of files) {
+    const j = JSON.parse(fs.readFileSync(path.join(localeDir, f), 'utf8'));
+    for (const k of keys) {
+      if (typeof j.developer?.[k] !== 'string' || !j.developer[k]) missing.push(f + ':' + k);
+    }
+  }
+  eq('9 个语言包都带实验性开关的全部键', missing.join(','), '');
+  // 说明必须点明「实验性 / 默认关闭」的口径；抽查中英两种，其余语言只校验非空。
+  const zh = JSON.parse(fs.readFileSync(path.join(localeDir, 'zh-CN.json'), 'utf8')).developer;
+  const en = JSON.parse(fs.readFileSync(path.join(localeDir, 'en-US.json'), 'utf8')).developer;
+  const hintKeys = ['l2BitmapCacheHint', 'annotationPreloadHint', 'canvasSpillHint'];
+  ok('zh-CN 三条说明都点明默认关闭', hintKeys.every((k) => zh[k].includes('默认关闭')));
+  ok('en-US 三条说明都点明默认关闭', hintKeys.every((k) => en[k].includes('off by default')));
 }
 {
   const localeDir = path.join(ROOT, 'src/locales');

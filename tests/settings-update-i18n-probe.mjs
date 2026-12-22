@@ -464,6 +464,27 @@ function mk_auto_deps(over = {}) {
     eq('D21 版本变化后重新下载', env.log.updaterDownloads, 2);
 }
 
+{
+    // 高压：500 次设置变更（开关/通道来回切）。定时器任意时刻最多一个，
+    // 结束后 stop 必须归零 —— 一个漏清的定时器就是一条永不停止的周期检查。
+    const env = mk_auto_deps();
+    const c = create_auto_update_controller(env.deps);
+    c.start({ autoCheckUpdate: true, updateChannel: 'stable' });
+    let max_timers = env.timers.length;
+    for (let i = 0; i < 500; i++) {
+        c.on_settings_changed({
+            autoCheckUpdate: i % 3 !== 0,
+            updateChannel: i % 2 ? 'prerelease' : 'stable',
+        });
+        max_timers = Math.max(max_timers, env.timers.length);
+        if (i % 25 === 0) await flush_many(4);
+    }
+    await flush_many();
+    eq('D22 高压 500 次设置变更：定时器任意时刻最多 1 个', max_timers <= 1, true);
+    c.stop();
+    eq('D23 高压之后 stop 归零', env.timers.length, 0);
+}
+
 /* ══════════════════════════════════════════════════════════════════
  * E. 主页更新入口（真实 home-update-entry.js）
  * ══════════════════════════════════════════════════════════════════ */
@@ -1113,6 +1134,41 @@ const MAIN_SRC = read_app('main.js');
     eq('I23 检查失败显示错误横幅', env.upd.banner.className.includes('banner-error') && env.upd.banner.style.display === '', true);
     await settle_ok('I24 失败后再次进入更新页', env.api.run());
     eq('I25 失败后再次进入会真的重查', env.calls(), 2);
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * I2. 确认框被替换时旧 Promise 必须结算（不能悬挂）
+ * ══════════════════════════════════════════════════════════════════ */
+{
+    const fn = extract_fn(SETTINGS_SRC, 'settings_show_confirm');
+    const overlays = [];
+    const mkNode = () => ({
+        className: '', children: [], listeners: {},
+        append(...cs) { this.children.push(...cs); },
+        appendChild(c) { this.children.push(c); return c; },
+        querySelector: () => null,
+        addEventListener(t, cb) { this.listeners[t] = cb; },
+        remove() { const i = overlays.indexOf(this); if (i >= 0) overlays.splice(i, 1); },
+    });
+    const document = {
+        querySelector: () => overlays.find(o => String(o.className).includes('sp-confirm-dialog')) || null,
+        createElement: () => mkNode(),
+        body: { appendChild: (n) => overlays.push(n) },
+    };
+    const show = new Function('document', 'settings_show_modal', 'settings_hide_modal', 'window',
+        fn + '\nreturn settings_show_confirm;')(
+        document, () => {}, () => {}, { i18n: { format_translate: (k) => k } });
+
+    let first = 'unsettled';
+    const p1 = show('t1', 'm1').then((r) => { first = r; });
+    eq('I2a 第一个确认框已挂到 DOM', overlays.length, 1);
+    const p2 = show('t2', 'm2');
+    await flush_many();
+    // 旧实现直接 existing.remove()：第一个 await 永远不结算。
+    eq('I2b 被替换的确认框结算为 false（旧 await 不悬挂）', first, false);
+    overlays[0]?._vp_settle?.(true);
+    eq('I2c 新确认框仍可正常结算', await settle_ok('I2d 新确认框结算', p2), true);
+    await p1;
 }
 
 /* ══════════════════════════════════════════════════════════════════

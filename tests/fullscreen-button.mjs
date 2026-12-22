@@ -87,6 +87,7 @@ const RAW = {
   applyState: extractClassMethod(READER_SRC, '_apply_fullscreen_state'),
   setupSync: extractClassMethod(READER_SRC, '_setup_fullscreen_state_sync'),
   readVisibility: extractClassMethod(READER_SRC, '_update_fullscreen_btn_visibility'),
+  minimizeVisibility: extractClassMethod(READER_SRC, '_update_minimize_btn_visibility'),
   mainToggle: extractModuleFn(MAIN_SRC, 'main_toggle_fullscreen'),
   mainFetch: extractModuleFn(MAIN_SRC, 'main_fetch_fullscreen'),
 };
@@ -377,6 +378,54 @@ const run = async () => {
     const k4 = mkKit(mkBtn(), { i18n });
     const res = await settle(k4.readVisibility.call(k4.r));
     eq('无 Tauri 时不抛', res.e, undefined);
+  }
+
+  // ===== 5b. 启动期两个按钮共用一次 settings_fetch_all =====
+  {
+    let invokes = 0;
+    let fail = false;
+    const minBtn = { style: { display: '' } };
+    const fsBtn = mkBtn();
+    const doc = {
+      getElementById: (id) => (id === 'drBtnMinimize' ? minBtn
+        : id === 'drBtnFullscreen' ? fsBtn : null),
+    };
+    const win = {
+      i18n,
+      __TAURI__: {
+        core: {
+          invoke: async () => {
+            invokes++;
+            if (fail) throw new Error('io');
+            return { settings: { docReaderShowMinimize: false, showFullscreenButton: false } };
+          },
+        },
+      },
+    };
+    const r = { _show_fullscreen_btn: true };
+    r._set_fullscreen_btn_visible = (v) => { r._show_fullscreen_btn = v; };
+    const minFn = bindEnv(RAW.minimizeVisibility, [doc, win]);
+    const fsFn = bindEnv(RAW.readVisibility, [doc, win]);
+
+    // 与 _setup_toolbar_events 相同的调用顺序
+    await settle(Promise.all([minFn.call(r), fsFn.call(r)]));
+    eq('两个按钮共用一次配置 IPC（启动期只发一次）', invokes, 1);
+    eq('  最小化按钮拿到自己的值', minBtn.style.display, 'none');
+    eq('  全屏按钮拿到自己的值', r._show_fullscreen_btn, false);
+
+    // 失败时各自兜底，且失败不缓存（下一次仍会重试，与旧行为一致）
+    invokes = 0;
+    fail = true;
+    const min2 = { style: { display: '' } };
+    const r2 = { _show_fullscreen_btn: true };
+    r2._set_fullscreen_btn_visible = (v) => { r2._show_fullscreen_btn = v; };
+    const doc2 = { getElementById: (id) => (id === 'drBtnMinimize' ? min2 : mkBtn()) };
+    const minFn2 = bindEnv(RAW.minimizeVisibility, [doc2, win]);
+    const fsFn2 = bindEnv(RAW.readVisibility, [doc2, win]);
+    await settle(Promise.all([minFn2.call(r2), fsFn2.call(r2)]));
+    eq('失败时也只发一次 IPC', invokes, 1);
+    eq('  最小化按钮失败：什么都不改', min2.style.display, '');
+    eq('  全屏按钮失败：仍然显示（不把按钮弄丢）', r2._show_fullscreen_btn, true);
   }
 
   // ===== 6. main_toggle_fullscreen / main_fetch_fullscreen =====

@@ -500,6 +500,12 @@
     "backToMain": "←",
     "ellipseStroke": "Renderizado de trazo elíptico",
     "experimental": "Experimental",
+    "l2BitmapCache": "Caché de mapas de bits L2",
+    "l2BitmapCacheHint": "Mecanismo experimental, desactivado por defecto: conserva una copia comprimida sin pérdida de los mapas de bits de páginas fuera de pantalla para evitar volver a rasterizarlas al revisitarlas. Cambia memoria por idas y vueltas más rápidas.",
+    "annotationPreload": "Precarga de anotaciones",
+    "annotationPreloadHint": "Mecanismo experimental, desactivado por defecto: crea con antelación los esqueletos de anotaciones de páginas cercanas. Cambia memoria y trabajo de preparación por una visualización más rápida.",
+    "canvasSpill": "Reserva de lienzos",
+    "canvasSpillHint": "Mecanismo experimental, desactivado por defecto: conserva los lienzos de páginas fuera de pantalla en lugar de liberarlos de inmediato, evitando reasignar el almacenamiento de respaldo. Cambia GPU/memoria por menos reasignaciones.",
     "restartRequired": "Reinicio requerido"
   },
   "config": {

@@ -119,6 +119,15 @@ const MUTATIONS = [
     to: `            // listener intentionally kept`,
   },
   {
+    // 每次应用都新建 MediaQueryList + 新监听器身份 → 一次会话里按保存次数泄漏。
+    // 行为上完全等价（matches 相同），只有身份断言能看见。
+    label: 'a new MediaQueryList is created on every appearance apply',
+    expect: '500 次应用复用同一个 MediaQueryList',
+    file: FILES.theme,
+    from: `            if (!this._mediaQuery) {`,
+    to: `            if (true) {`,
+  },
+  {
     // the try/catch is the only thing standing between a throwing matchMedia
     // (unsupported query on some WebViews) and a dead startup.
     label: 'throwing matchMedia takes the app down',

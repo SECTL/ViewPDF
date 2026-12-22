@@ -169,6 +169,11 @@ async function settings_load_config() {
             window.__highMemoryMode = settings.highMemoryMode === true;
             // 极低配置模式：与高内存模式互斥（极低优先），由 apply_perf_tier 裁决。
             window.__extremeLowSpecMode = settings.extremeLowSpecMode === true;
+            // 实验性渲染开关（L2 位图缓存 / 批注预加载 / 画布冷备）：默认关闭，
+            // 只认显式 true。apply_perf_tier 从这三个全局读取，必须在下面下发档位之前写好。
+            window.__devL2BitmapCache = settings.devL2BitmapCache === true;
+            window.__devAnnotationPreload = settings.devAnnotationPreload === true;
+            window.__devCanvasSpill = settings.devCanvasSpill === true;
             // 实验性纯文字直排：默认关闭，只影响本次启动后打开的文档。
             window.__experimentalTextLayer = settings.experimentalTextLayer === true;
             // 应用内快捷更新开关：默认开启，只有显式 false 才回退到完整安装包路径。
@@ -660,9 +665,10 @@ const FILE_EXT_COLORS = {
     mindnode: { cls: 'type-mindmap', label: 'MN' },
 };
 
-function file_type_info(path) {
-    const ext = (path || '').split('.').pop().toLowerCase();
-    return FILE_EXT_COLORS[ext] || { cls: 'type-other', label: ext ? ext.toUpperCase().slice(0, 2) : '??' };
+function file_type_info(ext) {
+    // ext 由调用方解析好（同一行还要用它选图标），这里不再重复 split/toLowerCase。
+    const known = FILE_EXT_COLORS[ext];
+    return known || { cls: 'type-other', label: ext ? ext.toUpperCase().slice(0, 2) : '??' };
 }
 
 function format_file_size(bytes) {
@@ -772,6 +778,9 @@ window.main_render_recent_files = (files) => {
         })();
     const groups = Object.assign({}, grouped);
     const groupOrder = ['今天', '昨天', '本周', '本月', '更早'];
+    // 每行属性按钮的标题/aria-label 是同一个文案：旧实现每行查一次 i18n 并写两次属性。
+    // 一次渲染只取一次，循环里复用。
+    const file_props_label = window.i18n?.format_translate?.('reader.fileProperties') || '文件属性';
 
     for (const label of groupOrder) {
         const items = groups[label];
@@ -786,8 +795,9 @@ window.main_render_recent_files = (files) => {
         groupDiv.appendChild(header);
 
         for (const entry of items) {
-            const info = file_type_info(entry.path);
+            // 扩展名解析一次，图标与类型徽标共用（旧实现每行 split 两次）。
             const ext = (entry.path || '').split('.').pop().toLowerCase();
+            const info = file_type_info(ext);
 
             const row = document.createElement('div');
             row.className = 'file-row';
@@ -880,8 +890,8 @@ window.main_render_recent_files = (files) => {
             const btnInfo = document.createElement('button');
             btnInfo.className = 'row-action';
             btnInfo.innerHTML = 'ⓘ';
-            btnInfo.title = window.i18n?.format_translate?.('reader.fileProperties') || '文件属性';
-            btnInfo.setAttribute('aria-label', btnInfo.title);
+            btnInfo.title = file_props_label;
+            btnInfo.setAttribute('aria-label', file_props_label);
             btnInfo.addEventListener('click', (e) => {
                 e.stopPropagation();
                 window.main_show_file_info?.(entry.path);

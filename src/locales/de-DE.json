@@ -500,6 +500,12 @@
     "backToMain": "←",
     "ellipseStroke": "Ellipsen-Stiftrendering",
     "experimental": "Experimentell",
+    "l2BitmapCache": "L2-Bitmap-Cache",
+    "l2BitmapCacheHint": "Experimenteller Mechanismus, standardmäßig aus: hält eine verlustfrei komprimierte Kopie der Bitmaps von Seiten außerhalb des Sichtbereichs, damit der erneute Aufruf ohne erneute Rasterisierung auskommt. Tauscht Speicher gegen schnellere Seitenwechsel.",
+    "annotationPreload": "Anmerkungs-Vorladen",
+    "annotationPreloadHint": "Experimenteller Mechanismus, standardmäßig aus: baut Anmerkungsgerüste für benachbarte Seiten im Voraus auf. Tauscht Speicher und Vorbereitungsarbeit gegen schnellere Anzeige.",
+    "canvasSpill": "Canvas-Reserve",
+    "canvasSpillHint": "Experimenteller Mechanismus, standardmäßig aus: behält Leinwände von Seiten außerhalb des Sichtbereichs statt sie sofort freizugeben und vermeidet so die Neuallokation des Backing-Stores. Tauscht GPU-/Arbeitsspeicher gegen weniger Neuallokationen.",
     "restartRequired": "Neustart erforderlich"
   },
   "config": {

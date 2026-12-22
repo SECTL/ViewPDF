@@ -176,6 +176,15 @@ const MUTATIONS = [
         expect: 'R1 启动回放帧率模式',
     },
     {
+        name: '被替换的确认框直接移除（旧 await 永久悬挂）',
+        file: SETTINGS,
+        pairs: [[
+            '                existing._vp_settle?.(false);\n                existing.remove();',
+            '                existing.remove();',
+        ]],
+        expect: 'I2b 被替换的确认框结算为 false',
+    },
+    {
         name: 'Rust defaults 少登记一个键（默认值与类型校验一起失效）',
         rust: true,
         pairs: [['        "updateChannel": "stable",', '        "updateChannelRenamed": "stable",']],

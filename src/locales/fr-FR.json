@@ -500,6 +500,12 @@
     "backToMain": "←",
     "ellipseStroke": "Rendu du trait elliptique",
     "experimental": "Expérimental",
+    "l2BitmapCache": "Cache de bitmaps L2",
+    "l2BitmapCacheHint": "Mécanisme expérimental, désactivé par défaut : conserve une copie compressée sans perte des bitmaps des pages hors écran pour éviter une nouvelle rastérisation au retour. Échange de la mémoire contre des retours plus rapides.",
+    "annotationPreload": "Préchargement des annotations",
+    "annotationPreloadHint": "Mécanisme expérimental, désactivé par défaut : construit à l'avance les squelettes d'annotations des pages voisines. Échange de la mémoire et du travail de préparation contre un affichage plus rapide.",
+    "canvasSpill": "Réserve de canevas",
+    "canvasSpillHint": "Mécanisme expérimental, désactivé par défaut : conserve les canevas des pages hors écran au lieu de les libérer immédiatement, évitant de réallouer le stockage de rendu. Échange du GPU/de la mémoire contre moins de réallocations.",
     "restartRequired": "Redémarrage requis"
   },
   "config": {

@@ -114,11 +114,24 @@ async function initSettings() {
      */
     function settings_show_confirm(title, message) {
         return new Promise((resolve) => {
+            // 只结算一次：替换旧弹窗与被正常点击都可能尝试 resolve。
+            let settled = false;
+            const settle = (result) => {
+                if (settled) return;
+                settled = true;
+                resolve(result);
+            };
             const existing = document.querySelector('.sp-modal-overlay.sp-confirm-dialog');
-            if (existing) existing.remove();
+            if (existing) {
+                // 旧弹窗的 await 必须先结算再移除，否则它会永远挂着
+                // （同一个确认框再弹一次 = 上一个调用方被静默丢弃）。
+                existing._vp_settle?.(false);
+                existing.remove();
+            }
             
             const overlay = document.createElement('dialog');
             overlay.className = 'sp-modal-overlay sp-confirm-dialog';
+            overlay._vp_settle = settle;
 
             const card = document.createElement('div');
             card.className = 'sp-modal-dialog';
@@ -147,6 +160,7 @@ async function initSettings() {
             settings_show_modal(overlay);
 
             const cleanup = (result) => {
+                settle(result);
                 settings_hide_modal(overlay);
                 // 等关闭动画结束再移除节点；动画 API 缺失或卡住时最多等 2s。
                 // resolve 的时机保持原样：同步返回，不跟动画走。
@@ -157,7 +171,6 @@ async function initSettings() {
                     Promise.allSettled(finished),
                     new Promise(r => setTimeout(r, 2000)),
                 ]).then(() => overlay.remove());
-                resolve(result);
             };
 
             okBtn.addEventListener('click', () => cleanup(true));

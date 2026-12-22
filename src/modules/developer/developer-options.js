@@ -31,6 +31,7 @@ async function developer_options_load() {
     let savedTailDuration = 50;
     let savedEllipseStroke = false;
     let savedHighPressure = false;
+    let savedExperimental = {};
 
     if (invoke) {
         try {
@@ -53,6 +54,11 @@ async function developer_options_load() {
             savedEllipseStroke = s.ellipseStrokeEnabled === true;
             // 默认关闭：只有显式开启过（=== true）才回显为开。
             savedHighPressure = s.devHighPressureMode === true;
+            savedExperimental = {
+                devL2BitmapCache: s.devL2BitmapCache === true,
+                devAnnotationPreload: s.devAnnotationPreload === true,
+                devCanvasSpill: s.devCanvasSpill === true,
+            };
         } catch (_) {
             savedWidthRatio = window.DRAW_CONFIG?.penMinWidthRatio ?? 0.4;
             savedMaxScale = window.DRAW_CONFIG?.maxScaleImage ?? 4;
@@ -62,7 +68,7 @@ async function developer_options_load() {
         savedMaxScale = window.DRAW_CONFIG?.maxScaleImage ?? 4;
     }
 
-    developer_options_show_main(savedWidthRatio, savedMaxScale, savedDevMode, savedFrameDelta, savedTailDuration, savedEllipseStroke, savedHighPressure);
+    developer_options_show_main(savedWidthRatio, savedMaxScale, savedDevMode, savedFrameDelta, savedTailDuration, savedEllipseStroke, savedHighPressure, savedExperimental);
 }
 
 function _tk(key) { return window.i18n?.format_translate(key) ?? key; }
@@ -118,7 +124,7 @@ function _devNativeSelect(id, presets, currentValue, currentLabel, parseFn) {
     return select;
 }
 
-function developer_options_show_main(currentWidthRatio, currentMaxScale, devModeEnabled, currentFrameDelta, currentTailDuration, ellipseStrokeEnabled, highPressureEnabled = false) {
+function developer_options_show_main(currentWidthRatio, currentMaxScale, devModeEnabled, currentFrameDelta, currentTailDuration, ellipseStrokeEnabled, highPressureEnabled = false, experimentalFlags = {}) {
     const page = document.getElementById('pageDevOptions');
     if (!page) return;
     // 整页重建前先清掉上一页未完成的防抖保存：旧闭包不能再写设置。
@@ -202,6 +208,37 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
         highPressureToggle.setAttribute('role', 'switch');
     }
 
+    // 实验性渲染开关：键名即 Rust settings 键，也是主窗口 settings-changed
+    // 分支据以重放档位预算的判据。默认全关，只认显式 true。
+    const EXPERIMENTAL_SWITCHES = [
+        { key: 'devL2BitmapCache', id: 'devL2BitmapCacheToggle', label: 'developer.l2BitmapCache', hint: 'developer.l2BitmapCacheHint' },
+        { key: 'devAnnotationPreload', id: 'devAnnotationPreloadToggle', label: 'developer.annotationPreload', hint: 'developer.annotationPreloadHint' },
+        { key: 'devCanvasSpill', id: 'devCanvasSpillToggle', label: 'developer.canvasSpill', hint: 'developer.canvasSpillHint' },
+    ];
+    // 与高压开关同一构造方式：原生 checkbox + switch 属性，标签旁挂「实验性」徽标。
+    const experimentalRows = EXPERIMENTAL_SWITCHES.map((sw) => {
+        const toggle = _devEl('input', { id: sw.id, attrs: { type: 'checkbox' } });
+        toggle.setAttribute('switch', '');
+        if (experimentalFlags[sw.key] === true) toggle.checked = true;
+        if (typeof HTMLInputElement !== 'undefined' && !('switch' in HTMLInputElement.prototype)) {
+            toggle.setAttribute('role', 'switch');
+        }
+        return _devEl('div', { className: 'sp-setting-item sp-flex-start' }, [
+            _devEl('label', { className: 'sp-setting-label', for: sw.id }, [
+                _tk(sw.label),
+                _devEl('span', { className: 'sp-exp-badge', text: _tk('developer.experimental') })
+            ]),
+            _devEl('label', { className: 'sp-toggle-switch' }, [
+                toggle,
+                _devEl('span', { className: 'sp-toggle-slider' })
+            ]),
+            _devEl('span', {
+                className: 'sp-setting-hint',
+                text: _tk(sw.hint)
+            })
+        ]);
+    });
+
     // 一次性构造整页结构；不经 HTML 字符串解析
     page.replaceChildren(
         _devEl('h2', { className: 'sp-page-title', text: _tk('developer.title') }),
@@ -236,6 +273,8 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
                 text: _tk('developer.highPressureModeHint')
             })
         ]),
+
+        ...experimentalRows,
 
         _devEl('div', { className: 'sp-setting-item' }, [
             _devEl('label', {
@@ -336,6 +375,16 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
             saveDeveloperSetting({ devHighPressureMode: toggle.checked });
         });
     })();
+
+    // 实验性渲染开关：与高压模式同一保存入口（settings_save_all_local 会广播
+    // settings-changed，主窗口据此重放 apply_perf_tier 并重算缓存/画布池上限）。
+    EXPERIMENTAL_SWITCHES.forEach((sw) => {
+        const toggle = document.getElementById(sw.id);
+        if (!toggle) return;
+        toggle.addEventListener('change', () => {
+            saveDeveloperSetting({ [sw.key]: toggle.checked });
+        });
+    });
 
     // 宽度比例选择器
     (function setup_width_ratio_select() {

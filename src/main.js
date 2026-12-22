@@ -955,6 +955,35 @@ async function main_load_pdf_bytes(filePath) {
 }
 
 /**
+ * Word 导入的读取入口：原生转换命令按路径自己读文件，这里只需要 MD5。
+ *
+ * 旧写法对 Word 也走 main_load_pdf_bytes：file_read_with_hash 把**整份** Word
+ * 文件经 IPC 搬进前端，随后 nativeRead 分支又把它整个丢掉（fileDataForConvert
+ * 只在回退路径才 Array.from）。一份 50MB 的 docx 就是 50MB 的无用 IPC 搬运与
+ * 一份前端 ArrayBuffer 峰值。file_hash_compute 只回 32 字符，而且带
+ * path+size+mtime 会话缓存（重开同一文件零读盘）。
+ *
+ * 回退路径保持原样：哈希拿不到时仍走 main_load_pdf_bytes（字节 + md5），
+ * 旧的字节转换命令需要那份字节。任何一步失败都以旧路径为准，不承担正确性。
+ * @returns {Promise<{bytes: Uint8Array|null, md5: string, nativeRead: boolean}>}
+ */
+async function main_read_word_source(filePath) {
+    const core = window.__TAURI__?.core;
+    if (core?.invoke) {
+        try {
+            const md5 = await core.invoke('file_hash_compute', { path: filePath });
+            if (typeof md5 === 'string' && /^[0-9a-f]{32}$/.test(md5)) {
+                return { bytes: null, md5, nativeRead: true };
+            }
+        } catch (e) {
+            console.warn('[word-io] 原生哈希失败，回退整份读取:', e);
+        }
+    }
+    const payload = await main_load_pdf_bytes(filePath);
+    return { bytes: payload.bytes, md5: payload.md5, nativeRead: payload.native };
+}
+
+/**
  * 取得 pdf.js 的文档来源：优先本地 loopback HTTP URL（阶段 B），
  * 失败回退原来的字节路径。哈希另起后台命令，绝不占首屏关键路径。
  *
@@ -995,7 +1024,7 @@ async function main_get_pdf_source(filePath) {
                     }
                 };
                 const hashPromise = computeHash();
-                return { url, size, chunkSize: pdfjs_range_chunk(size), hashPromise, fingerprintPromise };
+                return { url, size, chunkSize: pdfjs_range_chunk(size), hashPromise, fingerprintPromise, streamPath: filePath };
             }
         } catch (e) {
             console.warn('[pdf-stream] 本地流服务不可用，回退字节路径:', e);
@@ -1003,6 +1032,26 @@ async function main_get_pdf_source(filePath) {
     }
     const payload = await main_load_pdf_bytes(filePath);
     return { data: payload.bytes, md5: payload.md5 };
+}
+
+/**
+ * 归还一条 loopback 流登记。
+ *
+ * PDF_STREAM 在 Rust 侧按路径常驻，谁登记谁负责停：标签关闭 / 打开失败时必须还回去，
+ * 否则每打开过一个不同的文件就永久多一条登记（token + 计数器）到进程退出。
+ *
+ * 只在**没有别的标签**还用同一路径时才真的停：关掉一个标签不能把另一个标签
+ * 正在 Range 读取的 URL 打死。占位标签还没有 _streamPath，但它的 reloadPath
+ * 就是即将登记的路径，所以两个字段都算「仍在使用」。
+ */
+function main_release_pdf_stream(streamPath) {
+    if (!streamPath) return;
+    const stillUsed = (state.fileList || []).some(
+        f => f && (f._streamPath === streamPath || f.reloadPath === streamPath));
+    if (stillUsed) return;
+    // 非 Tauri 环境（浏览器里直接开 index.html 调试）invoke 不存在：
+    // 整链都可选，不能对 undefined 调 .catch。
+    window.__TAURI__?.core?.invoke('file_stream_stop', { path: streamPath })?.catch?.(() => {});
 }
 
 /** 把来源挂到 pdfDoc：URL 给渲染 worker 自取；字节路径保留 transfer 快路 */
@@ -1520,6 +1569,24 @@ function main_setup_pdf_file_open() {
                 window.__renderPerfTier, window.__highMemoryMode === true,
                 window.__extremeLowSpecMode === true);
         }
+        // 实验性渲染开关（L2 位图缓存 / 批注预加载 / 画布冷备）：先同步全局镜像，
+        // 再重放档位预算 —— apply_perf_tier 从全局读取这三个开关，据此重算
+        // 缓存/画布池上限。只在补丁里真的带了对应键时才改镜像（全量事件无妨）。
+        if (settings.devL2BitmapCache !== undefined || settings.devAnnotationPreload !== undefined
+            || settings.devCanvasSpill !== undefined) {
+            if (settings.devL2BitmapCache !== undefined) {
+                window.__devL2BitmapCache = settings.devL2BitmapCache === true;
+            }
+            if (settings.devAnnotationPreload !== undefined) {
+                window.__devAnnotationPreload = settings.devAnnotationPreload === true;
+            }
+            if (settings.devCanvasSpill !== undefined) {
+                window.__devCanvasSpill = settings.devCanvasSpill === true;
+            }
+            window.documentReaderManager?.apply_perf_tier?.(
+                window.__renderPerfTier, window.__highMemoryMode === true,
+                window.__extremeLowSpecMode === true);
+        }
 
         // 复杂文字兼容模式：开关本身只影响「新打开的文档」，因为 pdf.js 的
         // useSystemFonts 是 getDocument 的构造参数，不能在已打开的文档上改。
@@ -1587,6 +1654,10 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
     // 占位标签索引：autoOpen 时立即建标签并进入阅读器视图，
     // 加载动画显示在标签（阅读器区域）内，而非盖在首页的全屏遮罩上
     let _importIdx = -1;
+    // 本次打开登记的 loopback 流：成功时交给标签（folder._streamPath），
+    // 失败时必须在 finally 里还回去，否则 PDF_STREAM 里永远留着一条无人持有的登记。
+    let registeredStreamPath = null;
+    let streamOwned = false;
     if (autoOpen) {
         // 去重必须在创建占位标签**之前**：否则 «已打开» 的文件还会先多出一个
         // is_loading 占位；而读文件后的检查又会跳过占位，导致两个标签并存。
@@ -1676,11 +1747,13 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
         let fileMd5;
         let nativeRead = false;
         try {
-            const payload = await main_load_pdf_bytes(filePath);
-            uint8Array = payload.bytes;
-            fileMd5 = payload.md5;
-            nativeRead = payload.native;
-            console.log('文件大小:', uint8Array.length, '字节');
+            // 原生转换命令自己按路径读文件：这里只要 MD5，不搬整份 Word 字节
+            // （见 main_read_word_source）。回退路径仍返回字节。
+            const source = await main_read_word_source(filePath);
+            uint8Array = source.bytes;
+            fileMd5 = source.md5;
+            nativeRead = source.nativeRead;
+            console.log('文件大小:', nativeRead ? '原生路径（字节不经 IPC）' : uint8Array.length, '字节');
         } catch (readError) {
             main_hide_loading_overlay();
             console.error('文件读取失败:', readError);
@@ -1795,6 +1868,7 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             }
             
             const pdfSource = await main_get_pdf_source(pdfPath);
+            registeredStreamPath = pdfSource.streamPath || null;
             try {
                 wordPdfDoc = await pdfjsLib.getDocument({
                     // URL 路径按 Range 自取（转换结果在缓存目录）；失败回退字节
@@ -1862,6 +1936,9 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
                 // 来源与重载信息：Word 转换产物可能被缓存清理，不做后台卸载
                 fromWord: true,
                 filePath: filePath,
+                // 这条标签的 loopback 流登记在**转换产物**路径上（不是 docx），
+                // 关闭标签时按它归还（见 main_release_pdf_stream）。
+                _streamPath: registeredStreamPath,
                 _pages_estimated: true,
                 _last_used: Date.now()
             };
@@ -1873,9 +1950,8 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             
             // 导入完成：填充占位标签并打开（首屏立即渲染；剩余页尺寸后台并行回填）
             main_finish_import_view(_importIdx, folder, autoOpen);
-            
-            
-            
+            streamOwned = true;
+
         } catch (error) {
             if (wordPdfDoc) {
                 try { wordPdfDoc.destroy(); } catch (_) {}
@@ -1889,6 +1965,8 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
 
         } finally {
             state.loadingPdfMd5.delete(fileMd5);
+            // 打开失败（或没走到标签）：登记没人持有，立刻归还。
+            if (!streamOwned) main_release_pdf_stream(registeredStreamPath);
         }
 
         return;
@@ -1918,6 +1996,7 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             // 阶段 B：本地 HTTP URL（pdf.js 按 Range 自取，字节不再整份过 IPC），
             // 失败自动回退原来的原生字节路径
             pdfSource = await main_get_pdf_source(filePath);
+            registeredStreamPath = pdfSource.streamPath || null;
             console.log('PDF来源:', pdfSource.url ? 'http-range' : 'bytes',
                         'MD5:', pdfSource.md5 || '(后台计算)');
         } catch (readError) {
@@ -2019,6 +2098,8 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
             isWord: false,
             pdfDoc: loadedPdfDoc,
             pdfUrl: pdfUrl,
+            // 本标签的 loopback 流登记路径：关闭标签时据此归还（PDF_STREAM 按路径常驻）。
+            _streamPath: registeredStreamPath,
             // 文件总长：LRU 重载复用 pdfUrl 时不再打 file_stream_start，
             // 靠它算 rangeChunkSize（否则退回 64KB 兜底，又变两千次小请求）
             _pdfSize: sourceSize,
@@ -2064,6 +2145,7 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
         
         // 导入完成：填充占位标签并打开（首屏立即渲染；剩余页尺寸后台并行回填）
         main_finish_import_view(_importIdx, folder, autoOpen);
+        streamOwned = true;
     } catch (error) {
         if (loadedPdfDoc) {
             try { loadedPdfDoc.destroy(); } catch (_) {}
@@ -2078,6 +2160,8 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
         // URL 路径没有 md5：用路径清理 loading 标记；字节路径兼容旧行为
         if (loadingPdfMd5) state.loadingPdfMd5.delete(loadingPdfMd5);
         if (state._loadingPaths) state._loadingPaths.delete(filePath);
+        // 打开失败（或被去重到已打开的标签）：登记没人持有，立刻归还。
+        if (!streamOwned) main_release_pdf_stream(registeredStreamPath);
     }
 }
 
@@ -3415,14 +3499,21 @@ async function main_close_tab(index) {
     if (folder?.docNumber !== undefined) {
         main_delete_pdf_blob_urls(folder.docNumber);
     }
+    // 析构成功（或本来就没有解析态）才允许归还流登记：在途切换 / destroy 失败时
+    // pdfDoc 可能仍在使用那个 URL。
+    let doc_released = !folder?.pdfDoc;
     if (folder?.pdfDoc?.destroy && !reader?._switching) {
         try {
             await folder.pdfDoc.destroy();
+            doc_released = true;
         } catch (error) {
             console.error('PDF 资源释放失败:', error);
         }
     }
     state.fileList.splice(index, 1);
+    // 标签已经移出列表，此时归还它的 loopback 流登记。
+    // PDF_STREAM 按路径常驻，不主动停就会每打开过一个文件就多一条到进程退出。
+    if (doc_released) main_release_pdf_stream(folder?._streamPath);
     if (isReaderOpen && reader && reader.folder_index > index) {
         reader.folder_index--;
     } else if (reader && reader.folder_index >= state.fileList.length) {
@@ -4300,8 +4391,8 @@ async function main_ensure_folder_doc(folder) {
         const ready = await main_wait_pdfjs();
         if (!ready) return false;
         // S4：URL 路径的后台重载不再重新走一遍 file_stream_start。流服务按路径
-        // 常驻（PDF_STREAM 以文件路径为 key，只在进程退出时释放），首次打开拿到的
-        // folder.pdfUrl 在整个会话内都有效 —— LRU 重载复用它即可，省掉一个 IPC
+        // 常驻（PDF_STREAM 以文件路径为 key，标签存续期间一直有效），首次打开拿到的
+        // folder.pdfUrl 在标签关闭前都有效 —— LRU 重载复用它即可，省掉一个 IPC
         // 往返和一次「旧 URL 刚被替换」的竞态。地址失效（服务被清理/格式不符）时
         // 才回落到统一入口重新获取。
         let pdfSource = null;
@@ -4322,6 +4413,8 @@ async function main_ensure_folder_doc(folder) {
             // 与首次打开同口径：优先本地流 URL，失败回退字节路径。
             // 统一走同一入口避免两处读取行为漂移。
             pdfSource = await main_get_pdf_source(folder.reloadPath);
+            // 回落路径可能重新登记了流：让标签记住它，关闭时才能归还。
+            if (pdfSource.streamPath) folder._streamPath = pdfSource.streamPath;
         }
         let doc;
         try {

@@ -306,6 +306,48 @@ const postsTo = url => posts.filter(p => p.url === url);
   fireIntervals(); await flush(); await flush();
   eq('放行后心跳恢复', postsTo(ONLINE_URL).length, 2);
 
+  // ---------- 10b. 高压：反复 init/stop 与并发 init 不得累积定时器 ----------
+  // 设置面板每次开合、开关每次切换都会走 init/stop。一个漏清的定时器就是一条
+  // 永不停止的心跳流（或一个永远空转的 interval），而且不会有任何报错。
+  console.log('--- 高压：重复 init/stop ---');
+  T = await fresh_telemetry();
+  let maxIntervals = 0, maxTimeouts = 0;
+  for (let i = 0; i < 200; i++) {
+    await settle(T.telemetryInit(), '高压 init #' + i);
+    await settle(T.telemetryInit(), '高压重复 init #' + i);
+    maxIntervals = Math.max(maxIntervals, countTimers('interval'));
+    maxTimeouts = Math.max(maxTimeouts, countTimers('timeout'));
+    T.telemetry_stop();
+    if (countTimers('interval') !== 0 || countTimers('timeout') !== 0) break;
+  }
+  eq('200 轮 init/stop：任意时刻最多 1 个周期定时器', maxIntervals, 1);
+  eq('200 轮 init/stop：任意时刻最多 1 个延迟定时器', maxTimeouts, 1);
+  eq('200 轮结束后定时器全清', countTimers('interval') + countTimers('timeout'), 0);
+
+  // 200 个并发 init：_starting 闸必须在第一个 await 之前生效，只允许一个赢家。
+  T = await fresh_telemetry();
+  await settle(Promise.all(Array.from({ length: 200 }, () => T.telemetryInit())), '200 并发 init');
+  eq('200 并发 init 仍只有一个周期定时器', countTimers('interval'), 1);
+  eq('200 并发 init 仍只有一个延迟定时器', countTimers('timeout'), 1);
+
+  // 在途请求期间 stop 再 init：旧请求的 finally 不能把新周期的状态搅乱，
+  // 新定时器照常存在，旧请求结算后在途闸也必须释放。
+  T = await fresh_telemetry();
+  let pending_posts = [];
+  post_impl = () => new Promise(r => { pending_posts.push(r); });
+  await settle(T.telemetryInit(), '在途 init');
+  fireTimeout(); await flush(); await flush();
+  ok('在途请求确实挂着', pending_posts.length >= 1);
+  T.telemetry_stop();
+  await settle(T.telemetryInit(), '在途期间 re-init');
+  eq('在途请求未回时 re-init 重新起定时器', countTimers('interval'), 1);
+  pending_posts.forEach(r => r(JSON.stringify({ success: true })));
+  await flush(); await flush();
+  eq('旧请求结算后在途闸释放', T.telemetry_debug_state().tick_inflight, false);
+  post_impl = null;
+  fireIntervals(); await flush(); await flush();
+  eq('旧请求结算后新周期心跳正常', postsTo(ONLINE_URL).length, 2);
+
   // ---------- 11. 版本号消毒 ----------
   console.log('--- 版本号消毒 ---');
 

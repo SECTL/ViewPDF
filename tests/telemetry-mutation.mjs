@@ -140,6 +140,11 @@ const MUTATIONS = [
     expect: 'stop 清掉延迟上报',
   },
   {
+    name: '在途心跳期间拒绝 re-init（stop 后重开永不恢复）',
+    patches: [{ file: SCHED, pairs: [['if (_starting || _heartbeat_timer !== null) {', 'if (_starting || _heartbeat_timer !== null || _tick_inflight) {']] }],
+    expect: '在途请求未回时 re-init 重新起定时器',
+  },
+  {
     name: '周期 tick 也上报版本（版本口径被在线口径污染）',
     patches: [{ file: SCHED, pairs: [['    try {\n        await reportOnline();', '    try {\n        reportVersion();\n        await reportOnline();']] }],
     expect: '不重复上报版本',

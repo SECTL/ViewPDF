@@ -50,7 +50,14 @@ function makeEnv({ dark = false } = {}) {
     },
   };
   const win = {
-    matchMedia: () => mq,
+    // 真实平台每次 matchMedia 都返回**新对象**：mock 必须照此建模，否则
+    // 「每次应用都新建 MediaQueryList」在行为上完全看不出来（见第 1 节高压用例）。
+    // matches 与监听器共享，现有行为断言不受影响。
+    matchMedia: () => ({
+      get matches() { return mq.matches; },
+      addEventListener: mq.addEventListener,
+      removeEventListener: mq.removeEventListener,
+    }),
     i18n: { format_translate: (k) => k },
   };
   const doc = {
@@ -117,6 +124,21 @@ console.log('=== 1. mode ===');
   env.mq.matches = true;
   (env.listeners.change || []).forEach(fn => fn());
   eq('after leaving system, OS changes are ignored', env.root.dataset.mode, 'light');
+}
+{
+  // 高压：反复应用外观设置（settings-changed 的 payload 是全量，每次保存都会走
+  // 一整轮）不得新建 MediaQueryList、也不得产生新的监听器身份。
+  // matchMedia 每次都返回同一个 mq，只看行为的话「每次新建」与「缓存」完全一样，
+  // 所以这里数调用次数与监听器身份集合。
+  const env = makeEnv({ dark: false });
+  const T = loadTheme(env);
+  T.theme_apply_mode('system');
+  const firstMq = T._mediaQuery;
+  for (let i = 0; i < 500; i++) {
+    T.theme_apply_settings({ themeMode: 'system', themeAccent: 'blue', toolbarPosition: 'right-bottom' });
+  }
+  eq('500 次应用复用同一个 MediaQueryList', T._mediaQuery === firstMq, true);
+  eq('500 次应用只有一种监听器身份（重复注册靠平台去重）', new Set(env.listeners.change || []).size, 1);
 }
 {
   // no matchMedia at all (very old WebView): must not throw, falls back to light

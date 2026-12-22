@@ -500,6 +500,12 @@
     "backToMain": "←",
     "ellipseStroke": "楕円ストロークの描画",
     "experimental": "実験的",
+    "l2BitmapCache": "L2 ビットマップキャッシュ",
+    "l2BitmapCacheHint": "実験的機能（既定はオフ）：画面外ページのビットマップを可逆圧縮で保持し、再訪時の再ラスタライズを省きます。メモリと引き換えに表示を速くします。",
+    "annotationPreload": "注釈プリロード",
+    "annotationPreloadHint": "実験的機能（既定はオフ）：近くのページの注釈スケルトンを先に構築します。メモリと準備コストと引き換えに表示を速くします。",
+    "canvasSpill": "キャンバス退避",
+    "canvasSpillHint": "実験的機能（既定はオフ）：画面外ページのキャンバスをすぐ解放せず保持し、バッキングストアの再割り当てを避けます。GPU/メモリと引き換えに再割り当てを減らします。",
     "restartRequired": "再起動が必要"
   },
   "config": {
