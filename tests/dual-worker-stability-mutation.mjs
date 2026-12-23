@@ -133,10 +133,12 @@ const M = [
         expect: 'B3 看门狗风暴：超时即记一次崩溃并有界退避',
     },
     {
-        label: '预取在显示有需求时照常派发',
-        file: LANES,
-        from: '        if (this._display_busy()) return false;',
-        to: '        if (false) return false;',
+        // L2 修复后闸门关闭时不再排窗口，改打 _prefetch_dispatch_allowed 已不可观测；
+        // 改打闸门的执行点：_drain 不再询问派发闸门。
+        label: '预取在显示有需求时照常派发（闸门执行点被绕过）',
+        file: HOST,
+        from: '        if (this._dispatch_gate && !this._dispatch_gate()) {',
+        to: '        if (false) {',
         expect: 'B2 暂停/恢复风暴：显示有需求时预取从不派发新任务',
     },
     {

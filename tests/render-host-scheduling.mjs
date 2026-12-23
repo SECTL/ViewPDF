@@ -123,7 +123,8 @@ const isCancelled = (s) => s.error?.name === 'RenderingCancelledException';
     const vis = track(h.render(1, 800, 1));
     await flush();
     eq('先取消缩略图', h._worker.cancels().map((m) => m.req).join(), String(thumbReq));
-    eq('可见页排队等待槽位', h._worker.renders().length, 2);
+    // L3 修复：被抢占的缩略图当场释放槽位，可见页不再等它的取消确认。
+    eq('可见页排队等待槽位', h._worker.renders().length, 3);
     h._on_message({ type: 'render-error', req: thumbReq, cancelled: true });
     await flush();
     eq('槽位释放后可见页立即派发', h._worker.renders().length, 3);

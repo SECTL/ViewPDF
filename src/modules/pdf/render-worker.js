@@ -570,8 +570,10 @@ _worker_memory.measure_cache_max = MEASURE_PAGE_CACHE_MAX;
 
 async function _get_page(num, cache = page_cache, max = _worker_memory.page_cache_max) {
     // 近邻保留策略：当前页 ± 窗口之外的一律视为投机缓存，先释放再取页。
-    // 这保证缓存大小由「确定的近期复用」决定，而不是由 LRU 容量决定。
-    _worker_memory.prune_speculative(num);
+    // 只修剪正文缓存：measure 车道有自己独立的小缓存，按测量页号去修剪会把
+    // 用户正在看的翻页窗口整批驱逐（measure 是顺序扫全文档的回填）。
+    // 字节上限对两条缓存一视同仁，由下面的 trim_parsed 兜底。
+    if (cache === page_cache) _worker_memory.prune_speculative(num);
     let page = cache.get(num);
     if (page) {
         cache.delete(num);
@@ -730,6 +732,18 @@ self.onmessage = async (e) => {
                 try {
                     if (!pdf_doc) throw new Error('render worker: document not open');
                     const page = await _get_page(pageNum);
+                    // 取消可能落在 _get_page 与 render_tasks.set 之间（getPage 的
+                    // await 让出了消息循环）：那时取消处理器在任务表里找不到任务，
+                    // 只能记进 self.__vp_cancelled_reqs。这里补查一次：已取消的
+                    // 请求绝不整页栅格化一个宿主已经关闭的结果。
+                    if (self.__vp_cancelled_reqs?.delete(req)) {
+                        safe_post({
+                            type: 'render-error', req, cancelled: true, kind: 'cancelled',
+                            tooLarge: false, memory: false, gpu: false, parse: false,
+                            retryable: false, code: null, error: 'render cancelled before start'
+                        });
+                        break;
+                    }
                     // 有效旋转 = 页面自己的 /Rotate + 用户旋转。**不能**只用 msg.rotation
                     // （主线程传的是 this._page_rotation，默认 0）——pdf.js 的
                     // getViewport({rotation = this.rotate}) 是「显式传值即覆盖」，
@@ -912,6 +926,15 @@ self.onmessage = async (e) => {
             case 'cancel': {
                 const task = render_tasks.get(msg.req);
                 if (task) { try { task.cancel(); } catch (_) { /* 取消竞态无害 */ } }
+                else {
+                    // 任务尚未登记：请求正卡在 _get_page 的 await 上。记进有界的
+                    // 「已取消」集合，render 分支在 page.render 之前补查并跳过。
+                    const cancelled = self.__vp_cancelled_reqs
+                        || (self.__vp_cancelled_reqs = new Set());
+                    cancelled.add(msg.req);
+                    // 有界：req id 单调递增、永不复用，最旧的条目不可能再被消费。
+                    if (cancelled.size > 64) cancelled.delete(cancelled.values().next().value);
+                }
                 break;
             }
 

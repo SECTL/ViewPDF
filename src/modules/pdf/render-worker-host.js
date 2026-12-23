@@ -245,6 +245,27 @@ export class PdfRenderWorkerHost {
     }
 
     /**
+     * 测量车道是否还有可派发的余量（_drain 与预取窗口共用）。
+     * 并发闸门只数**已派发**的 measure：等待表同时装着排队项（measure()
+     * 入队时就写进它），直接数表大小会让一批 8 条只派发 1 条、其余永远排不上；
+     * has_demand() 也随之为真，把预取车道永久暂停。
+     * 差值 = 在途数（每个排队项恰好对应一条队列项，派发只出队不删表，
+     * 队列上限淘汰则两边同时删）。
+     */
+    _measure_can_dispatch() {
+        const queued = this._measure_queue.length;
+        return queued > 0 &&
+            this._measure_pending.size - queued < this._measure_max_inflight;
+    }
+
+    /** 预取窗口调度用：measure 有活且三条 render 车道全空时才算「值得开窗」。 */
+    can_dispatch_measure() {
+        return !!this._worker && this._measure_can_dispatch() &&
+            this._inflight.size === 0 && this._queue.length === 0 &&
+            this._thumb_queue.length === 0;
+    }
+
+    /**
      * 状态变化上报（唯一出口，异常一律吞掉）。
      * 车道管理器据此知道「显示车道空了 → 可以让预取跑」「显示车道崩了 → 预取必须停」。
      * 绝不让回调的异常影响本线程的请求处理。
@@ -887,6 +908,14 @@ export class PdfRenderWorkerHost {
                     if (!oldest) oldest = it;
                 }
                 if (count >= limit && oldest) {
+                    // 预取车道只收翻页预渲染，pages-render 按距离由近到远派发：
+                    // 新到的这一条比队列里任何一条都远，直接作废它才保住近页。
+                    // （淘汰队首会先丢近页，最后留下的全是远页。）显示车道维持
+                    // 原口径：它还要服务首屏阶段的混合队列，既有探针钉住 FIFO。
+                    if (!is_thumb && this._lane === 'prefetch') {
+                        reject(_cancelled_error());
+                        return;
+                    }
                     const oi = cap_queue.indexOf(oldest);
                     if (oi >= 0) cap_queue.splice(oi, 1);
                     const op = this._pending.get(oldest.reqId);
@@ -919,6 +948,20 @@ export class PdfRenderWorkerHost {
                     }
                 }
                 if (preempt_id != null) {
+                    const old = this._inflight.get(preempt_id);
+                    // 缩略图先牺牲：它只是侧边栏图片，抢占就是把它作废，必须与
+                    // 合流路径同口径地当场释放槽位/字节、清合流键并结清承诺。
+                    // 只发 cancel 的话，worker 的取消确认到达前可见页仍排在它后面
+                    // （大页可达数百 ms），条目迟迟不回复时更会永久占着槽位。
+                    // 预渲染保留旧语义（只 cancel，由取消确认释放槽位）：它的整页
+                    // 画布仍在 worker 手里，提前释放字节会让字节闸门再放行一整页。
+                    if (old?.is_thumb) {
+                        this._inflight.delete(preempt_id);
+                        this._release_inflight_bytes(old);
+                        if (this._by_page.get(old.key) === preempt_id) this._by_page.delete(old.key);
+                        // 先撤看门狗再拒绝：已结算过的条目只撤表，不再二次拒绝。
+                        if (this._settle_entry(old)) old.reject(_cancelled_error());
+                    }
                     try { this._worker?.postMessage({ type: 'cancel', req: preempt_id }); } catch (_) {}
                 }
             }
@@ -1010,7 +1053,7 @@ export class PdfRenderWorkerHost {
         this._drain_thumbs();
         // 3) 低优先级尺寸测量：三条车道全空且没有在途时才派发。
         if (this._inflight.size === 0 && this._queue.length === 0 && this._thumb_queue.length === 0) {
-            while (this._measure_pending.size < this._measure_max_inflight && this._measure_queue.length > 0) {
+            while (this._measure_can_dispatch()) {
                 const item = this._measure_queue.shift();
                 const p = this._measure_pending.get(item.reqId);
                 if (!p) continue;

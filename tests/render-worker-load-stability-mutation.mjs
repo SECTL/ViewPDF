@@ -78,10 +78,12 @@ const M = [
         expect: 'E 迟到回复：无人接收的位图被显式关闭',
     },
     {
-        label: '显示忙时预取不再暂停',
-        file: LANES,
-        from: '        if (this._display_busy()) return false;',
-        to: '        if (false) return false;',
+        // L2 修复后闸门关闭时不再排窗口，改打 _prefetch_dispatch_allowed 已不可观测；
+        // 改打闸门的执行点：_drain 不再询问派发闸门。
+        label: '显示忙时预取不再暂停（闸门执行点被绕过）',
+        file: HOST,
+        from: '        if (this._dispatch_gate && !this._dispatch_gate()) {',
+        to: '        if (false) {',
         expect: 'F 车道隔离：显示忙时预取暂停',
     },
     {

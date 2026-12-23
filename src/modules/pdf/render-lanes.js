@@ -90,6 +90,25 @@ function _default_idle_schedule(cb) {
     return setTimeout(cb, 0);
 }
 
+/**
+ * 内存档位闸门（用户口径）：低内存设备默认关闭预取车道，高内存模式保留。
+ *
+ * 裁决顺序与 apply_perf_tier 一致：极低配置优先于高内存模式（两者互斥），
+ * 其余按渲染档位，只有 low 关。读的是 init.js / main.js 写在 window 上的镜像：
+ * 车道管理器由 render-hosts.js 创建，构造时拿不到 settings，这是本文件唯一
+ * 可达的档位来源。没有 window（Node 测试/探针）时默认开启，保持既有行为。
+ */
+function _prefetch_memory_tier_allows() {
+    try {
+        if (typeof window === 'undefined') return true;
+        if (window.__extremeLowSpecMode === true) return false;
+        if (window.__highMemoryMode === true) return true;
+        return window.__renderPerfTier !== 'low';
+    } catch (_) {
+        return true;
+    }
+}
+
 export class PdfRenderLaneManager {
     /**
      * @param {object} [opts]
@@ -156,6 +175,8 @@ export class PdfRenderLaneManager {
 
     /** 懒创建预取宿主（只在首屏打开之后、由空闲窗口调用）。 */
     _ensure_prefetch_host() {
+        // 防御：空闲窗口可能排在档位切换之后才执行。
+        if (!_prefetch_memory_tier_allows()) return null;
         if (this._prefetch) return this._prefetch;
         const host = this._create_host('prefetch', {
             lane: 'prefetch',
@@ -180,12 +201,37 @@ export class PdfRenderLaneManager {
     }
 
     /**
+     * 关闭并释放预取车道（内存档位不允许时）。幂等：车道不存在就什么都不做。
+     * 在途的预取请求按取消语义被拒绝（调用方对 RenderingCancelledException
+     * 已有处理），显示车道完全不受影响。
+     */
+    _disable_prefetch_lane() {
+        const host = this._prefetch;
+        this._prefetch = null;
+        this._prefetch_doc = null;
+        this._prefetch_target = null;
+        this._prefetch_ready = false;
+        this._prefetch_open_inflight = false;
+        this._prefetch_open_failed = false;
+        if (!host) return;
+        try { host.close_document(); } catch (_) {}
+        try { host.destroy(); } catch (_) {}
+    }
+
+    /**
      * 显示车道确认可用之后，安排预取车道打开同一份文档。
+     *  - 内存档位不允许：不创建预取（低内存设备，见 _prefetch_memory_tier_allows）。
      *  - 字节路径：不创建预取（原始字节只能 transfer 一次）；已存在的预取关闭文档。
      *  - 空闲窗口执行：绝不与首屏渲染争主线程/解析线程。
      */
     _schedule_prefetch_document(pdfDoc) {
         if (this._destroyed) return;
+        // 内存档位闸门（用户口径）：低内存设备默认不养第二个 worker。
+        // 预渲染请求随后被静默放弃（render() 在 !host 且档位不允许时的分支）。
+        if (!_prefetch_memory_tier_allows()) {
+            this._disable_prefetch_lane();
+            return;
+        }
         if (!this._prefetch_can_serve(pdfDoc)) {
             if (this._prefetch && this._prefetch_doc && this._prefetch_doc !== pdfDoc) {
                 this._prefetch.close_document();
@@ -221,6 +267,10 @@ export class PdfRenderLaneManager {
         if (!host || !doc || this._prefetch_open_inflight) return;
         if (host.available === false || host.is_restarting()) return;
         if (host._cur_doc === doc) { this._prefetch_ready = true; return; }
+        // 预取 open 也是一次派发：显示车道有需求 / 节流 / 故障时一律延后。
+        // 不在这里重排窗口 —— 显示车道下一次 drain 会经 _on_lane_state 回到
+        // _maybe_schedule_prefetch，那就是重试路径；在闸门关闭时重排只会空转。
+        if (!this._prefetch_gate_idle()) return;
         this._prefetch_open_inflight = true;
         Promise.resolve(host.ensure_document(doc)).then((ok) => {
             this._prefetch_open_inflight = false;
@@ -248,6 +298,18 @@ export class PdfRenderLaneManager {
         return this._display.has_demand();
     }
 
+    /**
+     * 空闲窗口的闸门（不含「窗口已打开」这个标志本身）：节流 / 显示故障 /
+     * 显示有需求时一律关闭。
+     *
+     * 与 _prefetch_dispatch_allowed 里的同义判断分两处写是刻意的：那一处是
+     * 派发时的最后一道闸，这里是「要不要再排一个窗口」的调度判定。合成一个
+     * 条件会把「窗口内派发」和「窗口外续排」混为一谈。
+     */
+    _prefetch_gate_idle() {
+        return !this._throttled && !this._display_faulted && !this._display_busy();
+    }
+
     /** 预取宿主内部的派发闸门：只在主线程空闲窗口、且显示车道完全空闲时放行。 */
     _prefetch_dispatch_allowed() {
         if (!this._prefetch_idle_open) return false;
@@ -261,11 +323,18 @@ export class PdfRenderLaneManager {
         const p = this._prefetch;
         if (!p || p.available === false) return false;
         if (!this._prefetch_doc) return false;
+        // 闸门已关闭时绝不再排窗口：窗口里的 drain 被闸门挡住会 notify('gated')，
+        // 而 _on_lane_state 又会调回这里；若这里只问 can_dispatch()，就会每个
+        // 窗口一次 gated drain 地无限自我续排。真正的恢复信号是显示车道的
+        // drain 事件（显示空了才重新排窗），不是窗口本身。
+        if (!this._prefetch_gate_idle()) return false;
         if (!this._prefetch_ready) {
             return !this._prefetch_open_inflight && !this._prefetch_open_failed
                 && !p.is_restarting();
         }
-        return p.can_dispatch();
+        // measure 也算活：can_dispatch() 只看 render 队列，而 measure 有自己的
+        // 低优先级队列；不为它开窗，路由到预取车道的 measure 永远派发不出去。
+        return p.can_dispatch() || p.can_dispatch_measure();
     }
 
     /** 合并地排一个空闲窗口（绝不重入、绝不在窗口外派发）。 */
@@ -349,7 +418,10 @@ export class PdfRenderLaneManager {
         }
         const host = this._prefetch;
         if (!host) {
-            // 预取车道尚未创建（首屏之前）：沿用单 worker 行为。
+            // 内存档位不允许预取车道：预渲染是投机工作，低内存设备直接放弃，
+            // 绝不回落到显示车道抢占可见页。
+            // （首屏尚未建车道时仍沿用单 worker 语义。）
+            if (!_prefetch_memory_tier_allows()) return _silent_reject(_lane_cancelled_error());
             return this._display.render(pageNum, cssW, dpr, true, rotation, opts);
         }
         if (host.available === false || host.is_restarting()) {

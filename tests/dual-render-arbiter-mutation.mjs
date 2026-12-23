@@ -34,10 +34,12 @@ const write = (rel, text) => fs.writeFileSync(path.join(tmpDir, rel), text, 'utf
 
 const M = [
     {
-        label: '派发闸门无视显示车道需求（预取抢占显示）',
-        file: LANES,
-        from: '        if (this._display_busy()) return false;',
-        to: '        if (false) return false;',
+        // L2 修复后，闸门关闭时不再排窗口，单改 _prefetch_dispatch_allowed
+        // 已不可观测；改打闸门的执行点：_drain 不再询问派发闸门。
+        label: '派发闸门被整体绕过（预取抢占显示）',
+        file: HOST,
+        from: '        if (this._dispatch_gate && !this._dispatch_gate()) {',
+        to: '        if (false) {',
         expect: '1.2 显示在途时空闲窗口也不得派发预取',
     },
     {
@@ -48,10 +50,11 @@ const M = [
         expect: '2.0 预取只在空闲窗口派发（同步不派发）',
     },
     {
-        label: '手势节流不压预取',
-        file: LANES,
-        from: '        if (this._throttled) return false;',
-        to: '        if (false) return false;',
+        // 同上：节流检查已前移到窗口调度，唯一可观测的执行点是 _drain 的闸门询问。
+        label: '派发闸门被整体绕过（节流不压预取）',
+        file: HOST,
+        from: '        if (this._dispatch_gate && !this._dispatch_gate()) {',
+        to: '        if (false) {',
         expect: '5.2 节流期间预取不派发',
     },
     {
