@@ -88,7 +88,11 @@ const M = [
         label: '关闭后排队的 rAF 照样重建条目（回填已释放的缓存）',
         file: 'src/modules/pdf/document_reader.js',
         expect: '侧边栏关闭后排队的 rAF 不再重建条目',
-        from: 'if (content.isConnected === false) return;', to: '',
+        // 带上方那条注释一起锚定：D3 在 _sync_page_sidebar 的 rAF 跟随里也有
+        // 一句同样的 `if (content.isConnected === false) return;`，裸语句不再是
+        // 唯一匹配。这里删的仍是 render_window 的同一条早退，语义不变。
+        from: '            // 用 === false 而不是 !isConnected：测试替身没有该字段。\n            if (content.isConnected === false) return;',
+        to: '            // 用 === false 而不是 !isConnected：测试替身没有该字段。',
     },
     {
         label: 'observer 又直接并发调渲染（限流被绕过 → 黑窗）',
@@ -105,9 +109,11 @@ const M = [
         to: '            schedule_thumbs(!from_scroll);',
     },
     {
+        // L3 修复后，被抢占的缩略图当场离开在途表：变异触发的是「缩略图提前占了空位」，
+        // 由「正文车道空出来后缩略图才派发」这条断言抓到（posted 里根本没有第二次派发）。
         label: '缩略图无视空余槽位（正文占满也派发）',
         file: 'src/modules/pdf/render-worker-host.js',
-        expect: '正文在排队时，缩略图不抢空出来的槽位',
+        expect: '正文车道空出来后缩略图才派发',
         from: '        let budget = Math.min(this._thumb_max_inflight, this._max_inflight - this._inflight.size) - thumb_inflight;',
         to: '        let budget = this._thumb_max_inflight - thumb_inflight;',
     },

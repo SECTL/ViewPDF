@@ -194,6 +194,16 @@ const navigation_methods = {
         if (el) {
             el.textContent = `${this.page_manager.current_index + 1} / ${this.page_manager.get_page_count()}`;
         }
+        // 连续运动（拖拽/惯性/滚轮/捏合）期间只更新文字：侧边栏跟随要读两次
+        // getBoundingClientRect（强制布局），缩略图预取要遍历窗口并排队，而运动期
+        // 当前页每 33ms 就可能变一次，这些工作都会在下一帧作废。落点后的权威扫描
+        // （_check_page_visibility）看到本标志时统一收敛一次。
+        if (this._dr_motion_active?.() === true) {
+            this._dr_sidebar_follow_deferred = true;
+            // 阅读位置保存不能省：它只写一个防抖定时器，不读布局。
+            this._schedule_annotation_save();
+            return;
+        }
         // 侧边栏没有自己的翻页通道：所有当前页变化（滚动/滚轮/键盘/翻页/
         // 跳转/撤销/标签恢复）都汇到这里，跟随逻辑挂此处即可全覆盖。
         this._sync_page_sidebar();

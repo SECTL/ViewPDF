@@ -100,19 +100,49 @@ const sidebar_methods = {
         if (this._sidebar_last_synced_page === idx) return;
         this._sidebar_last_synced_page = idx;
 
-        if (active_el) {
-            // 用视口矩形而非 offsetTop：非虚拟化下 content 不是定位祖先，
-            // offsetTop 会把 header 高度算进去，滚动位置会偏一截。
-            const cr = content.getBoundingClientRect();
-            const ir = active_el.getBoundingClientRect();
-            if (ir.top < cr.top) content.scrollTop = Math.max(0, content.scrollTop - (cr.top - ir.top));
-            else if (ir.bottom > cr.bottom) content.scrollTop += ir.bottom - cr.bottom;
+        // D3：滚动跟随移出本次任务（rAF = 本帧布局之后），并且只读缓存的
+        // content 视口矩形 —— 它只在侧边栏打开/窗口尺寸变化时才变，滚动
+        // 改变的只是内容偏移。旧实现在扫描任务里刚写完 DOM 就 getBoundingClientRect
+        // 两次，强制同步布局（惯性期每 33ms 一次）。
+        // 没有 rAF 的执行型测试环境同步执行，行为与旧实现一致。
+        const follow = () => {
+            // 侧边栏已关闭（rAF 可能在 _close_page_sidebar 之后才落地）：
+            // 内容容器脱离文档树，读矩形只会拿到 0。
+            if (content.isConnected === false) return;
+            if (active_el) {
+                let cr = this._sidebar_content_rect;
+                const band = document.documentElement?.style?.getPropertyValue?.('--dr-toolbar-band') || '';
+                // 视口矩形与滚动偏移无关，但把 scrollTop 计入缓存键是刻意的保守项：
+                // 我们刚写过 scrollTop 时旧矩形可能来自写之前（执行型守卫正是靠
+                // 这一点分辨「重复同步是否真的又滚了一次」）。
+                const st = content.scrollTop;
+                if (!cr || cr.el !== content || cr.band !== band || cr.scroll_top !== st) {
+                    const r = content.getBoundingClientRect();
+                    cr = this._sidebar_content_rect = { el: content, band, scroll_top: st, top: r.top, bottom: r.bottom };
+                }
+                // 用视口矩形而非 offsetTop：非虚拟化下 content 不是定位祖先，
+                // offsetTop 会把 header 高度算进去，滚动位置会偏一截。
+                const ir = active_el.getBoundingClientRect();
+                if (ir.top < cr.top) content.scrollTop = Math.max(0, content.scrollTop - (cr.top - ir.top));
+                else if (ir.bottom > cr.bottom) content.scrollTop += ir.bottom - cr.bottom;
+            } else {
+                // 虚拟化侧边栏：活动项尚未渲染，按索引定位；scroll 事件触发的
+                // 重绘会用实时 current_index 建项（见 _setup_virtual_page_sidebar）
+                const off = this._sidebar_offsets?.[idx];
+                const h = this._sidebar_heights?.[idx];
+                content.scrollTop = Math.max(0, (off || 0) - (h || 0));
+            }
+        };
+        if (typeof requestAnimationFrame === 'function') {
+            if (this._sidebar_follow_raf != null && typeof cancelAnimationFrame === 'function') {
+                cancelAnimationFrame(this._sidebar_follow_raf);
+            }
+            this._sidebar_follow_raf = requestAnimationFrame(() => {
+                this._sidebar_follow_raf = null;
+                follow();
+            });
         } else {
-            // 虚拟化侧边栏：活动项尚未渲染，按索引定位；scroll 事件触发的
-            // 重绘会用实时 current_index 建项（见 _setup_virtual_page_sidebar）
-            const off = this._sidebar_offsets?.[idx];
-            const h = this._sidebar_heights?.[idx];
-            content.scrollTop = Math.max(0, (off || 0) - (h || 0));
+            follow();
         }
     },
 
@@ -136,6 +166,12 @@ const sidebar_methods = {
         // 侧边栏建出来前先定好工具栏让位高度：它一插入就会按 bottom 布局，
         // 晚一步会让它在首帧压住工具栏，出现一帧跳动。
         this._sync_sidebar_toolbar_band();
+        // 内容视口矩形按元素身份 + 工具栏让位高度缓存（D3），重开先作废。
+        this._sidebar_content_rect = null;
+        if (typeof window !== 'undefined' && window.addEventListener) {
+            this._sidebar_rect_on_resize = () => { this._sidebar_content_rect = null; };
+            window.addEventListener('resize', this._sidebar_rect_on_resize, { passive: true });
+        }
 
         const sidebar = document.createElement('div');
         sidebar.id = 'drPageSidebar';
@@ -350,6 +386,16 @@ const sidebar_methods = {
 
     /** 关侧边栏的统一收口（清 document 级监听）。 */
     _close_page_sidebar() {
+        // 跟随的 rAF 与几何缓存一并作废（D3）：侧边栏走后回调不得再读矩形。
+        if (this._sidebar_follow_raf != null) {
+            if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this._sidebar_follow_raf);
+            this._sidebar_follow_raf = null;
+        }
+        this._sidebar_content_rect = null;
+        if (this._sidebar_rect_on_resize) {
+            if (typeof window !== 'undefined') window.removeEventListener('resize', this._sidebar_rect_on_resize);
+            this._sidebar_rect_on_resize = null;
+        }
         // 「点击外部关闭」的延时句柄与监听必须在这里统一撤销：条目点击 /
         // 再次点按钮也会走到这里，旧实现只在 handler 自己触发时移除，
         // 其余关闭路径会把监听和闭包（连同旧 sidebar 子树）永久留下。

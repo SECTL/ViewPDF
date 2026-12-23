@@ -194,7 +194,21 @@ const run = () => {
     ok('全项目不再有 _mark_motion（5 处分散打戳已消除）',
       !/this\._mark_motion\(\)/.test(SRC) && !/_mark_motion\(\)\s*\{/.test(SRC));
     ok('不再有 _dr_last_motion_t 字段', !/_dr_last_motion_t/.test(SRC));
-    const markBody = SRC.slice(SRC.indexOf('_dr_mark_render_gesture() {'), SRC.indexOf('_dr_mark_render_gesture() {') + 600);
+    // 按大括号配平取**整个**方法体，不切固定长度：方法里新增一段（手势开始的
+    // 预渲染取消）就会把后面的续期语句推出定长窗口，断言凭空变红。这里检查的
+    // 不变式是「续期挂在 _dr_mark_render_gesture 里」，与方法体多长无关。
+    const markAt = SRC.indexOf('_dr_mark_render_gesture() {');
+    let markBody = '';
+    if (markAt >= 0) {
+      let depth = 0, started = false;
+      for (let i = SRC.indexOf('{', markAt); i < SRC.length; i++) {
+        if (SRC[i] === '{') { depth++; started = true; }
+        else if (SRC[i] === '}') {
+          depth--;
+          if (started && depth === 0) { markBody = SRC.slice(markAt, i + 1); break; }
+        }
+      }
+    }
     ok('_dr_mark_render_gesture 内续期挂载窗口', markBody.includes('_dr_mount_block_until'));
   }
 

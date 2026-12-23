@@ -691,8 +691,7 @@ const layout_methods = {
         // 预览层变换以"当前页内容原点的实时屏幕位置"为锚（页面 rect），
         // 自动包含滚动、缩放与容器偏移；随 active 页切换自动跟随
         this.batch_draw.overlay.set_rect_anchor({
-            get_rect: () => this.page_manager.pages_list[this.active_page_index]
-                ?.page_element?.getBoundingClientRect() || null,
+            get_rect: () => this._dr_overlay_anchor_rect(),
             get_scale: () => this.dr_scale || 1
         });
 
@@ -832,12 +831,108 @@ const layout_methods = {
     },
 
     /**
+     * 覆盖层锚点矩形：活动页在屏幕上的实时矩形。
+     *
+     * 直接 getBoundingClientRect 会在每个失效帧强制一次同步布局，而锚点矩形
+     * 的全部输入只有「活动页元素、页盒尺寸、批注坐标基准、缩放、画布平移、
+     * 旋转、容器几何」。这些都不变时原样复用；只有画布平移变化时，矩形整体
+     * 平移同样的屏幕位移即可（wrapper 的 transform 是 translate3d(x,y) scale(s)，
+     * 平移量以屏幕像素直接相加，与缩放无关）。
+     *
+     * 翻页动画例外：transform 由 CSS 插值，屏幕上看到的矩形不等于「缓存 +
+     * 画布位移」，动画期间必须每次实测。
+     */
+    _dr_overlay_anchor_rect() {
+        const pd = this.page_manager?.pages_list?.[this.active_page_index];
+        const el = pd?.page_element;
+        if (!el) {
+            this._dr_anchor_cache = null;
+            return null;
+        }
+        // 翻页动画：transform 由 CSS 插值，屏幕矩形不等于「缓存 + 画布位移」，
+        // 每次实测且不写缓存（动画中途的矩形对落点无效）。
+        if (this._dr_flip_anim_timer !== null) {
+            this._dr_anchor_cache = null;
+            return el.getBoundingClientRect();
+        }
+        const c = this._dr_anchor_cache;
+        if (c && c.el === el &&
+            c.page === this.active_page_index &&
+            c.scale === this.dr_scale &&
+            c.page_top === pd._cached_top && c.page_h === pd._cached_h &&
+            c.coord_w === pd.coord_width && c.coord_h === pd.coord_height &&
+            c.rotation === this._page_rotation &&
+            c.container === this._cached_container_rect) {
+            const dx = (this.dr_canvas_x || 0) - c.canvas_x;
+            const dy = (this.dr_canvas_y || 0) - c.canvas_y;
+            return {
+                left: c.rect_left + dx,
+                top: c.rect_top + dy,
+                width: c.rect_w,
+                height: c.rect_h,
+            };
+        }
+        const r = el.getBoundingClientRect();
+        this._dr_anchor_cache = {
+            el,
+            page: this.active_page_index,
+            scale: this.dr_scale,
+            page_top: pd._cached_top,
+            page_h: pd._cached_h,
+            coord_w: pd.coord_width,
+            coord_h: pd.coord_height,
+            rotation: this._page_rotation,
+            container: this._cached_container_rect,
+            canvas_x: this.dr_canvas_x || 0,
+            canvas_y: this.dr_canvas_y || 0,
+            rect_left: r.left,
+            rect_top: r.top,
+            rect_w: r.width,
+            rect_h: r.height,
+        };
+        return r;
+    },
+
+    /**
      * 分页 overlay 已废弃：批注实时预览统一走全局覆盖层（doc-reader-overlay-global），
      * 其尺寸随视口变化，由 OverlayManager 统一维护。
      * 此处保留调用点语义：页面几何变化后使预览层变换缓存失效，下一帧重新对齐。
      * @param {number} _page_index - 已无实际用途（保留形参以兼容既有调用点）
      */
     _update_overlay_size(_page_index) {
+        // 签名式去重：_dr_apply_scale 每个滚轮帧都会调到这里，而 overlay 的
+        // 锚点/自身矩形只随「活动页、缩放、画布位移、容器几何、页盒尺寸/朝向」
+        // 变化，无条件 invalidate 会让同一帧的 flush 连做两次强制
+        // getBoundingClientRect。全部输入都取自已有缓存，不额外读 DOM：
+        //  - _cached_container_rect：_ensure_container_rect 的产物，几何变化时
+        //    被置 null 或整体替换 → 引用比较即可；
+        //  - dr_canvas_x/y、dr_scale：transform 的全部来源（平移 + 缩放）；
+        //  - page_data._cached_top/_cached_h/coord_width/coord_height：重排、
+        //    页盒与批注坐标基准变化；_page_rotation 覆盖旋转。
+        // 任一不同才失效。真实阅读器里这些字段首次调用时都已初始化，因此
+        // 首次调用必然失效一次；没有文档几何（page_manager 尚未建立）时
+        // 签名全为 undefined，没有可对齐的锚点，自然不失效。
+        const pd = this.page_manager?.pages_list?.[this.active_page_index];
+        const box_sig = pd
+            ? pd.coord_width + 'x' + pd.coord_height + '@' + pd._cached_top + 'x' +
+                pd._cached_h + '#' + this._page_rotation
+            : undefined;
+        if (this._overlay_sig_page === this.active_page_index &&
+            this._overlay_sig_scale === this.dr_scale &&
+            this._overlay_sig_x === this.dr_canvas_x &&
+            this._overlay_sig_y === this.dr_canvas_y &&
+            this._overlay_sig_container === this._cached_container_rect &&
+            this._overlay_sig_element === pd?.page_element &&
+            this._overlay_sig_box === box_sig) {
+            return;
+        }
+        this._overlay_sig_page = this.active_page_index;
+        this._overlay_sig_scale = this.dr_scale;
+        this._overlay_sig_x = this.dr_canvas_x;
+        this._overlay_sig_y = this.dr_canvas_y;
+        this._overlay_sig_container = this._cached_container_rect;
+        this._overlay_sig_element = pd?.page_element;
+        this._overlay_sig_box = box_sig;
         this.batch_draw?.overlay?.invalidate_transform();
     },
 

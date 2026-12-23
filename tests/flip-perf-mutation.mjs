@@ -116,14 +116,11 @@ const M = [
     {
         label: '连点仍做 CSS 翻页插值（拖尾 + 并集膨胀）',
         expect: '连点不做 CSS 插值',
-        from: `        if (!rapid) {
-            this._dr_enable_smooth_transform();
-            w.style.transitionDuration = this._dr_flip_anim_ms + 'ms';
-        }`,
-        to: `        if (true) {
-            this._dr_enable_smooth_transform();
-            w.style.transitionDuration = this._dr_flip_anim_ms + 'ms';
-        }`,
+        // 2026-12：motion.js 的平滑改写给该分支加了 will-change 截止时间推后，
+        // 原来的整块锚点已失效。锚定分支判据本身：把 !rapid 打开成 true，
+        // 连点路径就会重新写 transitionDuration。
+        from: '        if (!rapid) {',
+        to: '        if (true) {',
     },
     {
         label: '连点期间仍重排预渲染（刚排出即过期）',

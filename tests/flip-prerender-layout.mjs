@@ -85,7 +85,10 @@ console.log('=== 1. _prerender_for_navigation：rAF + skip_mount_gate ===');
     eq('rAF 回调执行前不派发（下一合成帧才做）', prerendered.length, 0);
     // 变异体可能把 rAF 换掉：守卫已 FAIL，别再让 rafs[0] 抛错掩盖诊断
     if (typeof rafs[0] === 'function') rafs[0]();
-    eq('前后 10 页（窗口内全部）都被预渲染', JSON.stringify(prerendered.map(x => x[0])), '[0,1,2,3,4,6,7,8,9]');
+    // 顺序说明：派发按「距目标页由近到远」排序（L7：预取队列长度有限，
+    // 队尾最先被丢弃，最近页必须最先入队）。集合与旧断言完全相同，只有顺序变了：
+    // 旧 [0,1,2,3,4,6,7,8,9] → 新 [4,6,3,7,2,8,1,9,0]。
+    eq('前后 10 页（窗口内全部）都被预渲染', JSON.stringify(prerendered.map(x => x[0])), '[4,6,3,7,2,8,1,9,0]');
     ok('翻页邻页跳过滚动用的移动门控（skip=true）', prerendered.every(x => x[1] === true));
 
     // 其他调用点的默认语义不变：_prerender_page 的默认参数必须是 false

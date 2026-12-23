@@ -57,10 +57,14 @@ const MUTATIONS = [
         expect: '清晰度守卫',
     },
     {
-        label: 'idle 预渲染不再受字节预算约束',
+        // 探针里真正派发预渲染的是紧急泵：idle 队列在连续运动期根本不填
+        //（_schedule_prerender 运动期早退），只变异 idle 队列的预算闸门已经
+        // 观测不到任何变化。泵的预算闸门才是这条不变式在探针里的可观测入口：
+        // 去掉它，4K 整页预渲染照常派发，'4K：整页预渲染被字节预算收敛' 变红。
+        label: '预渲染泵不再受字节预算约束（4K 整页照常派发）',
         file: F.pagesRender,
-        mutate: (t) => rep(t, 'if (!this._prerender_fits_budget(this._prerender_queue[0])) {',
-            'if (false) {'),
+        mutate: (t) => rep(t, 'if (!this._prerender_fits_budget(i)) { budget_blocked = true; continue; }',
+            'if (false) { budget_blocked = true; continue; }'),
         expect: '4K：整页预渲染被字节预算收敛',
     },
     {
