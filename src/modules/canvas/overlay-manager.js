@@ -105,11 +105,16 @@ class OverlayManager {
      * 是为了让新接入的上下文不再有机会走错路径。
      *
      * @param {object} opts
-     * @param {() => ({left:number, top:number}|null)} opts.get_rect - 取锚点元素实时矩形
+     * @param {() => ({left:number, top:number}|null)} [opts.get_rect] - 取锚点元素实时矩形
+     * @param {() => ({left:number, top:number}|null)} [opts.get_cached_rect] - 由调用方已缓存的
+     *        几何纯算术推导出的锚点矩形（不得读 DOM）。可用时优先于 get_rect：
+     *        getBoundingClientRect 在样式写入之后调用会强制同步布局，而锚点矩形只是
+     *        wrapper 视口原点（含滚动/平移）+ 页内偏移 × scale 的平移，全部输入都在
+     *        调用方的缓存里。返回 null 表示缓存不足以给出答案，退回 get_rect。
      * @param {() => number} [opts.get_scale] - 当前缩放
      * @param {() => ({x:number, y:number})} [opts.fallback_origin] - 矩形取不到时的原点兜底
      */
-    set_rect_anchor({ get_rect, get_scale, fallback_origin } = {}) {
+    set_rect_anchor({ get_rect, get_cached_rect, get_scale, fallback_origin } = {}) {
         // 换锚点即换几何来源，旧缓存不再可信
         this._anchorOrigin = null;
         this._anchorScale = 0;
@@ -121,7 +126,10 @@ class OverlayManager {
             // getBoundingClientRect（在样式写入后读矩形 = 强制同步布局）。
             // 取不到矩形（页面元素尚未创建）时不缓存：元素一出现必须立即取到。
             if (!this._anchorOrigin || this._anchorScale !== scale) {
-                const r = get_rect ? get_rect() : null;
+                // 缓存几何优先：纯算术、零布局。只有调用方给不出缓存答案时
+                // 才退回实时矩形（getBoundingClientRect）。
+                let r = get_cached_rect ? get_cached_rect() : null;
+                if (!r && get_rect) r = get_rect();
                 if (!r) {
                     const fb = fallback_origin ? fallback_origin() : null;
                     return { scale, originX: fb ? fb.x : 0, originY: fb ? fb.y : 0 };
@@ -169,7 +177,7 @@ class OverlayManager {
         this._displayW = 0;   // 先清空旧值，让 _apply_geometry 不做「同尺寸」判定
         this._displayH = 0;
         this.dpr = this._calc_dpr(1, screenW, screenH);
-        this._apply_geometry(screenW, screenH, this.dpr, true);
+        this._apply_geometry(screenW, screenH, this.dpr, true, true);
         if (this.ctx) this.ctx.imageSmoothingEnabled = false;
         this.invalidate_transform();
     }
@@ -186,7 +194,7 @@ class OverlayManager {
      *     （高度变化、面板显隐等），视口本身未变时纯属白清空一次。
      */
     resize(screenW, screenH) {
-        this._apply_geometry(screenW, screenH, this._calc_dpr(1, screenW, screenH));
+        this._apply_geometry(screenW, screenH, this._calc_dpr(1, screenW, screenH), false, true);
         // 展示尺寸未变但锚点元素可能已移动，变换缓存照样作废，下一帧重新对齐
         this.invalidate_transform();
     }
@@ -222,17 +230,21 @@ class OverlayManager {
      *
      * 像素尺寸在这里再做一次最终夹取（controller.clamp_overlay_dpr）：
      * 预算是硬上限，任何调用方绕过 calc_overlay_dpr 也不能让它溢出。
+     * 内部路径（attach / resize / sync_dpr_now）的 DPR 已经由 _calc_dpr 走过
+     * 同一套夹取，传 clamped=true 可省掉第二次二分搜索；外部直接调用本方法时
+     * 默认仍夹，预算保证不因这个快捷方式放松。
      * @param {number} displayW/displayH 展示尺寸（CSS 像素）
      * @param {number} newDpr 目标 DPR
      * @param {boolean} [force] 同尺寸同 DPR 时是否仍然重设（attach 用）
+     * @param {boolean} [clamped] newDpr 是否已由 _calc_dpr 夹取过
      * @returns {boolean} 是否真的改动了画布
      */
-    _apply_geometry(displayW, displayH, newDpr, force = false) {
+    _apply_geometry(displayW, displayH, newDpr, force = false, clamped = false) {
         const w = this._sanitize_dim(displayW);
         const h = this._sanitize_dim(displayH);
         const res = this._res();
         let dpr = (Number.isFinite(newDpr) && newDpr > 0) ? newDpr : 1;
-        if (res && typeof res.clamp_overlay_dpr === 'function') {
+        if (!clamped && res && typeof res.clamp_overlay_dpr === 'function') {
             dpr = res.clamp_overlay_dpr(dpr, w, h);
         }
         const prevW = this._displayW;
@@ -248,10 +260,23 @@ class OverlayManager {
         const oldPixelH = this.canvas.height;
 
         // 目标画布像素数（严格口径）：预算由控制器给，物理上限控制器也夹过。
-        const newPixelW = Math.max(1, Math.ceil(w * dpr));
-        const newPixelH = Math.max(1, Math.ceil(h * dpr));
+        let newPixelW = Math.max(1, Math.ceil(w * dpr));
+        let newPixelH = Math.max(1, Math.ceil(h * dpr));
         const budget = (res && typeof res.overlay_pixel_budget === 'function')
             ? res.overlay_pixel_budget() : Infinity;
+        // clamped 捷径的廉价复核：_calc_dpr 夹取时用的是原始入参，而这里的 w/h
+        // 已经 sanitize（取整 / 1e6 钳位），极端值下真实像素可能比夹取时估计的
+        // 略大。越过任何上限就退回完整夹取，硬上限不因捷径放松（正常路径不进这里）。
+        if (clamped && res && typeof res.clamp_overlay_dpr === 'function') {
+            const maxSide = res.MAX_CANVAS_SIDE || Infinity;
+            const maxArea = res.MAX_CANVAS_AREA || Infinity;
+            if (newPixelW >= maxSide || newPixelH >= maxSide ||
+                newPixelW * newPixelH > Math.min(budget, maxArea)) {
+                dpr = res.clamp_overlay_dpr(dpr, w, h);
+                newPixelW = Math.max(1, Math.ceil(w * dpr));
+                newPixelH = Math.max(1, Math.ceil(h * dpr));
+            }
+        }
         // 硬预算在任何**时刻**都成立，不只稳态：放大后的主画布与旧快照 scratch
         // 不得同时越过预算。旧 scratch 装不下就先归还，再决定要不要新快照。
         if (this._snapshotCanvas) {
@@ -296,8 +321,10 @@ class OverlayManager {
         }
 
         this.dpr = dpr;
-        this.canvas.width = newPixelW;
-        this.canvas.height = newPixelH;
+        // width/height 赋值 = 重分配 backing store 并清空内容：只写真正变化的那一维。
+        // 只改宽时再写一次同值的高，等于把刚分配好的位图又清一次，快照回写也跟着白跑。
+        if (this.canvas.width !== newPixelW) this.canvas.width = newPixelW;
+        if (this.canvas.height !== newPixelH) this.canvas.height = newPixelH;
         this.canvas.style.width = w + 'px';
         this.canvas.style.height = h + 'px';
         // 几何（含像素尺寸/位置）已变，覆盖层自身视口矩形缓存立即失效，
@@ -405,15 +432,16 @@ class OverlayManager {
      */
     sync_dpr_now(scale) {
         const size = this._ensure_display_size();
-        this._apply_dpr(this._calc_dpr(scale, size.w, size.h));
+        this._apply_dpr(this._calc_dpr(scale, size.w, size.h), true);
     }
 
     /**
      * 立即应用新 DPR（无迟滞）：尺寸取当前展示尺寸，走同一条几何路径。
+     * clamped 为 true 表示 newDpr 已经过 _calc_dpr 的预算夹取（sync_dpr_now 即如此）。
      */
-    _apply_dpr(newDpr) {
+    _apply_dpr(newDpr, clamped = false) {
         const size = this._ensure_display_size();
-        this._apply_geometry(size.w, size.h, newDpr);
+        this._apply_geometry(size.w, size.h, newDpr, false, clamped);
     }
 
     /**

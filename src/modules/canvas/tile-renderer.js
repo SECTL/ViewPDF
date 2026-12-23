@@ -338,13 +338,19 @@ class TileRenderer {
         // 且一帧内 realloc + 全量重绘必然掉帧。推迟到手势结束后再算一次。
         const rc = window.ResolutionController;
         if (!force && rc && rc.is_interacting) {
-            this._cancel_dpr_settle();
-            this._dprSettleTimerId = setTimeout(() => {
-                this._dprSettleTimerId = null;
-                this._schedule_dpr_update(scale, force);
-            }, rc.interaction_remain_ms() + 40);
+            // 交互中：只武装一次。本分支会被「每可见页每帧」调用，反复 clear+set
+            // 只会不断分配 Timer，而截止时间始终被手势推后（交互不结束就不该算）。
+            if (this._dprSettleTimerId === null) {
+                this._dprSettleTimerId = setTimeout(() => {
+                    this._dprSettleTimerId = null;
+                    // 用最新的视图缩放，而不是武装时捕获的旧值。
+                    this._schedule_dpr_update(this._lastScale, force);
+                }, rc.interaction_remain_ms() + 40);
+            }
             return;
         }
+        // 现在就要算：在途的延迟轮次已无意义（它记录的 scale 只会更旧）。
+        this._cancel_dpr_settle();
 
         const targetDpr = this._calc_target_dpr(scale);
 
@@ -912,7 +918,9 @@ class TileRenderer {
         // 防止平移过程中段突然回收不可见瓦片造成 realloc 抖动
         this._lastCheckAt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
         if (skipSettle) {
-            this._cancel_dpr_settle();
+            // 不在这里取消 settle：交互中 _schedule_dpr_update 复用已武装的那一个
+            //（本路径每页每帧都会进来，clear+set 是纯 Timer 分配）；非交互时它立即
+            // 应用，并在应用路径里作废在途的延迟轮次。
             this._schedule_dpr_update(scale, force);
             return;
         }
