@@ -33,7 +33,7 @@ const M = [
         label: '复用画布不抹旧像素（闪现别的页内容）',
         expect: '复用前抹掉旧页像素',
         from: `                c.style.background = '';
-                this._wipe_display_canvas(c);`,
+                if (wipe) this._wipe_display_canvas(c);`,
         to: `                c.style.background = '';`,
     },
     {

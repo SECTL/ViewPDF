@@ -41,8 +41,16 @@ const M = [
     {
         label: '显示画布池字节淘汰不进冷备也不归还（只丢引用）',
         file: 'src/modules/pdf/reader/cache.js',
-        from: '            this._spill_display_canvas(victim);',
-        to: '',
+        // 4K 整页超过热池上限，新的「单块超上限直接交冷备」判据不会再让它入池，
+        // 字节淘汰因此不再发生。为了让「淘汰必须交冷备/显式归还」仍然可证：
+        // 先禁用该判据把整页放回热池，再丢掉淘汰时的冷备归还。
+        edits: [
+            {
+                from: '        if (bytes > max_bytes) {\n            this._spill_display_canvas(c);\n            return;\n        }',
+                to: '',
+            },
+            { from: '            this._spill_display_canvas(victim);', to: '' },
+        ],
         expect: '没有任何结构持有的游离画布',
     },
     {
@@ -145,9 +153,15 @@ const M = [
 let pass = 0, fail = 0;
 for (const m of M) {
     const orig = read(m.file);
-    const hits = orig.split(m.from).length - 1;
-    if (hits !== 1) { fail++; console.log('FAIL  [' + m.label + '] 锚点出现 ' + hits + ' 次'); continue; }
-    const mutated = orig.replace(m.from, m.to);
+    const edits = m.edits || [{ from: m.from, to: m.to }];
+    let mutated = orig;
+    let anchorFail = null;
+    for (const e of edits) {
+        const hits = mutated.split(e.from).length - 1;
+        if (hits !== 1) { anchorFail = '锚点出现 ' + hits + ' 次'; break; }
+        mutated = mutated.replace(e.from, e.to);
+    }
+    if (anchorFail) { fail++; console.log('FAIL  [' + m.label + '] ' + anchorFail); continue; }
     if (mutated === orig) { fail++; console.log('FAIL  [' + m.label + '] 空操作'); continue; }
     write(m.file, mutated);
     let out = '';

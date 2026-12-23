@@ -119,12 +119,14 @@ const M = [
         expect: '每一行的字节都 ≤ 上限',
     },
     {
-        label: '显示画布池恢复「至少保留一块」（4K 整页超预算仍常驻）',
+        label: '冷备恢复「至少保留一块」（单块超上限仍常驻）',
         file: CACHE,
-        from: `        while (this._display_canvas_pool.length > 0 &&
-               (this._display_canvas_pool_bytes > max_bytes ||`,
-        to: `        while (this._display_canvas_pool.length > 1 &&
-               (this._display_canvas_pool_bytes > max_bytes ||`,
+        from: `        if (bytes > cap) {
+            c.width = 0;
+            c.height = 0;
+            return;
+        }`,
+        to: '',
         expect: '每一行的字节都 ≤ 上限',
     },
     {

@@ -89,10 +89,10 @@ const M = [
         to: '',
     },
     {
-        label: '清空 L2 不重置在途编码计数（永不 settle 的编码占死上限）',
-        expect: '清空 L2 时在途编码计数归零',
-        from: '        this._page_bitmap_l2.clear();\n        this._bitmap_l2_bytes = 0;\n        // 在途编码计数归零：旧编码的 finally 仍会执行（并 clamp 到 0），不归零\n        // 则一份永不 settle 的编码会把上限永久占死（此后 L2 再也不编码）。\n        this._bitmap_l2_encoding = 0;',
-        to: '        this._page_bitmap_l2.clear();\n        this._bitmap_l2_bytes = 0;',
+        label: '清空 L2 时重置在途编码计数（第二份整页编码并存）',
+        expect: '清空 L2 不重置在途编码计数',
+        from: '        this._bitmap_l2_epoch++;',
+        to: '        this._bitmap_l2_epoch++;\n        this._bitmap_l2_encoding = 0;',
     },
     {
         label: '编码计数自减不 clamp（迟到的 finally 把计数变负）',
@@ -107,15 +107,13 @@ const M = [
         to: '        this._bitmap_l2_encode_bytes = 0;',
     },
     {
-        label: '旧编码 finally 不清令牌（迟到结果把新编码记账清零）',
-        expect: '迟到的旧编码不清新编码的记账',
+        label: '旧编码 finally 不清画布字节（在途画布永久记账）',
+        expect: '旧编码 finally 归还：画布字节归零',
         from: `                if (this._bitmap_l2_encode_token === token) {
                     this._bitmap_l2_encode_token = null;
                     this._bitmap_l2_encode_bytes = 0;
-                }
-            });`,
-        to: `                this._bitmap_l2_encode_bytes = 0;
-            });`,
+                }`,
+        to: '',
     },
     {
         label: '上限归零后不先收敛旧条目（L2 永远超预算）',
@@ -127,8 +125,8 @@ const M = [
         to: '        const bytes = blob.size || 0;',
     },
     {
-        label: '旧解码 finally 用页键删记账（清空后误删新解码）',
-        expect: '迟到的旧解码 finally',
+        label: '旧解码 finally 不重置峰值上限（总账永久超限）',
+        expect: '旧解码 finally 归还：峰值上限归零',
         from: `            if (this._bitmap_l2_decoding.get(page_index) === token) {
                 this._bitmap_l2_decoding.delete(page_index);
                 this._bitmap_l2_decoding_bytes.delete(page_index);
@@ -183,8 +181,8 @@ const M = [
     },
     // ===== 编码竞态 =====
     {
-        label: '迟到的编码不校验令牌（旧编码覆盖新条目）',
-        expect: '被取代的旧编码不覆盖新条目',
+        label: '迟到的编码不校验令牌（清空后的旧结果仍落地）',
+        expect: '清空后迟到的旧编码结果被 epoch 丢弃',
         from: '                if (this._bitmap_l2_pending.get(page_index) !== token) return;',
         to: '',
     },

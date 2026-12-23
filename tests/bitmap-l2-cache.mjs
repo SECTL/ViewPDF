@@ -316,12 +316,14 @@ console.log('\n=== 2. 准入条件 ===');
     eq('L2 已满且无旧副本：不启动编码', CODEC.encodes.length, 0);
     r._bitmap_l2_bytes = savedBytes;
 
-    // 清空必须把在途编码计数归零，且迟到的 finally 只能 clamp 回 0：
-    // 否则一份永不 settle（或被清空打断）的编码会永久占死上限 / 把计数变负。
+    // 清空 L2 作废的是「结果」（epoch），不是在途编码的画布：计数保持到
+    // 旧编码的 finally 归还为止（cache.js _bitmap_l2_clear，并发恒 1）。
     CODEC.deferEncode = true;
     r._bitmap_l2_capture(10, entry(10));
     r._bitmap_l2_clear();
-    eq('清空 L2 时在途编码计数归零', r._bitmap_l2_encoding, 0);
+    eq('清空 L2 不重置在途编码计数（画布仍存活）', r._bitmap_l2_encoding, 1);
+    // 即便计数被外部改小（旧 clear 语义 / 测试直接调参），finally 也只能 clamp 到 0。
+    r._bitmap_l2_encoding = 0;
     while (CODEC.encodeQueue.length) { const q = CODEC.encodeQueue.shift(); q.resolve(q.blob); }
     await flush();
     eq('迟到编码的 finally 被 clamp 在 0（不变负）', r._bitmap_l2_encoding, 0);
@@ -373,22 +375,24 @@ console.log('\n=== 3. 编码竞态 ===');
     await flush();
     eq('清空后迟到的编码结果被丢弃', r._page_bitmap_l2.size, 0);
 
-    // 令牌：清空后（pending 被清、编码计数归零）重新编码，旧结果必须丢弃
+    // 并发闸门跨 clear：旧编码仍存活时不得再启动第二份整页编码画布
+    //（cache.js _bitmap_l2_clear 只作废结果，不重置在途记账）。
     CODEC.deferEncode = true;
     r._bitmap_l2_capture(9, entry(9, 1));
     eq('第一次编码在途', CODEC.encodeQueue.length, 1);
     r._bitmap_l2_clear();
     r._bitmap_l2_capture(9, entry(9, 2));
-    eq('清空后可重新编码（新令牌）', CODEC.encodeQueue.length, 2);
-    const [first, second] = CODEC.encodeQueue.splice(0);
-    second.resolve(second.blob);
-    await flush();
-    const e9 = r._bitmap_l2_lookup(9, 100, 2);
-    ok('最新一次编码先落地', !!e9);
+    eq('清空后在途编码仍存活：不启动第二份', CODEC.encodeQueue.length, 1);
+    const first = CODEC.encodeQueue.shift();
     first.resolve(first.blob);
     await flush();
-    eq('被取代的旧编码不覆盖新条目', r._bitmap_l2_lookup(9, 100, 2)?.dpr, 2);
-    eq('旧编码不会以旧参数另立条目', r._bitmap_l2_lookup(9, 100, 1), null);
+    eq('清空后迟到的旧编码结果被 epoch 丢弃', r._page_bitmap_l2.size, 0);
+    r._bitmap_l2_capture(9, entry(9, 2));
+    eq('旧编码结束后才允许重新编码', CODEC.encodeQueue.length, 1);
+    const second = CODEC.encodeQueue.shift();
+    second.resolve(second.blob);
+    await flush();
+    ok('新编码正常落地', !!r._bitmap_l2_lookup(9, 100, 2));
     CODEC.deferEncode = false;
 }
 
@@ -684,10 +688,14 @@ console.log('\n=== 6. 内存结构总账（memory_structure_report）与严格�
     }
     r._bitmap_l2_clear();
     r._bitmap_l2_capture(5, { bitmap: new PixelBitmap(16, 16, makePixels(16, 16, 10)), css_w: 100, dpr: 1, placeholder: false, seen: true });
-    const [oldQ, newQ] = CODEC.encodeQueue.splice(0);
+    eq('清空后在途编码未结束：不启动第二份', CODEC.encodeQueue.length, 1);
+    const oldQ = CODEC.encodeQueue.shift();
     oldQ.resolve(oldQ.blob);
     await flush();
-    eq('迟到的旧编码不清新编码的记账', r._bitmap_l2_encode_bytes, 16 * 16 * 4);
+    eq('旧编码 finally 归还：画布字节归零', r._bitmap_l2_encode_bytes, 0);
+    r._bitmap_l2_capture(5, { bitmap: new PixelBitmap(16, 16, makePixels(16, 16, 11)), css_w: 100, dpr: 1, placeholder: false, seen: true });
+    eq('新编码重新记账', r._bitmap_l2_encode_bytes, 16 * 16 * 4);
+    const newQ = CODEC.encodeQueue.shift();
     newQ.resolve(newQ.blob);
     await flush();
     eq('编码结束：画布字节归零', r._bitmap_l2_encode_bytes, 0);
@@ -708,15 +716,19 @@ console.log('\n=== 6. 内存结构总账（memory_structure_report）与严格�
         rw._bitmap_l2_clear();
         rw._bitmap_l2_put(5, new PngBlob(4, 4, makePixels(4, 4, 8)), 100, 2, 4, 4, rw.page_manager, true);
         const p2 = rw._bitmap_l2_restore(5, pd, 100, 2, 3, false);
-        eq('清空后同页可重新解码（旧令牌不挡新解码）', CODEC.decodeQueue.length, 2);
-        const [d1, d2] = CODEC.decodeQueue.splice(0);
+        eq('清空后旧解码仍存活：同页不重复解码', CODEC.decodeQueue.length, 1);
+        eq('  第二次调用直接返回 false', await p2, false);
+        const d1 = CODEC.decodeQueue.shift();
         d1.resolve(decodeBlob(d1.src));
-        await p1;
-        eq('迟到的旧解码 finally 不清新解码的字节记账', rw._bitmap_l2_decoding_bytes.size, 1);
-        d2.resolve(decodeBlob(d2.src));
-        await p2;
+        eq('旧解码（epoch 已变）不提交', await p1, false);
+        eq('旧解码 finally 归还：记账归零', rw._bitmap_l2_decoding_bytes.size, 0);
+        eq('旧解码 finally 归还：峰值上限归零', rw._bitmap_l2_decode_cap_bytes, 0);
+        const p3 = rw._bitmap_l2_restore(5, pd, 100, 2, 3, false);
+        eq('旧解码结束后才允许新解码', CODEC.decodeQueue.length, 1);
+        const d3 = CODEC.decodeQueue.shift();
+        d3.resolve(decodeBlob(d3.src));
+        eq('新解码正常提交', await p3, true);
         eq('新解码结束：记账归零', rw._bitmap_l2_decoding_bytes.size, 0);
-        eq('新解码结束：峰值上限归零', rw._bitmap_l2_decode_cap_bytes, 0);
         CODEC.deferDecode = false;
     }
 
