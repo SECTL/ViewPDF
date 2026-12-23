@@ -39,8 +39,8 @@ const M = [
     {
         label: '换帧后归还的是新画布而不是旧画布（池被污染）',
         expect: '旧画布已归还池',
-        from: '                    page_data.pdf_canvas = fresh;\n                    page_data._dr_canvas_painted = false;\n                    this._release_display_canvas(canvas);',
-        to: '                    page_data.pdf_canvas = fresh;\n                    page_data._dr_canvas_painted = false;\n                    this._release_display_canvas(fresh);',
+        from: '                    page_data.pdf_canvas = fresh;\n                    this._dr_track_live_canvas?.(page_data.index);\n                    page_data._dr_canvas_painted = false;\n                    this._release_display_canvas(canvas);',
+        to: '                    page_data.pdf_canvas = fresh;\n                    this._dr_track_live_canvas?.(page_data.index);\n                    page_data._dr_canvas_painted = false;\n                    this._release_display_canvas(fresh);',
     },
     {
         label: '换帧后仍往旧画布上绘制（新画布永远空白）',
@@ -65,6 +65,12 @@ const M = [
         expect: '位图已进位图缓存',
         from: '        if (job.cacheable) {\n            this._bitmap_cache_put(job.page_index, job.source, job.css_w, job.target_dpr,\n                job.src_w, job.src_h, job.is_placeholder === true,\n                job.page_data?.is_visible === true);',
         to: '        if (false) {\n            this._bitmap_cache_put(job.page_index, job.source, job.css_w, job.target_dpr,\n                job.src_w, job.src_h, job.is_placeholder === true,\n                job.page_data?.is_visible === true);',
+    },
+    {
+        label: 'idle 标记不持有位图引用（L1 条目消失后无法补画）',
+        expect: 'L1 条目消失但位图仍有效时 idle 回填照常绘制',
+        from: '            source: job.cacheable ? job.source : null,\n',
+        to: '',
     },
     {
         label: 'idle 回填不丢弃已可见页（在可见画布上重分配）',

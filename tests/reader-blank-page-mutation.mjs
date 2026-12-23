@@ -97,23 +97,23 @@ const M = [
         expect: '空白可见页必须重新驱动渲染',
         from: `            if (was_visible && key !== null && page_data._vis_key === key &&
                 (has_content || page_data.pdf_render_promise ||
-                 this._dr_has_pending_commit(page_index))) return;`,
+                 this._dr_has_pending_commit(page_index) || paused_with_content)) return;`,
         to: `            if (was_visible && key !== null && page_data._vis_key === key) return;`,
     },
     {
         label: '早退忽略在途承诺',
         expect: '在途页不重复渲染',
         from: `                (has_content || page_data.pdf_render_promise ||
-                 this._dr_has_pending_commit(page_index))) return;`,
+                 this._dr_has_pending_commit(page_index) || paused_with_content)) return;`,
         to: `                (has_content ||
-                 this._dr_has_pending_commit(page_index))) return;`,
+                 this._dr_has_pending_commit(page_index) || paused_with_content)) return;`,
     },
     {
         label: '早退忽略挂起提交',
         expect: '挂起提交的页不重复渲染',
         from: `                (has_content || page_data.pdf_render_promise ||
-                 this._dr_has_pending_commit(page_index))) return;`,
-        to: `                (has_content || page_data.pdf_render_promise)) return;`,
+                 this._dr_has_pending_commit(page_index) || paused_with_content)) return;`,
+        to: `                (has_content || page_data.pdf_render_promise || paused_with_content)) return;`,
     },
     {
         label: '内容判定忽略密度（0.5x 占位被当成达标）',
@@ -127,14 +127,14 @@ const M = [
     {
         label: '留档守卫退回「比较已清零的参数」',
         expect: '离场留档入缓存',
-        from: `                if (!pd_now || pd_now !== page_data || pd_now.pdf_render_seq !== seq) {`,
-        to: `                if (!pd_now || pd_now !== page_data || pd_now.pdf_render_css_width !== css_w || pd_now.pdf_render_dpr !== dpr) {`,
+        from: `            if (!pd_after || pd_after !== it.page_data || pd_after.pdf_render_seq !== it.seq) {`,
+        to: `            if (!pd_after || pd_after !== it.page_data || pd_after.pdf_render_css_width !== it.css_w || pd_after.pdf_render_dpr !== it.dpr) {`,
     },
     {
         label: '留档不校验文档代次',
         expect: '跨文档快照不得入缓存',
-        from: `                const pd_now = this.page_manager === pm ? pm?.pages_list?.[page_index] : null;`,
-        to: `                const pd_now = pm?.pages_list?.[page_index];`,
+        from: `            const pd_after = this.page_manager === it.pm ? it.pm?.pages_list?.[it.page_index] : null;`,
+        to: `            const pd_after = it.pm?.pages_list?.[it.page_index];`,
     },
     {
         label: '翻页动画期照常回收',
@@ -267,8 +267,13 @@ const M = [
     {
         label: '有界等待没有超时（承诺永不落地）',
         expect: '永不落地的请求最终被放弃',
+        // timeout 仍被创建（超时定时器照旧注册），只是不再参与竞速。
+        // 必须把它的 reject 接住：孤儿 timeout 的拒绝会在 Node 里升级成
+        // 进程级 uncaught（RenderTimeoutError），harness 当场崩溃、后续断言
+        // 全部不执行。接住之后变异仍被 '永不落地的请求最终被放弃' 抓住。
         from: `        return Promise.race([promise, timeout]).finally(() => {`,
-        to: `        return promise.finally(() => {`,
+        to: `        timeout.catch(() => {});
+        return promise.finally(() => {`,
     },
     {
         label: '阶段标记不收尾',

@@ -92,7 +92,11 @@ const windowMock = {
 const start = SRC.indexOf('const PDF_DPR_LADDER');
 const end = SRC.indexOf('\nconst documentReaderManager = new DocumentReaderManager();');
 if (start < 0 || end < 0) throw new Error('找不到 DocumentReaderManager 的类边界');
-class ImageBitmapMock { constructor(w = 1, h = 1) { this.width = w; this.height = h; this.closed = false; } close() { this.closed = true; } }
+class ImageBitmapMock {
+    constructor(w = 1, h = 1) { this.width = w; this.height = h; this.closed = false; }
+    // 与真实 ImageBitmap 同语义：close 之后尺寸归零，任何绘制都是无效的。
+    close() { this.closed = true; this.width = 0; this.height = 0; }
+}
 const R = new Function('window', 'document', 'performance', 'requestAnimationFrame',
     'cancelAnimationFrame', 'requestIdleCallback', 'setTimeout', 'clearTimeout',
     'ImageBitmap', 'createImageBitmap', 'localStorage', 'getComputedStyle',
@@ -204,16 +208,32 @@ console.log('\n=== 2. 离屏 idle 换帧：不碰画布、位图入缓存、可�
     ok('标记已消费', !r._idle_canvas_swaps.has(0));
 }
 {
-    // 位图被 LRU 驱逐：idle 回填必须放弃（绝不可画已 close 的位图）
+    // 位图被 LRU 驱逐（cache 的驱逐会 close 它）：idle 回填必须放弃。
+    // close 之后宽高归零（与真实 ImageBitmap 一致），标记虽持有同一个引用也画不出东西。
     const { r, pd } = make_reader();
     pd.pdf_canvas.width = 100; pd.pdf_canvas.height = 100;
     reallocs = 0; draws = []; drawCanvases = [];
     r._pdf_commit_render_result(0, pd, mk_source(200, 300), 200, 300, 800, 1, 5, true, true, false);
     r._bitmap_cache_delete(0);
     FAKE.idles.shift()();
-    eq('位图被驱逐后不绘制', draws.length, 0);
+    eq('位图被驱逐并 close 后不绘制', draws.length, 0);
     eq('画布保持原样', [pd.pdf_canvas.width, pd.pdf_canvas.height].join('x'), '100x100');
     ok('标记已丢弃', !r._idle_canvas_swaps.has(0));
+}
+{
+    // L1 条目消失但位图未被 close（条目被替换/记账清理）：标记自己持有引用，
+    // 这次离屏换帧不得静默丢失，必须照常补画。
+    const { r, pd } = make_reader();
+    pd.pdf_canvas.width = 100; pd.pdf_canvas.height = 100;
+    reallocs = 0; draws = []; drawCanvases = [];
+    r._pdf_commit_render_result(0, pd, mk_source(200, 300), 200, 300, 800, 1, 5, true, true, false);
+    r._page_bitmap_cache.delete(0);       // 只摘条目，不 close 位图
+    r._bitmap_cache_bytes = 0;
+    eq('前提：L1 条目确实不在', r._bitmap_cache_get(0, 800, 1), null);
+    FAKE.idles.shift()();
+    eq('L1 条目消失但位图仍有效时 idle 回填照常绘制', draws.length, 1);
+    ok('绘制落在显示画布上', drawCanvases[0] === pd.pdf_canvas);
+    ok('标记已消费', !r._idle_canvas_swaps.has(0));
 }
 {
     // 可见页绝不延后：is_visible 时即使有标记也不会走 idle 分支

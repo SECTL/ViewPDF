@@ -622,8 +622,15 @@ const M = [
     {
         label: '预取派发不看显示车道需求',
         file: 'src/modules/pdf/render-lanes.js',
-        from: '        if (this._display_busy()) return false;',
-        to: '        if (false) return false;',
+        // 显示需求由两道串联闸门拒绝（_prefetch_gate_idle 与 _prefetch_dispatch_allowed）：
+        // 只拆一道另一道仍会挡住派发，探针抓不到。两条一起拆才证明这道判据真的在起作用。
+        edits: [
+            { from: '        if (this._display_busy()) return false;', to: '        if (false) return false;' },
+            {
+                from: 'return !this._throttled && !this._display_faulted && !this._display_busy();',
+                to: 'return !this._throttled && !this._display_faulted;',
+            },
+        ],
         expect: '16.8',
     },
     {
@@ -639,9 +646,15 @@ let pass = 0, fail = 0;
 for (const m of M) {
     const orig = ORIG.get(m.file);
     if (orig == null) { fail++; console.log('FAIL  [' + m.label + '] 文件不在副本清单: ' + m.file); continue; }
-    const hits = orig.split(m.from).length - 1;
-    if (hits !== 1) { fail++; console.log('FAIL  [' + m.label + '] 锚点出现 ' + hits + ' 次（必须恰好 1 次）'); continue; }
-    const mutated = orig.replace(m.from, m.to);
+    const edits = m.edits || [{ from: m.from, to: m.to }];
+    let mutated = orig;
+    let anchorErr = null;
+    for (const e of edits) {
+        const hits = mutated.split(e.from).length - 1;
+        if (hits !== 1) { anchorErr = '锚点出现 ' + hits + ' 次（必须恰好 1 次）'; break; }
+        mutated = mutated.replace(e.from, e.to);
+    }
+    if (anchorErr) { fail++; console.log('FAIL  [' + m.label + '] ' + anchorErr); continue; }
     if (mutated === orig) { fail++; console.log('FAIL  [' + m.label + '] 空操作变异'); continue; }
     const dst = path.join(tmpDir, m.file);
     fs.writeFileSync(dst, mutated, 'utf8');

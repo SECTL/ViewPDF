@@ -393,7 +393,8 @@ console.log('\n=== 4. L2 压缩缓存 ===');
     eq('4.2 预算 0：零编码', ENV.encodes.length, 0);
 }
 {
-    // 4b. 编码令牌：同页只允许一份编码在途；代号推进后重新编码，迟到的旧结果必须丢弃
+    // 4b. 编码令牌：同页只允许一份编码在途；代号推进后结果作废，但在途画布
+    //     仍占着并发上限（并发恒 1），旧编码结束前不得再开第二份。
     const r = make_reader(pagesN(200));
     const entry = (i, dpr) => ({ bitmap: new ImageBitmapMock(8, 8), css_w: 100, dpr, placeholder: false, seen: true });
     ENV.deferEncode = true;
@@ -402,18 +403,23 @@ console.log('\n=== 4. L2 压缩缓存 ===');
     r._bitmap_l2_capture(9, entry(9, 2));
     // 编码是一块整页画布，并发恒为 1；同页再编一份只会重复占内存、互相覆盖令牌。
     eq('4.3 同页第二次编码不重复在途', ENV.encodeQueue.length, 1);
-    // 清空 L2 = 代号推进：允许重新编码，上一轮的迟到结果必须被令牌挡下。
+    // 清空 L2 = 代号推进：上一轮的迟到结果必须被令牌挡下，但旧编码画布还在，
+    // 并发闸门不得随之归零（cache.js _bitmap_l2_clear）。
     r._bitmap_l2_clear();
     r._bitmap_l2_capture(9, entry(9, 2));
-    eq('4.3b 代号推进后允许重新编码', ENV.encodeQueue.length, 2);
-    const [first, second] = ENV.encodeQueue.splice(0);
-    second.resolve(second.blob);
-    await settle(tick(), 'encode-2');
-    ok('4.4 最新编码先落地', !!r._bitmap_l2_lookup(9, 100, 2));
+    eq('4.3b 代号推进后在途编码未结束：不启动第二份', ENV.encodeQueue.length, 1);
+    const first = ENV.encodeQueue.shift();
     first.resolve(first.blob);
     await settle(tick(), 'encode-1');
-    eq('4.5 迟到的旧编码不覆盖新条目', r._bitmap_l2_lookup(9, 100, 2)?.dpr, 2);
-    eq('4.6 旧编码不另立条目', r._bitmap_l2_lookup(9, 100, 1), null);
+    eq('4.5 迟到的旧编码不落地（清空后结果作废）', r._bitmap_l2_lookup(9, 100, 1), null);
+    eq('4.5b 迟到的旧编码不占用新条目', r._page_bitmap_l2.size, 0);
+    // 旧编码结束后才允许重新编码，新结果正常落地。
+    r._bitmap_l2_capture(9, entry(9, 2));
+    eq('4.6 旧编码结束后允许重新编码', ENV.encodeQueue.length, 1);
+    const second = ENV.encodeQueue.shift();
+    second.resolve(second.blob);
+    await settle(tick(), 'encode-2');
+    ok('4.6b 新编码正常落地', !!r._bitmap_l2_lookup(9, 100, 2));
     ENV.deferEncode = false;
 }
 {

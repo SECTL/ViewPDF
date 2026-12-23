@@ -35,9 +35,11 @@ const render_methods = {
             canvas.setAttribute('aria-label', `第 ${page_data.page_num} 页`);
             page_el.appendChild(canvas);
             page_data.pdf_canvas = canvas;
+            this._dr_track_live_canvas?.(page_data.index);
             page_data._dr_canvas_painted = false;
         } else {
             page_data.pdf_canvas = page_el.querySelector('.doc-reader-pdf-canvas');
+            if (page_data.pdf_canvas) this._dr_track_live_canvas?.(page_data.index);
         }
 
         // 文本层已移除，清理遗留 DOM 节点
@@ -98,8 +100,15 @@ const render_methods = {
         const now = performance.now();
         if (this._dr_renders_paused() || this._dr_flipping_rapidly()) {
             this._dr_motion_dpr_until = now + this._DR_MOTION_DPR_HOLD_MS;
+            // 只有真实运动/惯性/翻页窗口续期过的 hold 才可信。纯暂停窗口
+            // （例如程序化写入 _render_pause_until）不得把低密度留到手势之后：
+            // 恢复补扫会先按 0.75x 栅格化，hold 到期后升清补扫又重渲一次。
+            if (this._dr_motion_active?.() === true || this._dr_flipping_rapidly()) {
+                this._dr_motion_dpr_gesture = true;
+            }
             return true;
         }
+        if (this._dr_motion_dpr_gesture !== true) this._dr_motion_dpr_until = 0;
         return now < this._dr_motion_dpr_until;
     },
 
@@ -135,9 +144,13 @@ const render_methods = {
         }
         if (this._dr_motion_upgrade_timer != null) clearTimeout(this._dr_motion_upgrade_timer);
         const remain = Math.max(0, this._dr_motion_dpr_until - performance.now());
+        // 视图代号：切标签 / 旋转 / 关文档都会经 _dr_abort_gesture 自增它并清掉
+        // 本定时器；对已入队的回调（定时器刚被取出）代号是最后一道门，否则它会
+        // 拿旧视图的 hold 在新文档上补扫。
+        const gen = this._dr_view_generation || 0;
         this._dr_motion_upgrade_timer = setTimeout(() => {
             this._dr_motion_upgrade_timer = null;
-            if (!this.is_open) return;
+            if (!this.is_open || gen !== (this._dr_view_generation || 0)) return;
             // 又开始动了：交给下一轮手势结束再补扫
             if (this._pdf_motion_dpr_active()) { this._dr_arm_motion_upgrade(); return; }
             this._check_page_visibility();
@@ -192,7 +205,8 @@ const render_methods = {
         //
         // ② 预渲染页：成果还没上屏，改小看着没事，但该页一进入视口
         //    need_sharp 立刻为真 → force 升清回全量。每页两次渲染 + 两次
-        //    画布重分配，比不降级更糟。
+        //    画布重分配，比不降级更糟。（预渲染分支的 target 同样过
+        //    clamp_motion，由这里的 is_prerender 判据原样放行。）
         //
         // 真正需要「便宜」的场合已经由既有机制覆盖：滑动中新进入视口的页走
         // 0.5x 占位路径（is_placeholder，早于本函数返回，且提交豁免节流），
@@ -221,13 +235,19 @@ const render_methods = {
             // 只有窗口外的页才降 1x 省资源。
             const dist = Math.abs(page_index - (this.active_page_index || 0));
             if (dist > NAV_PRERENDER_DISTANCE) return finish({ css_w, target_dpr: 1 });
-            return finish({
+            const want = {
                 css_w,
                 target_dpr: _pdf_cap_render_dpr(
                     css_w,
                     _pdf_quantize_render_dpr(this._calculate_adaptive_dpr(scale, false, true)),
                     raster_limit)
-            });
+            };
+            // 预渲染也过运动上限：clamp_motion 的 is_prerender 分支让它原样返回
+            // （预渲染页不得被降级，否则一入视口就 force 升清，每页两次渲染）。
+            // 写在这里而不是省掉这次调用：调用的存在让「预渲染不得降级」由结构
+            // 保证，而不是靠「这个分支恰好提前返回」。
+            want.target_dpr = clamp_motion(want.target_dpr);
+            return finish(want);
         }
         return finish({
             css_w,
@@ -332,12 +352,6 @@ const render_methods = {
         const page_data = this.page_manager.pages_list[page_index];
         if (!page_data || page_data.render_mode !== 'pdfjs') return;
 
-        // 可见页挂着离屏 idle 换帧时先清标记：下方 pending 守卫会挡住本次
-        // 渲染，而 idle 回调可能很久以后才来；标记清掉后缓存快速路径直接回贴。
-        if (page_data.is_visible && this._idle_canvas_swaps?.has(page_index)) {
-            this._idle_canvas_swaps.delete(page_index);
-        }
-
         // 实验性透明文字选择层：与栅格路径**并行**启动，不 await。
         // pipeline.render() 恒返回 false（视觉 100% 由下面的旧栅格路径提供，
         // 选择层只承载文本选择/搜索，见 pipeline.js 头注释）：
@@ -377,6 +391,11 @@ const render_methods = {
         // 不必（也不应）对相同参数重复栅格化。以挂起表为准：布尔标志在页面
         // 隐藏/卸载后可能残留，单看它会挡住回视后的渲染（偶发白屏）。
         if (!force && this._dr_has_pending_commit(page_index)) return;
+        // force 也不重复栅格化「本代次已有完成结果、只是还没回贴」的页：
+        // 回贴快照期间任务不在 _deferred_commits 里（见 _dr_flush_jobs），重渲会
+        // 让页代次前移、快照里的成果全部按过期丢弃（位图白做、画布白换一次）。
+        // 回贴后的收敛检查若发现参数仍不达标，会再发起升清。
+        if (force && this._dr_pending_commit_seq(page_index) === page_data.pdf_render_seq) return;
 
         const folder = this._get_active_folder();
         if (!folder?.pdfDoc || !page_data.page_element) return;
@@ -435,6 +454,7 @@ const render_methods = {
                     if (old && old.parentNode) old.parentNode.replaceChild(fresh, old);
                     else if (page_data.page_element) page_data.page_element.prepend(fresh);
                     page_data.pdf_canvas = fresh;
+                    this._dr_track_live_canvas?.(page_index);
                     page_data._dr_canvas_painted = false;
                     this._release_display_canvas(old);
                 }
@@ -939,6 +959,18 @@ const render_methods = {
     },
 
     /**
+     * 登记「该页持有整页显示画布」，供 _enforce_live_page_canvas_cap 集合化检查。
+     *
+     * 上限兜底的是**在册整页画布**的数量，而旧实现每次派发都遍历全文读取
+     * pdf_canvas：400 页文档就是每帧 400 次属性读取，而真正在册的画布只有个位数。
+     * 集合化后成本只与「曾经渲染过的页」有关，与文档总页数无关。
+     */
+    _dr_track_live_canvas(page_index) {
+        if (!(page_index >= 0)) return;
+        (this._live_canvas_pages || (this._live_canvas_pages = new Set())).add(page_index);
+    },
+
+    /**
      * 常驻整页画布总量上限。
      *
      * 每块整页画布在 8K 压力下可达数百 MB，缩放会不断产生新尺寸的画布，而它们
@@ -951,9 +983,16 @@ const render_methods = {
         const pages = this.page_manager?.pages_list;
         if (!pages) return;
         const max = this._live_page_canvas_max || 4;
+        // 只检查登记过的候选页（见 _dr_track_live_canvas）：未登记 = 从未经本文件
+        // 拿到过画布，不需要为它读一次属性。
+        const tracked = this._live_canvas_pages;
+        if (!tracked || tracked.size <= max) return;
         const live = [];
-        for (const pd of pages) {
-            if (pd?.pdf_canvas?.width > 0) live.push(pd);
+        for (const idx of [...tracked]) {
+            const pd = pages[idx];
+            if (!pd) { tracked.delete(idx); continue; }
+            if (pd.pdf_canvas?.width > 0) live.push(pd);
+            else if (!pd.pdf_canvas) tracked.delete(idx);
         }
         if (live.length <= max) return;
         live.sort((a, b) =>
@@ -968,6 +1007,7 @@ const render_methods = {
             pd.pdf_render_css_width = 0;
             pd.pdf_render_dpr = 0;
             pd._dr_canvas_painted = false;
+            this._live_canvas_pages?.delete(pd.index);
             this._dr_clear_display_bitmap(pd);
             this._release_display_canvas(c);
             excess--;
@@ -992,6 +1032,7 @@ const render_methods = {
             cv.remove?.();
         } catch (_) {}
         page_data.pdf_canvas = null;
+        this._live_canvas_pages?.delete(page_data.index);
         page_data.pdf_render_css_width = 0;
         page_data.pdf_render_dpr = 0;
         // 代次前移：在途的旧渲染结果不得再写进重建后的页
@@ -1298,14 +1339,22 @@ const render_methods = {
         }
 
         // 收敛检查：异步渲染期间缩放继续变化 → 参数已过期，
-        // 安排一次跟进重渲染（参数一致时空转，连续缩放由 zooming 门控拦截）
-        if (!is_prerender && !this._dr_is_zooming) {
+        // 安排一次跟进重渲染（参数一致时空转，连续缩放由 zooming 门控拦截）。
+        // 占位提交不参与：0.5x 是刻意的低清，与目标必然不等，排一次 rAF 只会
+        // 在升清判定/手势门里空转（占位的升清由恢复补扫的 need_sharp 驱动）。
+        if (!is_prerender && !is_placeholder && !this._dr_is_zooming) {
             const want = this._pdf_desired_render_params(page_index, page_data, false);
             if (want.css_w !== css_w || want.target_dpr !== target_dpr) {
                 requestAnimationFrame(() => {
                     if (!this.is_open || this._dr_is_zooming) return;
                     if (this.page_manager.pages_list[page_index] !== page_data) return;
                     if (page_data.render_mode !== 'pdfjs') return;
+                    // 排队期间页可能已离开视口：重入渲染只会白做（画布已释放、
+                    // 提交必被 is_visible 守卫丢弃），还可能把回视后的新渲染挤掉。
+                    if (!page_data.is_visible) return;
+                    // 本页已有完成结果在等回贴：先让它上屏，参数不达标再由
+                    // 回贴后的收敛检查接手。
+                    if (this._dr_has_pending_commit(page_index)) return;
                     this._render_pdf_page_direct(page_index);
                 });
             }
@@ -1338,7 +1387,20 @@ const render_methods = {
         // 用户介入即接管：翻页动画的 duration 必须在此清掉，否则手势帧写出的
         // transform 会被一个已失效的动画时长拖成橡皮糖。
         this._dr_flip_animate_cancel();
-        this._render_pause_until = performance.now() + 120;
+        const now = performance.now();
+        // 手势开始（边沿，不是每帧）：排队中的预渲染在滑动期间只会作废，还与
+        // 正文抢渲染线程，立即取消。可见页的排队预渲染不能取消——它可能正是
+        // 该页的写入者（同 _prerender_for_navigation 的理由）。
+        const was_moving = now < (this._render_pause_until || 0);
+        if (!was_moving) {
+            const keep_visible = new Set();
+            const pages = this.page_manager?.pages_list || [];
+            for (const i of this._dr_prev_visible || []) {
+                if (pages[i]?.is_visible) keep_visible.add(i);
+            }
+            this._render_host?.cancel_queued_prerenders?.(keep_visible);
+        }
+        this._render_pause_until = now + 120;
         // 挂载门控的连续移动窗口挂在这里：这是「正在连续滑动」的唯一权威信号。
         // 单独维护、各输入源分别打戳会踩坑 —— 程序化翻页（impulse）根本不经过
         // 本方法，用「最近输入时刻」判定就会把翻页误判成仍在滑动。
@@ -1368,6 +1430,11 @@ const render_methods = {
             return;
         }
         this._render_host?.set_throttled?.(false);
+        // 手势已结束：运动期 hold 当场作废。恢复回调在 hold 到期前约 20ms 就跑，
+        // 留着它会让空白可见页先按 0.75x 栅格化，hold 到期后升清补扫又强制全量
+        // 重渲一次（同一页两次栅格化 + 两次画布 backing store 重分配）。
+        this._dr_motion_dpr_until = 0;
+        this._dr_motion_dpr_gesture = false;
         // 先回贴挂起提交（逐帧限量）
         this._dr_flush_deferred_commits();
         // 再启动瓦片错峰排空（同步置 draining 标志）——顺序关键：随后的补扫
@@ -1474,7 +1541,21 @@ const render_methods = {
      * 以挂起表为唯一权威，标志只是它的投影，可自愈任何残留。
      */
     _dr_has_pending_commit(page_index) {
-        return this._deferred_commits.has(page_index);
+        // 回贴快照在途的任务同样算挂起：_dr_flush_deferred_commits 把整表搬进
+        // 局部数组后 _deferred_commits 是空的（见 _dr_flush_jobs）。只认表的话，
+        // 恢复补扫会对这些页重新派发渲染，把快照里尚未回贴的成果全部按代次丢弃。
+        return this._deferred_commits.has(page_index)
+            || this._dr_flush_jobs?.has(page_index) === true;
+    },
+
+    /** 挂起提交的权威序号（无挂起返回 -1）。
+     *
+     *  force 渲染据此判断「本代次的最新成果只是还没回贴」：此时重渲只会让快照
+     *  任务因代次过期被丢弃，成果白做、画布白换一次。 */
+    _dr_pending_commit_seq(page_index) {
+        const job = this._deferred_commits.get(page_index)
+            || this._dr_flush_jobs?.get(page_index);
+        return job ? job.my_seq : -1;
     },
 
     /** 丢弃一页的挂起提交（位图按归属收进缓存，不白做栅格化）。
@@ -1536,7 +1617,9 @@ const render_methods = {
         // 无例外：即使只剩最后一条，超上限也丢弃。位图不是被销毁，而是按归属
         // 转交 L1/L2（见 _dr_discard_commit_job）；留一条等于把「上限」变成
         // 「上限 + 单张最大位图」——8K 下就是 316MiB 的常驻超额，与「宁可关掉
-        // 也不溢出」的硬规则冲突。
+        // 也不溢出」的硬规则冲突。预渲染任务同样封顶：手势期它们确实回贴不了，
+        // 但豁免会让全预渲染的表无界增长（tests/scroll-stress-4k-framebuffer.mjs
+        // 实测 72MB > 24MB 上限）；放不下时交给 L1/L2，实在放不下才释放重渲。
         while (this._deferred_commits.size > 8 ||
                this._dr_deferred_commit_bytes() > max_bytes) {
             const victim = this._dr_pick_deferred_victim();
@@ -1550,7 +1633,9 @@ const render_methods = {
                 this.page_manager?.pages_list?.[victim] === job.page_data &&
                 job.page_data.pdf_render_seq === job.my_seq) {
                 this._deferred_commits.delete(victim);
-                job.page_data._dr_commit_pending = false;
+                job.page_data._dr_commit_pending =
+                    this._deferred_commits.has(victim)
+                    || this._dr_flush_jobs?.has(victim) === true;
                 const prev_flushing = this._dr_flushing_commits;
                 this._dr_flushing_commits = true;   // 绕过 48ms 提交间距
                 this._dr_force_blank_commit = true; // 绕过手势期挂起
@@ -1598,6 +1683,10 @@ const render_methods = {
             else this._dr_drop_commit_job(prev);
         }
         this._deferred_commits.set(job.page_index, job);
+        // 布尔投影随权威表更新：入表即 true；若下面的上限保护当场把它丢弃，
+        // 取消路径会把标志再同步回 false。
+        job.page_data._dr_commit_pending = this._deferred_commits.has(job.page_index)
+            || this._dr_flush_jobs?.has(job.page_index) === true;
         // 上限保护：条数 8 + 字节（位图缓存预算的 1/4）双重封顶。
         // 只按条数限不住内存：2048 宽 A4 一条就 ≈23.7MB，8 条 ≈190MB，且与
         // 显示画布、位图缓存同时存在（手势期正是位图集中的时候）；条目数一样
@@ -1632,6 +1721,13 @@ const render_methods = {
         });
     },
 
+    /** 快照任务离开回贴循环（提交/丢弃/放回）：撤销它对 pending 守卫的占位。
+     *  只按身份删除：同一页可能已被更新的快照任务接手（见 _dr_flush_jobs）。 */
+    _dr_flush_job_release(job) {
+        const jobs = this._dr_flush_jobs;
+        if (jobs && jobs.get(job.page_index) === job) jobs.delete(job.page_index);
+    },
+
     /**
      * 释放一个不再提交的挂起任务持有的位图（仅 cacheable=true 归调用方语义）。
      * cacheable 的位图（渲染线程产出）收入位图缓存而非丢弃：提交被更新的
@@ -1639,7 +1735,11 @@ const render_methods = {
      * 入缓存后滚回/升清判定可直接复用，避免预渲染白做。
      */
     _dr_discard_commit_job(job) {
-        job.page_data._dr_commit_pending = false;
+        // 布尔是挂起表的投影（_on_page_visible / 补扫只读它）：按「表 + 回贴快照」
+        // 重算而不是无条件置 false —— 同页可能已有更新的任务接手，置 false 会
+        // 让那个任务的 pending 守卫失真。
+        job.page_data._dr_commit_pending = this._deferred_commits.has(job.page_index)
+            || this._dr_flush_jobs?.has(job.page_index) === true;
         if (job.cacheable && job.src_w > 0 && job.src_h > 0 &&
             typeof ImageBitmap !== 'undefined' && job.source instanceof ImageBitmap) {
             this._bitmap_cache_put(job.page_index, job.source, job.css_w, job.target_dpr,
@@ -1653,14 +1753,15 @@ const render_methods = {
     /** 丢弃一个已不属于当前文档的挂起任务：位图直接释放，绝不写缓存
      *  （此时 page_index 指向的是新文档的页，写进去就是跨文档污染）。 */
     _dr_drop_commit_job(job) {
-        job.page_data._dr_commit_pending = false;
+        job.page_data._dr_commit_pending = this._deferred_commits.has(job.page_index)
+            || this._dr_flush_jobs?.has(job.page_index) === true;
         try { job.source.close?.(); } catch (_) {}
     },
 
     /**
      * 回贴全部挂起提交。逐帧限量（每帧时间预算 6ms）：多页大位图换帧
      * 堆叠在同一帧正是掉帧来源，静默后的恢复刷新也要保持顺滑。
-     * 另按全局提交间距节流（_dr_commit_throttle_ms）：卡的不是 JS 时间
+     * 另按全局提交间距节流（this.constructor._DR_COMMIT_THROTTLE_MS）：卡的不是 JS 时间
      * （commit 本身 1~3ms），是合成器纹理上传——只看 JS 预算会让一帧内
      * 连贴多条全幅位图重新制造上传洪峰。占位不受限。
      */
@@ -1678,8 +1779,16 @@ const render_methods = {
         this._deferred_commits.clear();
         // 快照持有的字节计入挂起总账（见 _dr_deferred_commit_bytes）：回贴跨帧
         // 期间新任务仍会入表，两处加起来才是真实持有量。
+        // 同时登记到 _dr_flush_jobs：快照期间表是空的，pending 守卫必须还能看到
+        // 这些任务（否则恢复补扫会重派页、快照成果按代次全丢）。
+        const flush_jobs = this._dr_flush_jobs || (this._dr_flush_jobs = new Map());
         for (const job of jobs) {
             this._dr_flush_held_bytes = (this._dr_flush_held_bytes || 0) + this._dr_job_bytes(job);
+            flush_jobs.set(job.page_index, job);
+            // 表已搬空、快照接手：布尔投影按「表 + 快照」重算，顺带自愈此前
+            // 任何「表里有、标志却是 false」的残留。
+            job.page_data._dr_commit_pending = this._deferred_commits.has(job.page_index)
+            || this._dr_flush_jobs?.has(job.page_index) === true;
         }
         // 快照所属文档：rAF 续批跨帧运行，期间 close()/换文档都已发生时
         // 局部 jobs 数组不会被 close 清掉，必须在这里按代次丢弃。
@@ -1690,6 +1799,7 @@ const render_methods = {
                 for (; i < jobs.length; i++) {
                     this._dr_flush_held_bytes = Math.max(0,
                         (this._dr_flush_held_bytes || 0) - this._dr_job_bytes(jobs[i]));
+                    this._dr_flush_job_release(jobs[i]);
                     this._dr_drop_commit_job(jobs[i]);
                 }
                 return;
@@ -1700,6 +1810,7 @@ const render_methods = {
                 // 页已重建/换文档：位图归属失效，不得提交也不得写进缓存
                 if (pm.pages_list?.[job.page_index] !== job.page_data) {
                     i++;
+                    this._dr_flush_job_release(job);
                     this._dr_drop_commit_job(job);
                     continue;
                 }
@@ -1722,6 +1833,7 @@ const render_methods = {
                         const rest = jobs[i];
                         this._dr_flush_held_bytes = Math.max(0,
                             (this._dr_flush_held_bytes || 0) - this._dr_job_bytes(rest));
+                        this._dr_flush_job_release(rest);
                         if (pm.pages_list?.[rest.page_index] !== rest.page_data) {
                             this._dr_drop_commit_job(rest);
                         } else if (this._deferred_commits.has(rest.page_index)) {
@@ -1729,6 +1841,9 @@ const render_methods = {
                             this._dr_discard_commit_job(rest);
                         } else {
                             this._deferred_commits.set(rest.page_index, rest);
+                            rest.page_data._dr_commit_pending =
+                                this._deferred_commits.has(rest.page_index)
+                                || this._dr_flush_jobs?.has(rest.page_index) === true;
                         }
                     }
                     // 放回后重新封顶：期间新入表的任务与快照合流，只看表的话
@@ -1743,7 +1858,9 @@ const render_methods = {
                 i++;
                 this._dr_flush_held_bytes = Math.max(0,
                     (this._dr_flush_held_bytes || 0) - this._dr_job_bytes(job));
-                job.page_data._dr_commit_pending = false;
+                this._dr_flush_job_release(job);
+                job.page_data._dr_commit_pending = this._deferred_commits.has(job.page_index)
+                    || this._dr_flush_jobs?.has(job.page_index) === true;
                 if (job.page_data.pdf_render_seq !== job.my_seq) {
                     // 已被更新的渲染接管：位图按归属释放，不得回贴
                     this._dr_discard_commit_job(job);
@@ -1789,13 +1906,16 @@ const render_methods = {
             const pool = this._display_canvas_pool || [];
             for (const c of pool) {
                 if (c.width !== src_w || c.height !== src_h) continue;
-                const fresh = this._acquire_display_canvas(src_w, src_h);
+                // 调用方在同一任务里会立刻用不透明 drawImage 全幅覆盖新画布
+                // （_pdf_commit_render_result），抹白只是一次白付的整页 fillRect。
+                const fresh = this._acquire_display_canvas(src_w, src_h, { wipe: false });
                 if (fresh) {
                     fresh.style.width = canvas.style.width;
                     fresh.style.height = canvas.style.height;
                     if (canvas.parentNode) canvas.parentNode.replaceChild(fresh, canvas);
                     else page_data.page_element?.prepend?.(fresh);
                     page_data.pdf_canvas = fresh;
+                    this._dr_track_live_canvas?.(page_data.index);
                     page_data._dr_canvas_painted = false;
                     this._release_display_canvas(canvas);
                     return fresh;
@@ -1826,10 +1946,14 @@ const render_methods = {
         } else {
             try { job.source.close?.(); } catch (_) {}
         }
-        pd._dr_commit_pending = false;
+        pd._dr_commit_pending = this._deferred_commits.has(job.page_index)
+            || this._dr_flush_jobs?.has(job.page_index) === true;
         if (!this._idle_canvas_swaps) this._idle_canvas_swaps = new Map();
         this._idle_canvas_swaps.set(job.page_index, {
             page_data: pd, css_w: job.css_w, target_dpr: job.target_dpr, my_seq: job.my_seq,
+            // 持有位图引用：L1 条目可能先被 LRU 驱逐（并 close），而标记要等到
+            // idle 才执行。位图仍可用时直接回贴，这次离屏换帧就不会静默丢失。
+            source: job.cacheable ? job.source : null,
         });
         this._dr_schedule_idle_swap_drain();
     },
@@ -1850,27 +1974,29 @@ const render_methods = {
 
     /** 排空离屏换帧：一次 idle 回调只补一页（与 flush 的每帧预算同一思路），
      *  剩下的重新排 idle。页已换文档/已可见/被新渲染接管/位图已驱逐 → 丢弃标记。 */
-    _dr_drain_idle_swaps(only_page_index = -1) {
+    _dr_drain_idle_swaps() {
         const map = this._idle_canvas_swaps;
         if (!map || map.size === 0) return;
-        if (!this.is_open) { map.clear(); return; }
+        // 不按 is_open 整批作废：关文档时 _cancel_prerender 已清空标记（它才是
+        // 唯一的清理入口），而迟到的 idle 回调靠下面的页身份/代次校验逐条跳过。
         // 手势期不换帧：重分配正是手势门要避免的；留到恢复后的 idle。
         if (this._dr_renders_paused()) return;
-        const entries = only_page_index >= 0
-            ? (map.has(only_page_index) ? [[only_page_index, map.get(only_page_index)]] : [])
-            : [...map];
         let drawn = 0;
-        for (const [idx, marker] of entries) {
+        for (const [idx, marker] of [...map]) {
             map.delete(idx);
             const pd = this.page_manager?.pages_list?.[idx];
             if (pd !== marker.page_data || pd.is_visible || !pd.pdf_canvas) continue;
             if (pd.pdf_render_seq !== marker.my_seq) continue;
             const entry = this._bitmap_cache_get(idx, marker.css_w, marker.target_dpr);
-            if (!entry) continue;   // 位图已被 LRU 驱逐：画布无所谓，可见时再栅格化
-            this._pdf_commit_render_result(idx, pd, entry.bitmap, entry.bitmap.width,
-                entry.bitmap.height, marker.css_w, marker.target_dpr, marker.my_seq,
+            // L1 条目可能已被驱逐：标记自己持有的引用若仍可用就直接回贴
+            // （被 cache 驱逐时位图已 close，宽高归零，自然落到丢弃分支）。
+            const bitmap = entry ? entry.bitmap : marker.source;
+            marker.source = null;
+            if (!bitmap || !(bitmap.width > 0) || !(bitmap.height > 0)) continue;
+            this._pdf_commit_render_result(idx, pd, bitmap, bitmap.width,
+                bitmap.height, marker.css_w, marker.target_dpr, marker.my_seq,
                 true, false, false);
-            if (++drawn >= 1 && only_page_index < 0) break;
+            if (++drawn >= 1) break;
         }
         if (map.size > 0) this._dr_schedule_idle_swap_drain();
     },

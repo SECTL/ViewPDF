@@ -52,8 +52,16 @@ const MUTATIONS = [
   {
     label: '整页位图超过整个缓存上限仍做同步回读（留档必被驱逐）',
     expect: '单页超过整个缓存上限时不留档',
-    from: '            if (reach < 1) return;',
-    to: '            if (false) return;',
+    // reach 预筛与新容量准入是串联的两道尺寸判据：单独拆掉一道，另一道
+    // 仍会拒绝这次回读，探针就抓不到。因此这条变异同时拆两道，证明
+    // 「按真实画布尺寸准入」整体上是留档的硬前提。
+    edits: [
+      { from: '            if (reach < 1) return;', to: '            if (false) return;' },
+      {
+        from: 'if (page_index === anchor && free_count_now > 0 && w * h * 4 <= free_bytes_now) {',
+        to: 'if (page_index === anchor) {',
+      },
+    ],
   },
 ];
 
@@ -61,13 +69,19 @@ let pass = 0, fail = 0;
 fs.writeFileSync(tmpSrc, ORIGINAL, 'utf8');
 
 for (const m of MUTATIONS) {
-  const hits = ORIGINAL.split(m.from).length - 1;
-  if (hits !== 1) {
+  const edits = m.edits || [{ from: m.from, to: m.to }];
+  let mutated = ORIGINAL;
+  let anchorFail = null;
+  for (const e of edits) {
+    const hits = mutated.split(e.from).length - 1;
+    if (hits !== 1) { anchorFail = '变异锚点出现 ' + hits + ' 次（必须恰好 1 次，否则测的是别的东西）'; break; }
+    mutated = mutated.replace(e.from, e.to);
+  }
+  if (anchorFail) {
     fail++;
-    console.log('FAIL  [' + m.label + '] 变异锚点出现 ' + hits + ' 次（必须恰好 1 次，否则测的是别的东西）');
+    console.log('FAIL  [' + m.label + '] ' + anchorFail);
     continue;
   }
-  const mutated = ORIGINAL.replace(m.from, m.to);
   if (mutated === ORIGINAL) {
     fail++;
     console.log('FAIL  [' + m.label + '] 变异是空操作');
