@@ -26,6 +26,65 @@ const DR_MOMENTUM_MAX_SPEED = 60;
  */
 const DR_MOMENTUM_FRICTION = { slow: 0.90, normal: 0.94, fast: 0.96, ultra: 0.98 };
 
+// ====== 按需扫描的二分工具 ======
+//
+// _page_positions.tops 单调递增，heights 非负，因此 bottom = top + height 与
+// 矩形中心 top + height/2 同样单调不减。可见集与最近页只在这些序列的
+// 「跨过某个值」处变化，二分就能在 O(log N) 内回答「现在与上次扫描是否同一段」，
+// 不需要像 _check_page_visibility 那样逐页遍历。
+//
+// 四个谓词与扫描里的判据逐字对应：
+//  - bottom >= v：扫描二分的起点（`pb < min_page_bottom → lo = mid + 1`）；
+//  - bottom >  v：页与视口上沿相交（`visual_bottom > container_top`）；
+//  - top    >  v：页顶越过视口下沿（`visual_top > container_bottom` 的提前收手）；
+//  - top    <  v：页与视口下沿相交（`visual_top < container_bottom`）；
+//  - mid    <= v：最近页的取整位置（argmin |mid - center|）。
+
+function _first_page_bottom_ge(tops, heights, v) {
+    let lo = 0, hi = tops.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if ((tops[mid] + heights[mid]) < v) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+
+function _first_page_bottom_gt(tops, heights, v) {
+    let lo = 0, hi = tops.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if ((tops[mid] + heights[mid]) <= v) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+
+function _first_page_top_gt(tops, v) {
+    let lo = 0, hi = tops.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (tops[mid] <= v) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+
+function _last_page_top_lt(tops, v) {
+    let lo = 0, hi = tops.length;   // 答案 ∈ [-1, n)
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (tops[mid] < v) lo = mid + 1; else hi = mid;
+    }
+    return lo - 1;
+}
+
+function _last_page_mid_le(tops, heights, v) {
+    let lo = 0, hi = tops.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if ((tops[mid] + heights[mid] / 2) <= v) lo = mid + 1; else hi = mid;
+    }
+    return lo - 1;
+}
+
 const motion_methods = {
     // 惯性速度上限随方法一起安装到原型上：方法体在测试里被单独切出执行时
     // 拿不到模块作用域常量，读实例字段才能既保持单一来源又可被测试注入。
@@ -191,13 +250,139 @@ const motion_methods = {
      * 批量刷新统一留档/回收（那里不是手势期，可以做 GPU 回读），反向缩放时
      * 直接回贴，不出现整页白屏。缩放中原本一次扫描都不跑，滑入视口的页
      * 在整段手势里既不被标记也不渲染 —— 正是「缩放时白屏、松手恢复」的来源。
+     *
+     * 33ms 节流之外还有一道「按需」闸门（_dr_scan_redundant）：扫描的全部
+     * 可见集/最近页结论只随「视口边与页边 / 视口中心与页矩形中心」的跨越而变，
+     * 纯平移时绝大多数 33ms 槽位都没有跨越任何一条，整段跳过即可。跳过的只是
+     * 逐页遍历；与时间相关的簿记（滚动方向/速度、文档清理期限）照常推进。
      */
     _dr_motion_scan() {
         const vt = performance.now();
         if (vt - (this._dr_drag_vis_t || 0) < 33) return false;
+        if (this._dr_scan_redundant()) {
+            this._dr_note_scroll_motion(vt);
+            this._dr_arm_doc_cleanup();
+            return false;
+        }
         this._dr_drag_vis_t = vt;
         this._check_page_visibility({ visible_only: this._dr_is_zooming });
+        this._dr_scan_state = this._dr_scan_state_now();
         return true;
+    },
+
+    /**
+     * 复现扫描开头的滚动簿记（方向 / 速度 / 最近滚动时刻），不遍历页面。
+     *
+     * 跳过槽位时也要推进：否则 140ms 后 `moving` 会从真变假，预渲染窗口
+     * 在用户仍在滑动时突然收窄，与「扫描照常跑」的行为分叉。
+     */
+    _dr_note_scroll_motion(now) {
+        if (this._dr_last_vis_y !== undefined) {
+            const dy = this.dr_canvas_y - this._dr_last_vis_y;
+            if (dy !== 0) {
+                this._dr_scroll_dir = dy < 0 ? 1 : -1;
+                this._dr_scroll_vel = Math.abs(dy);
+                this._dr_last_scroll_t = now;
+            }
+        }
+        this._dr_last_vis_y = this.dr_canvas_y;
+    },
+
+    /**
+     * 当前「离散扫描状态」：把 _check_page_visibility 的可见集/最近页/遍历范围
+     * 压缩成几个整数。两次状态相同 ⇒ 扫描的全部几何结论相同。
+     *
+     * 只读缓存（_page_positions / _cached_container_rect），不读 DOM。
+     * 返回 null 表示不可判定（必须照常扫描）：
+     *  - 缓存缺失/脏（页位置或容器矩形尚未建立）；
+     *  - 非虚拟化：扫描会按 page_element 是否存在跳过页，二分无法等价复现；
+     *  - 遍历范围内没有可见页（扫描会走 active 兜底，那不是几何结论）。
+     */
+    _dr_scan_state_now() {
+        const pos = this._page_positions;
+        const tops = pos?.tops;
+        const heights = pos?.heights;
+        const cr = this._cached_container_rect;
+        const pages = this.page_manager?.pages_list;
+        if (!tops || !heights || !cr || !pages) return null;
+        // 脏坐标只在「运动中」放行：_refresh_stale_page_positions 在运动/缩放期
+        // 本来就只延期不重算（与这里读的是同一份数组），两次扫描的结论因此一致；
+        // 一旦真正重算，_page_positions 会整体换新对象，下面的引用比较随即作废。
+        if (pos.stale &&
+            !(this._dr_motion_active?.() === true || this._dr_is_zooming === true)) return null;
+        if (tops.length !== pages.length || tops.length < 2) return null;
+        if (!this._dom_virtualize()) return null;
+        const s = this.dr_scale;
+        if (!(s > 0) || !Number.isFinite(s)) return null;
+        const container_top = cr.top;
+        const container_bottom = cr.bottom;
+        const wrapper_top = cr.wrapperTop;
+        if (!Number.isFinite(wrapper_top) || !(container_bottom > container_top)) return null;
+
+        const vh = container_bottom - container_top;
+        const ct = (container_top - wrapper_top) / s;
+        const cb = (container_bottom - wrapper_top) / s;
+        const center = ((container_top + container_bottom) / 2 - wrapper_top) / s;
+        const now = performance.now();
+        const moving = (now - (this._dr_last_scroll_t || 0) < 140) && (this._dr_scroll_vel || 0) > 1.5;
+        const idle_span = this._prerender_distance || 10;
+        const ahead = moving ? Math.max(idle_span, 12) : idle_span;
+        const behind = moving ? Math.max(4, Math.floor(idle_span / 2)) : idle_span;
+        const pr_top = (container_top - behind * vh - wrapper_top) / s;
+        const pr_bottom = (container_bottom + ahead * vh - wrapper_top) / s;
+        const zooming = this._dr_is_zooming === true;
+
+        const start = _first_page_bottom_ge(tops, heights, Math.max(0, pr_top));
+        const end = zooming
+            ? _first_page_top_gt(tops, cb)
+            : _first_page_top_gt(tops, pr_bottom);
+        if (!(end > start)) return null;
+
+        const first = Math.max(start, _first_page_bottom_gt(tops, heights, ct));
+        const last = Math.min(end - 1, _last_page_top_lt(tops, cb));
+        if (!(first <= last)) return null;
+        if (!(heights[first] > 0) || !(heights[last] > 0)) return null;
+
+        let nearest = _last_page_mid_le(tops, heights, center);
+        if (nearest < start) nearest = start;
+        if (nearest >= end) nearest = end - 1;
+        if (nearest + 1 < end) {
+            const d0 = Math.abs(tops[nearest] + heights[nearest] / 2 - center);
+            const d1 = Math.abs(tops[nearest + 1] + heights[nearest + 1] / 2 - center);
+            if (d1 < d0) nearest += 1;
+        }
+        if (!(heights[nearest] > 0)) return null;
+
+        return {
+            positions: pos,
+            scale: s,
+            container_top,
+            container_bottom,
+            zooming,
+            flip: this._dr_flip_anim_timer !== null,
+            prerender: this._prerender_enabled === true,
+            start, end, first, last, nearest,
+        };
+    },
+
+    /** 本次 33ms 槽位是否可以整段跳过扫描（状态与上次真实扫描完全一致）。 */
+    _dr_scan_redundant() {
+        const prev = this._dr_scan_state;
+        if (!prev) return false;
+        const cur = this._dr_scan_state_now();
+        if (!cur) return false;
+        return prev.positions === cur.positions &&
+            prev.scale === cur.scale &&
+            prev.container_top === cur.container_top &&
+            prev.container_bottom === cur.container_bottom &&
+            prev.zooming === cur.zooming &&
+            prev.flip === cur.flip &&
+            prev.prerender === cur.prerender &&
+            prev.start === cur.start &&
+            prev.end === cur.end &&
+            prev.first === cur.first &&
+            prev.last === cur.last &&
+            prev.nearest === cur.nearest;
     },
 
     /**
@@ -339,14 +524,38 @@ const motion_methods = {
         }
         this._nav_trace_mark?.(tr, 'tiles');
 
-        // 更新 active 页面的 overlay 尺寸（getBoundingClientRect 已包含 transform 缩放）
-        if (this.active_page_index >= 0) {
+        // 更新 active 页面的 overlay 尺寸（getBoundingClientRect 已包含 transform 缩放）。
+        // 只在几何真的变了时失效 overlay 变换缓存：滚轮平移每帧都会调到这里，而
+        // 锚点/自身矩形只随「活动页、缩放、画布位移」变化；无条件失效会让同一帧的
+        // flush 连做两次强制 getBoundingClientRect。冲量路径（翻页/resize/收尾）
+        // 一律照旧，它们可能改变上面三项都没覆盖的布局。
+        if (this.active_page_index >= 0 &&
+            (impulse ||
+                this._dr_overlay_page !== this.active_page_index ||
+                this._dr_overlay_scale !== s ||
+                this._dr_overlay_x !== this.dr_canvas_x ||
+                this._dr_overlay_y !== this.dr_canvas_y)) {
+            this._dr_overlay_page = this.active_page_index;
+            this._dr_overlay_scale = s;
+            this._dr_overlay_x = this.dr_canvas_x;
+            this._dr_overlay_y = this.dr_canvas_y;
             this._update_overlay_size(this.active_page_index);
         }
         this._nav_trace_mark?.(tr, 'overlay');
 
-        // 缩放/平移后检查页面可见性（已优化为纯数学计算，不触发每页布局）
-        this._check_page_visibility();
+        // 缩放/平移后检查页面可见性（已优化为纯数学计算，不触发每页布局）。
+        // 连续手势中按 33ms 限频（与 _dr_motion_scan 同一口径、同一时间戳）：
+        // 滚轮平移每帧都会落到这里，每帧全量扫描纯属重复。冲量路径与手势外的
+        // 收尾仍走全量扫描（离散落点必须一次扫准）。
+        if (!impulse && this._dr_motion_active()) {
+            const vt = performance.now();
+            if (vt - (this._dr_drag_vis_t || 0) >= 33) {
+                this._dr_drag_vis_t = vt;
+                this._check_page_visibility();
+            }
+        } else {
+            this._check_page_visibility();
+        }
         this._nav_trace_mark?.(tr, 'scan');
         // 交互后顺带复核纹理压力（内部 500ms 节流，开销可忽略）。
         this._check_texture_pressure?.();
@@ -532,10 +741,10 @@ const motion_methods = {
     },
 
     _dr_enable_smooth_transform() {
-        if (this._smooth_transform_timeout_id !== null) {
-            clearTimeout(this._smooth_transform_timeout_id);
-            this._smooth_transform_timeout_id = null;
-        }
+        // 只后移截止时间，不 clear+重建在途定时器：截止时间本来就要被推后，
+        // 定时器到期会按剩余时间自我续排（见 _dr_schedule_disable_smooth_transform
+        // 的 finish）。每个滚轮事件销毁重建一个 Timer 没有任何收益。
+        this._smooth_transform_deadline = performance.now() + 150;
         if (this._zoom_wrapper) {
             this._zoom_wrapper.classList.add('smooth-transform');
         }
@@ -571,6 +780,11 @@ const motion_methods = {
         if (!rapid) {
             this._dr_enable_smooth_transform();
             w.style.transitionDuration = this._dr_flip_anim_ms + 'ms';
+            // 动画比 150ms 的 will-change 释放窗口长：把截止时间推到动画结束之后。
+            // 否则（_dr_enable_smooth_transform 不再清定时器后）在途的旧定时器会在
+            // 动画中途摘掉 smooth-transform，transition-property 一消失，动画直接
+            // 跳到终点。
+            this._smooth_transform_deadline = performance.now() + this._dr_flip_anim_ms + 150;
         }
         this._dr_flip_anim_timer = setTimeout(() => {
             this._dr_flip_anim_timer = null;
@@ -593,7 +807,11 @@ const motion_methods = {
             clearTimeout(this._dr_flip_anim_timer);
             this._dr_flip_anim_timer = null;
         }
-        if (this._zoom_wrapper) this._zoom_wrapper.style.transitionDuration = '';
+        // 只在真的有值时才写：手势帧每帧都会调到这里，而 style 写入本身
+        // 就会让合成器重读样式；值已经是空串时这次写入纯属噪声。
+        if (this._zoom_wrapper && this._zoom_wrapper.style.transitionDuration) {
+            this._zoom_wrapper.style.transitionDuration = '';
+        }
     },
 
     /** 延迟移除 will-change: transform（交互结束后 150ms 释放 GPU 资源） */
@@ -689,6 +907,17 @@ const motion_methods = {
         // _dr_finish_zooming 的代号守卫也会让它作废。_dr_finish_armed_gen 刻意
         // 不在这里清空 —— 它正是那个守卫要比对的「旧代号」。
         this._dr_view_generation = (this._dr_view_generation || 0) + 1;
+        // 运动期降密度的 hold 与升清补扫定时器同样是「未兑现的运动」：hold 是
+        // 阅读器级共享状态，切标签后新视图会继承旧视图的 0.75x 上限（最多
+        // 150ms 的一串低密度渲染）；定时器回调没有代号门控时还会在到期后对
+        // 新视图补扫一遍旧轮次。gesture 标志一并复位：它记录「hold 由真实
+        // 运动续期」，留着会让新视图的纯暂停窗口也被当成可信 hold。
+        this._dr_motion_dpr_until = 0;
+        this._dr_motion_dpr_gesture = false;
+        if (this._dr_motion_upgrade_timer != null) {
+            clearTimeout(this._dr_motion_upgrade_timer);
+            this._dr_motion_upgrade_timer = null;
+        }
         if (this._dr_transform_raf_id !== null) {
             cancelAnimationFrame(this._dr_transform_raf_id);
             this._dr_transform_raf_id = null;
@@ -810,7 +1039,9 @@ const motion_methods = {
         // （正是滑行最需要带宽的时候），又大概率渲染了用户正在滑离的页。
         this._dr_stop_prerender_pump();
         this._dr_momentum_last_ts = null;   // 首帧用参考帧长
-        this._dr_momentum_vis_t = 0;
+        // 从拖拽最后一次扫描起算：拖拽收手与惯性首帧只隔一帧，置 0 会让首帧
+        // 必定重扫一次（与刚刚那次扫描完全重复）。
+        this._dr_momentum_vis_t = this._dr_drag_vis_t || 0;
         this._dr_momentum_raf = requestAnimationFrame(() => this._dr_momentum_tick());
         return true;
     },

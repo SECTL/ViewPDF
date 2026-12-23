@@ -874,7 +874,14 @@ console.log('\n=== S5. 松手时回贴挂起提交 ===');
     await frame();
     await flush();
     eq('S5 松手后挂起提交已回贴（挂起表清空）', r._deferred_commits.size, 0);
-    eq('S5 松手后 pending 守卫已无任务支撑', r._dr_has_pending_commit(0), false);
+    // pending 守卫的权威 = 挂起表 + 回贴快照：快照还在局部数组里时，
+    // 这一页仍有写入者，守卫必须为 true（旧实现只认表，会在快照在途的
+    // 那一两帧被误判成「无写入者」→ 恢复补扫重派同一页、快照成果按代次丢弃）。
+    eq('S5 快照在途时 pending 守卫仍视为有写入者', r._dr_has_pending_commit(0), true);
+    // 越过 48ms 提交间距，让快照续批把任务提交/丢弃并释放。
+    await frame(200);
+    await flush();
+    eq('S5 快照排空后 pending 守卫已无任务支撑', r._dr_has_pending_commit(0), false);
     ok('S5 松手后页 0 画布有像素', !!(p0.pdf_canvas && p0.pdf_canvas.painted));
 }
 

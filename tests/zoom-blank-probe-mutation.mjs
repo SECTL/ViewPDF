@@ -29,16 +29,18 @@ const M = [
         label: '缩放补扫退回「全量扫描」（运动中提前回收离场页）',
         expect: 'S11 捏合中离场的页仍标记可见',
         from: `        this._check_page_visibility({ visible_only: this._dr_is_zooming });
-        return true;`,
+        this._dr_scan_state = this._dr_scan_state_now();`,
         to: `        this._check_page_visibility();
-        return true;`,
+        this._dr_scan_state = this._dr_scan_state_now();`,
     },
     {
         label: '缩放中完全不补扫（旧行为：进入页整段手势白屏）',
         expect: 'S11 捏合中进入视口的页被标记可见',
         from: `        this._check_page_visibility({ visible_only: this._dr_is_zooming });
+        this._dr_scan_state = this._dr_scan_state_now();
         return true;`,
-        to: `        return true;`,
+        to: `        this._dr_scan_state = this._dr_scan_state_now();
+        return true;`,
     },
     {
         label: 'visible_only 泄漏到所有扫描（hidden 差集永不执行）',
@@ -82,9 +84,9 @@ const M = [
     {
         label: '离场不复位占位资格（回视后占位被永久跳过）',
         expect: 'S1a 离屏复位占位资格',
-        from: `        page_data._dr_placeholder_done = false;
-        page_data.pdf_render_inflight = null;`,
-        to: `        page_data.pdf_render_inflight = null;`,
+        from: `        // 位图按归属收进位图缓存，回视走缓存快速路径即可零栅格化回贴。
+        page_data._dr_placeholder_done = false;`,
+        to: `        // 位图按归属收进位图缓存，回视走缓存快速路径即可零栅格化回贴。`,
     },
     {
         label: '画布池取用不扣字节账',

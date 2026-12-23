@@ -20,14 +20,14 @@ const M = [
     {
         label: '离屏不复位占位资格',
         expect: '占位资格复位（回视可重新发起 0.5x 占位）',
-        from: '        page_data._dr_placeholder_done = false;\n        page_data.pdf_render_inflight = null;',
-        to: '        page_data.pdf_render_inflight = null;',
+        from: '        // 位图按归属收进位图缓存，回视走缓存快速路径即可零栅格化回贴。\n        page_data._dr_placeholder_done = false;',
+        to: '        // 位图按归属收进位图缓存，回视走缓存快速路径即可零栅格化回贴。',
     },
     {
         label: '离屏不清除在途参数快照',
         expect: '在途参数快照清除',
-        from: '        page_data._dr_placeholder_done = false;\n        page_data.pdf_render_inflight = null;',
-        to: '        page_data._dr_placeholder_done = false;',
+        from: '        page_data.pdf_render_inflight = null;\n        // 空白兜底的节流/计数按页重置：回视是一个新场景，不该继承离场前的等待。',
+        to: '        // 空白兜底的节流/计数按页重置：回视是一个新场景，不该继承离场前的等待。',
     },
     {
         label: '离屏不丢弃挂起提交',

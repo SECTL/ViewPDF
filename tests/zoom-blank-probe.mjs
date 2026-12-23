@@ -754,6 +754,9 @@ console.log('\n=== S3. 运动期留档门控 ===');
     const pd = contentPage(r, 0, 1);
     r._dr_is_zooming = true;             // 运动期（缩放）
     r._dr_flip_anim_timer = null;
+    // 留档只发生在「页正在离开视口」时：先标隐藏，否则可见页守卫会在异步回调里
+    // 丢掉快照（cache.js _archive_page_bitmap），运动期门控就观测不到了。
+    pd.is_visible = false;
     r._archive_page_bitmap(0);
     await flush();                       // createImageBitmap().then 是异步的
     eq('S3 连续缩放期不留档（避免 GPU 回读）', r._page_bitmap_cache.size, 0);
