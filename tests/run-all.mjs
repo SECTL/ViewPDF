@@ -147,6 +147,20 @@ const GROUPS = {
     'option-group-indicator.mjs',     // 选项组滑块：每档取值都有位移规则且互不相同
     'settings-select-direction.mjs',  // 下拉展开方向：设置页优先向下、空间封顶（执行型）
     'eraser-size-persist.mjs',        // 工具粗细持久化 + 双 UI 同步（执行型）
+    // 冗余/合理性探针（执行型，快速）：每帧重复工作量与机制 A/B 测量
+    'scroll-motion-redundancy.mjs',    // 滑动/运动路径每帧重复工作量：CLAIM 逐条实测（确认到缺陷即失败）
+    'resume-commit-redundancy.mjs',    // 恢复/提交周边的重复渲染与提交：CLAIM 逐条实测
+    'cache-scroll-redundancy.mjs',     // 快滑期间缓存/画布重复工作：执行型缺口探针
+    'render-lane-scheduling.mjs',      // 双渲染车道调度：L1-L8 claim 执行型探针
+    'motion-hidden-retention.mjs',    // 运动扫描 hidden 策略：离场位图是否被丢弃（测量型，不选赢家）
+    'opt-preview-policy.mjs',          // 预览/占位优化：A/B 测量，只校结构有效性并恒退出 0
+    'opt-prerender-system.mjs',        // 预渲染体系（idle 队列/预热/预取/泵闸门）：A/B
+    'opt-cache-mechanisms.mjs',        // 缓存机制（L2/画布冷备/批注预加载）：A/B
+    'opt-motion-dpr-commit.mjs',       // 运动期 DPR/提交节流/渲染暂停：A/B
+    'opt-mount-window.mjs',            // 挂载窗口/虚拟化：A/B
+    'opt-sidebar-thumbs.mjs',          // 侧边栏缩略图：A/B
+    'opt-mount-gate-lowend.mjs',       // 运动挂载门控的低端机代价：A/B
+    'opt-tail-exemption.mjs',          // 挂载窗口尾部豁免：A/B
   ],
   mutation: [
     'perf-tier-mutation.mjs',
@@ -162,6 +176,7 @@ const GROUPS = {
     'zoom-blank-probe-mutation.mjs',          // 缩放时间线守卫的变异自检（11 项）
     'annotate-pinch-blank-probe-mutation.mjs', // 批注捏合收尾守卫的变异自检（13 项）
     'mount-gate-mutation.mjs',
+    'motion-dpr-abort-mutation.mjs', // 切标签时运动保持窗口/升清定时器复位的变异自检（4 项变异）
     'annotation-canvas-lazy-mutation.mjs', // 批注画布懒加载守卫的变异自检（28 项）
     'annotation-canvas-preload-mutation.mjs', // 批注层临近预加载守卫的变异自检（20 项）
     'annotation-canvas-preload-perf-mutation.mjs', // 预加载性能守卫的变异自检（10 项）
@@ -253,6 +268,13 @@ const GROUPS = {
     'pen-tessellator-mutation.mjs',
     'history-compactor-mutation.mjs',
     'i18n-locale-invariants-mutation.mjs',
+    // 冗余/合理性探针的变异自检
+    'scroll-motion-gesture-mutation.mjs',   // scroll-motion-redundancy 手势类守卫（M1/M2/M4/M5/M6）的变异自检
+    'scroll-motion-page-mutation.mjs',      // M3/M7/M8/M10/R3/R8/L7 每条变异使对应探针变红
+    'cache-scroll-mutation.mjs',            // cache-scroll-redundancy（C1-C5/C9/C10）的变异自检
+    'render-lane-scheduling-mutation.mjs',  // 车道调度 L1-L6/L8 的变异自检
+    'resume-commit-render-mutation.mjs',    // render.js 恢复/提交修复（R1/R2/R4-R7/C8/C5）的变异自检
+    'overlay-geometry-mutation.mjs',        // 覆盖层几何（C7）的变异自检
   ],
   sim: [
     'doc-rotation-math-sim.mjs',
