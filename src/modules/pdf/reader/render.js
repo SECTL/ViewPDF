@@ -142,7 +142,11 @@ const render_methods = {
             }
             return;
         }
-        if (this._dr_motion_upgrade_timer != null) clearTimeout(this._dr_motion_upgrade_timer);
+        // 已有一个在途定时器就交给它：回调到期时会按**当时**的 hold 状态复查，
+        // 仍在运动就自己续排（见下方 setTimeout 回调），因此重复武装只是
+        // clear+set 的定时器 churn，不改变最终补扫时刻。连续翻页时每次翻页都会
+        // 走到这里（flip 探针：80 次 set + 72 次 clear，全部来自本方法）。
+        if (this._dr_motion_upgrade_timer != null) return;
         const remain = Math.max(0, this._dr_motion_dpr_until - performance.now());
         // 视图代号：切标签 / 旋转 / 关文档都会经 _dr_abort_gesture 自增它并清掉
         // 本定时器；对已入队的回调（定时器刚被取出）代号是最后一道门，否则它会
@@ -382,6 +386,11 @@ const render_methods = {
         if (!is_placeholder &&
             !(this._pending_first_render && page_index === this.active_page_index) &&
             (motion_pause || (!is_prerender && this._dr_renders_paused()))) {
+            return;
+        }
+        // 翻页分级渲染窗口（flip-window.js）：stage 1 只放行 0.5x 占位，
+        // stage 3 之前不放行任何预渲染 / 预暖。占位是防白屏路径，永远豁免。
+        if (!is_placeholder && this._dr_flip_window_blocks_render?.(is_prerender, page_index) === true) {
             return;
         }
 

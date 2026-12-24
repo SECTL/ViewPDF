@@ -94,7 +94,7 @@ const M = [
     {
         label: '缩放中补扫退回全量扫描（运动中提前回收离场页）',
         expect: 'S3 手势期间离场页不被提前回收',
-        from: `        this._check_page_visibility({ visible_only: this._dr_is_zooming });`,
+        from: `        this._check_page_visibility({ visible_only });`,
         to: `        this._check_page_visibility();`,
     },
     {

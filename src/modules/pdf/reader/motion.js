@@ -259,13 +259,32 @@ const motion_methods = {
     _dr_motion_scan() {
         const vt = performance.now();
         if (vt - (this._dr_drag_vis_t || 0) < 33) return false;
+        // 时间戳只在真正扫描时推进（与旧实现一致）：被闸门跳过的槽位不占用限频窗口，
+        // 下一个帧仍可立即响应真实的跨越。
+        const scanned = this._dr_scan_slot(this._dr_is_zooming);
+        if (scanned) this._dr_drag_vis_t = vt;
+        return scanned;
+    },
+
+    /**
+     * 33ms 扫描槽位的执行体：按需闸门 → 扫描 → 状态记账。
+     *
+     * 连续运动路径（拖拽 / 惯性 / 缩放补扫）共用一个闸门：
+     * 两次扫描之间，可见集 / 最近页 / 遍历范围 / 几何输入的结论只可能在
+     * 「视口边或中心跨过某页边或中心」时变化，其余槽位整段跳过。
+     * 跳过时仍推进滚动簿记（方向 / 速度 / 时间戳）与文档清理期限，
+     * 与照常扫描开头那一段完全一致（_dr_note_scroll_motion 是它的唯一来源）。
+     *
+     * @param {boolean} visible_only - 缩放中的补扫语义（见 _dr_motion_scan）
+     * @returns {boolean} 本次是否真的执行了扫描
+     */
+    _dr_scan_slot(visible_only) {
         if (this._dr_scan_redundant()) {
-            this._dr_note_scroll_motion(vt);
+            this._dr_note_scroll_motion(performance.now());
             this._dr_arm_doc_cleanup();
             return false;
         }
-        this._dr_drag_vis_t = vt;
-        this._check_page_visibility({ visible_only: this._dr_is_zooming });
+        this._check_page_visibility({ visible_only });
         this._dr_scan_state = this._dr_scan_state_now();
         return true;
     },
@@ -807,6 +826,9 @@ const motion_methods = {
             clearTimeout(this._dr_flip_anim_timer);
             this._dr_flip_anim_timer = null;
         }
+        // 分级渲染窗口随动画一起作废：用户手势接管或视图切换后，窗口的
+        // 200ms / 1000ms 计时不再有意义（手势有自己的一套暂停-恢复）。
+        this._dr_flip_window_reset?.();
         // 只在真的有值时才写：手势帧每帧都会调到这里，而 style 写入本身
         // 就会让合成器重读样式；值已经是空串时这次写入纯属噪声。
         if (this._zoom_wrapper && this._zoom_wrapper.style.transitionDuration) {
@@ -1107,8 +1129,10 @@ const motion_methods = {
             // 这里只付几何扫描 + 骨架挂载 + 0.5x 占位（占位按设计豁免手势门控，
             // 正是它让滑行中的前缘页立刻有内容）。
             if (now - this._dr_momentum_vis_t >= 33) {
-                this._dr_momentum_vis_t = now;
-                this._check_page_visibility();
+                // 惯性同样走按需闸门：滑行中一个 33ms 槽位里没有跨越时跳过
+                // 扫描（M12 实测 33→7 次）。时间戳只在真正扫描时推进，
+                // 被跳过的槽位不占用限频窗口（同 _dr_motion_scan）。
+                if (this._dr_scan_slot(false)) this._dr_momentum_vis_t = now;
             }
             this._dr_momentum_raf = requestAnimationFrame(() => this._dr_momentum_tick());
         } else {

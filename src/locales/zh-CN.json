@@ -76,7 +76,6 @@
     "passwordRequired": "此 PDF 已加密",
     "passwordIncorrect": "密码不正确，请重试",
     "enterPassword": "请输入密码以打开此文档",
-
     "unlock": "解锁",
     "passwordCancelled": "已取消打开加密文档",
     "passwordAttemptsExceeded": "密码错误次数过多，已取消打开",
@@ -84,9 +83,7 @@
     "docInfo": "文档信息",
     "fileProperties": "文件属性",
     "docInfoOpenFirst": "请先打开此文档，再查看文件属性",
-
     "docInfoNoDoc": "请先打开一个文档，再查看文档信息",
-
     "none": "—",
     "metadata": {
       "title": "标题",
@@ -507,6 +504,8 @@
     "annotationPreloadHint": "实验性机制，默认关闭：提前为临近页建立批注骨架，首屏更快，代价是提前占用内存与准备开销",
     "canvasSpill": "画布冷备",
     "canvasSpillHint": "实验性机制，默认关闭：保留离场页画布而不是立即释放，避免重复分配 backing store，代价是显存/内存占用",
+    "prerender": "预渲染（关闭以排查）",
+    "prerenderHint": "开发者开关，默认开启：关闭后停止一切预渲染（idle 队列、翻页预暖、紧急泵、预取车道）。可见页与主渲染完全不受影响，档位策略照常生效。",
     "restartRequired": "需重启应用生效",
     "overlayDpr": "叠加层 DPR（绘制预览）",
     "detectionTitle": "文档加载检测",

@@ -76,7 +76,6 @@
     "passwordRequired": "此 PDF 已加密",
     "passwordIncorrect": "密碼不正確，請重試",
     "enterPassword": "請輸入密碼以開啟此文件",
-
     "unlock": "解鎖",
     "passwordCancelled": "已取消開啟加密文件",
     "passwordAttemptsExceeded": "密碼錯誤次數過多，已取消開啟",
@@ -84,9 +83,7 @@
     "docInfo": "文件資訊",
     "fileProperties": "檔案內容",
     "docInfoOpenFirst": "請先開啟此檔案，再檢視檔案內容",
-
     "docInfoNoDoc": "請先開啟一個文件，再檢視文件資訊",
-
     "none": "—",
     "metadata": {
       "title": "標題",
@@ -478,6 +475,8 @@
     "annotationPreloadHint": "實驗性機制，預設關閉：提前為鄰近頁建立註解骨架，首屏更快，代價是提前佔用記憶體與準備開銷",
     "canvasSpill": "畫布冷備",
     "canvasSpillHint": "實驗性機制，預設關閉：保留離場頁畫布而不是立即釋放，避免重複配置 backing store，代價是顯示記憶體/記憶體佔用",
+    "prerender": "預渲染（關閉以排查）",
+    "prerenderHint": "開發者開關，預設開啟：關閉後停止一切預渲染（idle 佇列、翻頁預暖、緊急泵、預取車道）。可見頁與主渲染完全不受影響，檔位策略照常生效。",
     "restartRequired": "需重啟應用生效",
     "overlayDpr": "疊加層 DPR（繪製預覽）",
     "detectionTitle": "文件載入檢測",

@@ -183,7 +183,7 @@ const run = () => {
   {
     const navAt = SRC.indexOf('_prerender_for_navigation(target_index) {');
     ok('_prerender_for_navigation 可定位', navAt > 0);
-    const nav = stripComments(SRC.slice(navAt, navAt + 2400));
+    const nav = stripComments(SRC.slice(navAt, navAt + 3200));
     ok('翻页的 DOM 预挂载走的是 _ensure_page_element 直调', nav.includes('_ensure_page_element'));
     ok('翻页路径不得接挂载门控（它是单帧冲量，挡住就是翻页后空白）',
       !nav.includes('_mount_allowed_offscreen'));

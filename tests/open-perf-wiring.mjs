@@ -76,6 +76,96 @@ ok('批注缓存 id 在会话内锁定（早返回守卫存在）',
 ok('缓存 id 锁定发生在 md5 之前判定',
     cacheIdBody.indexOf('_annotations_cache_id') < cacheIdBody.indexOf('fileMd5'));
 
+// ===== 页尺寸后台回填：跑完一次就清标记，重开 / 切标签不再重跑 =====
+// 实测口径：41 页文档，首次回填 40 次 measure + 5 帧 rAF；若不清 _pages_estimated，
+// 每次 open()（切标签、关闭再打开都会走）都再付同样的 40 次 worker 往返。
+// 低内存档没有预取车道时 measure 排在显示车道，会与可见页渲染抢槽位，故这是纯浪费。
+function extractBody(signature) {
+    const lines = DR.split('\n');
+    const re = new RegExp('^    ' + signature.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    let depth = 0, start = -1, end = -1;
+    for (let i = 0; i < lines.length; i++) {
+        if (start < 0 && re.test(lines[i])) { start = i; depth = 0; }
+        if (start >= 0) {
+            for (const c of lines[i]) { if (c === '{') depth++; else if (c === '}') depth--; }
+            if (depth === 0 && i > start) { end = i; break; }
+        }
+    }
+    if (start < 0 || end < 0) throw new Error('找不到方法: ' + signature);
+    return lines.slice(start + 1, end).join('\n');
+}
+
+const streamBody = extractBody('async _stream_remaining_page_dims() {');
+
+function make_stream_env({ pageCount = 41, nullAt = -1, failAll = false } = {}) {
+    const calls = { measure: 0, resize: 0, layout: 0, apply: 0, raf: 0 };
+    const folder = { _pages_estimated: true, pages: [], pdfDoc: {} };
+    const pages_list = [];
+    for (let i = 0; i < pageCount; i++) {
+        folder.pages.push({ width: 600, height: 800 });
+        pages_list.push({ page_width: 600, page_height: 800 });
+    }
+    const host = {
+        ensure_document: async () => true,
+        measure: async (n) => {
+            calls.measure++;
+            if (failAll) throw new Error('measure boom');
+            if (n === nullAt) return null;
+            return { width: 600, height: 800 };
+        },
+    };
+    const self = {
+        is_open: true,
+        page_manager: { pages_list },
+        _active_folder: folder,
+        active_page_index: 0,
+        _ensure_render_host: async () => host,
+        _resize_page_layout: () => { calls.resize++; },
+        _get_page_base_width: () => 800,
+        _dom_virtualize: () => true,
+        _compute_page_layout: () => { calls.layout++; },
+        _apply_page_positions: () => { calls.apply++; },
+    };
+    const requestAnimationFrame = (cb) => { calls.raf++; cb(); return 1; };
+    const method = new Function('requestAnimationFrame',
+        'return async function () {' + streamBody + '};')(requestAnimationFrame);
+    // 与 open() 的调用点同构：只有 folder._pages_estimated 为真才跑回填。
+    const openAttempt = async () => {
+        if (folder._pages_estimated) await method.call(self);
+    };
+    return { calls, folder, openAttempt };
+}
+
+{
+    const env = make_stream_env({ pageCount: 41 });
+    await env.openAttempt();
+    ok('首次回填测量全部剩余页（41 页 → 40 次 measure）  got=' + env.calls.measure,
+        env.calls.measure === 40);
+    ok('回填完成后清除估算标记', env.folder._pages_estimated === false);
+    const before = env.calls.measure;
+    await env.openAttempt();
+    ok('再次打开同一文档零测量（标记已清）  got=' + (env.calls.measure - before),
+        env.calls.measure - before === 0);
+}
+
+{
+    // 整轮失败（results=null）：提前返回，标记必须保留。
+    const env = make_stream_env({ pageCount: 41, failAll: true });
+    await env.openAttempt();
+    ok('measure 整体失败时标记保留（下次重试）', env.folder._pages_estimated === true);
+}
+
+{
+    // 单页 measure 返回空：循环跑完但 complete=false，标记不得清除。
+    const env = make_stream_env({ pageCount: 41, nullAt: 5 });
+    await env.openAttempt();
+    ok('单页 measure 返回空时标记保留（仍有估算页）', env.folder._pages_estimated === true);
+    const before = env.calls.measure;
+    await env.openAttempt();
+    ok('仍有估算页时下次打开继续回填  got=' + (env.calls.measure - before),
+        env.calls.measure - before === 40);
+}
+
 // ===== Word 导入：原生路径只取 MD5，不搬整份字节 =====
 // 原生转换命令按路径自己读文件，前端只需要 MD5。旧写法走 main_load_pdf_bytes：
 // file_read_with_hash 把整份 Word 文件经 IPC 搬进前端，随后 nativeRead 分支又把

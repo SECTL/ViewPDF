@@ -704,6 +704,8 @@ self.onmessage = async (e) => {
                     break;
                 }
                 pdf_doc = opened_doc;
+                // 新文档：透明内容组配置随旧文档作废（下次 render 重新构造一份）。
+                self.__vp_ocg_config = null;
                 safe_post({ type: 'opened', id: msg.id, pages: pdf_doc.numPages }, undefined,
                     { type: 'open-error', id: msg.id, error: 'opened postMessage failed' });
                 break;
@@ -786,10 +788,31 @@ self.onmessage = async (e) => {
                     ctx.fillStyle = '#fff';
                     ctx.fillRect(0, 0, w, h);
 
+                    // 透明内容组配置：page.render 在不传 optionalContentConfigPromise
+                    // 时会为**每一次渲染**新建一份 OptionalContentConfig（O(图层数)：
+                    // 每层一个对象进 Map + 全量 MurmurHash）。本应用从不切换图层可见性，
+                    // 配置在文档生命周期内不变，按文档只构造一次即可（pdf.js 官方
+                    // viewer 也是建一次后传给每一页）。代价随图层数线性增长，普通文档
+                    // 约 1µs/页，上千层的工程图纸约 0.5~1ms/页。
+                    // 记在 self 上跨消息存活：本函数体会被探针单独切出执行，不能引用
+                    // 新的模块级符号；open/close 负责复位。typeof 守卫只为那些只切出
+                    // 本函数体、用最小 pdf_doc 桩的探针（真实 pdf_doc 永远有该方法）。
+                    // 若将来支持切换图层可见性，必须在切换时把缓存复位。
+                    let ocg_config = self.__vp_ocg_config;
+                    if (!ocg_config && typeof pdf_doc.getOptionalContentConfig === 'function') {
+                        ocg_config = pdf_doc.getOptionalContentConfig().catch((err) => {
+                            if (self.__vp_ocg_config === ocg_config) self.__vp_ocg_config = null;
+                            throw err;   // 与不缓存时同样的失败语义
+                        });
+                        ocg_config.catch(() => {});   // 无 render 消费时也不产生未处理 rejection
+                        self.__vp_ocg_config = ocg_config;
+                    }
+
                     const task = page.render({
                         canvasContext: ctx,
                         viewport,
-                        annotationMode: 0
+                        annotationMode: 0,
+                        ...(ocg_config ? { optionalContentConfigPromise: ocg_config } : {})
                     });
                     // cancel 消息 / close / pdfDoc.destroy() 都会 reject 该 promise。
                     // 创建后立刻挂 noop catch：即使下方 await 的 handler 尚未挂上，
@@ -945,6 +968,8 @@ self.onmessage = async (e) => {
                 render_tasks.clear();
                 page_cache.clear();
                 measure_page_cache.clear();
+                // 透明内容组配置属于被关闭的文档：一并作废。
+                self.__vp_ocg_config = null;
                 // 画布池随文档关闭一起失效：池按尺寸复用、与文档无关，
                 // 但关闭后继续常驻整页 backing store 没有意义。
                 // 账本同时归零（残留的临时画布只属于这份文档）。

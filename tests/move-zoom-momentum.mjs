@@ -230,6 +230,9 @@ function make(over = {}) {
         },
         _dr_schedule_disable_smooth_transform() { self.schedule_calls++; },
         _check_page_visibility() { self.vis_calls++; },
+        // 扫描槽位执行体（按需闸门）：本探针测惯性/缩放收尾语义，闸门由
+        // scroll-motion-redundancy 的 M11/M12 覆盖，这里保持每次调用即扫描。
+        _dr_scan_slot() { self.vis_calls++; return true; },
         _dr_apply_scale(impulse = false) { self.apply_calls.push(impulse); if (impulse) self.vis_calls++; },
         _dr_mark_render_gesture() {},
         _dr_enable_smooth_transform() {},

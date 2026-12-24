@@ -58,6 +58,10 @@ const navigation_methods = {
         }, this._dr_flip_rapid_window_ms + 20);
         // 连点同样会触发运动期降密度，故也要武装 hold 到期后的升清补扫
         this._dr_arm_motion_upgrade();
+        // 翻页分级渲染窗口：从这里开始只放占位，主渲染 200ms、其余渲染 60000ms
+        // 后分级恢复（详见 flip-window.js）。必须在 _prerender_for_navigation
+        // 之后调用：那次预暖属于本次翻页冲量，不应被自己的窗口挡下。
+        this._dr_flip_window_begin?.();
     },
 
     async handle_page_nav_prev() {

@@ -102,6 +102,9 @@ const build = (opts = {}) => {
     _get_page_base_width: () => Math.max(200, container.clientWidth - 32),
     _dr_stop_prerender_pump() { self.pump_stops++; },
     _check_page_visibility() { self.vis_calls++; },
+    // 扫描槽位执行体（按需闸门）：本探针测惯性行为，闸门细节由
+    // scroll-motion-redundancy 的 M11/M12 覆盖，这里保持「每次调用即扫描」。
+    _dr_scan_slot() { self.vis_calls++; return true; },
     _dr_sync_transform() { self.transforms++; },
     _dr_schedule_disable_smooth_transform() { self.schedule_calls++; },
     _dr_cancel_momentum() {

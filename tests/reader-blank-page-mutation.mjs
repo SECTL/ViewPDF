@@ -77,6 +77,7 @@ const M = [
         label: '翻页不发低清占位（等整页画完）',
         expect: '占位渲染带 is_placeholder',
         from: `            const wants_quick_preview = this._dr_renders_paused()
+                || this._dr_flip_window_active?.() === true
                 || this._dr_flip_target === page_index;`,
         to: `            const wants_quick_preview = this._dr_renders_paused();`,
     },

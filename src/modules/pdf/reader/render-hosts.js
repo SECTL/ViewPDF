@@ -171,6 +171,9 @@ const render_hosts_methods = {
         const total = pm.pages_list.length;
         const BATCH = 8;
         let dirty = false;
+        // 整轮是否完整跑完。只有完整跑完才允许清掉 _pages_estimated：
+        // 中途被关闭 / 换文档 / measure 失败时，剩余页仍是估算值，下次打开必须重试。
+        let complete = true;
         // 主路径走渲染线程：measure 只取 getViewport 宽高、不栅格化，且排在
         // 低优先级队列（后台回填不抢占可见页渲染）。主线程 getPage 仅作回退。
         const worker_host = await this._ensure_render_host();
@@ -201,7 +204,7 @@ const render_hosts_methods = {
             for (let k = 0; k < results.length; k++) {
                 const i = s + k;
                 const info = results[k];
-                if (!info) continue;
+                if (!info) { complete = false; continue; }
                 const pd = pm.pages_list[i];
                 if (!pd) continue;
                 if (pd.page_width === info.width && pd.page_height === info.height) continue;
@@ -226,6 +229,11 @@ const render_hosts_methods = {
             }
             await new Promise(r => requestAnimationFrame(r));
         }
+        // 全部页已拿到真实尺寸：清掉「估算」标记，避免每次重开 / 切标签都再跑
+        // 一整轮 measure（400 页 = 399 次 worker 往返 + 50 帧 rAF，纯浪费；
+        // 低内存档没有预取车道时 measure 还排在显示车道，会与可见页渲染抢槽位）。
+        // 只在完整跑完时清：中断的那一轮剩余页仍是估算值，必须下次重试。
+        if (complete && this._active_folder === folder) folder._pages_estimated = false;
         if (dirty && this.is_open && this.page_manager === pm && this._active_folder === folder) {
             // 绝对定位下尺寸变化需手动平移后续页：一次性重排修正所有 offsetTop
             if (this._dom_virtualize()) {

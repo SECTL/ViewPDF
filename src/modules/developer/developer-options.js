@@ -59,6 +59,8 @@ async function developer_options_load() {
                 devL2BitmapCache: s.devL2BitmapCache === true,
                 devAnnotationPreload: s.devAnnotationPreload === true,
                 devCanvasSpill: s.devCanvasSpill === true,
+                // 正向键：默认开启，只有显式 false 才回显为关。
+                devPrerender: s.devPrerender !== false,
             };
             // 默认开启：只有显式关闭过（=== false）才回显为关。
             savedInAppUpdate = s.inAppUpdate !== false;
@@ -217,12 +219,16 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
         { key: 'devL2BitmapCache', id: 'devL2BitmapCacheToggle', label: 'developer.l2BitmapCache', hint: 'developer.l2BitmapCacheHint' },
         { key: 'devAnnotationPreload', id: 'devAnnotationPreloadToggle', label: 'developer.annotationPreload', hint: 'developer.annotationPreloadHint' },
         { key: 'devCanvasSpill', id: 'devCanvasSpillToggle', label: 'developer.canvasSpill', hint: 'developer.canvasSpillHint' },
+        // 正向键：默认开启（defaultOn），只有显式 false 才关。它只停预渲染，
+        // 不影响可见页与主渲染。
+        { key: 'devPrerender', id: 'devPrerenderToggle', label: 'developer.prerender', hint: 'developer.prerenderHint', defaultOn: true },
     ];
     // 与高压开关同一构造方式：原生 checkbox + switch 属性，标签旁挂「实验性」徽标。
     const experimentalRows = EXPERIMENTAL_SWITCHES.map((sw) => {
         const toggle = _devEl('input', { id: sw.id, attrs: { type: 'checkbox' } });
         toggle.setAttribute('switch', '');
-        if (experimentalFlags[sw.key] === true) toggle.checked = true;
+        // 缺省值按开关自己的方向：三个实验开关默认关，预渲染总开关默认开。
+        if ((experimentalFlags[sw.key] ?? sw.defaultOn ?? false) === true) toggle.checked = true;
         if (typeof HTMLInputElement !== 'undefined' && !('switch' in HTMLInputElement.prototype)) {
             toggle.setAttribute('role', 'switch');
         }

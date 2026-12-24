@@ -76,7 +76,6 @@
     "passwordRequired": "Ce PDF est chiffré",
     "passwordIncorrect": "Mot de passe incorrect, réessayez",
     "enterPassword": "Saisissez le mot de passe pour ouvrir ce document",
-
     "unlock": "Déverrouiller",
     "passwordCancelled": "Ouverture du document chiffré annulée",
     "passwordAttemptsExceeded": "Trop de mots de passe incorrects, ouverture annulée",
@@ -84,9 +83,7 @@
     "docInfo": "Informations sur le document",
     "fileProperties": "Propriétés du fichier",
     "docInfoOpenFirst": "Ouvrez d'abord ce document pour afficher ses propriétés",
-
     "docInfoNoDoc": "Ouvrez d'abord un document pour afficher ses informations",
-
     "none": "—",
     "metadata": {
       "title": "Titre",
@@ -518,6 +515,8 @@
     "annotationPreloadHint": "Mécanisme expérimental, désactivé par défaut : construit à l'avance les squelettes d'annotations des pages voisines. Échange de la mémoire et du travail de préparation contre un affichage plus rapide.",
     "canvasSpill": "Réserve de canevas",
     "canvasSpillHint": "Mécanisme expérimental, désactivé par défaut : conserve les canevas des pages hors écran au lieu de les libérer immédiatement, évitant de réallouer le stockage de rendu. Échange du GPU/de la mémoire contre moins de réallocations.",
+    "prerender": "Prérendu (désactiver pour diagnostiquer)",
+    "prerenderHint": "Commutateur développeur, activé par défaut : le désactiver arrête tout prérendu (file idle, préchauffage de page, pompe d'urgence, voie de préchargement). Les pages visibles et le rendu principal ne sont pas affectés ; les profils de performance restent appliqués.",
     "restartRequired": "Redémarrage requis"
   },
   "config": {

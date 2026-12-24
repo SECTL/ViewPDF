@@ -2100,6 +2100,9 @@ fn config_fetch_default() -> serde_json::Value {
         "devL2BitmapCache": false,
         "devAnnotationPreload": false,
         "devCanvasSpill": false,
+        // 预渲染总开关（开发者实验，正向键）：默认开启，只有显式 false 才停预渲染。
+        // 正值为 true 才能被 config_validate_and_merge 的 bool 校验接受；缺省保持旧行为。
+        "devPrerender": true,
         "penMinWidthRatio": 0.2,
         // 真实笔感：独立宽度模型（压力 0.6–1.4 + 速度 + 首尾包络），
         // 开启时接管钢笔效果。放进 defaults 才能吃到 bool 类型校验。

@@ -76,7 +76,6 @@
     "passwordRequired": "This PDF is encrypted",
     "passwordIncorrect": "Incorrect password, please try again",
     "enterPassword": "Enter the password to open this document",
-
     "unlock": "Unlock",
     "passwordCancelled": "Cancelled opening the encrypted document",
     "passwordAttemptsExceeded": "Too many incorrect passwords, cancelled opening",
@@ -84,9 +83,7 @@
     "docInfo": "Document information",
     "fileProperties": "File properties",
     "docInfoOpenFirst": "Please open this document first, then view its properties",
-
     "docInfoNoDoc": "Please open a document first, then view its information",
-
     "none": "—",
     "metadata": {
       "title": "Title",
@@ -507,6 +504,8 @@
     "annotationPreloadHint": "Experimental mechanism, off by default: build annotation skeletons for nearby pages ahead of time. Trades memory and preparation work for faster annotation display.",
     "canvasSpill": "Canvas Spill",
     "canvasSpillHint": "Experimental mechanism, off by default: keep offscreen page canvases instead of releasing them immediately, avoiding backing-store reallocation. Trades GPU/memory for fewer reallocations.",
+    "prerender": "Prerendering (turn off to debug)",
+    "prerenderHint": "Developer switch, on by default: turning it off stops all prerendering (idle queue, flip prewarm, emergency pump, prefetch lane). Visible pages and main rendering are unaffected; perf tiers still apply.",
     "restartRequired": "Restart required",
     "overlayDpr": "Overlay DPR (Draw Preview)",
     "detectionTitle": "Document Detection",

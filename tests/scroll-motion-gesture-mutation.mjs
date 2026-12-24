@@ -123,6 +123,12 @@ const PROBE_CASES = [
         from: '        this._dr_momentum_vis_t = this._dr_drag_vis_t || 0;',
         to: '        this._dr_momentum_vis_t = 0;',
     },
+    {
+        id: 'M12', name: '按需闸门不再被咨询（惯性槽位恒扫描）',
+        file: 'src/modules/pdf/reader/motion.js',
+        from: '        if (this._dr_scan_redundant()) {',
+        to: '        if (false) {',
+    },
 ];
 
 console.log('=== 基线（未变异）：我的 CLAIM 必须全部 NOT-CONFIRMED ===');
@@ -185,6 +191,7 @@ function c6_overlay_invalidations() {
         _dr_motion_active: () => true,
         _dr_update_move_bound() {}, _dr_update_canvas_position() {},
         _dr_sync_transform() {},
+        _dr_motion_scan() {},
         _update_overlay_size() { calls++; },
         _check_page_visibility() {},
         _check_texture_pressure() {},

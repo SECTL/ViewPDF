@@ -174,25 +174,35 @@ const i18n = {
     },
 
     // 遍历 DOM，替换 [data-i18n] 等属性对应的文本内容
+    //
+    // 只在值真的变了才写。textContent 赋值即使内容相同也会替换文本节点，并让该
+    // 元素的样式 / 布局失效；而设置面板首次打开时会连续渲染两次（注入后一次、
+    // init_start 一次），第二次绝大多数节点本来就是同样的值，无条件写入纯属浪费
+    // （实测：同语言二次渲染 163 次写全部是 no-op）。
     render_page_texts() {
         document.querySelectorAll('[data-i18n]').forEach(el => {
             const key = el.getAttribute('data-i18n');
-            el.textContent = this.format_translate(key);
+            const next = this.format_translate(key);
+            // 有子元素时保持旧行为（无条件赋值）：旧实现正是把子树拍平成纯文本。
+            if (el.firstElementChild || el.textContent !== next) el.textContent = next;
         });
 
         document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
             const key = el.getAttribute('data-i18n-placeholder');
-            el.placeholder = this.format_translate(key);
+            const next = this.format_translate(key);
+            if (el.placeholder !== next) el.placeholder = next;
         });
 
         document.querySelectorAll('[data-i18n-title]').forEach(el => {
             const key = el.getAttribute('data-i18n-title');
-            el.title = this.format_translate(key);
+            const next = this.format_translate(key);
+            if (el.title !== next) el.title = next;
         });
 
         document.querySelectorAll('[data-i18n-aria-label]').forEach(el => {
             const key = el.getAttribute('data-i18n-aria-label');
-            el.setAttribute('aria-label', this.format_translate(key));
+            const next = this.format_translate(key);
+            if (el.getAttribute('aria-label') !== next) el.setAttribute('aria-label', next);
         });
     },
 

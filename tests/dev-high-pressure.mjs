@@ -770,7 +770,7 @@ console.log('\n--- 8b. 实验性渲染开关（执行型）---');
   eq('回显按传入值（开/关/开）', ids.map((id) => doc.getElementById(id).checked).join(','), 'true,false,true');
   const nodes = page.walk();
   const badges = nodes.filter((n) => n.className === 'sp-exp-badge');
-  eq('每个开关各带一个「实验性」徽标', badges.length, 3);
+  eq('每个开关各带一个「实验性」徽标', badges.length, 4);
   eq('徽标文案走 developer.experimental', badges.every((b) => b.textContent === 'developer.experimental'), true);
   const hintTexts = nodes.filter((n) => n.className === 'sp-setting-hint').map((n) => n.textContent);
   const missingHints = ['developer.l2BitmapCacheHint', 'developer.annotationPreloadHint', 'developer.canvasSpillHint']

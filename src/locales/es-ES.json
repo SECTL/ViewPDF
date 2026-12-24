@@ -76,7 +76,6 @@
     "passwordRequired": "Este PDF está cifrado",
     "passwordIncorrect": "Contraseña incorrecta, inténtelo de nuevo",
     "enterPassword": "Introduzca la contraseña para abrir este documento",
-
     "unlock": "Desbloquear",
     "passwordCancelled": "Se canceló la apertura del documento cifrado",
     "passwordAttemptsExceeded": "Demasiadas contraseñas incorrectas, se canceló la apertura",
@@ -84,9 +83,7 @@
     "docInfo": "Información del documento",
     "fileProperties": "Propiedades del archivo",
     "docInfoOpenFirst": "Abra primero este documento para ver sus propiedades",
-
     "docInfoNoDoc": "Abra primero un documento para ver su información",
-
     "none": "—",
     "metadata": {
       "title": "Título",
@@ -518,6 +515,8 @@
     "annotationPreloadHint": "Mecanismo experimental, desactivado por defecto: crea con antelación los esqueletos de anotaciones de páginas cercanas. Cambia memoria y trabajo de preparación por una visualización más rápida.",
     "canvasSpill": "Reserva de lienzos",
     "canvasSpillHint": "Mecanismo experimental, desactivado por defecto: conserva los lienzos de páginas fuera de pantalla en lugar de liberarlos de inmediato, evitando reasignar el almacenamiento de respaldo. Cambia GPU/memoria por menos reasignaciones.",
+    "prerender": "Pre-renderizado (desactivar para depurar)",
+    "prerenderHint": "Interruptor de desarrollador, activado por defecto: al desactivarlo se detiene todo el pre-renderizado (cola idle, precalentamiento de página, bomba de emergencia, carril de prefetch). Las páginas visibles y el renderizado principal no se ven afectados; los niveles de rendimiento siguen aplicándose.",
     "restartRequired": "Reinicio requerido"
   },
   "config": {

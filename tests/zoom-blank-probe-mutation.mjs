@@ -28,7 +28,7 @@ const M = [
     {
         label: '缩放补扫退回「全量扫描」（运动中提前回收离场页）',
         expect: 'S11 捏合中离场的页仍标记可见',
-        from: `        this._check_page_visibility({ visible_only: this._dr_is_zooming });
+        from: `        this._check_page_visibility({ visible_only });
         this._dr_scan_state = this._dr_scan_state_now();`,
         to: `        this._check_page_visibility();
         this._dr_scan_state = this._dr_scan_state_now();`,
@@ -36,7 +36,7 @@ const M = [
     {
         label: '缩放中完全不补扫（旧行为：进入页整段手势白屏）',
         expect: 'S11 捏合中进入视口的页被标记可见',
-        from: `        this._check_page_visibility({ visible_only: this._dr_is_zooming });
+        from: `        this._check_page_visibility({ visible_only });
         this._dr_scan_state = this._dr_scan_state_now();
         return true;`,
         to: `        this._dr_scan_state = this._dr_scan_state_now();

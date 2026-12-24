@@ -771,6 +771,8 @@ const pages_render_methods = {
 
     /** 调度预渲染任务（按距离排序，使用 requestIdleCallback 或 rAF） */
     _schedule_prerender(page_indices, active_page) {
+        // 预渲染总闸（开发者开关 / 翻页分级窗口 stage 3），见 flip-window.js。
+        if (this._prerender_allowed?.() === false) return;
         // 缩放停靠中不派发整页预渲染（2026-12）：缩放期间目标尺寸每帧都在变，
         // 此刻排出去的整页预渲染几乎必然在完成前过期（探针：9 次派发只完成
         // 2 次，画布抖动 +26.5MB）。缩放结束的批量刷新会重新扫描并调度，
@@ -838,6 +840,12 @@ const pages_render_methods = {
 
     /** 处理预渲染队列（使用 requestIdleCallback 避免阻塞主线程） */
     _process_prerender_queue() {
+        // 总闸关闭（开发者开关 / 翻页窗口未到 stage 3）：保留队列、停止消费；
+        // 恢复时由 stage 3 / _dr_on_prerender_switch 重新驱动。
+        if (this._prerender_allowed?.() === false) {
+            this._is_prerendering = false;
+            return;
+        }
         if (this._prerender_queue.length === 0 || !this._prerender_enabled) {
             this._is_prerendering = false;
             return;
@@ -927,6 +935,8 @@ const pages_render_methods = {
      *   把翻页预渲染整片挡掉，正是「翻页后短暂空白」的成因。默认 false，
      *   idle 队列 / 紧急泵等其余调用点行为不变。 */
     async _prerender_page(page_index, skip_mount_gate = false) {
+        // 总闸（开发者开关 / 翻页分级窗口）：不进入任何预渲染状态机。
+        if (this._prerender_allowed?.() === false) return;
         const page_data = this.page_manager.pages_list[page_index];
         if (!page_data || page_data.is_visible || page_data.pdf_render_promise) return;
 
@@ -1075,6 +1085,8 @@ const pages_render_methods = {
      * （dist <= NAV_PRERENDER_DISTANCE），翻到时无需再升清一次。 */
     _prerender_for_navigation(target_index) {
         if (!this._prerender_enabled) return;
+        // 总闸：开发者开关关闭 / 翻页分级窗口未到 stage 3 时整段不派发。
+        if (this._prerender_allowed?.() === false) return;
         // 连点期间不预渲染：翻页是每帧一次的目标移动，预渲染每翻一次就换一批
         // （上一批刚排队就被下一次取消），而位图缓存只装得下最近几页，成果在
         // 到达前必然被驱逐。此时唯一真正需要的是目标页自己的渲染，它由
@@ -1205,10 +1217,17 @@ const pages_render_methods = {
             Math.abs(a - target_index) - Math.abs(b - target_index));
         const dispatch = () => {
             if (!this.is_open || !this._prerender_enabled) return;
+            if (this._prerender_allowed?.() === false) return;
             for (const idx of prerender_indices) {
                 if (!selected.has(idx)) continue;
                 const pd = this.page_manager.pages_list[idx];
                 if (!pd || pd.is_visible || pd.pdf_render_promise) continue;
+                // 已有不低预渲染目标的成图：_prerender_page 入口第一件事就是同样的
+                // 判定并原样早退（flip 探针实测 51 次派发里 12 次空转）。在这里跳过
+                // 与调用后早退逐项等价，但省掉一次派发记账与一次闸门等待。
+                // 必须在 selected 之后判：窗口/预算的分配保持原样，否则更远的页
+                // 会顶上空出的预算槽（实测低清帧 22→30）。
+                if (this._prerender_already_adequate(idx, pd)) continue;
                 // 邻域已在本方法里显式挂载并校验过 wrapper_keep 窗口，
                 // 不能再被「连续移动窗口」挡下（那道门为滚动设计）：
                 // 翻页前若刚滑过一次，100ms 未到期会挡掉整片翻页预渲染。
@@ -1262,6 +1281,7 @@ const pages_render_methods = {
     /** 启动紧急预渲染泵（幂等） */
     _dr_start_prerender_pump() {
         if (this._dr_prerender_pumping || !this._prerender_enabled || this._open_prerender_locked) return;
+        if (this._prerender_allowed?.() === false) return;
         this._dr_prerender_pumping = true;
         this._dr_prerender_pump_tick();
     },
@@ -1304,6 +1324,12 @@ const pages_render_methods = {
     /** 泵单帧：在滚动方向前方窗口内挑出最近一个"未渲染且未可见"的页，低 DPR 预渲染 */
     _dr_prerender_pump_tick() {
         if (!this._dr_prerender_pumping || !this._prerender_enabled) {
+            this._dr_prerender_pumping = false;
+            return;
+        }
+        // 总闸：翻页窗口 stage 1/2 或开发者开关关闭时停泵（占位由可见性扫描的
+        // 占位分支负责，泵是预渲染入口）。stage 3 后由滚动事件重新启动。
+        if (this._prerender_allowed?.() === false) {
             this._dr_prerender_pumping = false;
             return;
         }
@@ -1460,6 +1486,11 @@ const pages_render_methods = {
         if (!page_data) return;
         const was_visible = page_data.is_visible === true;
         page_data.is_visible = true;
+        // 可见集登记：_dr_prev_visible 由扫描整体替换，但本方法也会被输入路径
+        // 直接调用（落笔前补建瓦片，不经扫描）。不登记的话，空白页补扫按可见集
+        // 遍历时看不到这一页，直到下一次扫描才恢复。Set 缺失（首扫之前）无操作，
+        // 补扫此时走全表兜底；扫描循环内的登记随后会被 cur_visible 整体替换。
+        this._dr_prev_visible?.add?.(page_index);
         // 缩放风暴中延迟释放的画布：页回来了，撤销释放
         if (page_data._canvas_release_timer) {
             clearTimeout(page_data._canvas_release_timer);
@@ -1634,7 +1665,10 @@ const pages_render_methods = {
             // （8K 可达数百 ms），读作「程序卡死」。先 0.5x 上屏，提交后的
             // 收敛检查会紧接着按目标 DPR 升清（同一个 key 不能并发，必须分两步）。
             // _dr_flip_target 只在 _scroll_to_page 的 _dr_apply_scale 期间等于落点页。
+            // 翻页分级窗口 stage 1 同样先给低清：整页被窗口挂起，若这里不放行
+            // 占位，新进入视口的页整段窗口都是空白。
             const wants_quick_preview = this._dr_renders_paused()
+                || this._dr_flip_window_active?.() === true
                 || this._dr_flip_target === page_index;
             // 预览只服务「从未渲染过」的页：已经渲染过的页直接走下面的真实入口，
             // 它要么回贴缓存位图（精确命中/旧位图先上屏），要么当场按目标 DPR
@@ -1646,7 +1680,8 @@ const pages_render_methods = {
             // 就留下「标记可见、无像素、无写入者」的页，而补扫在运动期不跑。
             // 判据与 _render_pdf_page_direct 的暂停门逐字同源（含首屏豁免）。
             const prior_render = (page_data.pdf_render_dpr || 0) > 0;
-            const real_path_blocked = this._dr_renders_paused() &&
+            const real_path_blocked = (this._dr_renders_paused()
+                || this._dr_flip_window_active?.() === true) &&
                 !(this._pending_first_render && page_index === this.active_page_index);
             if (need_sharp &&
                 wants_quick_preview &&
@@ -1719,8 +1754,19 @@ const pages_render_methods = {
                 return;
             }
             let again = false;
+            // 只遍历可见页：本循环对每一页的第一条判据就是 pd.is_visible，不可见页
+            // 只做一次判空就跳过。长文档里这是每 200ms 一次的 O(N) 白扫
+            // （1000 页 = 1000 次页级迭代），而真正需要处理的页永远只是可见集。
+            // 可见集的唯一维护者是扫描（_dr_prev_visible）：全量扫描后与 is_visible
+            // 等价；翻页动画/运动补扫期间它是并集（超集），循环内仍逐页复核
+            // is_visible，超集只会多一次判空，不会误处理。
+            // 集合缺失（尚未扫描过 / 局部测试）时退回全表，语义不变。
             const pages = this.page_manager?.pages_list || [];
-            for (const pd of pages) {
+            const visible_set = this._dr_prev_visible instanceof Set ? this._dr_prev_visible : null;
+            const candidates = visible_set
+                ? [...visible_set].map((i) => pages[i]).filter(Boolean)
+                : pages;
+            for (const pd of candidates) {
                 if (!pd?.is_visible || pd.render_mode !== 'pdfjs') continue;
                 if (this._dr_page_has_display_content(pd)) continue;
                 // 有写入者：先给它时间。第二轮仍挂着、却没有任何真实任务

@@ -263,7 +263,7 @@ function flushRafs() {
     if (FAKE.rafs.size === 0) return;
     const batch = [...FAKE.rafs.values()];
     FAKE.rafs.clear();
-    for (const cb of batch) { count('raf_callback'); cb(); }
+    for (const cb of batch) { count('raf_callback'); if (process.env.DBG_RAF) console.error('[raf]', String(cb).replace(/\s+/g, ' ').slice(0, 140)); cb(); }
 }
 
 /** 执行所有到期定时器（同一帧内到期者按 due/id 顺序，允许回调再排到期任务）。 */
@@ -737,6 +737,7 @@ const ReaderClass = new Function('window', 'document', 'performance', 'requestAn
             return Promise.resolve(new ImageBitmapMock(canvas.width, canvas.height));
         }
         count('archive_readback');
+        if (process.env.DBG_ARCHIVE) console.error('[archive]', (new Error().stack || '').split('\n').slice(2, 9).map((l) => l.trim()).join(' | '));
         return Promise.resolve(new ImageBitmapMock(canvas.width, canvas.height));
     },
     { getItem: () => null, setItem() {} },

@@ -67,6 +67,20 @@ export const RENDER_LANE_BUDGETS = Object.freeze({
 /** 在途位图字节上限的分摊比例：显示 3/4、预取 1/4（合计不超过阅读器给的值）。 */
 const INFLIGHT_DISPLAY_SHARE = 0.75;
 
+/**
+ * 预渲染总开关（开发者实验，默认开启）：只认显式 false。
+ * 与阅读器 flip-window.js 的 _dr_prerender_switch_on 同源同义。
+ * 档位策略（_prefetch_memory_tier_allows）不受它影响：开关打开时低档位
+ * 仍然不建预取车道，开关只负责「整体停掉预渲染」。
+ */
+function _prerender_switch_allows() {
+    try {
+        return typeof window === 'undefined' || window.__devPrerender !== false;
+    } catch (_) {
+        return true;
+    }
+}
+
 /** 预取车道按取消语义静默拒绝：调用方对 RenderingCancelledException 已有处理。 */
 function _lane_cancelled_error() {
     const err = new Error('prefetch lane paused');
@@ -320,6 +334,8 @@ export class PdfRenderLaneManager {
     }
 
     _prefetch_wanted() {
+        // 预渲染总闸关闭：不再排空闲窗口（窗口内也派不出去，只会空转续排）。
+        if (!_prerender_switch_allows()) return false;
         const p = this._prefetch;
         if (!p || p.available === false) return false;
         if (!this._prefetch_doc) return false;
@@ -415,6 +431,11 @@ export class PdfRenderLaneManager {
             // 预取是另一个宿主，取消绝不会触发显示车道的重启预算。
             if (this._prefetch) this._prefetch.cancel_render(pageNum);
             return this._display.render(pageNum, cssW, dpr, false, rotation, opts);
+        }
+        // 预渲染总闸（开发者实验开关）关闭：任何预渲染都不派发，也不回退到
+        // 显示车道。可见页 / 占位 / 主渲染不带 is_prerender，完全不受影响。
+        if (!_prerender_switch_allows()) {
+            return _silent_reject(_lane_cancelled_error());
         }
         const host = this._prefetch;
         if (!host) {

@@ -24,6 +24,7 @@ import { install_motion } from './reader/motion.js';
 import { install_toolbar } from './reader/toolbar.js';
 import { install_layout } from './reader/layout.js';
 import { install_navigation } from './reader/navigation.js';
+import { install_flip_window } from './reader/flip-window.js';
 import { install_perf } from './reader/perf.js';
 
 class DocumentReaderManager {
@@ -328,6 +329,12 @@ class DocumentReaderManager {
         this._dr_flip_recent_until = 0;     // 最近一次程序化翻页的「连点窗口」截止时刻
         this._dr_flip_rapid_window_ms = 260; // 连点判定窗口：低于它算一次意图
         this._dr_flip_drain_timer = null;   // 连点停止后错峰排空批注瓦片的兜底定时器
+        // 翻页分级渲染窗口（详见 flip-window.js）：
+        //   0 空闲（全部放行）/ 1 翻页中（只放占位）/ 2 主渲染恢复 / 3 其余渲染恢复（随后复位为 0）
+        this._dr_flip_win_stage = 0;
+        this._dr_flip_win_gen = 0;          // 窗口所属视图代号（迟到回调据此作废）
+        this._dr_flip_win_main_timer = null;  // stage 2 定时器（翻页停止 + 200ms）
+        this._dr_flip_win_other_timer = null; // stage 3 定时器（翻页停止 + 60000ms，触发后复位窗口）
         // 程序化翻页的瞬时目标页索引（仅 _scroll_to_page 的 apply_scale 期间有效）。
         // 翻页目标必须立即按全量 DPR 栅格化：它是离散落点、用户正要盯着看，
         // 走运动期降密度只会「先 0.75x、停手 420ms 后再 force 升 1.25x」——
@@ -1594,6 +1601,7 @@ install_motion(DocumentReaderManager);
 install_toolbar(DocumentReaderManager);
 install_layout(DocumentReaderManager);
 install_navigation(DocumentReaderManager);
+install_flip_window(DocumentReaderManager);
 install_perf(DocumentReaderManager);
 
 const documentReaderManager = new DocumentReaderManager();

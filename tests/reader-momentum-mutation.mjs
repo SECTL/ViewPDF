@@ -38,7 +38,7 @@ const M = [
   {
     label: '惯性期不再刷新可见性（滑入页空白）',
     expect: '惯性期会刷新可见性',
-    from: '                this._dr_momentum_vis_t = now;\n                this._check_page_visibility();',
+    from: '                if (this._dr_scan_slot(false)) this._dr_momentum_vis_t = now;',
     to: '                this._dr_momentum_vis_t = now;',
   },
   {

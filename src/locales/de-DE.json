@@ -76,7 +76,6 @@
     "passwordRequired": "Dieses PDF ist verschlüsselt",
     "passwordIncorrect": "Falsches Passwort, bitte erneut versuchen",
     "enterPassword": "Bitte geben Sie das Passwort ein, um dieses Dokument zu öffnen",
-
     "unlock": "Entsperren",
     "passwordCancelled": "Öffnen des verschlüsselten Dokuments abgebrochen",
     "passwordAttemptsExceeded": "Zu viele falsche Passwörter, Öffnen abgebrochen",
@@ -84,9 +83,7 @@
     "docInfo": "Dokumentinformationen",
     "fileProperties": "Dateieigenschaften",
     "docInfoOpenFirst": "Bitte öffnen Sie dieses Dokument zuerst, um seine Eigenschaften anzuzeigen",
-
     "docInfoNoDoc": "Bitte öffnen Sie zuerst ein Dokument, um dessen Informationen anzuzeigen",
-
     "none": "—",
     "metadata": {
       "title": "Titel",
@@ -518,6 +515,8 @@
     "annotationPreloadHint": "Experimenteller Mechanismus, standardmäßig aus: baut Anmerkungsgerüste für benachbarte Seiten im Voraus auf. Tauscht Speicher und Vorbereitungsarbeit gegen schnellere Anzeige.",
     "canvasSpill": "Canvas-Reserve",
     "canvasSpillHint": "Experimenteller Mechanismus, standardmäßig aus: behält Leinwände von Seiten außerhalb des Sichtbereichs statt sie sofort freizugeben und vermeidet so die Neuallokation des Backing-Stores. Tauscht GPU-/Arbeitsspeicher gegen weniger Neuallokationen.",
+    "prerender": "Vorrendern (zum Debuggen ausschalten)",
+    "prerenderHint": "Entwickler-Schalter, standardmäßig an: Ausschalten stoppt alles Vorrendern (Idle-Warteschlange, Seiten-Vorwärmen, Notfall-Pumpe, Prefetch-Lane). Sichtbare Seiten und das Hauptrendern bleiben unberührt; Leistungsstufen gelten weiterhin.",
     "restartRequired": "Neustart erforderlich"
   },
   "config": {

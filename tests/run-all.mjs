@@ -43,6 +43,7 @@ const GROUPS = {
     'bitmap-l2-cache.mjs',           // 二级位图缓存：PNG 无损往返 + 准入/淘汰/解码竞态（执行型）
     'render-pipeline-probe.mjs',     // 渲染管线深探：画布池/位图所有权/L1-L2/提交/预渲染/布局/worker/跨文档残留（执行型）
     'flip-prerender-layout.mjs',
+    'flip-render-window.mjs',       // 翻页分级渲染窗口 + 预渲染总开关（执行型）
     'flip-perf-probe.mjs',           // 翻页开销基线：4 轮轨迹 + 加权总分 + 流畅性/输出等价守卫（执行型）
     'prerender-budget.mjs',           // 预渲染并发闸门：±10 后台渲染不挤占正文槽位（执行型）
     'dual-render-arbiter.mjs',        // 双 worker 仲裁：显示优先、跨车道取消、节流压预取（执行型）
@@ -51,6 +52,7 @@ const GROUPS = {
     'dual-worker-pause-resume.mjs',   // 双 worker 暂停/恢复边界：竞态、字节不重复计、恰好一次（执行型）
     'dual-worker-stability.mjs',     // 双 worker 高压稳定性矩阵：三视口×三 DPR×开发者开关、崩溃注入、积压/看门狗风暴（执行型）
     'render-worker-load-stability.mjs', // 渲染 worker 负载稳定性：双车道持续负载/超额/回收/故障/合流/车道隔离（执行型）
+    'opt-worker-ocg.mjs',               // 渲染 worker 每页重建 OptionalContentConfig 的优化守卫：构造代价 vs 图层数 + 每文档只取一次（执行型）
     'display-canvas-pool.mjs',
     'zoom-raster-probe.mjs',            // 缩放轨迹：栅格化/提交节流/运动期 DPR/画布池开销（执行型探针）
     'gesture-page-state-reset.mjs',  // 缩放/移动偶发白屏：离屏复位 gesture-pending 状态
@@ -161,6 +163,8 @@ const GROUPS = {
     'opt-sidebar-thumbs.mjs',          // 侧边栏缩略图：A/B
     'opt-mount-gate-lowend.mjs',       // 运动挂载门控的低端机代价：A/B
     'opt-tail-exemption.mjs',          // 挂载窗口尾部豁免：A/B
+    'opt-ui-i18n-render.mjs',          // i18n 渲染：值不变不写 DOM（执行型）
+    'opt-ui-color-picker-drag.mjs',    // 取色器拖动：矩形缓存 + 只写变化样式（执行型）
   ],
   mutation: [
     'perf-tier-mutation.mjs',
@@ -207,6 +211,7 @@ const GROUPS = {
     'dual-worker-stability-mutation.mjs',    // 双 worker 高压矩阵守卫的变异自检（15 项）
     'render-worker-load-stability-mutation.mjs', // 渲染 worker 负载稳定性守卫的变异自检（10 项）
     'flip-prerender-layout-mutation.mjs',
+    'flip-render-window-mutation.mjs', // 翻页分级窗口/预渲染开关守卫的变异自检（23 项）
     'flip-perf-probe-mutation.mjs',     // 翻页探针守卫的变异自检（15 项）
     'prerender-budget-mutation.mjs',    // 预渲染闸门守卫的变异自检（3 项）
     'display-canvas-pool-mutation.mjs',

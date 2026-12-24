@@ -221,7 +221,7 @@ const MUTATIONS = [
     /停止预渲染泵/],
   ['惯性期不刷新可见性（滑入的页留空白，收尾再一次性补挂）',
     F.reader,
-    (t) => rep(t, '            if (now - this._dr_momentum_vis_t >= 33) {\n                this._dr_momentum_vis_t = now;\n                this._check_page_visibility();\n            }', ''),
+    (t) => rep(t, '                if (this._dr_scan_slot(false)) this._dr_momentum_vis_t = now;', '                this._dr_momentum_vis_t = now;'),
     /不留空白/],
   ['惯性期可见性刷新不限频（每帧全量扫描）',
     F.reader,

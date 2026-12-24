@@ -1381,6 +1381,14 @@ async function initSettings() {
         return settings_calc_rgb_to_hex(rgb.r, rgb.g, rgb.b);
     }
     
+    // 只写真正变化了的样式属性：拖一根轴时另一根轴的样式完全没变，而每次
+    // style 赋值都会让该元素失效。备忘值挂在元素自身上，始终等于最后一次写入的值。
+    function _set_style_if_changed(el, prop, value) {
+        if (!el || el['_vp_' + prop] === value) return;
+        el['_vp_' + prop] = value;
+        el.style[prop] = value;
+    }
+
     function settings_update_color_picker_ui() {
         const rgb = settings_calc_hsv_to_rgb(current_hue, current_saturation, current_value);
         const hex = settings_calc_rgb_to_hex(rgb.r, rgb.g, rgb.b);
@@ -1388,26 +1396,28 @@ async function initSettings() {
         if (colorPickerSVCursor) {
             const x = (current_saturation / 100) * 240;
             const y = (1 - current_value / 100) * 180;
-            colorPickerSVCursor.style.left = x + 'px';
-            colorPickerSVCursor.style.top = y + 'px';
+            // 拖色相时 SV 游标完全不动，反之亦然：写之前比一次，省掉跨轴的无效写
+            // （每次 style 赋值都会让该元素失效）。
+            _set_style_if_changed(colorPickerSVCursor, 'left', x + 'px');
+            _set_style_if_changed(colorPickerSVCursor, 'top', y + 'px');
         }
         
         if (colorPickerHueCursor) {
             const hueX = (current_hue / 360) * 240;
-            colorPickerHueCursor.style.left = hueX + 'px';
+            _set_style_if_changed(colorPickerHueCursor, 'left', hueX + 'px');
         }
         
         if (colorPickerSV) {
             const hueRgb = settings_calc_hsv_to_rgb(current_hue, 100, 100);
             const hueHex = settings_calc_rgb_to_hex(hueRgb.r, hueRgb.g, hueRgb.b);
-            colorPickerSV.style.backgroundColor = hueHex;
+            _set_style_if_changed(colorPickerSV, 'backgroundColor', hueHex);
         }
         
         if (colorPickerPreview) {
-            colorPickerPreview.style.backgroundColor = hex;
+            _set_style_if_changed(colorPickerPreview, 'backgroundColor', hex);
         }
         
-        if (colorPickerInput) {
+        if (colorPickerInput && colorPickerInput.value !== hex) {
             colorPickerInput.value = hex;
         }
     }
@@ -1455,9 +1465,28 @@ async function initSettings() {
         }
     }
     
+    /**
+     * 拖动期间的取色器矩形。
+     *
+     * 按下之后连续 move 期间布局不会变（弹窗位置固定，游标是它内部的绝对定位
+     * 子元素），而每次 move 都读一次 getBoundingClientRect，就是在上一帧的样式
+     * 写之后强制一次同步布局。缓存在元素上：拖动开始、窗口缩放、面板滚动时作废。
+     */
+    function settings_drag_rect(el) {
+        if (!el) return null;
+        if (el._vpDragRect) return el._vpDragRect;
+        return (el._vpDragRect = el.getBoundingClientRect());
+    }
+
+    function settings_invalidate_drag_rects() {
+        if (colorPickerSV) colorPickerSV._vpDragRect = null;
+        if (colorPickerHue) colorPickerHue._vpDragRect = null;
+    }
+
     function settings_handle_sv_drag(e) {
         if (!colorPickerSV) return;
-        const rect = colorPickerSV.getBoundingClientRect();
+        const rect = settings_drag_rect(colorPickerSV);
+        if (!rect) return;
         const clientX = e.touches ? e.touches[0].clientX : e.clientX;
         const clientY = e.touches ? e.touches[0].clientY : e.clientY;
         let x = Math.max(0, Math.min(clientX - rect.left, rect.width));
@@ -1469,7 +1498,8 @@ async function initSettings() {
     
     function settings_handle_hue_drag(e) {
         if (!colorPickerHue) return;
-        const rect = colorPickerHue.getBoundingClientRect();
+        const rect = settings_drag_rect(colorPickerHue);
+        if (!rect) return;
         const clientX = e.touches ? e.touches[0].clientX : e.clientX;
         let x = Math.max(0, Math.min(clientX - rect.left, rect.width));
         current_hue = (x / rect.width) * 360;
@@ -1478,8 +1508,9 @@ async function initSettings() {
     
     if (colorPickerSV) {
         let is_sv_dragging = false;
-        colorPickerSV.addEventListener('mousedown', (e) => { is_sv_dragging = true; settings_handle_sv_drag(e); });
-        colorPickerSV.addEventListener('touchstart', (e) => { is_sv_dragging = true; settings_handle_sv_drag(e); }, { passive: true });
+        // 每次按下都丢掉上一次拖动的矩形：弹窗可能已被滚动 / 窗口已缩放。
+        colorPickerSV.addEventListener('mousedown', (e) => { is_sv_dragging = true; colorPickerSV._vpDragRect = null; settings_handle_sv_drag(e); });
+        colorPickerSV.addEventListener('touchstart', (e) => { is_sv_dragging = true; colorPickerSV._vpDragRect = null; settings_handle_sv_drag(e); }, { passive: true });
         document.addEventListener('mousemove', (e) => { if (is_sv_dragging) settings_handle_sv_drag(e); });
         document.addEventListener('touchmove', (e) => { if (is_sv_dragging) settings_handle_sv_drag(e); }, { passive: true });
         document.addEventListener('mouseup', () => { is_sv_dragging = false; });
@@ -1488,13 +1519,18 @@ async function initSettings() {
     
     if (colorPickerHue) {
         let is_hue_dragging = false;
-        colorPickerHue.addEventListener('mousedown', (e) => { is_hue_dragging = true; settings_handle_hue_drag(e); });
-        colorPickerHue.addEventListener('touchstart', (e) => { is_hue_dragging = true; settings_handle_hue_drag(e); }, { passive: true });
+        colorPickerHue.addEventListener('mousedown', (e) => { is_hue_dragging = true; colorPickerHue._vpDragRect = null; settings_handle_hue_drag(e); });
+        colorPickerHue.addEventListener('touchstart', (e) => { is_hue_dragging = true; colorPickerHue._vpDragRect = null; settings_handle_hue_drag(e); }, { passive: true });
         document.addEventListener('mousemove', (e) => { if (is_hue_dragging) settings_handle_hue_drag(e); });
         document.addEventListener('touchmove', (e) => { if (is_hue_dragging) settings_handle_hue_drag(e); }, { passive: true });
         document.addEventListener('mouseup', () => { is_hue_dragging = false; });
         document.addEventListener('touchend', () => { is_hue_dragging = false; });
     }
+
+    // 拖动途中滚轮滚动 / 窗口缩放都会移动取色器：缓存的矩形必须当场作废，
+    // 否则游标按旧坐标偏移。两个监听只在拖动时有实际作用，平时是两次空判。
+    window.addEventListener('resize', settings_invalidate_drag_rects);
+    document.addEventListener('scroll', settings_invalidate_drag_rects, true);
     
     if (colorPickerInput) {
         colorPickerInput.addEventListener('input', () => {

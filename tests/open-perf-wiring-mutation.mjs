@@ -83,6 +83,18 @@ const M = [
         from: "const md5 = await core.invoke('file_hash_compute', { path: filePath });",
         to: "const md5 = await core.invoke('file_read_with_hash', { path: filePath });",
     },
+    {
+        label: '尺寸回填完成后不清估算标记（每次重开都重跑）',
+        expect: '回填完成后清除估算标记',
+        from: 'if (complete && this._active_folder === folder) folder._pages_estimated = false;',
+        to: '/* 不清标记 */',
+    },
+    {
+        label: '不完整的回填也清标记（剩余页永远停在估算值）',
+        expect: '单页 measure 返回空时标记保留',
+        from: 'if (complete && this._active_folder === folder)',
+        to: 'if (this._active_folder === folder)',
+    },
 ];
 
 let pass = 0, fail = 0;

@@ -35,10 +35,9 @@ const CONSTANTS = read_src('src/modules/pdf/reader/constants.js');
  * 从源码抠出 `    [async ]name(params) { ... }` 的方法体（大括号配平）。
  * 找不到或未配平当场抛错：切片失败必须可见，不能返回空串让断言恒真。
  */
-function extract_method(src, name) {
-    const re = new RegExp('(?:^|\\n)    (async )?' + name + '\\s*\\(([^)]*)\\)\\s*\\{');
+function extract_block(src, re, label) {
     const m = re.exec(src);
-    if (!m) throw new Error('method not found: ' + name);
+    if (!m) throw new Error('not found: ' + label);
     const brace_start = m.index + m[0].length - 1;
     let depth = 0;
     for (let i = brace_start; i < src.length; i++) {
@@ -47,11 +46,29 @@ function extract_method(src, name) {
         else if (c === '}') {
             depth--;
             if (depth === 0) {
-                return { params: m[2], is_async: !!m[1], body: src.slice(brace_start + 1, i) };
+                return { match: m, body: src.slice(brace_start + 1, i) };
             }
         }
     }
-    throw new Error('unbalanced braces for ' + name);
+    throw new Error('unbalanced braces for ' + label);
+}
+
+function extract_method(src, name) {
+    const { match, body } = extract_block(src,
+        new RegExp('(?:^|\\n)    (async )?' + name + '\\s*\\(([^)]*)\\)\\s*\\{'), name);
+    return { params: match[2], is_async: !!match[1], body };
+}
+
+/** 模块级 `function name(...) { ... }`（二分工具）：真实代码，绝不复刻。 */
+function extract_function(src, name) {
+    const { match, body } = extract_block(src,
+        new RegExp('(?:^|\\n)function ' + name + '\\s*\\(([^)]*)\\)\\s*\\{'), name);
+    return { params: match[1], body };
+}
+
+function compile_function(src, name) {
+    const { params, body } = extract_function(src, name);
+    return new Function('return function(' + params + ') {\n' + body + '\n};')();
 }
 
 /**
@@ -139,6 +156,7 @@ await run_claim('M1', 'wheel-pan-runs-full-visibility-scan-every-frame', () => {
     try {
         const apply_scale = compile_method(MOTION, '_dr_apply_scale');
         const wheel_frame = compile_method(MOTION, '_dr_wheel_frame');
+        const motion_scan = compile_method(MOTION, '_dr_motion_scan');
         let scans = 0;
         const self = {
             dr_scale: 1, dr_cached_inv_scale: 1, batch_draw: null,
@@ -157,11 +175,14 @@ await run_claim('M1', 'wheel-pan-runs-full-visibility-scan-every-frame', () => {
             _update_overlay_size() {},
             _check_texture_pressure() {},
             _check_page_visibility() { scans++; },
+            // 扫描槽位执行体（按需闸门）：本 CLAIM 只测 33ms 限频，闸门本身在 M11/M12。
+            _dr_scan_slot() { scans++; return true; },
             _dr_schedule_disable_smooth_transform() {},
             _dr_mark_render_gesture() {},
         };
         self._dr_apply_scale = (impulse) => apply_scale.call(self, impulse);
         self._dr_wheel_frame = () => wheel_frame.call(self);
+        self._dr_motion_scan = () => motion_scan.call(self);
 
         const FRAMES = 20, FRAME_MS = 16.7;
         for (let i = 0; i < FRAMES; i++) {
@@ -399,6 +420,9 @@ await run_claim('M6', 'first-momentum-tick-always-scans', () => {
             _dr_wheel_vx: 0, _dr_wheel_vy: 0,
             _dr_sync_transform() {},
             _check_page_visibility() { scans++; },
+            // 扫描槽位执行体：首帧被 33ms 限频挡下时不会触达；变异版本（时间戳置 0）
+            // 会触达它，于是 M6 仍能判红。
+            _dr_scan_slot() { scans++; },
             _dr_stop_prerender_pump() {},
             _dr_schedule_disable_smooth_transform() {},
         };
@@ -740,6 +764,180 @@ await run_claim('M10', 'on-page-visible-preamble-every-scan-during-pause', () =>
             ' scans, dispatches=' + dispatches + ', rejectedAtGate=' + gate_rejected,
         expected: '<= 1 _ensure_page_runtime_dom (idempotent preamble)',
     };
+});
+
+/* ══════════════════════════ M11 / M12 ══════════════════════════
+ * 按需闸门（_dr_scan_redundant）的覆盖面：滚轮平移与惯性滑行各自绕过
+ * _dr_motion_scan，每 33ms 槽位照常全量扫描。
+ *
+ * 量法：合成一份 200 页的虚拟化文档几何，真实执行扫描状态机
+ * （_dr_scan_state_now / _dr_scan_redundant / _dr_note_scroll_motion），沿同一条
+ * 轨迹统计「实际扫描次数」与「状态真正发生变化的次数」（runs：用真实
+ * _dr_scan_redundant 逐槽比较相邻快照得出，不是复刻判据）。理想闸门下两者相等；
+ * 无闸门时扫描次数 = 33ms 槽位数，远多于 runs。
+ */
+function build_scan_world({ page_count = 200, page_h = 1100, viewport_h = 1080,
+    start_y = -3300, now = 1000, momentum_vy = 0 } = {}) {
+    const clock = { now };
+    const raf_queue = new Map();
+    let raf_seq = 0;
+    const restore = install_globals({
+        performance: { now: () => clock.now },
+        requestAnimationFrame: (cb) => { const id = ++raf_seq; raf_queue.set(id, cb); return id; },
+        cancelAnimationFrame: (id) => raf_queue.delete(id),
+        window: {
+            DRAW_CONFIG: { momentumEnabled: true, momentumLevel: 'normal' },
+            requestIdleCallback: () => 1,
+            cancelIdleCallback: () => {},
+        },
+    });
+
+    // 模块级二分工具：真实函数体，注入到 _dr_scan_state_now 的作用域。
+    const helper_scope = {};
+    for (const name of ['_first_page_bottom_ge', '_first_page_bottom_gt',
+        '_first_page_top_gt', '_last_page_top_lt', '_last_page_mid_le']) {
+        helper_scope[name] = compile_function(MOTION, name);
+    }
+    const friction_match = /const DR_MOMENTUM_FRICTION = \{([^}]+)\};/.exec(MOTION);
+    if (!friction_match) throw new Error('DR_MOMENTUM_FRICTION not found');
+    const FRICTION = new Function('return {' + friction_match[1] + '};')();
+
+    const methods = {};
+    for (const name of ['_dr_scan_state_now', '_dr_scan_redundant', '_dr_note_scroll_motion',
+        '_dr_motion_scan', '_dr_apply_scale', '_dr_wheel_frame', '_dr_start_momentum',
+        '_dr_cancel_momentum', '_dr_update_canvas_position']) {
+        methods[name] = compile_method(MOTION, name, helper_scope);
+    }
+    methods._dr_momentum_tick = compile_method(MOTION, '_dr_momentum_tick',
+        { DR_MOMENTUM_FRICTION: FRICTION });
+    // 统一的槽位执行体：本轮新增。未打补丁的源码没有它，旧代码直接调
+    // _check_page_visibility（下面同样计数）。
+    if (MOTION.includes('\n    _dr_scan_slot(')) {
+        methods._dr_scan_slot = compile_method(MOTION, '_dr_scan_slot');
+    }
+
+    const pages = Array.from({ length: page_count }, (_, i) => ({ index: i }));
+    const tops = pages.map((_, i) => i * page_h);
+    const heights = pages.map(() => page_h);
+    const cr = { top: 0, bottom: viewport_h, left: 0, right: 1920 };
+    let self;
+    // 与真实 _ensure_container_rect 同口径：wrapper 屏幕位置由画布位移推导。
+    Object.defineProperty(cr, 'wrapperTop', { get: () => self.dr_canvas_y });
+
+    self = {
+        dr_scale: 1, dr_canvas_x: 0, dr_canvas_y: start_y,
+        dr_move_bound: { min_x: -1e9, max_x: 1e9, min_y: -1e9, max_y: 1e9 },
+        dr_cached_inv_scale: 1,
+        _page_positions: { tops, heights, total: page_count * page_h, stale: false },
+        _cached_container_rect: cr,
+        page_manager: { pages_list: pages, current_index: 0 },
+        _dom_virtualize: () => true,
+        _prerender_enabled: true, _prerender_distance: 10,
+        _dr_flip_anim_timer: null, _dr_is_zooming: false,
+        _dr_last_scroll_t: 0, _dr_scroll_vel: 0, _dr_scroll_dir: 1, _dr_last_vis_y: undefined,
+        _dr_scan_state: null,
+        _dr_motion_active: () => true,
+        _dr_arm_doc_cleanup() {},
+        // 扫描 stub 复现真实扫描开头的滚动簿记（_dr_note_scroll_motion 就是那一段的
+        // 唯一来源），否则 mock 的扫描不推进时间戳、状态机会失真。
+        scans: 0,
+        _check_page_visibility() { self.scans++; self._dr_note_scroll_motion(clock.now); },
+        advance(px) { clock.now += 16.7; self.dr_canvas_y -= px; },
+        take_raf() {
+            const id = raf_queue.keys().next().value;
+            if (id === undefined) return null;
+            const cb = raf_queue.get(id);
+            raf_queue.delete(id);
+            return cb;
+        },
+        state() { return self._dr_scan_state_now(); },
+        restore() { restore(); },
+        // 滚轮轨迹依赖（真实 _dr_wheel_frame / _dr_apply_scale）
+        _wheel_raf_id: null, _dr_wheel_zoom_active: false,
+        _dr_wheel_pan_dx: 0, _dr_wheel_pan_dy: 0, _dr_wheel_last_ts: null,
+        _dr_wheel_vx: 0, _dr_wheel_vy: 0, _dr_wheel_momentum_timer: null,
+        _dr_gesture_vx: 0, _dr_gesture_vy: -momentum_vy, _dr_last_move_time: now,
+        draw_mode: 'move', _dr_multi_touch_active: false,
+        batch_draw: null, active_page_index: -1,
+        _dr_tile_dpr_scale: 1, _pages_with_tiles: new Set(), _tile_keep_distance: 3,
+        _dr_resize_in_progress: () => false,
+        _is_page_near_active: () => false,
+        _dr_update_move_bound() {}, _dr_sync_transform() {},
+        _update_overlay_size() {}, _check_texture_pressure() {},
+        _dr_schedule_disable_smooth_transform() {},
+        _nav_trace_start: () => null, _nav_trace_mark() {}, _nav_trace_end() {},
+        // 惯性轨迹依赖（真实 _dr_start_momentum / _dr_momentum_tick）
+        _dr_momentum_active: false, _dr_momentum_raf: null,
+        _dr_momentum_last_ts: null, _dr_momentum_vis_t: 0,
+        _dr_momentum_final_id: null, _dr_momentum_max_speed: 60,
+        _dr_drag_vis_t: now,
+        _dr_stop_prerender_pump() {},
+    };
+    for (const [name, fn] of Object.entries(methods)) self[name] = (...a) => fn.call(self, ...a);
+    return self;
+}
+
+/**
+ * 沿轨迹推进并统计：scans = 真实扫描次数；runs = 相邻槽位状态真正变化的次数
+ * （用真实 `_dr_scan_redundant` 比较相邻快照，不另写判据）。
+ */
+function scan_trace(w, { frames, step, drive }) {
+    let runs = 1;
+    let prev = null;
+    for (let i = 0; i < frames; i++) {
+        w.advance(step);
+        if (drive(w) === false) break;
+        const cur = w.state();
+        if (prev) {
+            const saved = w._dr_scan_state;
+            w._dr_scan_state = prev;
+            if (!w._dr_scan_redundant()) runs++;
+            w._dr_scan_state = saved;
+        }
+        prev = cur;
+    }
+    return { scans: w.scans, runs };
+}
+
+const wheel_trace = (px_per_frame, frames = 60) => {
+    const w = build_scan_world();
+    try {
+        return scan_trace(w, {
+            frames, step: px_per_frame,
+            drive: (world) => world._dr_wheel_frame(),
+        });
+    } finally {
+        w.restore();
+    }
+};
+
+// 参考记录（不作为断言）：滚轮平移的槽位同样高度冗余，但这一项在真实轨迹上
+// 没有可测的加权收益（4K 探针轨迹里滚轮帧极少），且会让 scroll-stress-4k 的
+// 瓦片 DPR 上限（持久瓦片每帧刷新）超标，故本轮不采用。数字由 wheel_trace 给出：
+console.log('NOTE  滚轮平移按需闸门（未采用）：慢滑 ' + JSON.stringify(wheel_trace(8)) +
+    '，快滑 ' + JSON.stringify(wheel_trace(60)));
+
+await run_claim('M12', 'momentum-fling-bypasses-on-demand-scan-gate', () => {
+    const w = build_scan_world({ momentum_vy: 30 });
+    try {
+        w._dr_start_momentum();
+        const r = scan_trace(w, {
+            frames: 200, step: 0,
+            drive: (world) => {
+                const cb = world.take_raf();
+                if (!cb) return false;
+                cb();
+                return true;
+            },
+        });
+        return {
+            ok: r.scans <= r.runs,
+            measured: 'scans vs state-changes: ' + r.scans + '/' + r.runs,
+            expected: 'scans <= state-changes (gate skips only unchanged slots)',
+        };
+    } finally {
+        w.restore();
+    }
 });
 
 /* ───────────────────────── 汇总 ───────────────────────── */

@@ -76,7 +76,6 @@
     "passwordRequired": "이 PDF는 암호화되어 있습니다",
     "passwordIncorrect": "암호가 올바르지 않습니다. 다시 시도하세요",
     "enterPassword": "이 문서를 열기 위한 암호를 입력하세요",
-
     "unlock": "잠금 해제",
     "passwordCancelled": "암호화된 문서 열기를 취소했습니다",
     "passwordAttemptsExceeded": "암호 오류 횟수가 너무 많아 열기를 취소했습니다",
@@ -84,9 +83,7 @@
     "docInfo": "문서 정보",
     "fileProperties": "파일 속성",
     "docInfoOpenFirst": "속성을 보려면 먼저 이 문서를 여세요",
-
     "docInfoNoDoc": "문서 정보를 보려면 먼저 문서를 여세요",
-
     "none": "—",
     "metadata": {
       "title": "제목",
@@ -518,6 +515,8 @@
     "annotationPreloadHint": "실험적 기능, 기본 꺼짐: 인접 페이지의 주석 뼈대를 미리 만듭니다. 메모리와 준비 비용을 대가로 표시가 빨라집니다.",
     "canvasSpill": "캔버스 대피",
     "canvasSpillHint": "실험적 기능, 기본 꺼짐: 화면 밖 페이지의 캔버스를 즉시 해제하지 않고 보관해 백킹 저장소 재할당을 피합니다. GPU/메모리를 대가로 재할당이 줄어듭니다.",
+    "prerender": "사전 렌더링 (문제 조사 시 끄기)",
+    "prerenderHint": "개발자용 스위치, 기본 켜짐: 끄면 모든 사전 렌더링(idle 큐, 페이지 넘김 예열, 긴급 펌프, 프리페치 레인)이 중단됩니다. 표시 중인 페이지와 메인 렌더링에는 영향이 없습니다.",
     "restartRequired": "재시작 필요"
   },
   "config": {

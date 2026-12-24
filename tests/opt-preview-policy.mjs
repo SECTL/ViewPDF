@@ -101,7 +101,7 @@ if (!ARM_ID) {
             title: 'Quick 0.5x preview on newly visible pages (wants_quick_preview)',
             toggle: 'cold_preview_dispatch', toggle_expect: 'A>B',
             patches: [[
-                'const wants_quick_preview = this._dr_renders_paused()\n                || this._dr_flip_target === page_index;',
+                'const wants_quick_preview = this._dr_renders_paused()\n                || this._dr_flip_window_active?.() === true\n                || this._dr_flip_target === page_index;',
                 'const wants_quick_preview = false;',
             ]],
         },

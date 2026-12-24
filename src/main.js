@@ -1653,6 +1653,13 @@ function main_setup_pdf_file_open() {
                 window.__renderPerfTier, window.__highMemoryMode === true,
                 window.__extremeLowSpecMode === true);
         }
+        // 预渲染总开关（开发者排查用，正向键、默认开启）：只同步镜像并让阅读器
+        // 立即收尾，不重放 apply_perf_tier —— 它不改缓存/画布池上限，重放只会
+        // 白清一次位图缓存。阅读器负责停泵/清队/续跑（见 flip-window.js）。
+        if (settings.devPrerender !== undefined) {
+            window.__devPrerender = settings.devPrerender !== false;
+            window.documentReaderManager?._dr_on_prerender_switch?.();
+        }
 
         // 复杂文字兼容模式：开关本身只影响「新打开的文档」，因为 pdf.js 的
         // useSystemFonts 是 getDocument 的构造参数，不能在已打开的文档上改。
