@@ -21,6 +21,7 @@ const COPY = [
     'src/modules/pdf/reader',
     'src/modules/pdf/document_reader.js',
     'src/modules/pdf/render-lanes.js',
+    'src/modules/pdf/render-main-host.js',
     'src/modules/pdf/render-worker-host.js',
     'src/modules/pdf/maintenance-worker-host.js',
     // 合并后 render-worker-host.js 引入了 open-trace（../perf/open-trace.js）：

@@ -22,6 +22,7 @@ const FILES = [
     'src/modules/pdf/render-worker.js',
     'src/modules/pdf/render-worker-host.js',
     'src/modules/pdf/render-lanes.js',
+    'src/modules/pdf/render-main-host.js',
     // render-worker-host.js 打开链路探针的静态 import（默认关闭时零开销）
     'src/modules/perf/open-trace.js',
 ];

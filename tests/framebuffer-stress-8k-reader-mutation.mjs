@@ -24,6 +24,7 @@ const COPY = [
     'src/modules/pdf/document_reader.js',
     'src/modules/pdf/document_loader.js',
     'src/modules/pdf/render-lanes.js',
+    'src/modules/pdf/render-main-host.js',
     'src/modules/pdf/render-worker-host.js',
     // render-worker-host.js 打开链路探针的静态 import（默认关闭时零开销）
     'src/modules/perf/open-trace.js',
@@ -98,7 +99,7 @@ const M = [
         // 变异去掉「宿主已死/本页刚失败」的判定，上限整条失效。
         label: '渲染线程不可用时不再夹主线程回退上限（8K 整页同步栅格化）',
         file: 'src/modules/pdf/reader/render.js',
-        from: '        if (!host_dead && !(page_cap > 0)) return want;',
+        from: '        if (!host_dead && !host_main_thread && !(page_cap > 0)) return want;',
         to: '        if (true) return want;',
         expect: 'G1',
     },
@@ -119,7 +120,7 @@ const M = [
     {
         label: '门面不可用时不再夹主线程回退上限',
         file: 'src/modules/pdf/reader/render.js',
-        from: '        if (!host_dead && !(page_cap > 0)) return want;',
+        from: '        if (!host_dead && !host_main_thread && !(page_cap > 0)) return want;',
         to: '        if (true) return want;',
         expect: 'DL3',
     },

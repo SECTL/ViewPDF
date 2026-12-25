@@ -256,26 +256,28 @@ ok('系统字体相关的提示只记一次（不刷屏，也不埋掉真回退�
         !!body && /annotationMode: 0/.test(body[0]));
 }
 
-// ===== 首屏后全量加载：worker 独家负责，主线程按需（2026-12 优化） =====
+// ===== 首屏后全量加载：主线程显示车道独家负责，预取车道按需（2026-12 合并） =====
 // 口径：disableStream:true（走 206 Range，首屏只取所需字节）。
-// 全量加载只由渲染 worker 做（BASE_OPTIONS disableAutoFetch:false）；主线程三处 +
-// 密码重试都改 disableAutoFetch:true——它只按需取 xref/元数据/首页/大纲/文字层，
-// 避免两实例各拉一遍全文（旧实现 sent 达 2×，实测 192MB 浪费一份解析与内存）。
-// 主线程这点按需 Range 命中 OS page cache（worker 已把整份读过），不会"翻页才拉"。
+// 显示车道合并到主线程后，主线程文档是全量加载的唯一负责人：main.js 三处 +
+// 密码重试都是 disableAutoFetch:false。预取车道仍以 open_on_demand:true 打开
+// 独立 worker（worker 把它映射为 disableAutoFetch:true，只按需取附近页），
+// 避免双份全量（旧实现 sent 2×，实测 192MB 浪费一份解析与内存）。
 // disableStream 仍必须 true：否则 pdf.js 执行 `disableAutoFetch ||= isStreamingSupported`
 // 关掉全量加载，且非线型 PDF 的 xref 在文件尾，首屏被整份读取阻塞。
 {
     const mainSrc = fs.readFileSync('src/main.js', 'utf8');
     const workerSrc = fs.readFileSync('src/modules/pdf/render-worker.js', 'utf8');
     const pwdSrc = fs.readFileSync('src/modules/pdf/pdf-password.js', 'utf8');
-    ok('主线程三处 getDocument 都是 disableAutoFetch:true（按需，不重复全量）',
-        (mainSrc.match(/disableAutoFetch: true/g) || []).length === 3
-        && !/disableAutoFetch: false/.test(mainSrc));
-    ok('密码重试也按主线程口径 disableAutoFetch:true',
-        /disableAutoFetch: true/.test(pwdSrc) && !/disableAutoFetch: false/.test(pwdSrc));
-    ok('渲染 worker 独家全量加载 disableAutoFetch:false',
+    const lanesSrc = fs.readFileSync('src/modules/pdf/render-lanes.js', 'utf8');
+    ok('主线程三处 getDocument 都是 disableAutoFetch:false（显示车道全量加载）',
+        (mainSrc.match(/disableAutoFetch: false/g) || []).length === 3
+        && !/disableAutoFetch: true/.test(mainSrc));
+    ok('密码重试也按主线程口径 disableAutoFetch:false',
+        /disableAutoFetch: false/.test(pwdSrc) && !/disableAutoFetch: true/.test(pwdSrc));
+    ok('预取 worker 按 onDemand 覆盖为 disableAutoFetch:true（默认仍 false）',
         (workerSrc.match(/disableAutoFetch: false/g) || []).length === 1
-        && !/disableAutoFetch: true/.test(workerSrc));
+        && /if \(msg\.onDemand === true\) open_options\.disableAutoFetch = true;/.test(workerSrc)
+        && /open_on_demand: true/.test(lanesSrc));
     ok('保留 disableStream:true（否则全量加载被 pdf.js 关掉、首屏被整份读取阻塞）',
         (mainSrc.match(/disableStream: true/g) || []).length === 3
         && /disableStream: true/.test(workerSrc));

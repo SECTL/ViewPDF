@@ -21,6 +21,7 @@ const TREES = [
     'src/modules/pdf/document_reader.js',
     'src/modules/pdf/render-worker-host.js',
     'src/modules/pdf/render-lanes.js',
+    'src/modules/pdf/render-main-host.js',
     'src/modules/pdf/render-worker.js',
     'src/modules/pdf/pdf-password.js',
     // render-worker-host 依赖打开链路探针（默认关闭时零成本）

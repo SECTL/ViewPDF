@@ -1,14 +1,16 @@
 /**
- * 双渲染 worker 车道管理器（显示 / 预取）。
+ * 渲染车道管理器（主线程显示 / worker 预取）。
  *
- * 背景：单个渲染线程把「用户正在看的页」和「后台投机预渲染」排在同一条队列里，
- * 只能靠队列优先级和并发闸门互相让路；预渲染再让路也占着同一个线程的解析缓存、
- * 画布预算与事件循环。本管理器让两条车道**各有一个 worker**（各自一份
- * PdfRenderWorkerHost），并把阅读器已经在用的门面 API 原样转发过去：
- * 阅读器的调用点不需要知道车道存在。
+ * 2026-12 合并：主渲染 worker 与主线程合并——显示车道改由 MainThreadRenderHost
+ * 在主线程直接复用主线程已解析的 PDFDocumentProxy 完成栅格化；预取车道保持
+ * 独立 worker（PdfRenderWorkerHost）不变。阅读器仍只调用本门面的同一套 API。
+ *
+ * 背景：两条车道共享同一个显示/预取调度与内存分摊口径，显示车道有需求时
+ * 预取停止派发新任务，已在途的一页自然跑完；两处的崩溃/退避/队列互不影响。
  *
  * 职责划分：
- *  - 路由：is_prerender → 预取；其余（可见页 / 占位 / force / 缩略图）→ 显示；
+ *  - 路由：is_prerender → 预取（缩略图除外，始终走显示车道以保证 cancel_thumb 可达）；
+ *          其余（可见页 / 占位 / force / 缩略图）→ 显示；
  *          measure → 预取（预取不存在时回显示）。
  *  - 仲裁：显示车道有需求（排队或在途）时，预取**停止派发新任务**；已在途的
  *          一页自然跑完，不取消（用户口径）。恢复只在显示空闲后的空闲窗口。
@@ -23,6 +25,7 @@
  */
 
 import { PdfRenderWorkerHost } from './render-worker-host.js';
+import { MainThreadRenderHost } from './render-main-host.js';
 
 const MB = 1024 * 1024;
 
@@ -147,7 +150,7 @@ export class PdfRenderLaneManager {
         this._prefetch_open_failed = false;
         this._prefetch_idle_open = false; // 仅在空闲窗口回调内为 true
 
-        // 显示车道就绪即用；预取车道在首屏打开之后懒创建（绝不阻塞首屏）。
+        // 显示车道=主线程宿主，恒定可用；预取车道在首屏打开之后懒创建（绝不阻塞首屏）。
         this._display = this._create_host('display', {
             lane: 'display',
             memory_budget: RENDER_LANE_BUDGETS.display,
@@ -175,6 +178,8 @@ export class PdfRenderLaneManager {
         if (typeof this._opts.create_host === 'function') {
             return this._opts.create_host(lane, config);
         }
+        // 显示车道 = 主线程（合并主渲染 worker）；预取车道维持独立 worker 不变。
+        if (lane === 'display') return new MainThreadRenderHost(config);
         const Host = this._opts.HostClass || PdfRenderWorkerHost;
         return new Host(config);
     }
@@ -426,6 +431,14 @@ export class PdfRenderLaneManager {
      * 其余一律显示车道。
      */
     render(pageNum, cssW, dpr, is_prerender = false, rotation = 0, opts = {}) {
+        // 缩略图走显示车道的专用 thumb 队列（即使调用方带 is_prerender=true）：
+        // 侧边栏 cancel_thumb 只落到显示车道，路由到预取会让取消静默失效。
+        const is_thumb = opts?.lane === 'thumb' ||
+            (typeof opts?.coalesce_key === 'string' && opts.coalesce_key.startsWith('thumb'));
+        if (is_thumb) {
+            if (this._prefetch) this._prefetch.cancel_thumb(pageNum);
+            return this._display.render(pageNum, cssW, dpr, false, rotation, opts);
+        }
         if (is_prerender !== true) {
             // 跨车道同页：页变为可见/升清时显示车道接管，预取对该页的请求取消。
             // 预取是另一个宿主，取消绝不会触发显示车道的重启预算。

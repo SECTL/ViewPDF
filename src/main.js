@@ -1948,14 +1948,12 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
                     // URL 路径按 Range 自取（转换结果在缓存目录）；失败回退字节
                     ...(pdfSource.url ? { url: pdfSource.url, disableStream: true } : { data: pdfSource.data.slice() }),
                     enableXfa: false,
-                    // 主线程只按需取字节（xref / 元数据 / 首页 / 大纲 / 文字层），
-                    // 不做后台全量拉取 —— 全量加载的唯一负责人是渲染 worker
-                    // （render-worker.js BASE_OPTIONS disableAutoFetch:false）。
-                    // 两实例各拉一遍全文会让 sent 达 2×（实测 192MB 文档），浪费一个 worker 的
-                    // 解析/内存/重复传输。主线程这点按需 Range 命中 OS page cache（worker 已读过）。
+                    // 显示车道合并到主线程后，主线程文档是全量加载的唯一负责人
+                    // （disableAutoFetch:false）：预取车道按需 Range 只取附近页，不再重复拉全文。
+                    // 旧口径是渲染 worker 全量 + 主线程按需；合并后若仍写 true 就没人全量加载了。
                     // ⚠️ disableStream 仍必须 true：让 pdf.js 取消首次全量流改走 206 Range，
                     // 否则 Chromium ERR_CONTENT_LENGTH_MISMATCH（真机踩过）。
-                    disableAutoFetch: true,
+                    disableAutoFetch: false,
                     useSystemFonts: false,
                     isEvalSupported: false,
                     standardFontDataUrl: PDFJS_ASSETS_BASE + 'standard_fonts/',
@@ -2117,12 +2115,11 @@ async function main_load_pdf_from_path(filePath, autoOpen = false) {
                 // 小请求（每次一个新连接 + Rust 一个新线程），这就是"加载到 webview 慢"的主因。
                 // 必须按文件大小算——分片 ≥ size/2 会让 pdf.js 判定"不支持 Range"，文档直接打不开。
                 rangeChunkSize: pdfjs_range_chunk(pdfSource.size),
-                // 主线程按需取字节；全量加载由渲染 worker 独家负责（见上方 Word 路径说明）。
-                // 两实例各拉一遍会让 sent 达 2×，浪费一份解析与内存。
-                disableAutoFetch: true,
+                // 主线程文档负责全量加载（见上方 Word 路径说明），预取车道按需 Range。
+                disableAutoFetch: false,
                 // 这两项让 getTextContent 的 styles 出现 fontSubstitution，用于检测未嵌入字体。
-                // 检测由主线程做（仅前 3 页，按需 Range 足够）；真正的系统字体渲染在 worker
-                // 用 _fontDocumentShim + FontFace 路径完成，不影响这里的按需口径。
+                // 检测由主线程做（仅前 3 页）；显示车道也复用这份主线程文档，系统字体补全
+                // 直接沿用这里的 useSystemFonts / fontExtraProperties。
                 useSystemFonts: true,
                 fontExtraProperties: true,
                 isEvalSupported: false,
@@ -4530,8 +4527,8 @@ async function main_ensure_folder_doc(folder) {
                 verbosity: pdfjs_verbosity(),
                 // 分片大小与首次打开同口径（按文件大小算，见 pdfjs_range_chunk 注释）
                 rangeChunkSize: pdfjs_range_chunk(pdfSource.size),
-                // 主线程按需取字节；全量加载由渲染 worker 独家负责（与首次打开同口径）
-                disableAutoFetch: true,
+                // 主线程文档负责全量加载（与首次打开同口径），预取车道按需 Range
+                disableAutoFetch: false,
                 // 与首次打开同口径（检测元数据始终可用）。
                 useSystemFonts: true,
                 fontExtraProperties: true,

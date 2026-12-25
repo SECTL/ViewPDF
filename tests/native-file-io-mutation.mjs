@@ -10,7 +10,8 @@ const HARNESS = 'tests/native-file-io.mjs';
 const FILES = ['src/main.js', 'src-tauri/src/lib.rs', 'src-tauri/src/md5.rs',
     'src-tauri/src/pdf_stream.rs', 'src-tauri/tauri.conf.json',
     'src/modules/pdf/document_reader.js', 'src/modules/pdf/render-worker.js',
-    'src/modules/pdf/render-worker-host.js', 'src/modules/pdf/pdf-password.js',
+    'src/modules/pdf/render-worker-host.js', 'src/modules/pdf/render-lanes.js',
+    'src/modules/pdf/pdf-password.js',
     'src/modules/pdf/pdf.min.mjs',
     'src/init.js', 'src/styles.css',
     // dev-tools/ 是本地 gitignore 目录，干净检出里不存在；缺了就跳过，
@@ -279,18 +280,25 @@ const M = [
         from: 'const lvl = window.pdfjsLib?.VerbosityLevel;', to: 'const lvl = window.pdfjsLib.VerbosityLevel;',
     },
     {
-        label: '主线程 disableAutoFetch 改回 false（又变双份全量加载）',
+        label: '主线程 disableAutoFetch 改成 true（显示车道退回按需，翻页才拉字节）',
         file: 'src/main.js',
-        expect: '主线程三处 getDocument 都是 disableAutoFetch:true（按需，不重复全量）',
+        expect: '主线程三处 getDocument 都是 disableAutoFetch:false（显示车道全量加载）',
         // 改一处即可：守卫数 ===3，少一处就红
-        from: '                    disableAutoFetch: true,\n                    useSystemFonts: false,',
-        to: '                    disableAutoFetch: false,\n                    useSystemFonts: false,',
+        from: '                    disableAutoFetch: false,\n                    useSystemFonts: false,',
+        to: '                    disableAutoFetch: true,\n                    useSystemFonts: false,',
     },
     {
-        label: '渲染线程的 disableAutoFetch 被改回 true（全量加载没人做）',
+        label: '渲染线程默认 disableAutoFetch 被改回 true（预取/旧路径失去默认口径）',
         file: 'src/modules/pdf/render-worker.js',
-        expect: '渲染 worker 独家全量加载 disableAutoFetch:false',
+        expect: '预取 worker 按 onDemand 覆盖为 disableAutoFetch:true（默认仍 false）',
         from: 'disableAutoFetch: false,', to: 'disableAutoFetch: true,',
+    },
+    {
+        label: '预取车道的 onDemand 覆盖被去掉（预取也全量拉全文，双份内存）',
+        file: 'src/modules/pdf/render-worker.js',
+        expect: '预取 worker 按 onDemand 覆盖为 disableAutoFetch:true（默认仍 false）',
+        from: 'if (msg.onDemand === true) open_options.disableAutoFetch = true;',
+        to: 'if (false) open_options.disableAutoFetch = true;',
     },
     {
         label: '去掉 disableStream（pdf.js 关掉全量加载，首屏被整份读阻塞）',

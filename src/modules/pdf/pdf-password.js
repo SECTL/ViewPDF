@@ -214,8 +214,8 @@ export function build_retry_params(pdfSource, password, options = {}) {
         ...pdfjs_asset_params(),
         verbosity: options.verbosity,
         rangeChunkSize: options.rangeChunkSize,
-        // 主线程按需取字节；全量加载由渲染 worker 独家负责（与 main.js 三处同口径）
-        disableAutoFetch: true,
+        // 主线程文档负责全量加载（与 main.js 三处同口径），预取车道按需 Range
+        disableAutoFetch: false,
         useSystemFonts: !word,
         ...(word ? {} : { fontExtraProperties: true }),
     };

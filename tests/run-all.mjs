@@ -93,6 +93,7 @@ const GROUPS = {
     'open-stress.mjs',               // 打开链路压力：200 次开关 / 200 并发来源 / 兜底幂等 / 失败注入
     'file-open-dedup.mjs',           // 打开前路径去重：不能把 loading 占位当「已打开」（点开即回主页）
     'worker-source-bytes.mjs',       // 渲染 Worker 直传原始字节（省两次全量拷贝）
+    'render-main-host.mjs',          // 显示车道主线程宿主：预算/临时画布/合流/取消/缩略图路由（执行型）
     'render-host-scheduling.mjs',    // 渲染宿主调度：合流/抢占/队列上限/字节闸门/三通道取消（执行型）
     'zoom-probe-module.mjs',         // 放大白屏探针模块：不误报 / 收尾评估 / 命中即采集并自动停止（执行型）
     'worker-module-graph.mjs',       // worker 入口链模块图：说明符真实存在（区分大小写）/ new URL(import.meta.url)（执行型）

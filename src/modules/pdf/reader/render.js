@@ -301,8 +301,12 @@ const render_methods = {
     _pdf_apply_main_thread_cap(page_data, want) {
         const host = this._render_host;
         const host_dead = !!host && host.available === false;
+        // 显示车道已合并到主线程：宿主恒可用但栅格化仍在主线程上，必须同样受
+        // 主线程安全像素上限保护（否则 8K 整页会直接冻结 UI）。
+        const host_main_thread = !!host && host.available !== false &&
+            host.is_main_thread === true;
         const page_cap = Number(page_data?._dr_main_cap_px) || 0;
-        if (!host_dead && !(page_cap > 0)) return want;
+        if (!host_dead && !host_main_thread && !(page_cap > 0)) return want;
         const budget = page_cap > 0 ? page_cap : MAIN_THREAD_SAFE_RASTER_PIXELS;
         const aspect = this._get_page_aspect(page_data) || 0.70710678;
         // 面积 = (css_w·dpr) × (css_w·dpr / aspect) = css_w²·dpr² / aspect

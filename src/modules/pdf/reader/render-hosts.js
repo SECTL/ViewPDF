@@ -21,9 +21,9 @@ const render_hosts_methods = {
                 import('../render-lanes.js'),
             ])
                 .then(([hostMod, m]) => {
-                    // 双渲染 worker 门面：显示车道（可见页/占位/force/缩略图）+
-                    // 预取车道（预渲染/measure，首屏之后懒创建）。阅读器只调用门面 API，
-                    // 不需要知道车道存在；单 worker 的 PdfRenderWorkerHost 仍是每车道实现。
+                    // 渲染车道门面：显示车道（主线程宿主，可见页/占位/force/缩略图）+
+                    // 预取车道（独立 worker，预渲染/measure，首屏之后懒创建）。阅读器
+                    // 只调用门面 API；HostClass 仅供预取车道使用。
                     this._render_host = new m.PdfRenderLaneManager({
                         HostClass: hostMod.PdfRenderWorkerHost,
                     });

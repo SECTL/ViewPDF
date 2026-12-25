@@ -9,6 +9,7 @@ const HARNESS = 'tests/prerender-budget.mjs';
 const FILES = [
     'src/modules/pdf/render-worker-host.js',
     'src/modules/pdf/render-lanes.js',
+    'src/modules/pdf/render-main-host.js',
 ];
 const ORIG = Object.fromEntries(FILES.map(f => [f, fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n')]));
 

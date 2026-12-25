@@ -16,6 +16,7 @@ const ROOT = process.cwd();
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dwpr-mut-'));
 for (const rel of [
     'src/modules/pdf/render-lanes.js',
+    'src/modules/pdf/render-main-host.js',
     'src/modules/pdf/render-worker-host.js',
     // render-worker-host.js 打开链路探针的静态 import（默认关闭时零开销）
     'src/modules/perf/open-trace.js',

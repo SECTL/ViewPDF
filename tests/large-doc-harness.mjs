@@ -260,18 +260,19 @@ console.log('\n=== 2. 页数轴（N）：窗口化守卫 ===');
     ok('Word 转换体积上限有具体数值（_WORD_MAX_BYTES）',
         (mjs.match(/const _WORD_MAX_BYTES = (\d+) \* 1024 \* 1024/) || [])[1] === '50');
 
-    // —— pdf.js 取字节：全量加载由渲染 worker 独家负责（2026-12 优化）——
-    // 旧口径是主线程 + worker 都 disableAutoFetch:false（两实例各拉一遍全文，sent 2×）。
-    // 全量加载只由渲染 worker 做（disableAutoFetch:false）；主线程三处 + 密码重试
-    // 改 true（按需取字节），避免两实例各拉一遍全文（sent 2×）。主线程按需 Range
-    // 命中 OS page cache（worker 已把整份读过），不会"翻页才拉"。
+    // —— pdf.js 取字节：显示车道合并到主线程后，主线程独家全量加载（2026-12）——
+    // 显示车道改由主线程复用已解析文档后，主线程三处 + 密码重试都是
+    // disableAutoFetch:false（全量加载的唯一负责人）；预取 worker 仍按
+    // onDemand:true 按需 Range 打开（disableAutoFetch:true），避免双份全文。
     // ⚠️ 不能同时改 disableStream:false：streaming 下 pdf.js 会执行
     // `disableAutoFetch ||= isStreamingSupported` 把全量加载关掉，且非线型 PDF 的
     // xref 在文件尾，首屏会被整份读取阻塞。
-    ok('主线程三处 getDocument 都是 disableAutoFetch:true（按需，worker 独家全量）',
-        (mjs.match(/disableAutoFetch:\s*true/g) || []).length === 3);
-    ok('渲染线程 getDocument 独家 disableAutoFetch:false',
-        /disableAutoFetch:\s*false/.test(rw));
+    ok('主线程三处 getDocument 都是 disableAutoFetch:false（显示车道全量）',
+        (mjs.match(/disableAutoFetch:\s*false/g) || []).length === 3
+        && !/disableAutoFetch:\s*true/.test(mjs));
+    ok('渲染线程默认 disableAutoFetch:false（预取车道的 true 由 onDemand 覆盖）',
+        /disableAutoFetch:\s*false/.test(rw)
+        && /if \(msg\.onDemand === true\) open_options\.disableAutoFetch = true;/.test(rw));
     ok('URL 路径保留 disableStream:true（否则全量加载被 pdf.js 关掉）',
         (mjs.match(/disableStream: true/g) || []).length === 3);
 

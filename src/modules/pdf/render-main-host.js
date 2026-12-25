@@ -1,0 +1,820 @@
+/**
+ * 主线程渲染宿主（显示车道实现，与 PdfRenderWorkerHost 同门面 API）。
+ *
+ * 2026-12 合并：显示车道不再单独派生 render-worker 再解析同一份 PDF，而是直接
+ * 复用主线程已经解析好的 PDFDocumentProxy，在主线程完成栅格化并产出 ImageBitmap。
+ * 预取车道保持独立 worker 不变（render-worker-host.js）。
+ *
+ * 收益：打开文档时不再把整份 PDF 字节/解析结果再送进第二个 worker，省掉一份
+ * 解析缓存与文档常驻内存；pdf.js 文档对象只有一份，页面/字体/透明组缓存共享。
+ * 代价：可见页栅格化与主线程同线程——因此调用侧原有的手势期暂停、翻页分阶段
+ * 窗口、并发槽位、提交挂起与占位防白屏门控继续生效；这里只负责与旧 worker 宿主
+ * 相同的排队/合流/取消/字节与画布账本语义，保证调用方无需区分两条车道。
+ *
+ * 硬上限：整页离屏画布仍按 memory_budget.canvas_bytes 记账（与旧显示 worker 同一份
+ * 896MiB 口径），超过就结构化拒绝（worker-memory），绝不因为搬到主线程就放开。
+ */
+
+const MAX_CANVAS_DIM = 16384;
+const MAX_CANVAS_PIXELS = 268435456;
+
+function _cancelled_error() {
+    const err = new Error('main render cancelled');
+    err.name = 'RenderingCancelledException';
+    return err;
+}
+
+function _unavailable_error() {
+    const err = new Error('main render host unavailable');
+    err.name = 'WorkerUnavailableError';
+    err.code = 'worker-unavailable';
+    err.retryable = false;
+    err.worker_unavailable = true;
+    return err;
+}
+
+function _too_large_error(w, h) {
+    const err = new Error(`main canvas too large: ${w}x${h}`);
+    err.code = 'worker-too-large';
+    err.too_large = true;
+    return err;
+}
+
+function _memory_error(w, h, need, budget) {
+    const err = new Error(`main canvas memory budget exceeded: ${w}x${h} needs ${need}, budget ${budget}`);
+    err.code = 'worker-memory';
+    err.memory = true;
+    err.retryable = true;
+    return err;
+}
+
+function _classify_render_error(err) {
+    const cancelled = err?.name === 'RenderingCancelledException';
+    const tooLarge = err?.code === 'worker-too-large' || err?.too_large === true;
+    const memory = err?.code === 'worker-memory' || err?.memory === true;
+    const gpuText = String(err?.name || '') + ' ' + String(err?.message || '');
+    const gpu = !cancelled && !tooLarge && !memory &&
+        /context\s*(?:is\s*)?lost|lost\s*context|webglcontextlost|gpu|device\s*lost|driver\s*(?:reset|crash)/i.test(gpuText);
+    const parse = !cancelled && !tooLarge && !memory && !gpu &&
+        ['InvalidPDFException', 'PasswordException', 'XRefParseException',
+            'FormatError', 'UnknownErrorException'].includes(err?.name);
+    const out = new Error(String((err && err.message) || err));
+    out.name = cancelled ? 'RenderingCancelledException' : 'WorkerRenderError';
+    out.kind = cancelled ? 'cancelled' : tooLarge ? 'tooLarge'
+        : memory ? 'memory' : gpu ? 'gpu' : parse ? 'parse' : 'other';
+    out.code = err?.code || (cancelled ? null : 'worker-' + out.kind);
+    out.memory = memory;
+    out.too_large = tooLarge;
+    out.gpu = gpu;
+    out.parse = parse;
+    out.retryable = memory || gpu || err?.retryable === true;
+    return out;
+}
+
+export class MainThreadRenderHost {
+    /**
+     * @param {object} [opts]
+     * @param {string} [opts.lane]
+     * @param {object} [opts.memory_budget]
+     * @param {Function} [opts.on_state_change]
+     */
+    constructor(opts = {}) {
+        this.available = true;
+        this._lane = opts.lane || 'display';
+        // 阅读器据此对主线程栅格化套用主线程安全像素上限（render.js）。
+        this.is_main_thread = true;
+        this._memory_budget = opts.memory_budget || null;
+        this._on_state_change = typeof opts.on_state_change === 'function'
+            ? opts.on_state_change : null;
+        this._cur_doc = null;
+        this._open_failed_doc = null;
+        this._req_id = 0;
+        this._queue = [];
+        this._pending = new Map();
+        this._inflight = new Map();
+        this._by_page = new Map();
+        this._max_inflight = 2;
+        this._max_inflight_bytes = 0;
+        this._inflight_bytes = 0;
+        this._prerender_queue_max = 24;
+        this._prerender_max_inflight = 1;
+        this._thumb_queue = [];
+        this._thumb_max_inflight = 1;
+        this._measure_queue = [];
+        this._measure_pending = new Map();
+        this._measure_max_inflight = 2;
+        this._measure_queue_max = 32;
+        // 页面对象缓存：复用主线程 pdf.js 已经解析好的 PDFPageProxy。
+        // 同一页重复渲染（缩放/回视）不再走 getPage。
+        const page_cache_max = Number(this._memory_budget?.page_cache_max) || 24;
+        this._page_cache_max = Math.max(1, page_cache_max);
+        this._page_cache = new Map();
+        // 整页离屏画布账本（与旧显示 worker 同口径；不随线程合并放宽）。
+        const canvas_budget = Number(this._memory_budget?.canvas_bytes) || 0;
+        this._canvas_budget_bytes = Math.max(0, canvas_budget);
+        this._canvas_bytes = 0;
+        this._active_canvases = new Set();
+        this._admitted_pages = new Set();
+        // pdf.js 整页渲染内部申请的临时画布（透明组 / SMask / 平铺图案等）同样
+        // 计入同一本 canvas 账本，超预算/超数量结构拒绝而不是无上限分配。
+        this._temp_records = new Map();
+        this._temp_max = Math.max(1, Number(this._memory_budget?.temp_canvas_max) || 32);
+        this._wrapped_factory = null;
+        this._ocg_config = null;
+        this._ocg_doc = null;
+        this._destroyed = false;
+    }
+
+    _notify_state(type) {
+        if (!this._on_state_change) return;
+        try {
+            this._on_state_change({
+                lane: this._lane,
+                type,
+                available: this.available,
+                restarting: false,
+            });
+        } catch (_) {}
+    }
+
+    _is_thumb_lane(opts) {
+        if (opts?.lane === 'thumb') return true;
+        return typeof opts?.coalesce_key === 'string' && opts.coalesce_key.startsWith('thumb');
+    }
+
+    set_inflight_byte_cap(bytes) {
+        const v = Number(bytes);
+        const next = (Number.isFinite(v) && v > 0) ? v : 0;
+        if (this._max_inflight_bytes === next) return;
+        this._max_inflight_bytes = next;
+        this._drain();
+    }
+
+    is_restarting() { return false; }
+
+    has_demand() {
+        return this._pending.size > 0 || this._inflight.size > 0 ||
+            this._queue.length > 0 || this._thumb_queue.length > 0 ||
+            this._measure_pending.size > 0 || this._measure_queue.length > 0;
+    }
+
+    can_dispatch() {
+        return this._inflight.size < this._max_inflight && this._queue.length > 0;
+    }
+
+    /** 测量车道是否还有可派发余量：只数已派发的（队列项也在等待表里）。 */
+    _measure_can_dispatch() {
+        const queued = this._measure_queue.length;
+        return queued > 0 &&
+            this._measure_pending.size - queued < this._measure_max_inflight;
+    }
+
+    can_dispatch_measure() {
+        return this._measure_can_dispatch() &&
+            this._inflight.size === 0 && this._queue.length === 0 &&
+            this._thumb_queue.length === 0;
+    }
+
+    inflight_memory_report() {
+        return {
+            bytes: this._inflight_bytes,
+            cap: this._max_inflight_bytes,
+            count: this._inflight.size,
+        };
+    }
+
+    has_document(pdfDoc) {
+        return !!(pdfDoc && this.available && this._cur_doc === pdfDoc);
+    }
+
+    has_page_request(pageNum) {
+        return this._by_page.has(pageNum) || this._by_page.has('thumb:' + pageNum);
+    }
+
+    /** 主线程已持有解析好的文档：立即就绪，零拷贝、零重启。 */
+    ensure_document(pdfDoc) {
+        if (!this.available || !pdfDoc) return Promise.resolve(false);
+        if (this._cur_doc === pdfDoc) return Promise.resolve(true);
+        this.close_document(false);
+        this._cur_doc = pdfDoc;
+        this._open_failed_doc = null;
+        this._install_canvas_factory(pdfDoc);
+        this._notify_state('opened');
+        return Promise.resolve(true);
+    }
+
+    /**
+     * pdf.js 渲染内部的临时画布取自 doc._transport.canvasFactory。包一层把它们的
+     * 数量与字节也记入本宿主账本（与旧显示 worker 的 temp_canvas_max 同口径）；
+     * 文档关闭时恢复原工厂。
+     */
+    _install_canvas_factory(doc) {
+        this._restore_canvas_factory();
+        const transport = doc && doc._transport;
+        const orig = transport && transport.canvasFactory;
+        if (!orig || typeof orig.create !== 'function') return;
+        const host = this;
+        const wrapper = {
+            create(width, height) {
+                const rec = host._admit_temp(width, height);
+                let entry = null;
+                try {
+                    entry = orig.create(width, height);
+                } catch (err) {
+                    host._release_temp(rec);
+                    throw err;
+                }
+                host._temp_records.set(entry, rec);
+                rec.entry = entry;
+                rec.canvas = entry?.canvas || null;
+                return entry;
+            },
+            reset(entry, width, height) {
+                host._check_size(width, height);
+                const rec = host._temp_records.get(entry);
+                if (rec) host._resize_temp(rec, width, height);
+                return orig.reset(entry, width, height);
+            },
+            destroy(entry) {
+                const rec = host._temp_records.get(entry);
+                if (rec) {
+                    host._temp_records.delete(entry);
+                    host._release_temp(rec);
+                }
+                return orig.destroy(entry);
+            },
+            getNoAlphaContext(canvas) {
+                return orig.getNoAlphaContext(canvas);
+            },
+        };
+        transport.canvasFactory = wrapper;
+        this._wrapped_factory = { transport, original: orig, wrapper };
+    }
+
+    _restore_canvas_factory() {
+        const w = this._wrapped_factory;
+        this._wrapped_factory = null;
+        if (!w) return;
+        try {
+            if (w.transport.canvasFactory === w.wrapper) w.transport.canvasFactory = w.original;
+        } catch (_) {}
+    }
+
+    _release_inflight_bytes(p) {
+        const bytes = Math.max(0, p?.bytes | 0);
+        if (bytes) this._inflight_bytes = Math.max(0, this._inflight_bytes - bytes);
+    }
+
+    _byte_gate_blocked(est_bytes) {
+        return this._max_inflight_bytes > 0 && this._inflight.size > 0 &&
+            this._inflight_bytes + (est_bytes || 0) > this._max_inflight_bytes;
+    }
+
+    /* ===== 整页离屏画布 + 临时画布账本 ===== */
+
+    _check_size(w, h) {
+        const width = Number(w) | 0, height = Number(h) | 0;
+        if (!(width > 0) || !(height > 0) || width > MAX_CANVAS_DIM ||
+            height > MAX_CANVAS_DIM || width * height > MAX_CANVAS_PIXELS) {
+            throw _too_large_error(width, height);
+        }
+    }
+
+    _admit_page(w, h) {
+        this._check_size(w, h);
+        const bytes = w * h * 4;
+        if (this._canvas_budget_bytes > 0 &&
+            this._canvas_bytes + bytes > this._canvas_budget_bytes) {
+            throw _memory_error(w, h, bytes, this._canvas_budget_bytes);
+        }
+        this._canvas_bytes += bytes;
+        const rec = { bytes };
+        this._admitted_pages.add(rec);
+        return rec;
+    }
+
+    _release_page(rec) {
+        if (!rec) return;
+        if (!this._admitted_pages.delete(rec)) return;
+        this._canvas_bytes = Math.max(0, this._canvas_bytes - (rec.bytes | 0));
+        rec.bytes = 0;
+    }
+
+    _admit_temp(w, h) {
+        this._check_size(w, h);
+        const width = Number(w) | 0, height = Number(h) | 0;
+        const bytes = width * height * 4;
+        if (this._temp_records.size >= this._temp_max) {
+            throw _memory_error(width, height, bytes, this._canvas_budget_bytes);
+        }
+        if (this._canvas_budget_bytes > 0 &&
+            this._canvas_bytes + bytes > this._canvas_budget_bytes) {
+            throw _memory_error(width, height, bytes, this._canvas_budget_bytes);
+        }
+        this._canvas_bytes += bytes;
+        return { bytes, canvas: null };
+    }
+
+    _release_temp(rec) {
+        if (!rec) return;
+        const bytes = Math.max(0, rec.bytes | 0);
+        rec.bytes = 0;
+        rec.entry = null;
+        rec.canvas = null;
+        if (bytes) this._canvas_bytes = Math.max(0, this._canvas_bytes - bytes);
+    }
+
+    _resize_temp(rec, w, h) {
+        const next = (Number(w) | 0) * (Number(h) | 0) * 4;
+        if (next > rec.bytes) {
+            const add = next - rec.bytes;
+            if (this._canvas_budget_bytes > 0 &&
+                this._canvas_bytes + add > this._canvas_budget_bytes) {
+                throw _memory_error(w, h, next, this._canvas_budget_bytes);
+            }
+            this._canvas_bytes += add;
+        } else if (next < rec.bytes) {
+            this._canvas_bytes = Math.max(0, this._canvas_bytes - (rec.bytes - next));
+        }
+        rec.bytes = next;
+    }
+
+    _zero_canvas(canvas) {
+        if (!canvas) return;
+        this._active_canvases.delete(canvas);
+        try { canvas.width = 0; canvas.height = 0; } catch (_) {}
+    }
+
+    /* ===== 队列入口 ===== */
+
+    render(pageNum, cssW, dpr, is_prerender = false, rotation = 0, opts = {}) {
+        if (!this.available || this._destroyed) {
+            return Promise.reject(_unavailable_error());
+        }
+        if (!this._cur_doc) {
+            return Promise.reject(new Error('main render: document not open'));
+        }
+        const is_thumb = this._is_thumb_lane(opts);
+        const key = opts.coalesce_key
+            ? `${opts.coalesce_key}:${pageNum}`
+            : (is_thumb ? `thumb:${pageNum}` : pageNum);
+        const promise = new Promise((resolve, reject) => {
+            const reqId = ++this._req_id;
+            const est_bytes = Math.max(0, Number(opts?.est_bytes) | 0);
+            const raw_seq = Number(opts?.render_seq);
+            const seq = Number.isFinite(raw_seq) ? raw_seq : null;
+            const item = { reqId, pageNum, cssW, dpr, is_prerender, rotation, key, est_bytes, seq };
+
+            const prev_id = this._by_page.get(key);
+            let coalesced_inflight_id = null;
+            if (prev_id != null) {
+                const prev_meta = this._pending.get(prev_id) || this._inflight.get(prev_id);
+                if (seq != null && prev_meta?.seq != null && prev_meta.seq > seq) {
+                    reject(_cancelled_error());
+                    return;
+                }
+                const main_i = this._queue.findIndex(it => it.reqId === prev_id);
+                const thumb_i = main_i >= 0 ? -1 : this._thumb_queue.findIndex(it => it.reqId === prev_id);
+                if (main_i >= 0) this._queue.splice(main_i, 1);
+                else if (thumb_i >= 0) this._thumb_queue.splice(thumb_i, 1);
+                if (main_i >= 0 || thumb_i >= 0) {
+                    const pp = this._pending.get(prev_id);
+                    if (pp) {
+                        this._pending.delete(prev_id);
+                        pp.reject(_cancelled_error());
+                    }
+                } else if (this._inflight.has(prev_id)) {
+                    this._cancel_inflight(prev_id, false);
+                    coalesced_inflight_id = prev_id;
+                }
+            }
+
+            const byte_blocked = !is_thumb && !is_prerender && this._byte_gate_blocked(est_bytes);
+
+            const cap_queue = is_thumb ? this._thumb_queue : this._queue;
+            if (is_prerender || is_thumb) {
+                const limit = is_thumb ? this._thumb_max_inflight * 2 : this._prerender_queue_max;
+                let count = 0, oldest = null;
+                for (const it of cap_queue) {
+                    if (!is_thumb && !it.is_prerender) continue;
+                    count++;
+                    if (!oldest) oldest = it;
+                }
+                if (count >= limit && oldest) {
+                    if (!is_thumb && this._lane === 'prefetch') {
+                        reject(_cancelled_error());
+                        return;
+                    }
+                    const oi = cap_queue.indexOf(oldest);
+                    if (oi >= 0) cap_queue.splice(oi, 1);
+                    const op = this._pending.get(oldest.reqId);
+                    this._pending.delete(oldest.reqId);
+                    if (this._by_page.get(oldest.key) === oldest.reqId) {
+                        this._by_page.delete(oldest.key);
+                    }
+                    if (op) op.reject(_cancelled_error());
+                }
+            }
+
+            this._pending.set(reqId, { resolve, reject, pageNum, is_prerender, is_thumb, key, seq });
+            this._by_page.set(key, reqId);
+            if (is_thumb) this._thumb_queue.push(item);
+            else if (is_prerender) this._queue.push(item);
+            else this._queue.unshift(item);
+
+            if (!is_thumb && !is_prerender && (this._inflight.size >= this._max_inflight || byte_blocked)) {
+                let preempt_id = null;
+                for (const [id, p] of this._inflight) {
+                    if (id === coalesced_inflight_id) continue;
+                    if (p.is_thumb) { preempt_id = id; break; }
+                }
+                if (preempt_id == null) {
+                    for (const [id, p] of this._inflight) {
+                        if (id === coalesced_inflight_id) continue;
+                        if (p.is_prerender) preempt_id = id;
+                    }
+                }
+                if (preempt_id != null) {
+                    const old = this._inflight.get(preempt_id);
+                    // 主线程上取消立即生效：直接把槽位/字节让出来，不等异步回执。
+                    // 预渲染同样可以当场取消（旧 worker 等取消确认只是为了释放远程槽位）。
+                    if (old) this._cancel_inflight(preempt_id, false);
+                }
+            }
+            this._drain();
+        });
+        promise.catch(() => {});
+        return promise;
+    }
+
+    /** 取消在途条目：先撤表并释放字节，再取消 pdf.js RenderTask。 */
+    _cancel_inflight(reqId, drain = true) {
+        const old = this._inflight.get(reqId);
+        if (!old) return;
+        this._inflight.delete(reqId);
+        this._release_inflight_bytes(old);
+        if (old.key != null && this._by_page.get(old.key) === reqId) this._by_page.delete(old.key);
+        old.cancelled = true;
+        old.settled = true;
+        try { old.task?.cancel?.(); } catch (_) {}
+        try { old.reject(_cancelled_error()); } catch (_) {}
+        if (drain) this._drain();
+    }
+
+    _drain() {
+        if (this._destroyed) return;
+        let prerender_inflight = 0;
+        for (const p of this._inflight.values()) {
+            if (p.is_prerender) prerender_inflight++;
+        }
+        while (this._inflight.size < this._max_inflight && this._queue.length > 0) {
+            const item = this._queue[0];
+            if (item.is_prerender && prerender_inflight >= this._prerender_max_inflight) break;
+            if (this._max_inflight_bytes > 0 && this._inflight.size > 0 &&
+                this._byte_gate_blocked(item.est_bytes)) {
+                break;
+            }
+            this._queue.shift();
+            if (item.is_prerender) prerender_inflight++;
+            this._dispatch(item);
+        }
+        this._drain_thumbs();
+        if (this._inflight.size === 0 && this._queue.length === 0 && this._thumb_queue.length === 0) {
+            while (this._measure_can_dispatch()) {
+                const item = this._measure_queue.shift();
+                const p = this._measure_pending.get(item.reqId);
+                if (!p) continue;
+                this._run_measure(item, p);
+            }
+        }
+        this._notify_state('drain');
+    }
+
+    _drain_thumbs() {
+        if (this._thumb_queue.length === 0) return;
+        const head = this._queue[0];
+        if (head && this._byte_gate_blocked(head.est_bytes)) return;
+        if (this._queue.length > 0) return;
+        let thumb_inflight = 0;
+        for (const p of this._inflight.values()) {
+            if (p?.is_thumb) thumb_inflight++;
+        }
+        let budget = Math.min(this._thumb_max_inflight, this._max_inflight - this._inflight.size) - thumb_inflight;
+        while (budget > 0 && this._thumb_queue.length > 0) {
+            const item = this._thumb_queue.shift();
+            if (this._dispatch(item)) budget--;
+        }
+    }
+
+    _dispatch(item) {
+        const p = this._pending.get(item.reqId);
+        if (!p) return false;
+        this._pending.delete(item.reqId);
+        p.reqId = item.reqId;
+        p.bytes = item.est_bytes || 0;
+        p.key = item.key;
+        p.rotation = item.rotation;
+        p.cssW = item.cssW;
+        p.dpr = item.dpr;
+        p.pageNum = item.pageNum;
+        p.cancelled = false;
+        p.settled = false;
+        this._inflight_bytes += p.bytes;
+        this._inflight.set(item.reqId, p);
+        this._run_render(item, p);
+        return true;
+    }
+
+    async _get_page(pageNum) {
+        const existing = this._page_cache.get(pageNum);
+        if (existing) {
+            this._page_cache.delete(pageNum);
+            this._page_cache.set(pageNum, existing);
+            return existing;
+        }
+        const doc = this._cur_doc;
+        if (!doc) throw new Error('main render: document not open');
+        const promise = Promise.resolve(doc.getPage(pageNum));
+        this._page_cache.set(pageNum, promise);
+        promise.catch(() => {
+            if (this._page_cache.get(pageNum) === promise) this._page_cache.delete(pageNum);
+        });
+        while (this._page_cache.size > this._page_cache_max) {
+            const oldest_key = this._page_cache.keys().next().value;
+            if (oldest_key === pageNum) break;
+            // 不能对共享 PDFPageProxy 调 cleanup()：主线程路径与阅读器共用同一个
+            // pdfDoc（pdf.js 内部也按页缓存），cleanup 会清掉正在使用的页资源。
+            this._page_cache.delete(oldest_key);
+        }
+        return promise;
+    }
+
+    _ocg_for_doc(doc) {
+        if (this._ocg_doc !== doc) {
+            this._ocg_doc = doc;
+            this._ocg_config = null;
+        }
+        if (!this._ocg_config && typeof doc?.getOptionalContentConfig === 'function') {
+            const cfg = doc.getOptionalContentConfig().catch((err) => {
+                if (this._ocg_config === cfg) this._ocg_config = null;
+                throw err;
+            });
+            cfg.catch(() => {});
+            this._ocg_config = cfg;
+        }
+        return this._ocg_config;
+    }
+
+    _create_canvas(w, h) {
+        try {
+            if (typeof OffscreenCanvas === 'function') return new OffscreenCanvas(w, h);
+        } catch (_) {}
+        const c = document.createElement('canvas');
+        c.width = w;
+        c.height = h;
+        return c;
+    }
+
+    async _run_render(item, entry) {
+        const reqId = item.reqId;
+        let canvas = null;
+        let admitted = null;
+        try {
+            const doc = this._cur_doc;
+            if (!doc) throw new Error('main render: document not open');
+            const page = await this._get_page(item.pageNum);
+            if (entry.cancelled || entry.settled || this._cur_doc !== doc) throw _cancelled_error();
+            const rot = ((((page.rotate | 0) + (entry.rotation | 0)) % 360) + 360) % 360;
+            const base = page.getViewport({ scale: 1, rotation: rot });
+            const css_scale = entry.cssW / base.width;
+            const viewport = page.getViewport({ scale: css_scale * entry.dpr, rotation: rot });
+            const w = Math.max(1, Math.ceil(viewport.width));
+            const h = Math.max(1, Math.ceil(viewport.height));
+            if (w > MAX_CANVAS_DIM || h > MAX_CANVAS_DIM || w * h > MAX_CANVAS_PIXELS) {
+                throw _too_large_error(w, h);
+            }
+            // 账本准入在分配画布之前：超预算一块 backing store 都不建。
+            admitted = this._admit_page(w, h);
+            canvas = this._create_canvas(w, h);
+            this._active_canvases.add(canvas);
+            const ctx = canvas.getContext('2d', { alpha: false });
+            if (!ctx) throw new Error('main render: 2d context unavailable');
+            if (typeof ctx.reset === 'function') ctx.reset();
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.fillStyle = '#fff';
+            ctx.fillRect(0, 0, w, h);
+
+            const ocg = this._ocg_for_doc(doc);
+            const task = page.render({
+                canvasContext: ctx,
+                viewport,
+                annotationMode: 0,
+                ...(ocg ? { optionalContentConfigPromise: ocg } : {}),
+            });
+            entry.task = task;
+            const task_promise = task.promise;
+            task_promise.catch(() => {});
+            await task_promise;
+            if (entry.cancelled || entry.settled || this._cur_doc !== doc) throw _cancelled_error();
+
+            let bitmap = null;
+            try {
+                if (typeof canvas.transferToImageBitmap === 'function') {
+                    bitmap = canvas.transferToImageBitmap();
+                }
+            } catch (_) { bitmap = null; }
+            if (!bitmap && typeof createImageBitmap === 'function') {
+                try { bitmap = await createImageBitmap(canvas); } catch (_) {}
+            }
+            if (!bitmap) {
+                throw new Error(`main render bitmap failed (${w}x${h})`);
+            }
+            // 位图已经带走了画布内容：离屏画布账本与引用到此释放。
+            this._zero_canvas(canvas);
+            canvas = null;
+            this._release_page(admitted);
+            admitted = null;
+            if (entry.cancelled || entry.settled || this._inflight.get(reqId) !== entry) {
+                try { bitmap.close(); } catch (_) {}
+                return;
+            }
+            this._inflight.delete(reqId);
+            this._release_inflight_bytes(entry);
+            if (this._by_page.get(entry.key) === reqId) this._by_page.delete(entry.key);
+            entry.settled = true;
+            entry.resolve({ bitmap, width: w, height: h, pageW: base.width, pageH: base.height });
+        } catch (err) {
+            if (canvas) {
+                this._zero_canvas(canvas);
+                canvas = null;
+            }
+            if (admitted) {
+                this._release_page(admitted);
+                admitted = null;
+            }
+            if (this._inflight.get(reqId) === entry) {
+                this._inflight.delete(reqId);
+                this._release_inflight_bytes(entry);
+                if (this._by_page.get(entry.key) === reqId) this._by_page.delete(entry.key);
+                entry.settled = true;
+                entry.reject(_classify_render_error(err));
+            }
+        } finally {
+            this._notify_state('drain');
+            this._drain();
+        }
+    }
+
+    _run_measure(item, p) {
+        (async () => {
+            try {
+                const doc = this._cur_doc;
+                if (!doc) throw new Error('measure: document not open');
+                const page = await this._get_page(item.pageNum);
+                if (this._cur_doc !== doc) throw _cancelled_error();
+                const rotation = ((((page.rotate | 0) + (item.rotation | 0)) % 360) + 360) % 360;
+                const base = page.getViewport({ scale: 1, rotation });
+                if (this._measure_pending.get(item.reqId) !== p) return;
+                this._measure_pending.delete(item.reqId);
+                p.resolve({ width: base.width, height: base.height });
+            } catch (err) {
+                if (this._measure_pending.get(item.reqId) !== p) return;
+                this._measure_pending.delete(item.reqId);
+                p.reject(err);
+            } finally {
+                this._drain();
+            }
+        })();
+    }
+
+    measure(pageNum, rotation = 0) {
+        if (!this.available) return Promise.reject(_unavailable_error());
+        if (!this._cur_doc) return Promise.reject(new Error('measure: document not open'));
+        const promise = new Promise((resolve, reject) => {
+            const reqId = ++this._req_id;
+            if (this._measure_queue.length >= this._measure_queue_max) {
+                const oldest = this._measure_queue.shift();
+                const op = this._measure_pending.get(oldest.reqId);
+                if (op) {
+                    this._measure_pending.delete(oldest.reqId);
+                    op.reject(_cancelled_error());
+                }
+            }
+            this._measure_pending.set(reqId, { resolve, reject });
+            this._measure_queue.push({ reqId, pageNum, rotation });
+            this._drain();
+        });
+        promise.catch(() => {});
+        return promise;
+    }
+
+    cancel_queued_prerenders(keep_page_indices = null) {
+        const keep = [];
+        for (const item of this._queue) {
+            if (!item.is_prerender ||
+                (keep_page_indices && keep_page_indices.has(item.pageNum - 1))) {
+                keep.push(item);
+                continue;
+            }
+            const p = this._pending.get(item.reqId);
+            this._pending.delete(item.reqId);
+            if (this._by_page.get(item.key) === item.reqId) this._by_page.delete(item.key);
+            if (p) p.reject(_cancelled_error());
+        }
+        this._queue = keep;
+    }
+
+    set_throttled(on) {
+        const next = on ? 1 : 2;
+        if (this._max_inflight === next) return;
+        this._max_inflight = next;
+        if (!on) this._drain();
+    }
+
+    cancel_render(pageNum) {
+        const reqId = this._by_page.get(pageNum);
+        if (reqId == null) return;
+        const queued_idx = this._queue.findIndex(it => it.reqId === reqId);
+        if (queued_idx >= 0) {
+            this._queue.splice(queued_idx, 1);
+            const p = this._pending.get(reqId);
+            if (p) {
+                this._pending.delete(reqId);
+                p.reject(_cancelled_error());
+            }
+            if (this._by_page.get(pageNum) === reqId) this._by_page.delete(pageNum);
+            this._drain();
+            return;
+        }
+        if (this._inflight.has(reqId)) {
+            this._cancel_inflight(reqId, true);
+        }
+    }
+
+    cancel_thumb(pageNum) {
+        const key = `thumb:${pageNum}`;
+        const reqId = this._by_page.get(key);
+        if (reqId == null) return false;
+        const idx = this._thumb_queue.findIndex(it => it.reqId === reqId);
+        if (idx >= 0) {
+            this._thumb_queue.splice(idx, 1);
+            const p = this._pending.get(reqId);
+            if (p) { this._pending.delete(reqId); p.reject(_cancelled_error()); }
+            this._by_page.delete(key);
+            this._drain();
+            return true;
+        }
+        if (this._inflight.has(reqId)) {
+            this._cancel_inflight(reqId, true);
+            return true;
+        }
+        return false;
+    }
+
+    close_document(notify = true) {
+        this._cur_doc = null;
+        this._open_failed_doc = null;
+        const err = _cancelled_error();
+        for (const [, w] of this._pending) { try { w.reject(err); } catch (_) {} }
+        this._pending.clear();
+        for (const [id, p] of this._inflight) {
+            p.cancelled = true;
+            p.settled = true;
+            try { p.task?.cancel?.(); } catch (_) {}
+            try { p.reject(err); } catch (_) {}
+            this._inflight.delete(id);
+        }
+        for (const [, p] of this._measure_pending) { try { p.reject(err); } catch (_) {} }
+        this._measure_pending.clear();
+        this._measure_queue.length = 0;
+        this._queue.length = 0;
+        this._thumb_queue.length = 0;
+        this._by_page.clear();
+        this._inflight_bytes = 0;
+        // 立即归还仍在途/已取消的离屏画布 backing store。
+        for (const c of [...this._active_canvases]) this._zero_canvas(c);
+        this._active_canvases.clear();
+        for (const rec of this._temp_records.values()) {
+            try {
+                if (rec.canvas) { rec.canvas.width = 0; rec.canvas.height = 0; }
+            } catch (_) {}
+        }
+        this._temp_records.clear();
+        this._admitted_pages.clear();
+        this._canvas_bytes = 0;
+        this._restore_canvas_factory();
+        // 共享 PDFPageProxy 归 pdfDoc 所有：这里只清引用，不 cleanup。
+        this._page_cache.clear();
+        this._ocg_config = null;
+        this._ocg_doc = null;
+        if (notify) this._notify_state('closed');
+    }
+
+    destroy() {
+        if (this._destroyed) return;
+        this.close_document(false);
+        this._destroyed = true;
+        this.available = false;
+        this._notify_state('closed');
+    }
+}
