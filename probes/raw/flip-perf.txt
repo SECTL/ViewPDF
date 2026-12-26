@@ -1,0 +1,72 @@
+=== 1. _pdf_desired_render_params：翻页目标豁免 ===
+PASS  前置：连点窗口确实激活了运动期降密度
+PASS  翻页目标 target_dpr 不降密度  got=1.25 want=1.25
+PASS  非目标页仍降到 0.75 上限  got=0.75 want=0.75
+PASS  窗口内（dist<=10）预渲染也按全量 DPR，翻页直接上屏  got=1.25 want=1.25
+PASS  窗口外（dist>10）预渲染仍按 1x  got=1 want=1
+PASS  已有内容页不受影响  got=1.25 want=1.25
+
+=== 2. _scroll_to_page：_dr_flip_target 只在 apply_scale 期有效 ===
+PASS  apply_scale 期间标记为目标页  got="0" want="0"
+PASS  apply_scale 返回后标记已复位  got=-1 want=-1
+PASS  apply_scale 抛错时异常向外传播（不被吞掉）
+PASS  异常路径也复位 _dr_flip_target  got=-1 want=-1
+
+=== 2b. _scroll_to_page：预渲染看到的是上一轮翻页状态 ===
+PASS  首次翻页真的走到预渲染（连点窗口未开启）  got=1 want=1
+PASS  紧接着的第二翻被连点守卫挡下（窗口由第一翻开启）  got=1 want=1
+
+=== 3. _pdf_commit_render_result：活动页提交直通 ===
+PASS  可见活动页的真实提交在 48ms 门内直通
+PASS  直通仍占用全局提交节奏（_dr_last_full_commit_at 已更新）  got=1000 want=1000
+PASS  预渲染提交在 48ms 门内被挂起
+PASS  被挂起页打上 _dr_commit_pending
+PASS  手势期挂起优先级高于活动页直通  got=2 want=2
+PASS  非活动可见页的真实提交仍被节流  got=3 want=3
+
+=== 4. _dr_apply_scale：瓦片 DPR 刷新不空转 ===
+PASS  首次（缩放未知→视为变化）刷新邻近页与可见页
+PASS  首次不碰远页
+PASS  缩放未变时只刷新可见页  got="4@1" want="4@1"
+PASS  缩放变化时邻近页重新刷新
+PASS  无可见页且缩放未变时不刷新任何瓦片  got=0 want=0
+
+=== 5. 预渲染闸门等待链的硬上限 ===
+PASS  闸门等待上限已定义且在合理范围
+PASS  实例上限与源码常量一致（单一来源）  got=32 want=32
+PASS  等待链装到上限为止  got=32 want=32
+PASS  超过上限的请求按取消语义拒绝（不再增长等待链）
+PASS  释放后等待链少一个  got=31 want=31
+PASS  FIFO：最早的等待者拿到许可  got=0 want=0
+PASS  reset 拒绝所有剩余等待者
+PASS  reset 后闸门复位  got=false want=false
+PASS  reset 后可以立即再进入  got=1 want=1
+
+=== 6. 文档级 cleanup 去抖不逐帧重建定时器 ===
+PASS  连续 100 次扫描只建一个定时器（不是 clear+rebuild）  got=1 want=1
+PASS  未到截止时间不 cleanup  got=0 want=0
+PASS  到期但被推后：续排而不是提前执行
+PASS  越过截止时间后 cleanup 恰好一次  got=1 want=1
+PASS  cleanup 后定时器字段清空  got=null want=null
+PASS  无活动文档时不武装定时器  got=0 want=0
+
+=== 7. _on_page_visible：期望参数不重复计算 ===
+PASS  页盒未变：一次进入只算一次期望参数  got=1 want=1
+PASS  页盒被改写：按新宽度重算（复用不越过它）  got=2 want=2
+
+=== 8. 笔迹瓦片分配后立即收敛画布预算 ===
+PASS  重建笔迹后立即收敛画布预算  got=1 want=1
+PASS  空笔迹早退路径也收敛预算  got=1 want=1
+PASS  未安装预算方法时不抛错（可选调用）
+
+=== 5. 连点翻页：不做 CSS 插值、不重派预渲染 ===
+PASS  单次翻页有 CSS 动画  got="360ms" want="360ms"
+PASS  单次翻页建立收尾定时器
+PASS  单次翻页启用 smooth-transform
+PASS  连点不做 CSS 插值  got="" want=""
+PASS  连点仍建立收尾定时器（停手后重扫）
+PASS  连点期间不重排预渲染队列  got="sentinel" want="sentinel"
+
+==================== 汇总 ====================
+  PASS 49   FAIL 0
+EXITCODE=0

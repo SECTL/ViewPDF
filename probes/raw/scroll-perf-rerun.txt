@@ -1,0 +1,21 @@
+PASS  首次扫描建立基准   got=400 want=400
+PASS  首次扫描读取了全部页   got=400 want=400
+PASS  1 秒内 30 次扫描只真正执行 1 次   got=400 want=400
+PASS  超过节流窗口后重新扫描   got=800 want=800
+PASS  异常收缩被抓到   got=1 want=1
+PASS  首次读容器 rect   got=1 want=1
+PASS  首次读 wrapper rect   got=1 want=1
+PASS  首次 wrapperTop 来自 gBCR   got=-1900 want=-1900
+PASS  清掉 transform 脏标记   got=false want=false
+PASS  平移帧不再读容器 rect   got=1 want=1
+PASS  平移帧不再读 wrapper rect   got=1 want=1
+PASS  wrapperTop 由基准 + 当前位移推导   got=-2400 want=-2400
+PASS  平移帧也清掉脏标记   got=false want=false
+PASS  几何失效后重读容器 rect   got=2 want=2
+PASS  diag sentinel 有节流时间戳   got=true want=true
+PASS  容器缓存记录读取时的 dr_canvas_y 快照（消除时序假设）   got=true want=true
+PASS  wrapperTop 由基准 + 位移差值推导，不再每帧 gBCR   got=true want=true
+PASS  惯性落点标志在收尾清除   got=true want=true
+
+==== 18 passed, 0 failed ====
+EXITCODE=0

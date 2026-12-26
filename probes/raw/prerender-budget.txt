@@ -1,0 +1,45 @@
+=== 1. 预渲染并发闸门 ===
+PASS  两个预渲染只派发 1 个（另一个排队）  got=1 want=1
+PASS  另一个仍在队列里  got=1 want=1
+PASS  在途也只有 1 个预渲染  got=1 want=1
+
+=== 2. 正文不被预渲染挤占 ===
+PASS  正文立即派发（第 2 个槽位）  got=2 want=2
+PASS  派发的正文 dpr 正确  got=2 want=2
+PASS  正文不在队列里滞留  got=0 want=0
+PASS  正文无需抢占在途预渲染（不让后台渲染白做）
+
+=== 3. 正文连续到达 ===
+PASS  正文请求抢占在途预渲染
+PASS  两条正文都已派发  got=2 want=2
+
+=== 4. 预渲染排队容量 ===
+PASS  20 页全部保留（在途 1 + 排队 19）  got=20 want=20
+PASS  排队 19 页  got=19 want=19
+PASS  队列里全是预渲染  got=true want=true
+
+=== 5. 换目标清理旧预渲染 ===
+PASS  前置：队列里有旧预渲染
+PASS  前置：在途 1  got=1 want=1
+PASS  旧排队预渲染被清空  got=0 want=0
+PASS  正文请求被保留  got=1 want=1
+PASS  在途渲染不受影响  got=1 want=1
+
+=== 6. 换目标时保留仍需要的页 ===
+PASS  前置：排队 2,3,4,5  got="2,3,4,5" want="2,3,4,5"
+PASS  保留集合里的页仍在队列  got="2" want="2"
+PASS  保留集合外的排队预渲染全部取消  got=true want=true
+
+=== 7. 双车道槽位隔离 ===
+PASS  7.1 显示车道打开  got=true want=true
+PASS  7.2 预取车道就绪  got=true want=true
+PASS  7.3 预取车道排队上限收窄到 8  got=8 want=8
+PASS  7.4 前置：预取在途 1  got=1 want=1
+PASS  7.5 预取在途时显示仍能占满 2 个槽位  got=2 want=2
+PASS  7.6 显示队列没有被预取项污染  got=0 want=0
+PASS  7.7 预取排队被上限截断（不是无限积压）  got=true want=true
+PASS  7.8 显示车道依然不受影响  got=2 want=2
+
+==================== 汇总 ====================
+  PASS 28   FAIL 0
+EXITCODE=0

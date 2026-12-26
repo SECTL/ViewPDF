@@ -1,0 +1,46 @@
+PASS  抠出 _mount_allowed_offscreen（是函数，不是求值结果）   got=function want=function
+PASS  抠出 _dr_mark_render_gesture（是函数，不是求值结果）   got=function want=function
+PASS  从源码解析到 MOUNT_IDLE_AFTER_MS（静默期 100ms）   got=100 want=100
+PASS  从源码解析到 MOUNT_TAIL_EXEMPT_PAGES（末尾豁免 4 页）   got=4 want=4
+PASS  从源码解析到 MOUNT_TAIL_KEEP_PAGES（末尾全挂 3 页）   got=3 want=3
+PASS  从源码解析到 DOM_VIRTUALIZE_MIN_PAGES（阈值 100 页）   got=100 want=100
+PASS  静止时窗口中页放行   got=true want=true
+PASS  静止时末尾页放行   got=true want=true
+PASS  静止时首页放行   got=true want=true
+PASS  移动期：文档中部页被挡   got=false want=false
+PASS  移动期：文档开头被挡   got=false want=false
+PASS  移动期：末页豁免   got=true want=true
+PASS  移动期：倒数第 5 页豁免   got=true want=true
+PASS  移动期：倒数第 6 页不再豁免   got=false want=false
+PASS  恰好到期即放行（>= 而非 >）   got=true want=true
+PASS  未到期即挡住   got=false want=false
+PASS  mark 后窗口 = now + 100   got=1100 want=1100
+PASS  99ms 时仍挡   got=false want=false
+PASS  100ms 时放行   got=true want=true
+PASS  渲染暂停窗口 = now + 120   got=1220 want=1220
+PASS  挂载窗口与渲染暂停窗口不是同一个值   got=true want=true
+PASS  _prerender_page 接入门控   got=true want=true
+PASS  泵的 DOM 预挂载循环还在（定位锚点）   got=true want=true
+PASS  泵的预挂载循环可定位   got=true want=true
+PASS  泵的预挂载循环闭合可定位   got=true want=true
+PASS  泵的 DOM 预挂载接入门控   got=true want=true
+PASS  门控出现在挂载之前   got=true want=true
+PASS  门控用的是 break（第一个候选被挡就不退而求其次挂更远的页）   got=true want=true
+PASS  _prerender_for_navigation 可定位   got=true want=true
+PASS  翻页的 DOM 预挂载走的是 _ensure_page_element 直调   got=true want=true
+PASS  翻页路径不得接挂载门控（它是单帧冲量，挡住就是翻页后空白）   got=true want=true
+PASS  全项目不再有 _mark_motion（5 处分散打戳已消除）   got=true want=true
+PASS  不再有 _dr_last_motion_t 字段   got=true want=true
+PASS  _dr_mark_render_gesture 内续期挂载窗口   got=true want=true
+PASS  虚拟化阈值 100 页   got=true want=true
+PASS  _dom_virtualize 按页数判定   got=true want=true
+PASS  包裹窗口 50   got=true want=true
+PASS  末尾全部挂载窗口 3   got=true want=true
+PASS  三档 wrapper_keep_distance 统一 50   got=true want=true
+PASS  _check_page_visibility 可定位   got=true want=true
+PASS  方法体闭合可定位   got=true want=true
+PASS  可见性扫描只取一次虚拟化判定（不逐页调用）   got=1 want=1
+PASS  取到的判定真的被循环使用   got=true want=true
+
+==== 43 passed, 0 failed ====
+EXITCODE=0

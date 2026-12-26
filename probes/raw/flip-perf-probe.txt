@@ -1,0 +1,84 @@
+      （惯性 4 段：可见页首内容最大 66.8ms，预渲染产出 19.2MiB，其中未上屏即被驱逐 0.0MiB）
+PASS  提交节流常量从源码解析  got=48 want=48
+PASS  翻页预渲染窗口从源码解析  got=10 want=10
+PASS  翻页动画时长从源码解析且未变  got=360 want=360
+PASS  固定文档确实走虚拟化  got=true want=true
+PASS  轨迹确实跑了 4 轮 × 2 方向 × 10 次  got=80 want=80
+PASS  每次都开启了翻页动画
+PASS  连点不叠加动画：收尾定时器至多每 burst 触发一次
+PASS  动画期间只有落点补扫，没有自发全量扫描
+PASS  显示画布不再就地改尺寸（合成层纹理不重建）  got=0 want=0
+PASS  L2 淘汰优先保留已上屏副本（纯 LRU 会先删更旧的 0）
+PASS  当前页从未出现「空白且无写入者」帧
+PASS  目标页从未出现「空白且无写入者」帧（含瞬态）
+PASS  没有可避免的重复栅格化（重复时同页同位图仍在缓存）
+PASS  翻页 burst：可见页首内容 ≤ 100ms
+PASS    最大实测 50.1ms ≤ 100ms
+PASS  长惯性 + 重预渲染排队：可见页首内容 ≤ 100ms
+PASS    最大实测 66.8ms ≤ 100ms（页 84）
+PASS    惯性确实跨越了新页并留下可见段（否则上一条无意义）
+PASS  目标页首内容帧不晚于基线
+PASS  目标页最大空白帧数不高于基线
+PASS  目标页最大低清帧数不高于基线
+PASS  运动期降密度不再作用在可见页上（不高于基线）
+PASS  同一帧内不再重复请求同一页（不高于基线）
+PASS  翻页帧不读容器布局属性（走几何缓存）
+PASS  没有同一目标的重复栅格化（不高于基线）
+PASS  最终可见页 DPR / 画布尺寸 / 瓦片 DPR 与基线逐项相等  got="20:1.5:2832x4008:2:1888" want="20:1.5:2832x4008:2:1888"
+PASS  翻页落点位置与基线一致  got="scale1-rapid:-57260.00,scale1-rapid:-59948.00,scale1-rapid:-62636.00,scale1-rapid:-65324.00,scale1-rapid:-68012.00,scale1-rapid:-70700.00,scale1-rapid:-73388.00,scale1-rapid:-76076.00,scale1-rapid:-78764.00,scale1-rapid:-81452.00,scale1-rapid:-78764.00,scale1-rapid:-76076.00,scale1-rapid:-73388.00,scale1-rapid:-70700.00,scale1-rapid:-68012.00,scale1-rapid:-65324.00,scale1-rapid:-62636.00,scale1-rapid:-59948.00,scale1-rapid:-57260.00,scale1-rapid:-54572.00,scale1-gap2:-57260.00,scale1-gap2:-59948.00,scale1-gap2:-62636.00,scale1-gap2:-65324.00,scale1-gap2:-68012.00,scale1-gap2:-70700.00,scale1-gap2:-73388.00,scale1-gap2:-76076.00,scale1-gap2:-78764.00,scale1-gap2:-81452.00,scale1-gap2:-78764.00,scale1-gap2:-76076.00,scale1-gap2:-73388.00,scale1-gap2:-70700.00,scale1-gap2:-68012.00,scale1-gap2:-65324.00,scale1-gap2:-62636.00,scale1-gap2:-59948.00,scale1-gap2:-57260.00,scale1-gap2:-54572.00,scale2-rapid:-115060.00,scale2-rapid:-120436.00,scale2-rapid:-125812.00,scale2-rapid:-131188.00,scale2-rapid:-136564.00,scale2-rapid:-141940.00,scale2-rapid:-147316.00,scale2-rapid:-152692.00,scale2-rapid:-158068.00,scale2-rapid:-163444.00,scale2-rapid:-158068.00,scale2-rapid:-152692.00,scale2-rapid:-147316.00,scale2-rapid:-141940.00,scale2-rapid:-136564.00,scale2-rapid:-131188.00,scale2-rapid:-125812.00,scale2-rapid:-120436.00,scale2-rapid:-115060.00,scale2-rapid:-109684.00,scale2-gap2:-115060.00,scale2-gap2:-120436.00,scale2-gap2:-125812.00,scale2-gap2:-131188.00,scale2-gap2:-136564.00,scale2-gap2:-141940.00,scale2-gap2:-147316.00,scale2-gap2:-152692.00,scale2-gap2:-158068.00,scale2-gap2:-163444.00,scale2-gap2:-158068.00,scale2-gap2:-152692.00,scale2-gap2:-147316.00,scale2-gap2:-141940.00,scale2-gap2:-136564.00,scale2-gap2:-131188.00,scale2-gap2:-125812.00,scale2-gap2:-120436.00,scale2-gap2:-115060.00,scale2-gap2:-109684.00" want="scale1-rapid:-57260.00,scale1-rapid:-59948.00,scale1-rapid:-62636.00,scale1-rapid:-65324.00,scale1-rapid:-68012.00,scale1-rapid:-70700.00,scale1-rapid:-73388.00,scale1-rapid:-76076.00,scale1-rapid:-78764.00,scale1-rapid:-81452.00,scale1-rapid:-78764.00,scale1-rapid:-76076.00,scale1-rapid:-73388.00,scale1-rapid:-70700.00,scale1-rapid:-68012.00,scale1-rapid:-65324.00,scale1-rapid:-62636.00,scale1-rapid:-59948.00,scale1-rapid:-57260.00,scale1-rapid:-54572.00,scale1-gap2:-57260.00,scale1-gap2:-59948.00,scale1-gap2:-62636.00,scale1-gap2:-65324.00,scale1-gap2:-68012.00,scale1-gap2:-70700.00,scale1-gap2:-73388.00,scale1-gap2:-76076.00,scale1-gap2:-78764.00,scale1-gap2:-81452.00,scale1-gap2:-78764.00,scale1-gap2:-76076.00,scale1-gap2:-73388.00,scale1-gap2:-70700.00,scale1-gap2:-68012.00,scale1-gap2:-65324.00,scale1-gap2:-62636.00,scale1-gap2:-59948.00,scale1-gap2:-57260.00,scale1-gap2:-54572.00,scale2-rapid:-115060.00,scale2-rapid:-120436.00,scale2-rapid:-125812.00,scale2-rapid:-131188.00,scale2-rapid:-136564.00,scale2-rapid:-141940.00,scale2-rapid:-147316.00,scale2-rapid:-152692.00,scale2-rapid:-158068.00,scale2-rapid:-163444.00,scale2-rapid:-158068.00,scale2-rapid:-152692.00,scale2-rapid:-147316.00,scale2-rapid:-141940.00,scale2-rapid:-136564.00,scale2-rapid:-131188.00,scale2-rapid:-125812.00,scale2-rapid:-120436.00,scale2-rapid:-115060.00,scale2-rapid:-109684.00,scale2-gap2:-115060.00,scale2-gap2:-120436.00,scale2-gap2:-125812.00,scale2-gap2:-131188.00,scale2-gap2:-136564.00,scale2-gap2:-141940.00,scale2-gap2:-147316.00,scale2-gap2:-152692.00,scale2-gap2:-158068.00,scale2-gap2:-163444.00,scale2-gap2:-158068.00,scale2-gap2:-152692.00,scale2-gap2:-147316.00,scale2-gap2:-141940.00,scale2-gap2:-136564.00,scale2-gap2:-131188.00,scale2-gap2:-125812.00,scale2-gap2:-120436.00,scale2-gap2:-115060.00,scale2-gap2:-109684.00"
+PASS  加权总分相对优化前降幅 ≥ 30%
+PASS  总分不高于钉死的基线上限（防性能回退）
+PASS  预览策略成本不超过封顶（策略成本 = total − 关掉预览的实测值）
+PASS  钉死的基线本身相对优化前降幅 ≥ 30%
+PASS  没有单项比基线更高（逐项防回退）
+==== 翻页性能基线（4 轮 × 20 次翻页, 200 页文档） ====
+单位                            次数        权重          得分       占比   Δ 基线
+raster_page                   50      5000      250000    28.4%   +0
+commit_draw                   57      3000      171000    19.4%   +0
+raster_repeat                 20      5000      100000    11.4%   +0
+raster_requested              50      2000      100000    11.4%   +0
+canvas_realloc_fresh         142       500       71000     8.1%   +0
+raster_megapixel             272       100       27200     3.1%   +0
+layout_read                   26      1000       26000     3.0%   +0
+page_visit                 22705         1       22705     2.6%   +0
+dom_mount                     32       500       16000     1.8%   +0
+archive_readback               7      2000       14000     1.6%   +0
+page_hidden                   40       300       12000     1.4%   +0
+prerender_dispatch            51       200       10200     1.2%   +0
+bitmap_put                    41       200        8200     0.9%   +0
+tile_dpr_update               80       100        8000     0.9%   +0
+bitmap_evict                  26       300        7800     0.9%   +0
+commit_deferred                7      1000        7000     0.8%   +0
+l2_encode                      7      1000        7000     0.8%   +0
+timer_arm                   1011         5        5055     0.6%   +0
+l2_decode                     10       400        4000     0.5%   +0
+render_call                   77        50        3850     0.4%   +0
+visibility_scan               98        20        1960     0.2%   +0
+page_visible                  98        20        1960     0.2%   +0
+bitmap_get                    88        20        1760     0.2%   +0
+overlay_invalidate           164         5         820     0.1%   +0
+transform_write               81        10         810     0.1%   +0
+prerender_noop                24        20         480     0.1%   +0
+idle_arm                      94         5         470     0.1%   +0
+layout_recompute               7        50         350     0.0%   +0
+raf_callback                  17        20         340     0.0%   +0
+sidebar_prefetch_pump         11        30         330     0.0%   +0
+------------------------------------------------------------------------------
+总分                        880290                880290
+基线                                              880290   差 +0（0.0%）
+
+Top 3 开销：
+  1. raster_page  250000 分（28.4%）  次数 50 × 权重 5000
+  2. commit_draw  171000 分（19.4%）  次数 57 × 权重 3000
+  3. raster_repeat  100000 分（11.4%）  次数 20 × 权重 5000
+
+辅助计数（不进总分）：
+  栅格化完成 50，重复栅格化 20，已取消 0，位图缓存命中/未命中 19/69，L2 查询/命中 53/10，最大提交延迟 50.1ms，期望参数计算 624 次，_dom_virtualize 调用 889 次
+  最大空白帧 3，当前页空白无写入者帧 0，最大低清帧 22
+  预渲染位图 27 页 / 519.6MiB，其中未上屏即被驱逐 96.2MiB，位图缓存 77.0MiB
+  动画：开启 80，收尾触发 8，落点补扫 0；同帧重复请求 0；运动期上限作用在可见页 0；合流 0；主线程栅格化 0
+  分轮得分：scale1-rapid=374409  scale1-gap2=367500  scale2-rapid=33911  scale2-gap2=26574
+  _compute_page_layout 遍历 1400 页；_check_page_visibility 扫描 12550 页；动画期间扫描 80 次；布局读来源 {"container.clientWidth":20,"element.rect":1,"wrapper.rect":1,"container.clientHeight":18}
+
+==== 32 passed, 0 failed ====
+EXITCODE=0

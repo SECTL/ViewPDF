@@ -1,0 +1,629 @@
+[probe] serving E:\ViewPDF\dev-tools\tmp\probe-medium.pdf (3604761 bytes) at http://127.0.0.1:7258/
+[probe] Edge Edg/159.0.4402.78 CDP on 7263
+[probe] wrote E:\ViewPDF\dev-tools\tmp\thread-isolation-result-medium.json
+{
+  "label": "medium",
+  "pdf_size": 3604761,
+  "analysis": {
+    "http_segments": {
+      "prefetch": {
+        "main_open": {
+          "requests": 57,
+          "range_requests": 56,
+          "full_requests": 1,
+          "bytes": 4194585
+        },
+        "prefetch_open_before_any_render_or_measure": {
+          "requests": 40,
+          "range_requests": 39,
+          "full_requests": 1,
+          "bytes": 3997977
+        },
+        "worker_script_loads": [
+          "pdf.worker.min.mjs",
+          "render-worker.js",
+          "pdf.worker.min.mjs"
+        ],
+        "worker_script_counts": {
+          "pdf.worker.min.mjs": 2,
+          "render-worker.js": 1
+        }
+      },
+      "display": {
+        "main_open": {
+          "requests": 57,
+          "range_requests": 56,
+          "full_requests": 1,
+          "bytes": 3997977
+        },
+        "prefetch_open_before_any_render_or_measure": {
+          "requests": 40,
+          "range_requests": 39,
+          "full_requests": 1,
+          "bytes": 4129049
+        },
+        "worker_script_loads": [
+          "pdf.worker.min.mjs",
+          "render-worker.js",
+          "pdf.worker.min.mjs"
+        ],
+        "worker_script_counts": {
+          "pdf.worker.min.mjs": 2,
+          "render-worker.js": 1
+        }
+      }
+    },
+    "maintenance_summary": [
+      {
+        "label": "64KB",
+        "actual_bytes": 69295,
+        "direct_ms": 0.5,
+        "worker_post_call_ms": 0.7999999523162842,
+        "worker_reply_gap_ms": 1.699999988079071,
+        "worker_main_thread_block_ms": 2.4999999403953552,
+        "worker_wall_ms": 3.099999964237213,
+        "main_block_ratio_vs_direct": 5,
+        "wall_ratio_vs_direct": 6.2
+      },
+      {
+        "label": "512KB",
+        "actual_bytes": 555980,
+        "direct_ms": 3.600000023841858,
+        "worker_post_call_ms": 4.199999988079071,
+        "worker_reply_gap_ms": 5.699999988079071,
+        "worker_main_thread_block_ms": 9.899999976158142,
+        "worker_wall_ms": 18.599999964237213,
+        "main_block_ratio_vs_direct": 2.75,
+        "wall_ratio_vs_direct": 5.17
+      },
+      {
+        "label": "2MB",
+        "actual_bytes": 2241600,
+        "direct_ms": 14.450000017881393,
+        "worker_post_call_ms": 18.200000017881393,
+        "worker_reply_gap_ms": 19.500000029802322,
+        "worker_main_thread_block_ms": 37.700000047683716,
+        "worker_wall_ms": 72.74999997019768,
+        "main_block_ratio_vs_direct": 2.61,
+        "wall_ratio_vs_direct": 5.03
+      },
+      {
+        "label": "8MB",
+        "actual_bytes": 8884591,
+        "direct_ms": 59.59999996423721,
+        "worker_post_call_ms": 77.5,
+        "worker_reply_gap_ms": 79.60000002384186,
+        "worker_main_thread_block_ms": 157.10000002384186,
+        "worker_wall_ms": 309.10000002384186,
+        "main_block_ratio_vs_direct": 2.64,
+        "wall_ratio_vs_direct": 5.19
+      }
+    ],
+    "cdp_dedicated_worker_targets_at_marks": {
+      "boot": {
+        "thunk.js": 1
+      },
+      "before-main-nothing": {
+        "thunk.js": 1
+      },
+      "pdf-prefetch-before-main-open": {
+        "thunk.js": 1
+      },
+      "pdf-prefetch-after-main-open-quiet": {
+        "thunk.js": 1,
+        "": 1,
+        "background.rollup.js": 1,
+        "background.js": 1
+      },
+      "pdf-prefetch-after-ensure": {
+        "thunk.js": 1,
+        "": 1,
+        "background.rollup.js": 1,
+        "background.js": 1
+      },
+      "pdf-prefetch-prefetch-ready": {
+        "thunk.js": 1,
+        "": 2,
+        "background.rollup.js": 1,
+        "background.js": 1
+      },
+      "pdf-prefetch-before-measure": {
+        "thunk.js": 1,
+        "": 2,
+        "background.rollup.js": 1,
+        "background.js": 1
+      },
+      "pdf-prefetch-after-measure-quiet": {
+        "thunk.js": 1,
+        "": 2,
+        "background.rollup.js": 1,
+        "background.js": 1
+      },
+      "pdf-prefetch-closed": {
+        "thunk.js": 1,
+        "background.rollup.js": 1,
+        "background.js": 1
+      },
+      "pdf-display-before-main-open": {
+        "thunk.js": 1,
+        "background.rollup.js": 1,
+        "background.js": 1
+      },
+      "pdf-display-after-main-open-quiet": {
+        "thunk.js": 1,
+        "background.rollup.js": 1,
+        "background.js": 1,
+        "": 1
+      },
+      "pdf-display-after-ensure": {
+        "thunk.js": 1,
+        "background.rollup.js": 1,
+        "background.js": 1,
+        "": 2
+      },
+      "pdf-display-prefetch-ready": {
+        "thunk.js": 1,
+        "background.rollup.js": 1,
+        "background.js": 1,
+        "": 2
+      },
+      "pdf-display-before-measure": {
+        "thunk.js": 1,
+        "background.rollup.js": 1,
+        "background.js": 1,
+        "": 2
+      },
+      "pdf-display-after-measure-quiet": {
+        "thunk.js": 1,
+        "background.rollup.js": 1,
+        "background.js": 1,
+        "": 2
+      },
+      "pdf-display-closed": {
+        "thunk.js": 1,
+        "background.rollup.js": 1,
+        "background.js": 1
+      },
+      "done": {
+        "thunk.js": 1,
+        "background.rollup.js": 1,
+        "background.js": 1
+      }
+    },
+    "nested_pdf_worker_evidence": {
+      "prefetch": {
+        "pdf_worker_script_loads": 2,
+        "render_worker_script_loads": 1
+      },
+      "display": {
+        "pdf_worker_script_loads": 2,
+        "render_worker_script_loads": 1
+      }
+    }
+  },
+  "scenarios": {
+    "prefetch": {
+      "pages": 459,
+      "env": {
+        "renderPerfTier": null,
+        "extremeLowSpecMode": false,
+        "highMemoryMode": false,
+        "devPrerender": null
+      },
+      "ensure_ok": true,
+      "ensure_ms": 1.2000000476837158,
+      "prefetch_host_created_immediately": false,
+      "prefetch_ready_immediately": false,
+      "prefetch_open_wait_ms": 190.89999997615814,
+      "prefetch_open_on_demand": true,
+      "prefetch_render_worker_created_before_measure": 1,
+      "render_requests_before_measure": 0,
+      "measure_summary": {
+        "prefetch": {
+          "batches": 3,
+          "pages": 12,
+          "median_ms": 2.400000035762787,
+          "min_ms": 1.300000011920929,
+          "max_ms": 2.5,
+          "protocol_sends": 12
+        },
+        "display": {
+          "batches": 3,
+          "pages": 12,
+          "median_ms": 0.7999999523162842,
+          "min_ms": 0.5,
+          "max_ms": 1.5,
+          "protocol_sends": 0
+        }
+      },
+      "measure_sent_to_prefetch_worker": 12,
+      "measure_batches": [
+        {
+          "route": "prefetch",
+          "pages": [
+            2,
+            3,
+            4,
+            5
+          ],
+          "ms": 2.400000035762787,
+          "result_count": 4,
+          "sample": [
+            {
+              "width": 595.35,
+              "height": 841.95
+            }
+          ],
+          "prefetch_protocol_sends": 4,
+          "render_worker_sends": [
+            {
+              "type": "measure",
+              "page": 2
+            },
+            {
+              "type": "measure",
+              "page": 3
+            },
+            {
+              "type": "measure",
+              "page": 4
+            },
+            {
+              "type": "measure",
+              "page": 5
+            }
+          ],
+          "main_pdf_worker_sends": 0
+        },
+        {
+          "route": "display",
+          "pages": [
+            67,
+            68,
+            69,
+            70
+          ],
+          "ms": 1.5,
+          "result_count": 4,
+          "sample": [
+            {
+              "width": 595.3,
+              "height": 841.9
+            }
+          ],
+          "prefetch_protocol_sends": 0,
+          "render_worker_sends": [],
+          "main_pdf_worker_sends": 4
+        },
+        {
+          "route": "prefetch",
+          "pages": [
+            132,
+            133,
+            134,
+            135
+          ],
+          "ms": 2.5,
+          "result_count": 4,
+          "sample": [
+            {
+              "width": 595.3,
+              "height": 841.9
+            }
+          ],
+          "prefetch_protocol_sends": 4,
+          "render_worker_sends": [
+            {
+              "type": "measure",
+              "page": 132
+            },
+            {
+              "type": "measure",
+              "page": 133
+            },
+            {
+              "type": "measure",
+              "page": 134
+            },
+            {
+              "type": "measure",
+              "page": 135
+            }
+          ],
+          "main_pdf_worker_sends": 0
+        },
+        {
+          "route": "display",
+          "pages": [
+            197,
+            198,
+            199,
+            200
+          ],
+          "ms": 0.5,
+          "result_count": 4,
+          "sample": [
+            {
+              "width": 595.3,
+              "height": 841.9
+            }
+          ],
+          "prefetch_protocol_sends": 0,
+          "render_worker_sends": [],
+          "main_pdf_worker_sends": 4
+        },
+        {
+          "route": "prefetch",
+          "pages": [
+            262,
+            263,
+            264,
+            265
+          ],
+          "ms": 1.300000011920929,
+          "result_count": 4,
+          "sample": [
+            {
+              "width": 595.3,
+              "height": 841.9
+            }
+          ],
+          "prefetch_protocol_sends": 4,
+          "render_worker_sends": [
+            {
+              "type": "measure",
+              "page": 262
+            },
+            {
+              "type": "measure",
+              "page": 263
+            },
+            {
+              "type": "measure",
+              "page": 264
+            },
+            {
+              "type": "measure",
+              "page": 265
+            }
+          ],
+          "main_pdf_worker_sends": 0
+        },
+        {
+          "route": "display",
+          "pages": [
+            327,
+            328,
+            329,
+            330
+          ],
+          "ms": 0.7999999523162842,
+          "result_count": 4,
+          "sample": [
+            {
+              "width": 595.3,
+              "height": 841.9
+            }
+          ],
+          "prefetch_protocol_sends": 0,
+          "render_worker_sends": [],
+          "main_pdf_worker_sends": 4
+        }
+      ]
+    },
+    "display": {
+      "pages": 459,
+      "env": {
+        "renderPerfTier": null,
+        "extremeLowSpecMode": false,
+        "highMemoryMode": false,
+        "devPrerender": null
+      },
+      "ensure_ok": true,
+      "ensure_ms": 0,
+      "prefetch_host_created_immediately": false,
+      "prefetch_ready_immediately": false,
+      "prefetch_open_wait_ms": 168.30000001192093,
+      "prefetch_open_on_demand": true,
+      "prefetch_render_worker_created_before_measure": 1,
+      "render_requests_before_measure": 0,
+      "measure_summary": {
+        "prefetch": {
+          "batches": 3,
+          "pages": 12,
+          "median_ms": 1.9000000357627869,
+          "min_ms": 1.0999999642372131,
+          "max_ms": 2.199999988079071,
+          "protocol_sends": 12
+        },
+        "display": {
+          "batches": 3,
+          "pages": 12,
+          "median_ms": 0.5999999642372131,
+          "min_ms": 0.5,
+          "max_ms": 1.199999988079071,
+          "protocol_sends": 0
+        }
+      },
+      "measure_sent_to_prefetch_worker": 12,
+      "measure_batches": [
+        {
+          "route": "display",
+          "pages": [
+            2,
+            3,
+            4,
+            5
+          ],
+          "ms": 1.199999988079071,
+          "result_count": 4,
+          "sample": [
+            {
+              "width": 595.35,
+              "height": 841.95
+            }
+          ],
+          "prefetch_protocol_sends": 0,
+          "render_worker_sends": [],
+          "main_pdf_worker_sends": 4
+        },
+        {
+          "route": "prefetch",
+          "pages": [
+            67,
+            68,
+            69,
+            70
+          ],
+          "ms": 2.199999988079071,
+          "result_count": 4,
+          "sample": [
+            {
+              "width": 595.3,
+              "height": 841.9
+            }
+          ],
+          "prefetch_protocol_sends": 4,
+          "render_worker_sends": [
+            {
+              "type": "measure",
+              "page": 67
+            },
+            {
+              "type": "measure",
+              "page": 68
+            },
+            {
+              "type": "measure",
+              "page": 69
+            },
+            {
+              "type": "measure",
+              "page": 70
+            }
+          ],
+          "main_pdf_worker_sends": 0
+        },
+        {
+          "route": "display",
+          "pages": [
+            132,
+            133,
+            134,
+            135
+          ],
+          "ms": 0.5,
+          "result_count": 4,
+          "sample": [
+            {
+              "width": 595.3,
+              "height": 841.9
+            }
+          ],
+          "prefetch_protocol_sends": 0,
+          "render_worker_sends": [],
+          "main_pdf_worker_sends": 4
+        },
+        {
+          "route": "prefetch",
+          "pages": [
+            197,
+            198,
+            199,
+            200
+          ],
+          "ms": 1.9000000357627869,
+          "result_count": 4,
+          "sample": [
+            {
+              "width": 595.3,
+              "height": 841.9
+            }
+          ],
+          "prefetch_protocol_sends": 4,
+          "render_worker_sends": [
+            {
+              "type": "measure",
+              "page": 197
+            },
+            {
+              "type": "measure",
+              "page": 198
+            },
+            {
+              "type": "measure",
+              "page": 199
+            },
+            {
+              "type": "measure",
+              "page": 200
+            }
+          ],
+          "main_pdf_worker_sends": 0
+        },
+        {
+          "route": "display",
+          "pages": [
+            262,
+            263,
+            264,
+            265
+          ],
+          "ms": 0.5999999642372131,
+          "result_count": 4,
+          "sample": [
+            {
+              "width": 595.3,
+              "height": 841.9
+            }
+          ],
+          "prefetch_protocol_sends": 0,
+          "render_worker_sends": [],
+          "main_pdf_worker_sends": 4
+        },
+        {
+          "route": "prefetch",
+          "pages": [
+            327,
+            328,
+            329,
+            330
+          ],
+          "ms": 1.0999999642372131,
+          "result_count": 4,
+          "sample": [
+            {
+              "width": 595.3,
+              "height": 841.9
+            }
+          ],
+          "prefetch_protocol_sends": 4,
+          "render_worker_sends": [
+            {
+              "type": "measure",
+              "page": 327
+            },
+            {
+              "type": "measure",
+              "page": 328
+            },
+            {
+              "type": "measure",
+              "page": 329
+            },
+            {
+              "type": "measure",
+              "page": 330
+            }
+          ],
+          "main_pdf_worker_sends": 0
+        }
+      ]
+    }
+  },
+  "maintenance": {
+    "available": true,
+    "worker_created": true,
+    "worker_messages": 86
+  }
+}

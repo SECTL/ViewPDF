@@ -1,0 +1,21 @@
+PASS  棣栨鎵弿寤虹珛鍩哄噯   got=400 want=400
+PASS  棣栨鎵弿璇诲彇浜嗗叏閮ㄩ〉   got=400 want=400
+PASS  1 绉掑唴 30 娆℃壂鎻忓彧鐪熸鎵ц 1 娆?  got=400 want=400
+PASS  瓒呰繃鑺傛祦绐楀彛鍚庨噸鏂版壂鎻?  got=800 want=800
+PASS  寮傚父鏀剁缉琚姄鍒?  got=1 want=1
+PASS  棣栨璇诲鍣?rect   got=1 want=1
+PASS  棣栨璇?wrapper rect   got=1 want=1
+PASS  棣栨 wrapperTop 鏉ヨ嚜 gBCR   got=-1900 want=-1900
+PASS  娓呮帀 transform 鑴忔爣璁?  got=false want=false
+PASS  骞崇Щ甯т笉鍐嶈瀹瑰櫒 rect   got=1 want=1
+PASS  骞崇Щ甯т笉鍐嶈 wrapper rect   got=1 want=1
+PASS  wrapperTop 鐢卞熀鍑?+ 褰撳墠浣嶇Щ鎺ㄥ   got=-2400 want=-2400
+PASS  骞崇Щ甯т篃娓呮帀鑴忔爣璁?  got=false want=false
+PASS  鍑犱綍澶辨晥鍚庨噸璇诲鍣?rect   got=2 want=2
+PASS  diag sentinel 鏈夎妭娴佹椂闂存埑   got=true want=true
+PASS  瀹瑰櫒缂撳瓨璁板綍璇诲彇鏃剁殑 dr_canvas_y 蹇収锛堟秷闄ゆ椂搴忓亣璁撅級   got=true want=true
+PASS  wrapperTop 鐢卞熀鍑?+ 浣嶇Щ宸€兼帹瀵硷紝涓嶅啀姣忓抚 gBCR   got=true want=true
+PASS  鎯€ц惤鐐规爣蹇楀湪鏀跺熬娓呴櫎   got=true want=true
+
+==== 18 passed, 0 failed ====
+EXITCODE=0

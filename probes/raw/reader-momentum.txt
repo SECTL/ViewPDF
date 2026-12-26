@@ -1,0 +1,68 @@
+PASS  首次调用读 DOM 填缓存   got=true want=true
+      （高频路径 300 次调用，DOM 读 30 次 = 0.100 次/次；旧的 16ms TTL 为 3.000）
+PASS  高频路径 DOM 读 ≤ 0.2 次/次（不随回调数线性增长）   got=true want=true
+PASS  且确实读远少于「每次都读」的旧行为   got=true want=true
+PASS  整段惯性滑行期间不重算边界（DOM 读 0 次）   got=0 want=0
+PASS  无失效时不重读   got=3 want=3
+PASS  布局重算（_invalidate_page_positions）后重读几何   got=true want=true
+PASS  容器尺寸变化（resize 轻量通道）后重读几何   got=true want=true
+PASS  超过 500ms 兜底阈值会重读一次   got=true want=true
+PASS  惯性开始即停止预渲染泵   got=true want=true
+PASS  松手前已停顿时不起惯性   got=null want=null
+PASS    且不误停预渲染泵   got=0 want=0
+PASS  双指手势不触发惯性   got=null want=null
+      （惯性共 67 帧，滑行途中刷新可见性 33 次 = 0.49 次/帧；33ms 限频应约 0.5）
+PASS  惯性样本足够长（否则限频断言形同虚设）   got=true want=true
+PASS  惯性期会刷新可见性（滑入的页不留空白）   got=true want=true
+PASS  可见性刷新被限频（约每 2 帧一次，而非每帧）   got=true want=true
+PASS  惯性期持续推进 transform   got=true want=true
+PASS  滑行停下后 rAF 链终止   got=null want=null
+PASS  收尾任务已排入 idle 队列（未同步执行）   got=true want=true
+PASS  排入瞬间尚未应用几何   got=0 want=0
+PASS  收尾只应用一次缩放/几何   got=1 want=1
+PASS  非缩放态下收尾不额外再扫一轮可见性   got=1 want=1
+PASS  滑行落点走冲量（不二次续期渲染暂停）   got=true want=true
+PASS  取消延后的 idle 收尾   got=null want=null
+PASS    真的调用了 cancelIdleCallback   got=77 want=77
+PASS  丢弃排队的 transform rAF   got=null want=null
+PASS    排队数据也清空   got=null want=null
+PASS  立即把当前状态写进 DOM   got=true want=true
+PASS  倒数缩放同步到当前比例   got=0.5 want=0.5
+PASS  覆盖层变换缓存失效（下一帧重新对齐）   got=true want=true
+PASS  收尾任务不再执行（起笔帧没有重活）   got=0 want=0
+PASS  inputDown 接线：调用了 _dr_snap_deferred_motion   got=true want=true
+PASS  Y 边界 min（内容 14000 − 视口 1080）   got=-12920 want=-12920
+PASS  Y 边界 max   got=0 want=0
+PASS  X 边界 min（内容 1888 < 视口 1920 → 居中留白）   got=16 want=16
+PASS  X 边界 max   got=16 want=16
+PASS  越界位置被钳回 max+eps   got=0.001 want=0.001
+PASS  越界位置被钳回 min−eps   got=-12920.001 want=-12920.001
+PASS  abort 清空缩放收尾定时器字段   got=null want=null
+PASS    且真的 clearTimeout（不是只置空字段）   got=false want=false
+PASS  abort 清空 will-change 释放定时器字段   got=null want=null
+PASS    且真的 clearTimeout   got=false want=false
+PASS  abort 清空 overscroll 回弹落点定时器   got=null want=null
+PASS    且真的 clearTimeout   got=false want=false
+PASS  abort 作废旧视图的可见差集快照   got=null want=null
+PASS  abort 自增视图代号   got=1 want=1
+PASS  旧代号收尾不补扫新视图   got=0 want=0
+PASS    也不恢复 overlay   got=0 want=0
+PASS  关文档后的收尾不补扫   got=0 want=0
+PASS  当前视图的收尾照常补扫   got=true want=true
+PASS    并恢复 overlay   got=1 want=1
+PASS  武装时记录当前视图代号   got=7 want=7
+PASS  收尾定时器已创建   got=true want=true
+PASS  abort 后该定时器被取消   got=false want=false
+PASS  迟到的回调被代号守卫拒绝   got=0 want=0
+PASS  立即收尾清空恢复定时器字段   got=null want=null
+PASS    且真的 clearTimeout（不再重复一轮 flush/排空/补扫）   got=false want=false
+PASS  翻页动画进行中不释放 will-change   got=0 want=0
+PASS  无翻页动画时照常释放   got=1 want=1
+PASS  四档齐全   got=slow,normal,fast,ultra want=slow,normal,fast,ultra
+PASS  阻力随档位单调减小（档位越高滑得越远）   got=true want=true
+PASS  默认档位与历史值一致   got=0.94 want=0.94
+PASS  DRAW_CONFIG 有默认档位   got=true want=true
+PASS  设置页四个档位与映射键一一对应   got=true want=true
+
+==== 63 passed, 0 failed ====
+EXITCODE=0
