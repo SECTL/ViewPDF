@@ -7,6 +7,7 @@
  * 模型：
  *   width = base × pressureFactor × speedFactor × entryEnvelope
  *   收笔时再乘 exitEnvelope（末 EXIT_SEGMENTS 段）。
+ *   各段缓动统一使用 width_ease：中间变化慢、两端变化快。
  *
  * 所有函数都是纯函数（state 由调用方持有），可以逐项单测。
  */
@@ -25,10 +26,26 @@ export const PEN_FEEL = {
 
 const clamp01 = (v) => Math.max(0, Math.min(1, Number(v) || 0));
 
-/** 压力因子：0..1 线性映射到 0.6..1.4；0.5 恰好为 1（鼠标/无压感中性） */
+/**
+ * 宽度缓动曲线：对称三次贝塞尔，控制点 (1/3, 0.7)、(2/3, 0.3)。
+ * 由于 x 控制点为 1/3、2/3，x(t) = t 恒等，直接对 y 求值即可：
+ *   f(0)=0、f(1)=1、f(0.5)=0.5、单调递增；
+ *   两端斜率 2.1，中点斜率 0.45 —— 两端变化快、中间变化慢。
+ * （原 smoothstep t*t*(3-2t) 的斜率分布正好相反：两端 0、中点 1.5。）
+ */
+export function width_ease(t) {
+    const x = clamp01(t);
+    const inv = 1 - x;
+    return 3 * inv * inv * x * 0.7
+        + 3 * inv * x * x * 0.3
+        + x * x * x;
+}
+
+/** 压力因子：0..1 经 width_ease 映射到 0.6..1.4；0.5 恰好为 1（鼠标/无压感中性） */
 export function pressure_factor(pressure) {
+    const eased = width_ease(clamp01(pressure));
     return PEN_FEEL.PRESSURE_MIN
-        + clamp01(pressure) * (PEN_FEEL.PRESSURE_MAX - PEN_FEEL.PRESSURE_MIN);
+        + eased * (PEN_FEEL.PRESSURE_MAX - PEN_FEEL.PRESSURE_MIN);
 }
 
 /**
@@ -44,7 +61,7 @@ export function speed_factor(speed, baseWidth) {
     if (!(v > minSpeed)) return 1;
     if (v >= maxSpeed) return PEN_FEEL.SPEED_MIN_RATIO;
     const t = (v - minSpeed) / (maxSpeed - minSpeed);
-    const eased = t * t * (3 - 2 * t);
+    const eased = width_ease(t);
     return 1 - (1 - PEN_FEEL.SPEED_MIN_RATIO) * eased;
 }
 
@@ -53,7 +70,7 @@ export function entry_factor(index) {
     const i = Math.max(0, index | 0);
     if (i >= PEN_FEEL.ENTRY_SEGMENTS) return 1;
     const t = (i + 1) / PEN_FEEL.ENTRY_SEGMENTS;
-    const eased = t * t * (3 - 2 * t);
+    const eased = width_ease(t);
     return PEN_FEEL.ENTRY_MIN + (1 - PEN_FEEL.ENTRY_MIN) * eased;
 }
 
@@ -94,7 +111,7 @@ export function apply_exit(widths, opts = {}) {
     for (let i = n - span; i < n; i++) {
         const fromEnd = n - 1 - i;             // 0 = 最后一段
         const t = span <= 1 ? 1 : fromEnd / (span - 1);
-        const eased = t * t * (3 - 2 * t);
+        const eased = width_ease(t);
         widths[i] *= PEN_FEEL.EXIT_MIN + (1 - PEN_FEEL.EXIT_MIN) * eased;
     }
     return widths;
@@ -105,7 +122,7 @@ export function apply_exit(widths, opts = {}) {
 // 静默跳过即可（测试直接 import 本模块的函数）。
 try {
     window.PenFeel = {
-        PEN_FEEL, pressure_factor, speed_factor, entry_factor,
+        PEN_FEEL, width_ease, pressure_factor, speed_factor, entry_factor,
         create_state, segment_width, apply_exit,
     };
 } catch (_) {}

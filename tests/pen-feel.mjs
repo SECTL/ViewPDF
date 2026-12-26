@@ -78,6 +78,23 @@ console.log('\n=== 3. 起笔包络 ===');
     eqNear('包络之外 = 1', PF.entry_factor(C.ENTRY_SEGMENTS + 10), 1);
 }
 
+/* ══════════ 3b. 宽度缓动曲线形状 ══════════ */
+console.log('\n=== 3b. 宽度缓动曲线形状 ===');
+{
+    const E = PF.width_ease;
+    ok('width_ease 已导出', typeof E === 'function');
+    eqNear('端点 f(0) = 0', E(0), 0);
+    eqNear('端点 f(1) = 1', E(1), 1);
+    eqNear('中点 f(0.5) = 0.5', E(0.5), 0.5);
+    const inc = (a, b) => E(b) - E(a);
+    ok('两端变化快、中间变化慢（两端增量 > 中间增量）',
+        inc(0, 0.1) > inc(0.45, 0.55) && inc(0.9, 1) > inc(0.45, 0.55),
+        `ends=${inc(0, 0.1).toFixed(4)},${inc(0.9, 1).toFixed(4)} mid=${inc(0.45, 0.55).toFixed(4)}`);
+    ok('中心对称 f(1-t)=1-f(t)', Math.abs(E(0.25) - (1 - E(0.75))) < 1e-12);
+    ok('全段单调递增', E(0) < E(0.25) && E(0.25) < E(0.5)
+        && E(0.5) < E(0.75) && E(0.75) < E(1));
+}
+
 /* ══════════ 4. 单段宽度与状态 ══════════ */
 console.log('\n=== 4. 单段宽度 ===');
 {

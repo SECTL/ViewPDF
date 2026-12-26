@@ -198,21 +198,16 @@ const annotations_methods = {
                 window.requestIdleCallback(() => {
                     // stringify 在维护线程执行（大笔画文档可达数 MB，主线程
                     // stringify 会卡结算帧）；维护线程不可用时回退主线程
-                    this._maint_stringify(cache_data)
-                        .then(json_str => do_write(json_str))
-                        .then(resolve)
-                        .catch((err) => {
-                            console.error('[document_reader] 保存批注缓存失败:', err);
-                            resolve();
-                        });
+                    // 已改为主线程同步 JSON.stringify，直接获取字符串结果
+                    const json_str = this._maint_stringify(cache_data);
+                    do_write(json_str);
+                    resolve();
                 }, { timeout: 3000 });
             });
         } else {
-            await this._maint_stringify(cache_data)
-                .then(json_str => do_write(json_str))
-                .catch((err) => {
-                    console.error('[document_reader] 保存批注缓存失败:', err);
-                });
+            // 主线程同步 JSON.stringify，直接获取字符串
+            const json_str = this._maint_stringify(cache_data);
+            do_write(json_str);
         }
     },
 
@@ -254,8 +249,8 @@ const annotations_methods = {
             if (used_id && folder && used_id !== folder._annotations_cache_id) {
                 folder._annotations_cache_id = used_id;
             }
-            // parse 在维护线程执行（大缓存文件 JS 级 parse 会阻塞打开流程的主线程）
-            const cache_data = await this._maint_parse(json_str);
+            // parse 改为主线程同步 JSON.parse（不再通过 Worker 结构化克隆）
+            const cache_data = this._maint_parse(json_str);
             // 原始字符串不再需要：大缓存下它与解析结果同时常驻 = 两份整份缓存。
             json_str = null;
             if (!cache_data || !cache_data.pages) return null;
