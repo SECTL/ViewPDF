@@ -247,6 +247,8 @@ export class PdfRenderLaneManager {
         if (this._destroyed) return;
         // 内存档位闸门（用户口径）：低内存设备默认不养第二个 worker。
         // 预渲染请求随后被静默放弃（render() 在 !host 且档位不允许时的分支）。
+        // 新增：仅在首次真正需要预渲染时再懒创建，受 __devPrerender 开关约束。
+        if (typeof window !== 'undefined' && window.__devPrerender !== true) return;
         if (!_prefetch_memory_tier_allows()) {
             this._disable_prefetch_lane();
             return;
@@ -474,11 +476,9 @@ export class PdfRenderLaneManager {
         return host.render(pageNum, cssW, dpr, true, rotation, opts);
     }
 
-    /** 页面尺寸测量：预取车道（低优先级），不可用时回显示车道。 */
+    /** 页面尺寸测量：始终走显示车道（主线程共享 pdfDoc），预取仅作兜底。 */
     measure(pageNum, rotation = 0) {
-        const p = this._prefetch;
-        const host = (p && this._prefetch_ready && p.available !== false) ? p : this._display;
-        return host.measure(pageNum, rotation);
+        return this._display.measure(pageNum, rotation);
     }
 
     /** 取消一页的正文请求：两条车道都要收，页面卸载不区分车道。 */

@@ -63,21 +63,13 @@ const render_hosts_methods = {
         return this._maint_host_loading;
     },
 
-    /** JSON.stringify：优先维护线程，失败回退主线程（纯加速层语义） */
-    async _maint_stringify(data) {
-        try {
-            const host = await this._ensure_maintenance_host();
-            if (host) return await host.stringify(data);
-        } catch (_) { /* 落回主线程 */ }
+    /** JSON.stringify：直接主线程执行（维护 Worker 已移除，避免结构化克隆开销）。 */
+    _maint_stringify(data) {
         return JSON.stringify(data);
     },
 
-    /** JSON.parse：优先维护线程，失败回退主线程 */
-    async _maint_parse(json_str) {
-        try {
-            const host = await this._ensure_maintenance_host();
-            if (host) return await host.parse(json_str);
-        } catch (_) { /* 落回主线程 */ }
+    /** JSON.parse：直接主线程执行（维护 Worker 已移除，避免结构化克隆开销）。 */
+    _maint_parse(json_str) {
         return JSON.parse(json_str);
     },
 

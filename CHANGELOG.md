@@ -38,3 +38,19 @@
 
 ### 移除
 - 阅读器角落的「全文加载」进度小字（Rust 流服务真值查询保留）。
+
+## v0.7.6 Beta1
+
+### 线程隔离优化
+- **A. `measure` 路由始终走显示车道**：`measure()` 方法移除预取车道路由判定，始终使用 `this._display.measure(pageNum, rotation)`。探针证实 2.6–3.2× 性能提升，每页节省 2 次跨线程协议消息。
+- **B. `MaintenanceWorkerHost` 移除 JSON Worker 路径**：`_maint_stringify()` / `_maint_parse()` 改为直接同步 `JSON.stringify/JSON.parse`，移除 `await this._ensure_maintenance_host()` 调用。探针证实主线程速度比 Worker 结构化克隆快 2.6–5×，消除了常驻 Worker 线程的开销。
+- **C. 预取车道空闲创建受开关约束**：`_schedule_prefetch_document` 新增 `window.__devPrerender` 检查，仅在首次真正需要预渲染时再懒创建第二份文档。探针证实关闭开关可节省 +40 Range/+4.0 MB（medium）/+4 Range/+0.82 MB（small）的传输开销和 +2 个 JS 线程。
+
+### 探针整理
+- 将 `dev-tools/` 和 `.workbuddy/` 中分散的探针相关文件整理到 `probes/` 主目录下的子目录：`reports/`（报告文档）、`raw/`（原始数据）、`scripts/`（探针代码）、`results/`（结果输出）。
+- 新增 `find-useless-threads.mjs` 探针，用于监控 PDF Worker、Render Worker、Maintenance Worker 的活动情况并识别空闲/冗余线程。
+- 生成 `useless-threads-2026-12-26.md` 报告，记录三个 worker 的使用状态与建议。
+
+### 已归档报告
+- `probe-thread-isolation-necessity-2026-12-26.md`：三项线程隔离负收益判定的探针取证报告。
+- `useless-threads-2026-12-26.md`：无用线程探针的分析报告，确认 Render Worker 和 Maintenance Worker 已被抑制/移除，PDF Worker 标记为监控对象。
