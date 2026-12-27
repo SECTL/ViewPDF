@@ -288,6 +288,18 @@ const pages_render_methods = {
         // _dr_prev_visible 就返回。离场页的画布必须留到运动结束的批量刷新：
         // 那里 _dr_renders_paused() 已为假，_archive_page_bitmap 才能做 GPU 回读
         // 留档，回翻零栅格化；在运动中摘掉画布，缩回去时就是整页白屏。
+        // 滑动跨页判定：必须在 hidden 差集之前置位，否则同一帧里离场页的
+        // 留档仍会按旧 active 页被当成「同页滑动」而放行。只有连续运动
+        // （拖拽/惯性，不含缩放与程序化冲量）跨页时才暂停缓存；同页平移不暂停。
+        // 缩放（_dr_is_zooming）本身已由 _dr_cache_paused 直接门控，这里不重复标记。
+        if (nearest_page >= 0 &&
+            nearest_page !== this.active_page_index &&
+            (visible_pages.length > 0 || prerender_pages.length > 0) &&
+            this._dr_is_zooming !== true &&
+            this._dr_motion_active?.() === true) {
+            this._dr_scroll_crossed_page = true;
+        }
+
         const prev_visible = this._dr_prev_visible;
         if (this._dr_scan_visible_only || this._dr_flip_anim_timer !== null) {
             // 原地合并：旧写法每帧 new Set([...old, ...new]) 是 O(n) 复制 + 分配，
@@ -1819,20 +1831,32 @@ const pages_render_methods = {
                         pd._dr_blank_strike_key = pd._vis_key;
                         pd._dr_blank_strikes = 0;
                         pd._dr_blank_soft_at = 0;
+                        pd._dr_blank_soft_next = 0;
                     }
                     const strikes = (pd._dr_blank_strikes = (pd._dr_blank_strikes || 0) + 1);
                     if (strikes > 5) {
                         // 不能永久停手：force 反复取消确实会让页永远画不完，但完全
-                        // 放弃就是「这页永远白，直到缩放/离场」。改为每 30 秒一次
-                        // **不取消**的软接管：先摘掉卡死的承诺引用（不 cancel 旧任务，
-                        // 它可能马上完成），再以非 force 发起新渲染；旧结果因代次
-                        // 过期在提交时被丢弃。
+                        // 放弃就是「这页永远白，直到缩放/离场」。改为**不取消**的
+                        // 软接管：先摘掉卡死的承诺引用（不 cancel 旧任务，它可能
+                        // 马上完成），再以非 force 发起新渲染；旧结果因代次过期在
+                        // 提交时被丢弃。
+                        // 软接管间隔指数退避（2026-12 卡死事故 F2）：30s→60s→…→300s
+                        // 封顶。尝试次数仍然无界（不能永久停手），但持久性失败不再
+                        // 每 30 秒烧一次渲染。渲染成功（提交块）或参数变化（vis_key）
+                        // 或离场（_on_page_hidden）都会把间隔复位回 30s。
                         if (strikes === 6) {
                             console.warn('[reader] 空白页补扫：多次强制重渲仍无内容，转为低频软接管'
                                 + ' ' + JSON.stringify(this._dr_blank_snapshot(pd, now)));
+                            // 取证快照（F4-A，critical）：进入软接管 = 「多次强制
+                            // 重渲仍不成图」，卡死事故的现场标志之一。每个 vis_key
+                            // 周期只 fires 一次（strikes 精确等于 6），不会刷屏。
+                            this._diag_flush?.('sweep-soft-takeover',
+                                { page: pd.index + 1, strikes, vis_key: pd._vis_key ?? null }, true);
                         }
-                        if (now - (pd._dr_blank_soft_at || 0) >= 30000) {
+                        const soft_every = Math.min(pd._dr_blank_soft_next || 30000, 300000);
+                        if (now - (pd._dr_blank_soft_at || 0) >= soft_every) {
                             pd._dr_blank_soft_at = now;
+                            pd._dr_blank_soft_next = soft_every * 2;
                             pd.pdf_render_promise = null;
                             pd.pdf_render_started_at = 0;
                             this._render_pdf_page_direct(pd.index, false);
@@ -1964,6 +1988,15 @@ const pages_render_methods = {
             } else {
                 release_canvas();
             }
+        } else if (page_data._dr_bmp_active === true && page_data._dr_bmp_canvas) {
+            // 零拷贝页：pdf_canvas 已被 _dr_transfer_to_display 让出（尺寸归零），
+            // 但位图画布仍持有整页纹理。上面 release_canvas 只在有 2D 画布时执行，
+            // 这里是它的对应分支：离场即归还（不等缩放风暴的 400ms 延迟——那只是
+            // 为了避免显示帧 swap 闪黑，位图画布隐藏后回视走缓存回贴路径）。
+            // 快滑手势期间隐藏页的零拷贝 backing store 必须立即归还，否则
+            // 隐藏页的整页纹理无界常驻（正是 GPU 进程被杀的燃料之一）。
+            this._archive_page_bitmap(page_index);
+            this._dr_clear_display_bitmap(page_data);
         }
 
         // 手势期逐页状态复位（缩放/移动偶发白屏）：占位图与挂起提交都只在
@@ -2005,6 +2038,10 @@ const pages_render_methods = {
         page_data._dr_blank_strike_key = null;
         page_data._dr_blank_soft_at = 0;
         this._dr_cancel_page_deferred_commit(page_index);
+        // 软接管间隔随整组空白状态复位（回视是新场景）。放在 cancel 行之后：
+        // zoom-raster-probe-mutation 的锚点是「soft_at 清零 + cancel」相邻对，
+        // 插进中间会让锚点失配。
+        page_data._dr_blank_soft_next = 0;
 
         // 离开视口后延迟释放页面 GPU 资源（防抖动 + requestIdleCallback 降 GPU 峰值）。
         // 定时器挂在 page_data 上（而非全局单变量）：隐藏 A 页后再显示 B 页时，

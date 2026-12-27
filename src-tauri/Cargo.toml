@@ -46,7 +46,10 @@ uuid = { version = "1", features = ["v4"] }
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
 windows-sys = { version = "0.59", features = ["Win32_System_SystemInformation"] }
-webview2-com = "0.38"
+# 必须与 wry/tauri-runtime-wry 解析到的版本一致（0.39.x）：webview2-com 的
+# COM 接口类型按 windows-core 版本区分，0.38 与 0.39 是两个不兼容的类型族，
+# 混用会让 add_ProcessFailed 的 Param 绑定当场失败（见 install_webview2_process_watch）。
+webview2-com = "0.39"
 # 旧版残留清理：ShellExecuteExW(runas) 只弹一次 UAC + WaitForSingleObject 等提权进程退出
 # Win32_Networking_WinSock + Win32_System_IO：pdf_stream 的 TransmitFile 零拷贝发送
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Networking_WinSock", "Win32_System_IO"] }

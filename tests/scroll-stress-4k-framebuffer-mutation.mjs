@@ -91,9 +91,9 @@ const M = [
         expect: '解码位图峰值不超过 max(一页, L2 预算)',
     },
     {
-        label: '惯性期不暂停 L2 编码（滑行中持续 encode）',
+        label: '跨页滑行期不暂停 L2 编码（滑行中持续 encode）',
         file: 'src/modules/pdf/reader/cache.js',
-        from: '        if (this._dr_motion_active?.() === true && this._dr_flip_anim_timer == null) return;',
+        from: '        if (this._dr_cache_paused?.() === true || this._dr_flip_anim_timer !== null) return;',
         to: '',
         expect: '惯性期同样不发起 L2 编码（按 motion 判定）',
     },

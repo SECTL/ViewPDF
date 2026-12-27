@@ -878,6 +878,8 @@ async function main() {
         // 1) 惯性期：motion_active=true 但手势暂停窗口已过期（paused=false）。
         r._render_pause_until = 0;
         r._dr_momentum_active = true;
+        // 惯性滑行已跨到其它页：跨页标记置位，缓存暂停（同页滑行不暂停）。
+        r._dr_scroll_crossed_page = true;
         ok('前提：惯性期 renders_paused=false 但 motion=true',
             !r._dr_renders_paused() && r._dr_motion_active() === true);
         const offMomentum = env.offscreens;
@@ -889,6 +891,7 @@ async function main() {
         await env.advance(20);
         eq('惯性期同样不发起 L2 编码（按 motion 判定）', env.offscreens, offMomentum);
         r._dr_momentum_active = false;
+        r._dr_scroll_crossed_page = false;
     }
     const peakAt60 = {
         total: meter.peakTotal,
@@ -1074,6 +1077,14 @@ async function main() {
             r._bitmap_l2_put(100 + k, { size: each, __blob: true, width: 8, height: 8 },
                 BASE_W, 1, 8, 8, r.page_manager, true);
         }
+        // 淘汰必须当场收敛，断言不能等到末尾：本块之后的挂起提交段会把
+        // 12 份大位图压进纹理占用（挂起位图计入占用是 2026-12 的有意改动），
+        // 占用过 90% 即触发纹理压力档 2 —— 它会整体 clear L2 并把上限压到 0。
+        // 末尾的「L2 ≤ 预算」于是对加压结果失明，「L2 不按字节预算淘汰」
+        // 变异曾被这样隐身（实测：加压后 138MiB/48MiB，末尾却 0 ≤ 预算）。
+        // 断言名保留「L2 ≤ 预算」前缀：变异守卫按该模式匹配失败断言。
+        ok('L2 ≤ 预算（加压块即时收敛）', r._bitmap_l2_bytes <= r._bitmap_l2_max_bytes,
+            r._bitmap_l2_bytes + ' > ' + r._bitmap_l2_max_bytes);
     }
 
     // ── 定点：数量上限路径淘汰的画布同样显式归还 backing store ──────────

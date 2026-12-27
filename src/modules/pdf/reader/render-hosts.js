@@ -76,6 +76,10 @@ const render_hosts_methods = {
     /** 渲染成功：清除该页重试计数与全局连败计数 */
     _note_render_success() {
         this._render_fail_streak = 0;
+        // 渲染成功 = 恢复路径已被证明有效：重载退避清零，下次异常仍立即重载。
+        // 退避只惩罚「重载了也没用」的持久性失败，不惩罚正常阅读。
+        this._doc_reload_backoff_ms = 0;
+        this._doc_reload_last_at = 0;
     },
 
     /**
@@ -88,6 +92,11 @@ const render_hosts_methods = {
         if (!page_data || !this.is_open) return;
 
         this._render_fail_streak++;
+        // 取证快照（F4-A）：连败每满 4 次一个里程碑（全局节流兜底，不会频繁落盘）
+        if (this._render_fail_streak >= 4 && this._render_fail_streak % 4 === 0) {
+            this._diag_flush?.('render-fail-streak',
+                { streak: this._render_fail_streak, page: page_index + 1 });
+        }
         const retries = page_data._render_retry_count || 0;
         if (retries < 2) {
             page_data._render_retry_count = retries + 1;
@@ -265,12 +274,31 @@ const render_hosts_methods = {
         const translate = (key, fallback) => window.i18n?.format_translate(key) || fallback;
 
         if (!folder?.reloadPath) {
+            // 取证快照（F4-A）：无重载路径的终态——先记当时的连败数再清零
+            this._diag_flush?.('reload-unavailable', { streak: this._render_fail_streak || 0 });
             this._render_fail_streak = 0;
             this._show_reader_toast(translate('reader.recoverFailed', '页面渲染异常，请关闭后重新打开该文档'), 3600);
             return;
         }
 
+        // 退避门（F2，见 document_reader.js 构造函数字段注释）：重载不限次数、
+        // 只限节奏。时刻在**发起时**登记（而非成功后）：重载失败/文档已关的
+        // 提前返回路径同样受门约束，杜绝「失败→立刻再试」的紧环。
+        const now = performance.now();
+        const last = this._doc_reload_last_at || 0;
+        const backoff = this._doc_reload_backoff_ms || 0;
+        if (last && backoff && now - last < backoff) {
+            // 取证快照（F4-A）：被退避挡下的时刻——记录还要等多久才允许重试
+            this._diag_flush?.('reload-blocked', {
+                wait_ms: Math.max(0, Math.round(backoff - (now - last))),
+                streak: this._render_fail_streak || 0,
+            });
+            return;
+        }
+
         this._reloading_doc = true;
+        this._doc_reload_last_at = now;
+        this._doc_reload_backoff_ms = backoff ? Math.min(backoff * 2, 120000) : 4000;
         this._show_reader_toast(translate('reader.recovering', '检测到渲染异常，正在自动恢复…'), 8000);
         try {
             try { await folder.pdfDoc?.destroy?.(); } catch (_) {}
@@ -315,6 +343,12 @@ const render_hosts_methods = {
             this._show_reader_toast(translate('reader.recoverFailed', '页面渲染异常，请关闭后重新打开该文档'), 3600);
         } finally {
             this._reloading_doc = false;
+            // 取证快照（F4-A）：重载尝试收尾（成功/失败/提前返回都经过这里），
+            // 与 streak/backoff 一起还原熔断状态机的完整轨迹
+            this._diag_flush?.('doc-reload-attempt', {
+                streak: this._render_fail_streak || 0,
+                backoff_ms: this._doc_reload_backoff_ms || 0,
+            });
         }
     },
 };

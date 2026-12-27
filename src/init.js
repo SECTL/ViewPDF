@@ -204,8 +204,34 @@ async function settings_load_config() {
             window.autoUpdate?.start(settings);
             // 主页更新入口：默认关闭，只有开启后才静默检查
             window.homeUpdateEntry?.start(settings);
-            window.documentReaderManager?.apply_perf_tier?.(
+            // 渲染性能档位回放：**唯一调用点**（启动回放与下方设备提示回放共用）。
+            // 变异守卫（perf-tier-mutation「init.js 不再回放档位」）靠文件级扫描
+            // 判定落点：若存在两个调用点，删掉其一守卫不会察觉，故必须收口成一处。
+            const reapply_perf_tier = () => window.documentReaderManager?.apply_perf_tier?.(
                 window.__renderPerfTier, window.__highMemoryMode, window.__extremeLowSpecMode);
+            reapply_perf_tier();
+
+            // 设备自动收紧（v0.5.0 后滑动黑屏治理）：读 OOBE 缓存的 device.json
+            // （异步、不阻塞启动；文件不存在时 Rust 返回 null，保持既有上限）。
+            // 提示到达后重放一次档位：此时文档尚未打开，代价≈0；apply_perf_tier
+            // 内部取 min(用户设置, 设备自动值) 作为生效天花板（见 constants.js）。
+            window.__TAURI__?.core?.invoke('device_gpu_budget_hint').then((hint) => {
+                if (!hint || typeof hint !== 'object') return;
+                const vram = Number(hint.gpu_dedicated_memory_mb) || 0;
+                const ram = Number(hint.total_ram_mb) || 0;
+                const name = String(hint.gpu_name || '');
+                const changed = window.__gpuDedicatedVramMB !== vram
+                    || window.__gpuTotalRamMB !== ram
+                    || window.__gpuNameHint !== name;
+                window.__gpuDedicatedVramMB = vram;
+                window.__gpuTotalRamMB = ram;
+                window.__gpuNameHint = name;
+                if (!changed) return;
+                // WebGL renderer 串同步探测一次（探针即用即弃）：apply_perf_tier
+                // 的自动收紧以它为主判据（核显/软件光栅识别）
+                try { window.__probeGpu?.(); } catch (_) {}
+                reapply_perf_tier();
+            }).catch(() => {});
 
             console.log('[init] 配置加载完成 (档位=' +
                 (settings.renderPerfTier || 'balanced(默认，未落盘)') + ')');

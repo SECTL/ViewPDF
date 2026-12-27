@@ -330,6 +330,215 @@ const render_methods = {
             .test(String(err.name || '') + ' ' + String(err.message || ''));
     },
 
+    // ====== GPU 掉线检测与统一自愈（v0.5.0 后滑动黑屏的根治点） ======
+    //
+    // 故障形态：滑动时 GPU/显存峰值导致 GPU 进程崩溃或驱动重置（TDR）→
+    // 合成表面丢失 → 整窗短暂消失；GPU 进程重启后界面恢复，但已存在的
+    // canvas（2D/bitmaprenderer）与 L1 ImageBitmap 的后备存储不会重建 →
+    // 画布保持全黑。既有自愈（_dr_recover_lost_canvas）只覆盖「2D 画布
+    // isContextLost + 该页恰好被重渲」这一条窄路，bitmaprenderer 画布、
+    // 缺失 pdf_canvas 的零拷贝页、在途/挂起提交、L1 缓存全部在盲区里。
+    //
+    // 方案：一块常驻 1×1 WebGL 探针监听 webglcontextlost/restored +
+    // isContextLost() 轮询兜底（部分驱动重置不发事件）+ 新探针创建成功
+    // 轮询（GPU 进程重启慢于 400ms 时恢复事件可能不来）。掉线进入恢复态：
+    // _dr_gpu_epoch 自增，旧代次的渲染结果/挂起提交/画布内容在提交与
+    // 成图判定的每个入口被整体作废；恢复时重建显示层并强制重绘可见页。
+
+    /** 建立常驻 GPU 探针（open 时调用；close 时 _dr_teardown_gpu_watch 成对清理）。
+     *  探针本身极小（1×1，无纹理），创建失败（GPU 暂不可用）时定时器保留，
+     *  每轮轮询重试创建 —— 掉线恢复后探针自动就位。 */
+    _dr_setup_gpu_watch() {
+        this._dr_teardown_gpu_watch();
+        const watch = { canvas: null, gl: null, timer: null, on_lost: null, on_restored: null };
+        this._dr_gpu_watch = watch;
+        const attach = () => {
+            let canvas = null;
+            let gl = null;
+            try {
+                canvas = document.createElement('canvas');
+                canvas.width = 1;
+                canvas.height = 1;
+                gl = canvas.getContext('webgl');
+            } catch (_) { gl = null; }
+            if (!gl) return false;
+            watch.canvas = canvas;
+            watch.gl = gl;
+            watch.on_lost = (ev) => {
+                // 必须 preventDefault：否则浏览器不会发 webglcontextrestored，
+                // 上下文永远停在丢失态（本页探针之外别人的画布也一样）
+                try { ev?.preventDefault?.(); } catch (_) {}
+                this._dr_handle_gpu_lost('webglcontextlost');
+            };
+            watch.on_restored = () => {
+                this._dr_recover_gpu_epoch('webglcontextrestored');
+            };
+            canvas.addEventListener('webglcontextlost', watch.on_lost);
+            canvas.addEventListener('webglcontextrestored', watch.on_restored);
+            return true;
+        };
+        attach();
+        watch.timer = setInterval(() => {
+            if (!this.is_open) return;
+            if (this._dr_gpu_lost === true) {
+                // 恢复轮询：新探针能创建且未丢失 = GPU 进程已回来。
+                // webglcontextrestored 事件可能因驱动重置而缺失，这里兜底。
+                if (this._dr_try_gpu_recover_probe()) this._dr_recover_gpu_epoch('probe');
+                return;
+            }
+            if (!watch.gl) { attach(); return; }
+            try {
+                // 轮询兜底：部分驱动重置不发 webglcontextlost 事件
+                if (watch.gl.isContextLost()) this._dr_handle_gpu_lost('poll');
+            } catch (_) {}
+        }, 1500);
+    },
+
+    /** 拆除 GPU 探针（close 时调用）。同时复位掉线标志：关闭期间发生的
+     *  掉线不应把下一次打开钉在恢复态（下次打开会重建探针重新检测）。 */
+    _dr_teardown_gpu_watch() {
+        const w = this._dr_gpu_watch;
+        this._dr_gpu_watch = null;
+        this._dr_gpu_lost = false;
+        if (!w) return;
+        try {
+            if (w.timer != null) clearInterval(w.timer);
+            if (w.canvas) {
+                if (w.on_lost) w.canvas.removeEventListener('webglcontextlost', w.on_lost);
+                if (w.on_restored) w.canvas.removeEventListener('webglcontextrestored', w.on_restored);
+            }
+            w.gl?.getExtension?.('WEBGL_lose_context')?.loseContext?.();
+        } catch (_) {}
+    },
+
+    /** 恢复探测：新建一块 1×1 探针，能创建且未丢失即视为 GPU 已恢复。
+     *  探测完立即 loseContext 释放，不留常驻上下文。 */
+    _dr_try_gpu_recover_probe() {
+        let cv = null;
+        let gl = null;
+        try {
+            cv = document.createElement('canvas');
+            cv.width = 1;
+            cv.height = 1;
+            gl = cv.getContext('webgl');
+            if (!gl || gl.isContextLost()) return false;
+        } catch (_) { return false; }
+        try { gl.getExtension('WEBGL_lose_context')?.loseContext(); } catch (_) {}
+        return true;
+    },
+
+    /**
+     * GPU 掉线：进入恢复态。代次自增 + 暂停投机工作 + 作废 L1/挂起提交 +
+     * 把全部页的显示层标记为「旧代次」（成图判定/提交入口按代次整体作废）。
+     * L2 是 CPU 侧 PNG blob，不依赖 GPU，保留。
+     * 幂等：恢复态中重复调用直接返回（轮询与事件可能同时触发）。
+     */
+    _dr_handle_gpu_lost(reason) {
+        if (this._dr_gpu_lost === true) return;
+        this._dr_gpu_lost = true;
+        this._dr_gpu_epoch = (this._dr_gpu_epoch || 0) + 1;
+        window.__vpOpenTrace?.mark?.('gpu:lost', { reason: String(reason || '') });
+        // 取证快照（F4-A，critical 不受节流）：掉线瞬间是最有价值的现场——
+        // 代次、占用、账本、滚动位置、拓扑环一并定格，落盘后再做清理。
+        this._diag_flush?.('gpu-lost',
+            { detail: String(reason || ''), epoch: this._dr_gpu_epoch }, true);
+        console.warn('[DocumentReader] GPU 掉线，进入自愈（代次 '
+            + this._dr_gpu_epoch + '）:', reason);
+        // 1) 暂停投机工作：预渲染/预取/缩略图预取在恢复期只会产出黑位图，
+        //    还和恢复后的重渲抢渲染线程槽位
+        try { this._render_host?.cancel_queued_prerenders?.(new Set()); } catch (_) {}
+        this._dr_stop_prerender_pump?.();
+        this._cancel_sidebar_thumb_prefetch?.();
+        // 2) L1 ImageBitmap 整体作废：GPU 进程重启后它们的后备存储已分离
+        //    （宽高归零或内容全黑），留着只会在回贴时画出黑图。
+        //    逐条 close 而不是 _bitmap_cache_clear：后者还会清 L2（CPU 侧，
+        //    不受 GPU 掉线影响，回访加速价值仍在）。
+        this._archive_epoch = (this._archive_epoch || 0) + 1;
+        this._archive_queue = null;
+        for (const c of this._archive_pinned || []) { c.width = 0; c.height = 0; }
+        this._archive_pinned = null;
+        for (const idx of [...(this._page_bitmap_cache?.keys() || [])]) {
+            const e = this._page_bitmap_cache.get(idx);
+            this._page_bitmap_cache.delete(idx);
+            this._bitmap_cache_bytes = Math.max(0, (this._bitmap_cache_bytes || 0) - (e?.bytes || 0));
+            try { e?.bitmap?.close?.(); } catch (_) {}
+        }
+        // 3) 挂起提交/回贴快照/离屏换帧全部丢弃：旧代次位图不得回贴，
+        //    也不得按归属写进缓存（_dr_drop_commit_job 只 close 不写表）
+        for (const job of [...this._deferred_commits.values()]) this._dr_drop_commit_job(job);
+        this._deferred_commits.clear();
+        for (const job of [...(this._dr_flush_jobs?.values() || [])]) this._dr_drop_commit_job(job);
+        this._dr_flush_jobs?.clear();
+        this._dr_flush_held_bytes = 0;
+        this._idle_canvas_swaps?.clear();
+        // 4) 逐页显示层复位：代次标记置 -1（旧内容立即判无效），守卫清零，
+        //    渲染代次前移（在途旧结果在提交处被 seq/代次双重丢弃）。
+        //    空白补扫的节流/打击计数一并清零：恢复后的重渲是新场景，
+        //    不该继承掉线前攒下的 strikes（否则一恢复就落进 30s 软接管档）。
+        for (const pd of this.page_manager?.pages_list || []) {
+            if (!pd) continue;
+            pd._dr_display_epoch = -1;
+            pd._dr_bmp_epoch = -1;
+            pd.pdf_render_css_width = 0;
+            pd.pdf_render_dpr = 0;
+            pd._dr_canvas_painted = false;
+            pd._dr_commit_pending = false;
+            pd.pdf_render_seq = (pd.pdf_render_seq || 0) + 1;
+            pd.pdf_render_promise = null;
+            pd.pdf_render_inflight = null;
+            pd._dr_render_worker_active = false;
+            pd._dr_placeholder_done = false;
+            pd._dr_blank_force_at = 0;
+            pd._dr_blank_rearm = 0;
+            pd._dr_blank_strikes = 0;
+            pd._dr_blank_strike_key = null;
+            pd._dr_blank_soft_at = 0;
+            pd._dr_blank_soft_next = 0;
+        }
+        // 5) 纹理压力状态复位：占用已随 L1/画布作废，恢复后重新测量
+        this._texture_pressure_level = 0;
+        this._texture_pressure_deferred = false;
+    },
+
+    /**
+     * GPU 恢复（webglcontextrestored 或恢复探测成功）：退出恢复态，
+     * 重建批注瓦片/覆盖层/侧边栏缩略图等画布模块，强制重绘可见页，
+     * 重新武装空白补扫。幂等：非恢复态调用直接返回。
+     */
+    _dr_recover_gpu_epoch(reason) {
+        if (this._dr_gpu_lost !== true) return;
+        this._dr_gpu_lost = false;
+        window.__vpOpenTrace?.mark?.('gpu:restored', { reason: String(reason || '') });
+        // 取证快照（F4-A，critical）：恢复瞬间定格「掉线持续了多久、恢复后
+        // 重建了什么」，与 gpu-lost 快照成对构成完整时间线。
+        this._diag_flush?.('gpu-restored', { reason: String(reason || '') }, true);
+        console.info('[DocumentReader] GPU 已恢复，重建显示层:', reason);
+        // 探针重建：旧上下文已失效（restored 路径）或根本创建失败（掉线期间）
+        this._dr_setup_gpu_watch();
+        // 批注瓦片/覆盖层：tile 画布同样被掉线打黑，有笔迹的可见/活动页整体重建
+        const pages = this.page_manager?.pages_list || [];
+        for (let i = 0; i < pages.length; i++) {
+            const pd = pages[i];
+            if (!pd?.page_element || !(pd.stroke_history?.length > 0)) continue;
+            if (!(pd.is_visible || i === this.active_page_index)) continue;
+            this._destroy_page_tiles?.(i);
+            pd._tiles_deferred = false;
+            pd.is_tiles_initialized = false;
+            this._resize_page_layout?.(i, this._get_page_base_width());
+            this._init_page_tiles?.(i);
+            this._update_overlay_size?.(i);
+        }
+        // 侧边栏缩略图缓存：内容来自已作废的 L1 位图，整体释放后按需重栅格化
+        this._release_sidebar_thumbnail_cache?.();
+        // 小黑板：可见瓦片整体重栅格化（其画布同样可能被掉线打黑）
+        window.blackboardManager?._bb_refresh_dirty_visible?.();
+        // 强制重绘可见页 + 重新武装空白补扫（GPU 重启可能慢于补扫的两轮 200ms，
+        // 补扫的 force/软接管通道负责兜住迟到者）
+        this._check_page_visibility();
+        this._dr_arm_blank_sweep?.();
+        this._dr_arm_motion_upgrade?.();
+    },
+
     /**
      * 有界等待：外部依赖（渲染线程、pdf.js 任务）可能永不落地。
      *
@@ -386,6 +595,9 @@ const render_methods = {
         // 停手后由恢复路径重新武装。
         // 低清占位不暂停：滑动到未加载页时白屏整段手势期不可接受，
         // 0.5x 占位渲染由 _on_page_visible 显式发起（触发点自控频次）。
+        // GPU 掉线恢复期一律不启动：此刻任何栅格化都只产出黑位图，
+        // 还白占渲染线程槽位；恢复入口（_dr_recover_gpu_epoch）会强制重绘。
+        if (this._dr_gpu_lost === true) return;
         const motion_pause = is_prerender && this._dr_motion_active?.() === true;
         if (!is_placeholder &&
             !(this._pending_first_render && page_index === this.active_page_index) &&
@@ -417,6 +629,10 @@ const render_methods = {
         // 永远黑着的上下文（尺寸守卫还会认为它已就绪）。
         this._dr_recover_lost_canvas(page_data);
         this._create_pdf_page_layers(page_data);
+        // GPU 代次：本次渲染的结果只允许提交进当前代次的显示层。
+        // 掉线后旧代次的在途结果在 _pdf_commit_render_result 入口整体丢弃
+        // （调用方按未提交处理：位图 close、不入缓存）。
+        page_data._dr_render_epoch = this._dr_gpu_epoch || 0;
 
         const desired = this._pdf_desired_render_params(page_index, page_data, is_prerender, is_placeholder);
         const css_w = desired.css_w;
@@ -507,6 +723,9 @@ const render_methods = {
                 ctx0.fillRect(0, 0, c0.width, c0.height);
                 ctx0.drawImage(stale.bitmap, 0, 0, c0.width, c0.height);
                 page_data._dr_canvas_painted = true;
+                // 代次标记：本路径不经过 _pdf_commit_render_result，必须自行写入，
+                // 否则掉线后该页的旧代次内容会被成图判定误认为有效
+                page_data._dr_display_epoch = this._dr_gpu_epoch || 0;
                 c0.style.width = Math.ceil(css_w) + 'px';
                 c0.style.height = Math.ceil(css_w / this._get_page_aspect(page_data)) + 'px';
                 // 占位请求到此为止：缓存位图密度必然 >= 0.5x 占位目标，
@@ -950,14 +1169,25 @@ const render_methods = {
     /** 该页当前是否有可显示的成图：2D 画布或零拷贝位图画布。 */
     _dr_page_has_display_content(page_data) {
         if (!page_data) return false;
+        // GPU 掉线代次守卫：掉线前的内容（旧代次）已全黑，必须判「无内容」
+        // 让可见性扫描/补扫重渲。undefined（旧数据/尚未渲染过）按当前代次
+        // 处理（代次从 0 起），零回归。
+        const epoch = this._dr_gpu_epoch || 0;
         const cv = page_data.pdf_canvas;
         if (cv?.width > 0) {
+            if ((page_data._dr_display_epoch || 0) !== epoch) return false;
             // GPU 进程崩溃/上下文丢失后画布尺寸仍在、像素全黑；守卫若只看
             // 尺寸会永远认为这一页已就绪 → 黑屏钉死。isContextLost 是 JS 侧
             // 唯一能看到的信号，丢失时按「无内容」处理，让可见性扫描重新渲染。
             try {
                 const ctx = cv.getContext('2d');
-                if (ctx && typeof ctx.isContextLost === 'function' && ctx.isContextLost()) return false;
+                if (ctx && typeof ctx.isContextLost === 'function' && ctx.isContextLost()) {
+                    // 取证快照（F4-A）：2D 上下文丢失不经过 webgl 探针，在成图
+                    // 判定处就地捕获。非 critical：丢失态下该判定会被反复调用
+                    // （补扫每轮每页），由全局节流防止撑爆磁盘。
+                    this._diag_flush?.('canvas-context-lost', { page: page_data.index ?? -1 });
+                    return false;
+                }
             } catch (_) {}
             // 只有尺寸不代表有内容：新换入/刚清空的画布是白屏。
             // 显式 false 才算无内容；旧数据没有该字段时按有内容处理（零回归）。
@@ -966,9 +1196,12 @@ const render_methods = {
         // 零拷贝层必须是「挂在页上、且有尺寸」才算内容：只看 active 标志的话，
         // 画布被卸载/清空后守卫仍判已就绪，页面就会停在黑屏上不再重绘。
         const bmp = page_data._dr_bmp_canvas;
-        return page_data._dr_bmp_active === true && !!bmp &&
+        if (!(page_data._dr_bmp_active === true && !!bmp &&
             bmp.parentNode === page_data.page_element &&
-            bmp.width > 0 && bmp.height > 0;
+            bmp.width > 0 && bmp.height > 0)) return false;
+        // bitmaprenderer 没有 isContextLost 可查：按提交时写入的代次标记判定
+        // （_dr_handle_gpu_lost 把它置 -1，旧内容立即判无效）。
+        return (page_data._dr_bmp_epoch || 0) === epoch;
     },
 
     /**
@@ -1004,8 +1237,14 @@ const render_methods = {
         for (const idx of [...tracked]) {
             const pd = pages[idx];
             if (!pd) { tracked.delete(idx); continue; }
-            if (pd.pdf_canvas?.width > 0) live.push(pd);
-            else if (!pd.pdf_canvas) tracked.delete(idx);
+            // 零拷贝页的 pdf_canvas 已被 _dr_transfer_to_display 让出（尺寸归零），
+            // 真正的整页纹理在位图画布上：不把它计入的话「上限」对零拷贝页
+            // 完全失守，快滑时隐藏页的位图纹理可以无界常驻。
+            const bmp = pd._dr_bmp_canvas;
+            const has_bmp = pd._dr_bmp_active === true && bmp &&
+                bmp.width > 0 && bmp.height > 0;
+            if (pd.pdf_canvas?.width > 0 || has_bmp) live.push(pd);
+            else if (!pd.pdf_canvas && !bmp) tracked.delete(idx);
         }
         if (live.length <= max) return;
         live.sort((a, b) =>
@@ -1021,40 +1260,66 @@ const render_methods = {
             pd.pdf_render_dpr = 0;
             pd._dr_canvas_painted = false;
             this._live_canvas_pages?.delete(pd.index);
+            // 零拷贝页：先清位图画布（归还整页纹理）再还 2D 画布（可能为 null）
             this._dr_clear_display_bitmap(pd);
-            this._release_display_canvas(c);
+            if (c) this._release_display_canvas(c);
             excess--;
         }
     },
 
-    /** GPU 上下文丢失后的自愈：丢掉已黑的 2D 画布，随后的 _create_pdf_page_layers 重建。
-     *  只重置尺寸没用（丢失的上下文不会因此恢复），必须换一个新元素。
+    /** GPU 上下文丢失后的自愈：丢掉已黑的画布（2D 或零拷贝），随后的
+     *  _create_pdf_page_layers / 下次提交重建。只重置尺寸没用（丢失的上下文
+     *  不会因此恢复），必须换一个新元素。
+     *  判废两条路：① 2D isContextLost()（显式信号）；② 代次标记不符
+     *  （bitmaprenderer 没有 isContextLost，且 2D 画布掉线后尺寸仍在、
+     *  像素全黑 —— 只看显式信号会漏掉两者）。pdf_canvas 缺失（零拷贝页
+     *  让出 2D 画布后）同样要查位图画布，旧实现直接 return false 是盲区。
      *  @returns {boolean} 是否真的换掉了 */
     _dr_recover_lost_canvas(page_data) {
-        const cv = page_data?.pdf_canvas;
-        if (!cv) return false;
-        let lost = false;
-        try {
-            const ctx = cv.getContext('2d');
-            lost = !!(ctx && typeof ctx.isContextLost === 'function' && ctx.isContextLost());
-        } catch (_) {}
-        if (!lost) return false;
-        try {
-            cv.width = 0;
-            cv.height = 0;
-            cv.remove?.();
-        } catch (_) {}
-        page_data.pdf_canvas = null;
-        this._live_canvas_pages?.delete(page_data.index);
+        if (!page_data) return false;
+        const epoch = this._dr_gpu_epoch || 0;
+        let changed = false;
+        let ctx_lost_2d = false;
+        const cv = page_data.pdf_canvas;
+        if (cv) {
+            let lost = false;
+            try {
+                const ctx = cv.getContext('2d');
+                lost = !!(ctx && typeof ctx.isContextLost === 'function' && ctx.isContextLost());
+            } catch (_) {}
+            ctx_lost_2d = lost;
+            if (lost || (page_data._dr_display_epoch || 0) !== epoch) {
+                try {
+                    cv.width = 0;
+                    cv.height = 0;
+                    cv.remove?.();
+                } catch (_) {}
+                page_data.pdf_canvas = null;
+                this._live_canvas_pages?.delete(page_data.index);
+                changed = true;
+            }
+        }
+        // 位图画布按代次整体作废：GPU 崩溃后它的上下文同样可能失效，而
+        // bitmaprenderer 没有可靠的 isContextLost 可查，重建一次最稳。
+        // 2D 上下文显式丢失时一并丢弃（同一块 GPU 路径，不可信）。
+        const bmp = page_data._dr_bmp_canvas;
+        if (bmp && (ctx_lost_2d || (page_data._dr_bmp_epoch || 0) !== epoch)) {
+            try {
+                bmp.width = 0;
+                bmp.height = 0;
+                bmp.remove?.();
+            } catch (_) {}
+            page_data._dr_bmp_canvas = null;
+            page_data._dr_bmp_ctx = null;
+            page_data._dr_bmp_active = false;
+            changed = true;
+        }
+        if (!changed) return false;
         page_data.pdf_render_css_width = 0;
         page_data.pdf_render_dpr = 0;
         // 代次前移：在途的旧渲染结果不得再写进重建后的页
         page_data.pdf_render_seq = (page_data.pdf_render_seq || 0) + 1;
         this._dr_clear_display_bitmap(page_data);
-        // 位图画布一并丢弃：GPU 崩溃后它的上下文同样可能失效，而
-        // bitmaprenderer 没有可靠的 isContextLost 可查，重建一次最稳。
-        page_data._dr_bmp_canvas = null;
-        page_data._dr_bmp_ctx = null;
         return true;
     },
 
@@ -1111,6 +1376,12 @@ const render_methods = {
         if (c.style.height !== style_h) c.style.height = style_h;
         if (c.style.display !== 'block') c.style.display = 'block';
         page_data._dr_bmp_active = true;
+        // 代次标记：bitmaprenderer 没有 isContextLost 可查，成图判定与
+        // _dr_recover_lost_canvas 都靠它识别「掉线前的旧内容」
+        page_data._dr_bmp_epoch = this._dr_gpu_epoch || 0;
+        // 在册登记：零拷贝页的整页纹理在位图画布上，_enforce_live_page_canvas_cap
+        // 不登记它就永远约束不到（pdf_canvas 已被下面让出、尺寸归零）
+        this._dr_track_live_canvas?.(page_data.index);
         const cv = page_data.pdf_canvas;
         if (cv && (cv.width || cv.height)) { cv.width = 0; cv.height = 0; }
         page_data._dr_canvas_painted = false;
@@ -1142,6 +1413,11 @@ const render_methods = {
         // 不换画布、不写守卫，避免旧任务反向覆盖新画面/污染守卫参数
         if (page_data.pdf_render_seq !== my_seq) return false;
 
+        // GPU 掉线代次守卫：掉线前启动的渲染（旧代次）不得提交进新代次的
+        // 显示层——画布上下文已丢失/内容全黑，回贴只会把黑屏钉死。
+        // 渲染入口（_render_pdf_page_direct）在启动时写入 _dr_render_epoch。
+        if ((page_data._dr_render_epoch || 0) !== (this._dr_gpu_epoch || 0)) return false;
+
         // 页面已不在视口 → 跳过 swap，保留旧内容（后续 virtualization 会清理）
         if (!page_data.is_visible && !is_prerender) return false;
 
@@ -1166,7 +1442,8 @@ const render_methods = {
                 page: page_index + 1, reason: 'gesture', bytes: src_w * src_h * 4,
             });
             this._dr_defer_commit({ page_index, page_data, source, src_w, src_h,
-                css_w, target_dpr, my_seq, is_prerender, cacheable, is_placeholder });
+                css_w, target_dpr, my_seq, is_prerender, cacheable, is_placeholder,
+                gpu_epoch: this._dr_gpu_epoch || 0 });
             return true;
         }
 
@@ -1204,7 +1481,8 @@ const render_methods = {
                     page: page_index + 1, reason: 'throttle', bytes: src_w * src_h * 4,
                 });
                 this._dr_defer_commit({ page_index, page_data, source, src_w, src_h,
-                    css_w, target_dpr, my_seq, is_prerender, cacheable, is_placeholder });
+                    css_w, target_dpr, my_seq, is_prerender, cacheable, is_placeholder,
+                    gpu_epoch: this._dr_gpu_epoch || 0 });
                 return true;
             }
             this._dr_last_full_commit_at = now_ms;
@@ -1223,6 +1501,8 @@ const render_methods = {
             window.__vpOpenTrace?.mark?.('commit:upload', {
                 page: page_index + 1, path: 'zero-copy', bytes: src_w * src_h * 4, dpr: target_dpr,
             });
+            // 代次标记：_dr_transfer_to_display 已写 _dr_bmp_epoch，这里补 2D 侧
+            page_data._dr_display_epoch = this._dr_gpu_epoch || 0;
             page_data.pdf_render_css_width = css_w;
             page_data.pdf_render_dpr = target_dpr;
             page_data._render_retry_count = 0;
@@ -1232,6 +1512,7 @@ const render_methods = {
             page_data._dr_blank_strikes = 0;
             page_data._dr_blank_strike_key = null;
             page_data._dr_blank_soft_at = 0;
+            page_data._dr_blank_soft_next = 0;
         } else {
             let canvas = page_data.pdf_canvas;
             if (!canvas) return false;
@@ -1275,6 +1556,9 @@ const render_methods = {
                 ctx.drawImage(source, 0, 0);
             }
             page_data._dr_canvas_painted = true;
+            // 代次标记：成图判定（_dr_page_has_display_content）据此识别
+            // 「掉线前的旧内容」；掉线时 _dr_handle_gpu_lost 把它置 -1
+            page_data._dr_display_epoch = this._dr_gpu_epoch || 0;
             window.__vpOpenTrace?.mark?.('commit:upload', {
                 page: page_index + 1, path: '2d', bytes: src_w * src_h * 4,
                 dpr: target_dpr, placeholder: is_placeholder === true,
@@ -1300,6 +1584,7 @@ const render_methods = {
             page_data._dr_blank_strikes = 0;
             page_data._dr_blank_strike_key = null;
             page_data._dr_blank_soft_at = 0;
+            page_data._dr_blank_soft_next = 0;
 
             if (cacheable && src_w > 0) {
                 // 可见页不写位图缓存（2026-12）：同一内容的显示画布就在 DOM 里，
@@ -1395,6 +1680,25 @@ const render_methods = {
             || performance.now() < this._render_pause_until;
     },
 
+    /**
+     * 缓存类工作（L1 离场留档回读 / L2 无损编码）的暂停判据。
+     *
+     * 与渲染暂停分开：同页内的纯平移虽然要暂停渲染启动，但缓存仍可照常
+     * 工作；只有连续滑动确实跨到其它页（_dr_scroll_crossed_page 由
+     * _check_page_visibility 在活动页切换前标记）才暂停缓存，避免跨页
+     * 渲染期间再去抢 GPU 回读 / PNG 编码的预算。
+     * 缩放与 resize 的暂停语义保持原样：几何是瞬态，按中间尺寸缓存必然作废。
+     */
+    _dr_cache_paused() {
+        if (this._dr_is_zooming === true || this._dr_resize_in_progress?.() === true) return true;
+        if (this._dr_scroll_crossed_page !== true) return false;
+        // 两个判据的顺序不可调换：motion.js 的 _dr_motion_active 首行是
+        // `return this._dr_renders_paused() ||`——annotation-canvas-lazy-mutation
+        // 的变异锚点按该前缀计数，本行若以同一前缀开头会出现第二个匹配，
+        // 锚点不再唯一，变异守卫直接失效（真实发生过）。
+        return this._dr_motion_active?.() === true || this._dr_renders_paused();
+    },
+
     /** 手势帧标记：平移/惯性/滚轮每帧调用，续期静默期限并确保恢复定时器在途 */
     _dr_mark_render_gesture() {
         // 用户介入即接管：翻页动画的 duration 必须在此清掉，否则手势帧写出的
@@ -1406,6 +1710,8 @@ const render_methods = {
         // 该页的写入者（同 _prerender_for_navigation 的理由）。
         const was_moving = now < (this._render_pause_until || 0);
         if (!was_moving) {
+            // 新一轮连续运动的起点：跨页标记归零，同页平移不再暂停缓存。
+            this._dr_scroll_crossed_page = false;
             const keep_visible = new Set();
             const pages = this.page_manager?.pages_list || [];
             for (const i of this._dr_prev_visible || []) {
@@ -1443,6 +1749,8 @@ const render_methods = {
             return;
         }
         this._render_host?.set_throttled?.(false);
+        // 手势已彻底收尾：跨页暂停标记归零，后续停稳补扫与缓存恢复正常。
+        this._dr_scroll_crossed_page = false;
         // 手势已结束：运动期 hold 当场作废。恢复回调在 hold 到期前约 20ms 就跑，
         // 留着它会让空白可见页先按 0.75x 栅格化，hold 到期后升清补扫又强制全量
         // 重渲一次（同一页两次栅格化 + 两次画布 backing store 重分配）。
@@ -1877,6 +2185,14 @@ const render_methods = {
                 if (job.page_data.pdf_render_seq !== job.my_seq) {
                     // 已被更新的渲染接管：位图按归属释放，不得回贴
                     this._dr_discard_commit_job(job);
+                    continue;
+                }
+                // GPU 掉线代次守卫：快照期间发生掉线时，局部 jobs 数组不在
+                // _dr_handle_gpu_lost 的清理范围内（它只清表与 _dr_flush_jobs）。
+                // 旧代次位图既不得回贴新代次显示层，也不得按归属写进缓存
+                // （内容可能已分离/全黑）——直接释放。
+                if ((job.gpu_epoch || 0) !== (this._dr_gpu_epoch || 0)) {
+                    this._dr_drop_commit_job(job);
                     continue;
                 }
                 if (!job.is_placeholder) {

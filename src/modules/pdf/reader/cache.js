@@ -695,9 +695,13 @@ const cache_methods = {
      */
     _bitmap_l2_capture(page_index, entry) {
         if (!(this._bitmap_l2_max_bytes > 0)) return;
+        // GPU 掉线恢复期不编码：L1 位图的后备存储可能已分离（GPU 进程重启），
+        // 同步 drawImage 回读只会产出黑图或抛错；L2 里已有的 CPU 侧副本不受影响。
+        if (this._dr_gpu_lost === true) return;
         // 连续滑动/缩放期间不编码（与留档同口径）：PNG 编码是主线程 CPU，
-        // 运动帧优先给渲染。翻页动画例外（动画中主线程空闲，回翻很常见）。
-        if (this._dr_motion_active?.() === true && this._dr_flip_anim_timer == null) return;
+        // 运动帧优先给渲染。仅同页平移不暂停；跨页滑动才暂停。翻页动画虽然
+        // 主线程空闲，但编码的同步 drawImage + PNG 压缩会与动画抢同一帧预算。
+        if (this._dr_cache_paused?.() === true || this._dr_flip_anim_timer !== null) return;
         if (!entry || entry.placeholder) return;   // 0.5x 占位不值得进 L2（回贴也只是糊图）
         // 只收用户真正看过的页：从未上屏的预渲染页被驱逐后会在接近时重新预渲染，
         // 压缩副本没有消费者；而看过的页正是回翻的目标（也是淘汰时优先保住的）。
@@ -722,9 +726,6 @@ const cache_methods = {
         // 编码在途恒为 1：每份是一块整页 OffscreenCanvas（1080p ≈20MB、4K ≈78MB），
         // 无上限的话一次快滑的驱逐风暴会把十几块同时压在内存里。
         if (this._bitmap_l2_encoding >= 1) return;
-        // 连续滑动 / 翻页动画期间不编码：前者滑行中回翻概率极低；后者虽然主线程
-        // 空闲，但编码的同步 drawImage + PNG 压缩会与动画抢同一帧预算。
-        if (this._dr_renders_paused() || this._dr_flip_anim_timer !== null) return;
         if (typeof this._in_mount_window === 'function' && !this._in_mount_window(page_index)) return;
         // 同参数的副本已在 L2：不重复编码（离场与驱逐两个入口都可能到达这里）。
         {
@@ -981,6 +982,9 @@ const cache_methods = {
      */
     _archive_page_bitmap(page_index) {
         const page_data = this.page_manager.pages_list[page_index];
+        // GPU 掉线恢复期不留档：createImageBitmap 是同步 GPU 回读，掉线后
+        // 画布内容已全黑/上下文已丢失，回读只会把黑图存进 L1。
+        if (this._dr_gpu_lost === true) return;
         // 零拷贝显示生效时内容在位图画布上，2D 画布已被让出（width=0）。
         const canvas = page_data?._dr_bmp_active ? page_data._dr_bmp_canvas : page_data?.pdf_canvas;
         if (!canvas || !(canvas.width > 0) || !(canvas.height > 0)) return;
@@ -988,12 +992,14 @@ const cache_methods = {
         // 只在缓存里已有**不低于**当前密度的条目时跳过：同宽的 0.5x 占位条目
         // 不该挡住 1x 画布的留档（见 _bitmap_cache_peek 的 min_dpr）。
         if (this._bitmap_cache_peek(page_index, page_data.pdf_render_css_width, page_data.pdf_render_dpr)) return;
-        // 连续滑动期 createImageBitmap 是 GPU→CPU 同步回读，滑行中翻回概率极低，不值。
+        // 连续滑动期 createImageBitmap 是 GPU→CPU 同步回读：只有滑到其它页时
+        // 才暂停，同页内平移不暂停（节省的帧预算本该给跨页渲染，而非每次平移
+        // 都无条件停掉缓存）。跨页标记在 hidden 差集之前置位，这里能覆盖同帧。
         // 但离散翻页不在此列：翻页动画（_dr_flip_anim_timer 非空）期间主线程是空闲的，
         // 而翻回上一页是常见操作 —— 跳过留档会让它必然重新栅格化（白一下再重渲）。
-        // 用 _dr_renders_paused 而不是 _pdf_motion_dpr_active：后者还包含翻页后的
+        // 用 _dr_cache_paused 而不是 _pdf_motion_dpr_active：后者还包含翻页后的
         // 降密度保持窗口，那不是「正在连续滑动」。
-        if (this._dr_renders_paused() && this._dr_flip_anim_timer === null) return;
+        if (this._dr_cache_paused?.() === true && this._dr_flip_anim_timer === null) return;
         const css_w = page_data.pdf_render_css_width;
         const dpr = page_data.pdf_render_dpr;
         const w = canvas.width, h = canvas.height;

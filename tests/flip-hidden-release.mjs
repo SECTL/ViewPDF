@@ -100,11 +100,12 @@ const archive = extractMethod('_archive_page_bitmap', 'page_index,createImageBit
 ok('抠出 _archive_page_bitmap 方法体', !!archive);
 if (archive) {
   const fakeBm = { width: 100, height: 100 };
-  const runArchive = ({ paused, flipping, cap = 96 * 1024 * 1024, w = 100, h = 100 }) => {
+  const runArchive = ({ paused, cachePaused = paused, flipping, cap = 96 * 1024 * 1024, w = 100, h = 100 }) => {
     const puts = [];
     let calls = 0;
     const self = {
       _dr_renders_paused: () => paused,
+      _dr_cache_paused: () => cachePaused,
       _dr_flip_anim_timer: flipping ? 1 : null,
       _bitmap_cache_max_bytes: cap,
       _bitmap_cache_max_entries: 8,
@@ -128,7 +129,9 @@ if (archive) {
     return { calls, puts: puts.length };
   };
 
-  eq('连续滑动中不留档（同步回读代价）', runArchive({ paused: true, flipping: false }).calls, 0);
+  eq('跨页连续滑动中不留档（同步回读代价）', runArchive({ paused: true, flipping: false }).calls, 0);
+  eq('同页平移（渲染暂停但未跨页）照常留档',
+    runArchive({ paused: true, cachePaused: false, flipping: false }).calls, 1);
   eq('翻页动画中仍留档位图', runArchive({ paused: true, flipping: true }).calls, 1);
   eq('  且真正写入缓存', runArchive({ paused: true, flipping: true }).puts, 1);
   eq('非手势期照常留档', runArchive({ paused: false, flipping: false }).calls, 1);

@@ -499,6 +499,9 @@ await run_claim('M7', 'page-change-during-fling-fans-out', () => {
             _dr_motion_active: () => true,   // 惯性滑行
             _schedule_sidebar_thumb_prefetch() { prefetch++; },
             _schedule_annotation_save() { save++; },
+            // F3：陈旧预取窗口（停在旧页号）。运动期每次页变化都必须作废它，
+            // 否则 drain/prune 判「仍新鲜」，用户早已离开的页还在被栅格化。
+            _sidebar_prefetch_window: new Set([7]),
         };
         self._sync_page_sidebar = () => sync.call(self);
         self._update_page_indicator = () => indicator.call(self);
@@ -508,11 +511,49 @@ await run_claim('M7', 'page-change-during-fling-fans-out', () => {
             self.page_manager.current_index = p;
             self._update_page_indicator();
         }
+        const window_invalidated = self._sidebar_prefetch_window === null;
         return {
-            ok: gbcr === 0,
+            ok: gbcr === 0 && window_invalidated,
             measured: gbcr + ' getBoundingClientRect reads over ' + CHANGES +
-                ' page changes during fling (' + prefetch + ' prefetch calls, ' + save + ' save-timer arms)',
-            expected: '0 gBCR during motion (text indicator only)',
+                ' page changes during fling (' + prefetch + ' prefetch calls, ' + save +
+                ' save-timer arms, prefetch window invalidated=' + window_invalidated + ')',
+            expected: '0 gBCR during motion (text indicator only) + prefetch window invalidated per page change',
+        };
+    } finally {
+        restore_doc();
+    }
+});
+
+/* ══════════════════════════════ M7b ═════════════════════════════
+ * 停稳时的页变化同样立即作废预取窗口（F3）：idle 回调/泵重建窗口之前，
+ * 旧窗口项不得继续占着渲染队列；侧边栏同步/预取调度/保存照常各下发一次。
+ */
+await run_claim('M7b', 'page-change-when-settled-invalidates-prefetch-window', () => {
+    const indicator = compile_method(NAVIGATION, '_update_page_indicator');
+    let sync = 0, prefetch = 0, save = 0;
+    const indicator_el = { textContent: '' };
+    const restore_doc = install_globals({
+        document: {
+            getElementById: (id) => id === 'drPageIndicator' ? indicator_el : null,
+        },
+    });
+    try {
+        const self = {
+            page_manager: { current_index: 4, get_page_count: () => 10 },
+            _dr_motion_active: () => false,     // 停稳
+            _sync_page_sidebar() { sync++; },
+            _schedule_sidebar_thumb_prefetch() { prefetch++; },
+            _schedule_annotation_save() { save++; },
+            _sidebar_prefetch_window: new Set([3]),
+        };
+        self._update_page_indicator = () => indicator.call(self);
+        self._update_page_indicator();
+        const invalidated = self._sidebar_prefetch_window === null;
+        return {
+            ok: invalidated && sync === 1 && prefetch === 1 && save === 1,
+            measured: 'window_invalidated=' + invalidated + ' sync=' + sync +
+                ' prefetch=' + prefetch + ' save=' + save,
+            expected: 'window invalidated immediately; sidebar sync / prefetch schedule / save each once',
         };
     } finally {
         restore_doc();

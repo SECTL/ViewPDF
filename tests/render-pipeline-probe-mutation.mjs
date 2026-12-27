@@ -414,8 +414,26 @@ const M = [
     {
         label: '临时画布条数上限失效（大量小画布绕开字节账本）',
         file: 'src/modules/pdf/render-worker.js',
-        from: '            if (this.temp_records.size >= this.temp_max) {',
-        to: '            if (false) {',
+        // F1（2026-12 卡死事故）后 admit_temp 是两段检查：名额满先回收孤儿
+        // （reclaim_temp_orphans），回收后仍满才拒绝。变异必须同时覆盖两段：
+        // 只破坏一段时另一段照样拒绝，守卫保持绿 → 变异会被 MISSED。
+        from: `            if (this.temp_records.size >= this.temp_max) {
+                // 名额满：先回收取消渲染泄漏的孤儿（见 WORKER_TEMP_ORPHAN_MIN_AGE_MS），
+                // 回收后仍满才拒绝——否则快滑合流/抢占取消攒下的孤儿会让预渲染
+                // 车道永久拒掉一切含图页面（与主线程宿主同一根因、同一修法）。
+                this.reclaim_temp_orphans();
+            }
+            if (this.temp_records.size >= this.temp_max) {
+                this.rejected++;
+                throw _worker_memory_error('temp-count', bytes, this.total_bytes(), this.cap_bytes);
+            }`,
+        to: `            if (false) {
+                this.reclaim_temp_orphans();
+            }
+            if (false) {
+                this.rejected++;
+                throw _worker_memory_error('temp-count', bytes, this.total_bytes(), this.cap_bytes);
+            }`,
         expect: '12.16',
     },
     {

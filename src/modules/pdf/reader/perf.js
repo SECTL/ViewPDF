@@ -4,7 +4,7 @@
  * 从 document_reader.js 拆分（纯搬家，行为不变）。方法通过 install_perf()
  * 安装到 DocumentReaderManager.prototype 上，this 语义与拆分前一致。
  */
-import { PREMOUNT_NEAR_PAGES, HIGH_MEMORY_PRELOAD_MULT, RENDER_PERF_TIERS, RENDER_PERF_TIER_NAMES, EXTREME_LOW_SPEC, TEXTURE_BUDGET_CAP_BYTES } from './constants.js';
+import { PREMOUNT_NEAR_PAGES, HIGH_MEMORY_PRELOAD_MULT, RENDER_PERF_TIERS, RENDER_PERF_TIER_NAMES, EXTREME_LOW_SPEC, TEXTURE_BUDGET_CAP_BYTES, _gpu_texture_budget_auto_mb } from './constants.js';
 
 const perf_methods = {
     // ====== 页面导航 ======
@@ -43,7 +43,34 @@ const perf_methods = {
         // 在可用内存很少的机器上正是最不该做的事。
         this._extreme_low_spec = extremeLow === true;
         this._high_memory_mode = this._extreme_low_spec ? false : highMemory === true;
-        const mul = this._high_memory_mode ? HIGH_MEMORY_PRELOAD_MULT : 1;
+        let mul = this._high_memory_mode ? HIGH_MEMORY_PRELOAD_MULT : 1;
+        // F4-C（2026-12 黑屏治理·高压组合处置）：设备自动收紧生效时（核显/共享
+        // 显存/软件光栅/≤8GB 内存，或用户设置天花板低于系统默认 1GB），字节侧
+        // 已被下方聚合上限收口，但高内存 ×3 的**页窗口**（预渲染/预加载距离、
+        // 预挂载页数）仍会让低缩放深滚时几十页同时常驻——真机 config 正是
+        // highMemoryMode=true + 8GB 内存 + 32% 缩放深滚的高压组合。此类设备把
+        // 窗口倍数收到 2：保留「高内存模式更快」的语义，常驻页压力减三分之一。
+        // 无设备信息且用户未收紧（生效天花板 ≥ 系统默认）时 mul 保持 3
+        // （零回归：high-memory-mode.mjs 的放大断言全部在无设备信息下成立）。
+        // typeof 守卫与下方 auto_mb 同款：方法体被测试单独切出时 import 已剥离。
+        if (mul > 2 && typeof _gpu_texture_budget_auto_mb === 'function') {
+            try {
+                const _w = (typeof window !== 'undefined') ? window : null;
+                const user_mb = _w ? Number(_w.__gpuTextureBudgetMB) : NaN;
+                const auto_mb = _gpu_texture_budget_auto_mb({
+                    gpuName: (_w && (_w.__gpuNameHint || _w.__gpu_info)) || '',
+                    dedicatedVramMB: _w ? _w.__gpuDedicatedVramMB : undefined,
+                    totalRamMB: _w ? _w.__gpuTotalRamMB : undefined,
+                    extremeLow: this._extreme_low_spec === true,
+                });
+                const eff_mb = Math.min(
+                    (Number.isFinite(user_mb) && user_mb > 0) ? user_mb : Infinity,
+                    auto_mb);
+                if (Number.isFinite(eff_mb) && eff_mb < TEXTURE_BUDGET_CAP_BYTES / (1024 * 1024)) {
+                    mul = 2;
+                }
+            } catch (_) {}
+        }
 
         this._raster_max_dev_w = p.raster_max_dev_w;
         this._zoom_headroom = p.zoom_headroom;
@@ -128,13 +155,31 @@ const perf_methods = {
         // 聚合纹理预算硬上限：四项各自有上限，总和没有 —— 高内存 ×3 与高压 ×4
         // 叠加后可达数 GB 常驻纹理/共享内存，低端核显会被系统杀掉 GPU 进程
         // （整窗黑掉）。超过上限时按比例缩放，保持四者的相对权重。
-        // 上限来自设置 gpuTextureBudgetMB（缺省 TEXTURE_BUDGET_CAP_BYTES）。
+        // 上限来自设置 gpuTextureBudgetMB（缺省 TEXTURE_BUDGET_CAP_BYTES），
+        // 再按设备自动收紧（见 constants._gpu_texture_budget_auto_mb）：
+        // 核显/共享显存或 ≤8GB 内存的机器默认 1GB 远超其纹理吞吐能力，
+        // v0.5.0 之后这正是滑动时 GPU 进程被杀（整窗黑掉）的推手之一。
+        // 用户设置是**天花板**而非无条件许可证：生效上限取两者较小值；
+        // 无任何设备信息时 auto 为 Infinity（不收紧，零回归）。
+        // typeof 守卫：方法体被测试单独切出执行时没有该函数（import 已剥离），
+        // 裸引用会 ReferenceError，typeof 对未声明标识符恒为 'undefined'。
         {
             const fields = ['_bitmap_cache_max_bytes', '_bitmap_l2_max_bytes',
                 '_display_canvas_pool_max_bytes', '_canvas_budget_bytes'];
             let sum = 0;
             for (const f of fields) sum += this[f] || 0;
-            const cap_mb = (typeof window !== 'undefined') ? Number(window.__gpuTextureBudgetMB) : NaN;
+            const user_mb = (typeof window !== 'undefined') ? Number(window.__gpuTextureBudgetMB) : NaN;
+            const auto_mb = (typeof window !== 'undefined'
+                    && typeof _gpu_texture_budget_auto_mb === 'function')
+                ? _gpu_texture_budget_auto_mb({
+                    gpuName: window.__gpuNameHint || window.__gpu_info || '',
+                    dedicatedVramMB: window.__gpuDedicatedVramMB,
+                    totalRamMB: window.__gpuTotalRamMB,
+                    extremeLow: this._extreme_low_spec === true,
+                })
+                : Infinity;
+            let cap_mb = (Number.isFinite(user_mb) && user_mb > 0) ? user_mb : Infinity;
+            if (Number.isFinite(auto_mb) && auto_mb > 0) cap_mb = Math.min(cap_mb, auto_mb);
             const cap = (Number.isFinite(cap_mb) && cap_mb > 0)
                 ? cap_mb * 1024 * 1024 : TEXTURE_BUDGET_CAP_BYTES;
             if (sum > cap) {
@@ -271,7 +316,14 @@ const perf_methods = {
 
     // ====== 纹理压力守卫（90% 清理 / 100% 关缓存） ======
 
-    /** 当前纹理占用：四项预算的实际使用量（瓦片按已挂载页 estimate 求和）。 */
+    /**
+     * 当前纹理占用：四项预算的实际使用量（瓦片按已挂载页 estimate 求和），
+     * 另加两类「不在四项预算里、但同样常驻」的占用：
+     *  - 活跃整页显示画布（2D 与零拷贝位图画布）：快滑时隐藏页的画布要等
+     *    回收队列排空才归还，压力守卫看不到它们就会在高位「以为很空闲」；
+     *  - 挂起提交/回贴快照持有的位图：手势期它们集中滞留，正是峰值本身。
+     * 集合/方法缺失（局部测试）时按 0 计，逐项零回归。
+     */
     _texture_pressure_usage() {
         let tiles = 0;
         for (const i of this._pages_with_tiles || []) {
@@ -280,10 +332,26 @@ const perf_methods = {
                 tiles += tr.estimate_bytes() || 0;
             }
         }
+        let display = 0;
+        const pages = this.page_manager?.pages_list;
+        for (const i of this._live_canvas_pages || []) {
+            const pd = pages?.[i];
+            if (!pd) continue;
+            const c = pd.pdf_canvas;
+            if (c && c.width > 0 && c.height > 0) display += c.width * c.height * 4;
+            const b = pd._dr_bmp_canvas;
+            if (pd._dr_bmp_active === true && b && b.width > 0 && b.height > 0) {
+                display += b.width * b.height * 4;
+            }
+        }
+        const deferred = typeof this._dr_deferred_commit_bytes === 'function'
+            ? (this._dr_deferred_commit_bytes() || 0) : 0;
         return (this._bitmap_cache_bytes || 0)
             + (this._bitmap_l2_bytes || 0)
             + (this._display_canvas_pool_bytes || 0)
-            + tiles;
+            + tiles
+            + display
+            + deferred;
     },
 
     /**

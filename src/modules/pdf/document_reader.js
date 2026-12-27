@@ -59,6 +59,15 @@ class DocumentReaderManager {
         // 渲染失败自愈：连败计数与自动重载互斥标志
         this._render_fail_streak = 0;
         this._reloading_doc = false;
+        // 文档重载退避（2026-12 卡死事故 F2）：重载**不限次数、只限节奏**。
+        // 持久性失败（GPU 表面死亡/账本饿死）时旧实现是「连败≥4 → 立即整份
+        // 重载 → 重载后可见页仍失败 → 连败再爬升 → 再重载」的秒级紧环，
+        // 每轮都是完整的 PDF 重导入 + 全屏强刷，8GB 机器数分钟内卡死。
+        // 现在：首次重载立即，失败依旧则 4s→8s→…→120s 封顶逐次推迟；
+        // 任何一次渲染成功（_note_render_success）立即清零退避——自愈尝试
+        // 永久保留，紧环被消灭。open/close 会话边界同样清零。
+        this._doc_reload_last_at = 0;
+        this._doc_reload_backoff_ms = 0;
         this._toast_timer = null;
 
         this.last_x = 0;
@@ -115,6 +124,10 @@ class DocumentReaderManager {
         // 「下一页」的预渲染被门控挡下，翻页后出现短暂空白。
         // 代价是各输入源漏一处就少一处续期，但漏的方向是「提前放行」而非「误挡」。
         this._dr_mount_block_until = 0;
+        // 连续移动是否已经跨到其它页：缓存类工作（L1 留档回读 / L2 编码）
+        // 只在滑动跨页时暂停，同页内平移不暂停（见 _dr_cache_paused）。
+        // 由 _check_page_visibility 在活动页变化前标记，手势起点/收尾复位。
+        this._dr_scroll_crossed_page = false;
         // 批注画布懒加载：连续运动期被闸门挂起（保持未初始化、不落 deferred 标记）
         // 的页。收尾扫描只遍历这个集合（通常为空）把它们解析掉，而不是每帧遍历
         // 全部可见页；离场时移除，回视由 _on_page_visible 重新登记。
@@ -452,6 +465,17 @@ class DocumentReaderManager {
         this._dr_tile_init_queue = new Set();
         this._dr_tile_init_draining = false;
 
+        // ====== GPU 掉线检测与自愈（v0.5.0 后滑动黑屏的根治点） ======
+        // 故障形态：滑动时 GPU/显存峰值导致 GPU 进程崩溃或驱动重置 → 合成
+        // 表面丢失 → 整窗短暂消失；GPU 进程重启后界面恢复，但已存在的 canvas
+        // 与 L1 ImageBitmap 后备存储未重建 → 画布保持全黑。
+        // _dr_gpu_epoch 是代次：每次掉线 +1，旧代次的渲染结果/挂起提交/画布
+        // 内容在提交与成图判定的每个入口被整体作废（见 render.js 的
+        // _dr_handle_gpu_lost / _dr_recover_gpu_epoch）。
+        this._dr_gpu_epoch = 0;
+        this._dr_gpu_lost = false;       // 掉线恢复期：渲染/预渲染/留档全部暂停
+        this._dr_gpu_watch = null;       // { canvas, gl, timer, on_lost, on_restored }
+
         // 阅读器内加载层（打开/切标签时显示，首屏 DOM 真正渲染完成才隐藏）
         this._reader_loading_el = null;
         this._pending_first_render = false;
@@ -619,6 +643,11 @@ class DocumentReaderManager {
             }
             this._active_folder = folder;
             this.folder_index = folder_index;
+
+            // GPU 掉线探针：整个打开/阅读期间常驻（1×1 WebGL，监听
+            // webglcontextlost/restored + isContextLost 轮询兜底）。
+            // close() 成对拆除；掉线后的统一恢复入口见 render.js。
+            this._dr_setup_gpu_watch();
 
             // 渲染线程预热（阶段 A2）：把 worker 创建 + 文档投递/解析提前到 open 起点，
             // 与主线程 DOM 构建、面板动画、首屏解析并行。此后首帧 _render_pdf_page_direct
@@ -806,6 +835,9 @@ class DocumentReaderManager {
         // 新文档新会话：清空上一份文档遗留的远跳确认与渲染连败状态
         this._pending_far_target = -1;
         this._render_fail_streak = 0;
+        // 重载退避同属会话状态：新文档从「首次重载立即」起步
+        this._doc_reload_last_at = 0;
+        this._doc_reload_backoff_ms = 0;
 
         // LRU 记录 + 按需卸载最久未使用的后台文档（控制多标签常驻内存）
         folder._last_used = Date.now();
@@ -1331,6 +1363,11 @@ class DocumentReaderManager {
         // 继续写 transform 或钳制位置（详见 _dr_abort_gesture 注释）。
         this._dr_abort_gesture();
 
+        // GPU 掉线探针拆除（open 成对）：轮询定时器与 webgl 事件监听都不留，
+        // 掉线标志复位——下一次打开重新检测（代次 _dr_gpu_epoch 保持单调，
+        // 旧代次的内容标记在新文档里本就无效）。
+        this._dr_teardown_gpu_watch();
+
         if (this._wheel_raf_id !== null) {
             cancelAnimationFrame(this._wheel_raf_id);
             this._wheel_raf_id = null;
@@ -1367,6 +1404,7 @@ class DocumentReaderManager {
         this._dr_motion_dpr_until = 0;
         this._dr_moving_frames = 0;
         this._render_pause_until = 0;
+        this._dr_scroll_crossed_page = false;
         for (const job of this._deferred_commits.values()) {
             this._dr_discard_commit_job(job);
         }

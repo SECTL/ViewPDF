@@ -278,10 +278,16 @@ console.log('\n=== 2. 准入条件 ===');
     await flush();
     eq('0.5x 占位图不进 L2', r._page_bitmap_l2.has(5), false);
 
-    r._render_pause_until = NOW + 1000;   // 手势期
+    r._render_pause_until = NOW + 1000;   // 同页平移的手势期
     r._bitmap_l2_capture(6, entry(6));
     await flush();
-    eq('手势期不编码', r._page_bitmap_l2.has(6), false);
+    eq('同页平移仍编码（滑动未跨页）', r._page_bitmap_l2.has(6), true);
+
+    r._dr_scroll_crossed_page = true;     // 连续滑动跨到其它页
+    r._bitmap_l2_capture(7, entry(7));
+    await flush();
+    eq('跨页滑动期不编码', r._page_bitmap_l2.has(7), false);
+    r._dr_scroll_crossed_page = false;
     r._render_pause_until = 0;
 
     r._dr_flip_anim_timer = 1;   // 翻页动画中

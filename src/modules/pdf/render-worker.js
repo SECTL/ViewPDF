@@ -43,6 +43,11 @@ const WORKER_CANVAS_BUDGET_BYTES = 1024 * 1024 * 1024;
 // pdf.js 同时持有的临时画布条数上限：字节账本管不住大量 1×1 小画布
 // （每块还有对象与 2D context 的固定开销），条数必须单独封顶。
 const WORKER_TEMP_CANVAS_MAX = 32;
+// 孤儿临时画布的最小存活时长（与主线程宿主 render-main-host.js 同口径）：
+// 取消渲染掐断 pdf.js 算子流后，已 create 未 destroy 的记录成为永久孤儿；
+// 活任务的画布毫秒级即用即毁，reset 复用会刷新 born_at，超过该时长未动的
+// 记录在名额满时可安全回收。
+const WORKER_TEMP_ORPHAN_MIN_AGE_MS = 5000;
 
 // 已解析页对象（page_cache / measure_page_cache）的字节预算。
 // 一个 PDFPageProxy 持有 operator list、字体、图像等，大小无法精确测量，故用
@@ -143,6 +148,8 @@ function _create_worker_memory() {
         peak_bytes: 0,
         peak_total_bytes: 0,
         rejected: 0,
+        // 孤儿临时画布累计回收条数（诊断/取证用，不参与预算判定）
+        temp_reclaims: 0,
         _parsed_caches: null,
         get temp_count() { return this.temp_records.size; },
 
@@ -334,17 +341,43 @@ function _create_worker_memory() {
             this.check_size(width, height);
             const bytes = (Number(width) | 0) * (Number(height) | 0) * 4;
             if (this.temp_records.size >= this.temp_max) {
+                // 名额满：先回收取消渲染泄漏的孤儿（见 WORKER_TEMP_ORPHAN_MIN_AGE_MS），
+                // 回收后仍满才拒绝——否则快滑合流/抢占取消攒下的孤儿会让预渲染
+                // 车道永久拒掉一切含图页面（与主线程宿主同一根因、同一修法）。
+                this.reclaim_temp_orphans();
+            }
+            if (this.temp_records.size >= this.temp_max) {
                 this.rejected++;
                 throw _worker_memory_error('temp-count', bytes, this.total_bytes(), this.cap_bytes);
             }
             this.reserve('temp', bytes);
-            const record = { canvas: null, bytes };
+            const record = { canvas: null, bytes, born_at: performance.now() };
             this.temp_records.add(record);
             return record;
+        },
+        /** 回收老化孤儿记录：画布归零 + 扣账 + 出表。返回回收条数。 */
+        reclaim_temp_orphans() {
+            const now = performance.now();
+            let reclaimed = 0;
+            for (const record of [...this.temp_records]) {
+                if (now - (record.born_at || 0) < WORKER_TEMP_ORPHAN_MIN_AGE_MS) continue;
+                this.temp_records.delete(record);
+                try {
+                    if (record.canvas) { record.canvas.width = 0; record.canvas.height = 0; }
+                } catch (_) {}
+                this.release('temp', record.bytes);
+                record.bytes = 0;
+                record.canvas = null;
+                reclaimed++;
+            }
+            if (reclaimed) this.temp_reclaims += reclaimed;
+            return reclaimed;
         },
         resize_temp(record, new_bytes) {
             const next = Math.max(0, new_bytes | 0);
             if (!record) return;
+            // reset 复用 = 活动信号：刷新出生时刻，孤儿回收不误伤活画布。
+            record.born_at = performance.now();
             if (!this.temp_records.has(record)) {
                 // 文档关闭后残留的画布又被 reset 复用：按新分配重新入账，
                 // 绝不静默漏记（漏记 = 账本低于真实占用，上限形同虚设）。

@@ -324,6 +324,64 @@ export const RENDER_PERF_TIER_NAMES = ['low', 'balanced', 'high'];
 export const TEXTURE_BUDGET_CAP_BYTES = 1024 * 1024 * 1024;
 
 /**
+ * 聚合纹理预算的**系统安全上限**（MB）。
+ *
+ * 设备自动收紧（见 _gpu_texture_budget_auto_mb）后的生效天花板永不超过它，
+ * 与 TEXTURE_BUDGET_CAP_BYTES 同值、独立成常量：前端按 MB 计算，Rust 默认值
+ * 与设置项也按 MB，两处口径必须一眼可对照。
+ */
+export const TEXTURE_BUDGET_SYSTEM_CAP_MB = 1024;
+
+/**
+ * 按设备自动收紧聚合纹理预算上限（MB，纯函数，便于单测）。
+ *
+ * 为什么需要它：默认 1GB 上限是按「独显 + 大内存」给的许可证，但 v0.5.0 之后
+ * 全文预取 / 预渲染队列 / 零拷贝显示把常驻纹理推高，核显（共享系统内存）机器
+ * 在快速滑动时 GPU 进程被系统杀掉 —— 整窗消失、随后恢复但画布全黑（v0.5.0 后
+ * 的典型故障形态）。v0.5.0 当时的同类预算合计约 0.2GB 且无黑屏，故核显/低内存
+ * 设备的默认上限收紧到 256MB 量级。
+ *
+ * 判定输入（全部可选，缺失即按「未知」处理）：
+ *  - gpuName：WebGL renderer 串或 Win32_VideoController 名称；
+ *  - dedicatedVramMB：独显显存（核显的 AdapterRAM 是无效小值，不可信，
+ *    故只在判定为独显后才消费它）；
+ *  - totalRamMB：系统内存；
+ *  - extremeLow：极低配置模式（再压到 128MB）。
+ *
+ * 规则：
+ *  - 软件光栅（swiftshader/llvmpipe）：128MB；
+ *  - 核显/共享显存/未知 GPU：256MB（v0.5.0 量级）；
+ *  - 独显：按显存比例（÷4，夹在 256–1024），无显存信息保守 512MB；
+ *  - 内存 ≤ 8GB：一律再夹到 ≤ 256MB；
+ *  - 极低配置：≤ 128MB；
+ *  - 最终永不超过 TEXTURE_BUDGET_SYSTEM_CAP_MB。
+ *
+ * 完全没有设备信息时返回 Infinity（不收紧）：无法判型的机器保持既有行为，
+ * 由 apply_perf_tier 的聚合缩放在真正超限时兜底（零回归）。
+ */
+export function _gpu_texture_budget_auto_mb(info = {}) {
+    const raw = String(info.gpuName || '');
+    // 探测失败的占位串（"(WebGL 不可用)" / "(探测失败)"）不是 GPU 名称
+    const name = (/WebGL|探测失败/i.test(raw) && !/ANGLE/i.test(raw)) ? '' : raw;
+    const vramMB = Math.max(0, Number(info.dedicatedVramMB) || 0);
+    const ramMB = Math.max(0, Number(info.totalRamMB) || 0);
+    if (!name && !(vramMB > 0) && !(ramMB > 0)) return Infinity;
+    let mb;
+    if (/swiftshader|llvmpipe|software|basic render/i.test(name)) {
+        mb = 128;
+    } else if (!name || /intel|uhd|iris|hd graphics|radeon.*graphics|vega|apple|adreno|mali|powervr|virtual|vmware|hyper-v|basic/i.test(name)) {
+        // 核显 / 共享显存 / 未知：纹理就在系统内存里，与栅格化抢同一条总线
+        mb = 256;
+    } else {
+        // 独显：按显存比例给（÷4），无显存信息保守 512
+        mb = vramMB > 0 ? Math.max(256, Math.min(1024, Math.round(vramMB / 4))) : 512;
+    }
+    if (ramMB > 0 && ramMB <= 8 * 1024) mb = Math.min(mb, 256);
+    if (info.extremeLow === true) mb = Math.min(mb, 128);
+    return Math.min(mb, TEXTURE_BUDGET_SYSTEM_CAP_MB);
+}
+
+/**
  * ===== 极低配置模式（settings.extremeLowSpecMode）=====
  *
  * 独立的覆盖层，**不是第四个档位**：RENDER_PERF_TIERS 仍是三档

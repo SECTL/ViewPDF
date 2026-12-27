@@ -104,7 +104,9 @@ const MUTATIONS = [
     /参数集与 low 完全一致|漏掉/],
   ['init.js 不再回放档位（启动丢失配置）',
     F.init,
-    (t) => t.replace(/window\.documentReaderManager\?\.\s*apply_perf_tier\?\.\([\s\S]{0,120}?\);/, '/* 去掉启动回放 */'),
+    // init.js 的回放收口在唯一调用点 reapply_perf_tier（箭头函数体）：替换成
+    // void 0 保持语法合法，且文件里不再出现 apply_perf_tier?.( 调用文本
+    (t) => t.replace(/window\.documentReaderManager\?\.\s*apply_perf_tier\?\.\([\s\S]{0,120}?\);/, 'void 0;'),
     /只被 init\.js 与 main\.js 调用/],
   ['设置面板里也直接调 apply_perf_tier（改档会执行两遍）',
     F.settings,

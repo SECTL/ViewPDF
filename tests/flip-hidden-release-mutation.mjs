@@ -40,13 +40,13 @@ const MUTATIONS = [
     expect: '翻页动画中仍留档位图',
     // 带上一行注释定位到 _archive_page_bitmap：同样的条件在 _bitmap_l2_capture
     // 里也有一份（编码前的运动期门控），裸条件会命中两处。
-    from: '// 降密度保持窗口，那不是「正在连续滑动」。\n        if (this._dr_renders_paused() && this._dr_flip_anim_timer === null) return;',
-    to: '// 降密度保持窗口，那不是「正在连续滑动」。\n        if (this._dr_renders_paused()) return;',
+    from: '// 降密度保持窗口，那不是「正在连续滑动」。\n        if (this._dr_cache_paused?.() === true && this._dr_flip_anim_timer === null) return;',
+    to: '// 降密度保持窗口，那不是「正在连续滑动」。\n        if (this._dr_cache_paused?.() === true) return;',
   },
   {
-    label: '运动期也做同步回读留档（滑行卡顿）',
-    expect: '连续滑动中不留档（同步回读代价）',
-    from: '// 降密度保持窗口，那不是「正在连续滑动」。\n        if (this._dr_renders_paused() && this._dr_flip_anim_timer === null) return;',
+    label: '跨页滑动期也做同步回读留档（滑行卡顿）',
+    expect: '跨页连续滑动中不留档（同步回读代价）',
+    from: '// 降密度保持窗口，那不是「正在连续滑动」。\n        if (this._dr_cache_paused?.() === true && this._dr_flip_anim_timer === null) return;',
     to: '// 降密度保持窗口，那不是「正在连续滑动」。\n        if (false) return;',
   },
   {

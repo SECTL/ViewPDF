@@ -48,6 +48,25 @@ function _memory_error(w, h, need, budget) {
     return err;
 }
 
+// 临时画布**数量**上限的专属报错：旧实现复用字节预算文案，真机日志里出现过
+// 「1x1 needs 4, budget 939524096」——4 字节的 1×1 画布被 896MiB 预算拒绝，
+// 误导排查方向（真实原因是 32 个名额被取消渲染泄漏的孤儿画布占满）。
+// kind 对齐渲染 worker 侧的既有约定（render-worker.js 的 'temp-count' 子型）。
+function _temp_count_error(w, h, need, size, max) {
+    const err = new Error(`main temp canvas count limit: ${size}/${max} alive ` +
+        `(request ${w}x${h} needs ${need}B; orphan reclaim found none)`);
+    err.code = 'worker-memory';
+    err.memory = true;
+    err.temp_count = true;
+    err.retryable = true;
+    return err;
+}
+
+// 孤儿判定的最小存活时长：活任务的 create→destroy 在同一算子段内同步完成
+// （毫秒级），存活超过 5 秒的临时画布记录几乎必然是取消/失败掐断算子流后
+// 永远等不到 destroy 的孤儿。reset 复用会刷新 born_at（活动即非孤儿）。
+const TEMP_ORPHAN_MIN_AGE_MS = 5000;
+
 function _classify_render_error(err) {
     const cancelled = err?.name === 'RenderingCancelledException';
     const tooLarge = err?.code === 'worker-too-large' || err?.too_large === true;
@@ -61,7 +80,8 @@ function _classify_render_error(err) {
     const out = new Error(String((err && err.message) || err));
     out.name = cancelled ? 'RenderingCancelledException' : 'WorkerRenderError';
     out.kind = cancelled ? 'cancelled' : tooLarge ? 'tooLarge'
-        : memory ? 'memory' : gpu ? 'gpu' : parse ? 'parse' : 'other';
+        : memory ? (err?.temp_count === true ? 'temp-count' : 'memory')
+            : gpu ? 'gpu' : parse ? 'parse' : 'other';
     out.code = err?.code || (cancelled ? null : 'worker-' + out.kind);
     out.memory = memory;
     out.too_large = tooLarge;
@@ -119,6 +139,9 @@ export class MainThreadRenderHost {
         // 计入同一本 canvas 账本，超预算/超数量结构拒绝而不是无上限分配。
         this._temp_records = new Map();
         this._temp_max = Math.max(1, Number(this._memory_budget?.temp_canvas_max) || 32);
+        // 孤儿回收计量（取证快照与诊断日志用）：累计回收条数 + 最近回收时刻
+        this._temp_reclaims = 0;
+        this._temp_last_reclaim_at = 0;
         this._wrapped_factory = null;
         this._ocg_config = null;
         this._ocg_doc = null;
@@ -305,14 +328,48 @@ export class MainThreadRenderHost {
         const width = Number(w) | 0, height = Number(h) | 0;
         const bytes = width * height * 4;
         if (this._temp_records.size >= this._temp_max) {
-            throw _memory_error(width, height, bytes, this._canvas_budget_bytes);
+            // 名额满：先回收孤儿再判拒绝。取消渲染会掐断 pdf.js 算子流，
+            // 已 create 未 destroy 的临时画布成为永久孤儿——快滑合流、抢占、
+            // 预渲染取消每天都在产生孤儿，账本只增不减，满名额后所有含图
+            // 渲染一律被拒（真机卡死事故的账本侧根因）。
+            this._reclaim_temp_orphans();
+        }
+        if (this._temp_records.size >= this._temp_max) {
+            throw _temp_count_error(width, height, bytes, this._temp_records.size, this._temp_max);
         }
         if (this._canvas_budget_bytes > 0 &&
             this._canvas_bytes + bytes > this._canvas_budget_bytes) {
             throw _memory_error(width, height, bytes, this._canvas_budget_bytes);
         }
         this._canvas_bytes += bytes;
-        return { bytes, canvas: null };
+        return { bytes, canvas: null, born_at: performance.now() };
+    }
+
+    /**
+     * 回收孤儿临时画布记录（存活超过 TEMP_ORPHAN_MIN_AGE_MS 且未被 destroy）。
+     * 只做画布归零 + 扣账 + 出表，不触碰任何在途任务：判据只有「太老」，
+     * 活任务的画布毫秒级即用即毁，reset 复用还会刷新 born_at。
+     * 误伤的唯一场景是合法占用超 5 秒的极端网格渐变页——代价是那次渲染
+     * 失败一次、走有界重试；远好于账本饿死导致全部含图渲染被拒。
+     * @returns {number} 回收条数
+     */
+    _reclaim_temp_orphans() {
+        const now = performance.now();
+        let reclaimed = 0;
+        for (const [entry, rec] of [...this._temp_records]) {
+            if (now - (rec.born_at || 0) < TEMP_ORPHAN_MIN_AGE_MS) continue;
+            this._temp_records.delete(entry);
+            try {
+                if (rec.canvas) { rec.canvas.width = 0; rec.canvas.height = 0; }
+            } catch (_) {}
+            this._release_temp(rec);
+            reclaimed++;
+        }
+        if (reclaimed) {
+            this._temp_reclaims += reclaimed;
+            this._temp_last_reclaim_at = now;
+        }
+        return reclaimed;
     }
 
     _release_temp(rec) {
@@ -326,6 +383,9 @@ export class MainThreadRenderHost {
 
     _resize_temp(rec, w, h) {
         const next = (Number(w) | 0) * (Number(h) | 0) * 4;
+        // reset 复用 = 活动信号：刷新出生时刻，活任务反复 reset 的画布不会被
+        // 孤儿回收误伤（回收判据只看「多久没动静」）。
+        rec.born_at = performance.now();
         if (next > rec.bytes) {
             const add = next - rec.bytes;
             if (this._canvas_budget_bytes > 0 &&
@@ -457,6 +517,10 @@ export class MainThreadRenderHost {
         old.cancelled = true;
         old.settled = true;
         try { old.task?.cancel?.(); } catch (_) {}
+        // 取消掐断算子流：被掐断段创建的临时画布记录永远等不到 destroy。
+        // 这里顺手回收已老化的孤儿（刚创建的孤儿要等满 5 秒才够龄，由后续
+        // 取消或 _admit_temp 的名额满路径收口）——账本在每个老化周期收敛。
+        this._reclaim_temp_orphans();
         try { old.reject(_cancelled_error()); } catch (_) {}
         if (drain) this._drain();
     }

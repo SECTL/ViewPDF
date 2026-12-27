@@ -888,6 +888,7 @@ const motion_methods = {
         this.is_drawing = false;
         this._dr_gesture_vx = 0;
         this._dr_gesture_vy = 0;
+        this._dr_scroll_crossed_page = false;
 
         // overscroll 回弹的 250ms 落点定时器（input.js 的 onPinchCompleted 武装）。
         // 它没有视图门控时会在切标签后对新 wrapper 摘 smooth-transform、并在关闭后

@@ -204,10 +204,22 @@ const navigation_methods = {
         // （_check_page_visibility）看到本标志时统一收敛一次。
         if (this._dr_motion_active?.() === true) {
             this._dr_sidebar_follow_deferred = true;
+            // 预取窗口立即作废（F3，2026-12 卡死事故）：运动期活动页每 33ms 就
+            // 可能变一次，而预取泵全程被「正文渲染在忙」让路（窗口不更新）。
+            // 窗口若停在旧页，排队的预取项会被判「仍新鲜」而继续栅格化用户
+            // 早已离开的页（真机：深滚离开 168 页后，168 的缩略图仍在渲染并
+            // 撞上已满的临时画布账本）。作废后 drain/prune 随即摘掉旧窗口项；
+            // 落点后的泵重建新窗口。
+            this._sidebar_prefetch_window = null;
             // 阅读位置保存不能省：它只写一个防抖定时器，不读布局。
             this._schedule_annotation_save();
             return;
         }
+        // 预取窗口立即作废（F3）：与运动分支同理——idle 回调/泵真正重建窗口
+        // 之前，旧窗口项不得继续占着渲染队列。放在 _sync_page_sidebar 之前：
+        // sidebar-page-follow-mutation 的锚点钉住「sync + 预取调度 + 注释」
+        // 连续块，插进块内会让锚点失配。
+        this._sidebar_prefetch_window = null;
         // 侧边栏没有自己的翻页通道：所有当前页变化（滚动/滚轮/键盘/翻页/
         // 跳转/撤销/标签恢复）都汇到这里，跟随逻辑挂此处即可全覆盖。
         this._sync_page_sidebar();

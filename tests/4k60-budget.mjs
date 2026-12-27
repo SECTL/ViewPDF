@@ -443,7 +443,8 @@ line('B11', '缩略图车道上传（1x，单飞）', THUMB_BYTES / THUMB_INTERV
 
 // 3.11 L2 编码在连续运动期间必须被门控为 0（编码读整页 + 写压缩副本）。
 const l2_body = extract_reader_method('_bitmap_l2_capture', ROOT);
-check('B12 连续运动 / 翻页动画期间不做 L2 编码（源码门控存在）',
+check('B12 跨页滑动 / 翻页动画期间不做 L2 编码（源码门控存在）',
+    /_dr_cache_paused\?\.\(\)/.test(strip_comments(l2_body)) ||
     /_dr_renders_paused\(\)/.test(strip_comments(l2_body)) ||
     /_dr_is_zooming/.test(strip_comments(l2_body)));
 

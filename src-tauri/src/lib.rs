@@ -1560,6 +1560,115 @@ fn config_lock() -> std::sync::MutexGuard<'static, ()> {
     CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// ==================== WebView2 进程故障监控（P1 兜底） ====================
+//
+// 背景（v0.5.0 后滑动黑屏）：GPU 进程崩溃/驱动重置时 WebView2 会发
+// ProcessFailed 事件。GPU 退出优先交前端 JS 自愈（阅读器的 WebGL 探针 +
+// _dr_gpu_epoch 重建，见 src/modules/pdf/reader/render.js）；渲染进程退出/
+// 无响应时前端自身已死，JS 自愈无从执行，由这里直接 reload 兜底。
+// 所有事件都记日志（版本/GPU/时间见设备信息与日志系统）并 emit 给前端。
+
+/// GPU 进程退出累计次数（连续失败升级 reload 的判据）
+#[cfg(windows)]
+static GPU_PROCESS_EXIT_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 最近一次自动 reload 的时刻（毫秒）：渲染进程连崩时节流 reload 风暴
+#[cfg(windows)]
+static LAST_WEBVIEW_RELOAD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 调度一次自动 WebView reload（10 秒节流）。COM 回调跑在 WebView2 消息循环
+/// 线程上，直接在里面 eval 有风险：延迟 500ms 经 app handle 在独立线程执行。
+#[cfg(windows)]
+fn schedule_webview_reload(app: tauri::AppHandle, reason: &str) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST_WEBVIEW_RELOAD_MS.load(Ordering::SeqCst);
+    if last > 0 && now.saturating_sub(last) < 10_000 {
+        log::warn!("WebView2 自动 reload 被节流（{}）：距上次 reload 不足 10 秒", reason);
+        return;
+    }
+    LAST_WEBVIEW_RELOAD_MS.store(now, Ordering::SeqCst);
+    log::warn!("WebView2 自动 reload（{}）：距上次 reload {} ms",
+        reason, now.saturating_sub(last));
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.eval("location.reload()");
+        }
+    });
+}
+
+/// 为主窗口安装 WebView2 ProcessFailed 监控（setup 时调用一次）。
+/// 注册失败只记日志：监控是纯兜底，不得让主窗口启动失败。
+#[cfg(windows)]
+fn install_webview2_process_watch(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND;
+    use webview2_com::ProcessFailedEventHandler;
+
+    let app_handle = app.clone();
+    if let Err(e) = window.with_webview(move |platform| {
+        let controller = platform.controller();
+        let webview = match unsafe { controller.CoreWebView2() } {
+            Ok(w) => w,
+            Err(e) => {
+                log::warn!("WebView2 ProcessFailed 监控注册失败（CoreWebView2）: {}", e);
+                return;
+            }
+        };
+        let mut token: i64 = 0;
+        let app_for_handler = app_handle.clone();
+        let handler = ProcessFailedEventHandler::create(Box::new(
+            move |_webview, args| {
+                let Some(args) = args else { return Ok(()) };
+                // 绑定生成器保留 COM 原始风格：kind 是出参（*mut 写入），返回 HRESULT
+                let mut kind_out = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                if let Err(e) = unsafe { args.ProcessFailedKind(&mut kind_out) } {
+                    log::warn!("WebView2 ProcessFailed：读取 kind 失败: {}", e);
+                    return Ok(());
+                }
+                // kind 值对照 WebView2 SDK 的 COREWEBVIEW2_PROCESS_FAILED_KIND
+                let (kind_name, is_gpu, is_render) = match kind_out.0 {
+                    0 => ("BrowserProcessExited", false, false),
+                    1 => ("RenderProcessExited", false, true),
+                    2 => ("RenderProcessUnresponsive", false, true),
+                    3 => ("FrameRenderProcessExited", false, true),
+                    6 => ("GpuProcessExited", true, false),
+                    _ => ("Unknown", false, false),
+                };
+                log::warn!("WebView2 进程故障: {} (kind={})", kind_name, kind_out.0);
+                // 上报前端：阅读器的 GPU 自愈与诊断探针可据此联动
+                let _ = app_for_handler.emit(
+                    "webview2-process-failed",
+                    serde_json::json!({ "kind": kind_out.0, "name": kind_name }),
+                );
+                if is_gpu {
+                    // GPU 进程退出：先交前端 JS 自愈（探针每 1.5s 重试重建），
+                    // 连续 3 次才升级 reload——单次通常前端能自愈
+                    let n = GPU_PROCESS_EXIT_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+                    log::warn!("WebView2 GPU 进程退出累计: {}", n);
+                    if n >= 3 {
+                        schedule_webview_reload(app_for_handler.clone(), "gpu-process-exited-x3");
+                    }
+                } else if is_render {
+                    // 渲染进程退出/无响应：前端已无响应，JS 自愈无从执行，
+                    // 直接 reload 兜底（10 秒节流防连崩风暴）
+                    schedule_webview_reload(app_for_handler.clone(), kind_name);
+                }
+                Ok(())
+            },
+        ));
+        if let Err(e) = unsafe { webview.add_ProcessFailed(&handler, &mut token) } {
+            log::warn!("WebView2 ProcessFailed 监控注册失败（add_ProcessFailed）: {}", e);
+        } else {
+            log::info!("WebView2 ProcessFailed 监控已挂载（GPU 退出→前端自愈优先/连续 3 次升级 reload；渲染进程退出→直接 reload）");
+        }
+    }) {
+        log::warn!("WebView2 ProcessFailed 监控安装失败: {}", e);
+    }
+}
+
 // ==================== 设置窗口 ====================
 
 /// Tauri IPC 命令：切换窗口最大化/还原状态
@@ -3524,6 +3633,30 @@ async fn device_detect_all(app: tauri::AppHandle) -> Result<DeviceInfo, String> 
     Ok(device_info)
 }
 
+/// Tauri IPC 命令：读取 OOBE 缓存的设备 GPU 信息（device.json），供前端
+/// 按设备自动收紧聚合纹理预算上限（见 src/modules/pdf/reader/constants.js 的
+/// _gpu_texture_budget_auto_mb）。
+///
+/// 只读缓存文件、不跑 PowerShell 检测（device_collect_info 冷启动每个 WMI
+/// 查询 300ms–1s+，那是 OOBE 的一次性成本）：device.json 不存在（非 OOBE
+/// 路径/检测未跑过）时返回 None，前端保持既有上限（零回归）。
+#[tauri::command]
+async fn device_gpu_budget_hint(app: tauri::AppHandle) -> Option<serde_json::Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = AppPaths::new(&app).ok()?;
+        let text = std::fs::read_to_string(&paths.device_path).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        Some(serde_json::json!({
+            "gpu_name": v.get("gpu_name").and_then(|x| x.as_str()).unwrap_or(""),
+            "gpu_dedicated_memory_mb": v.get("gpu_dedicated_memory_mb").and_then(|x| x.as_u64()).unwrap_or(0),
+            "total_ram_mb": v.get("total_ram_mb").and_then(|x| x.as_u64()).unwrap_or(0),
+        }))
+    })
+    .await
+    .ok()
+    .and_then(|r| r)
+}
+
 /// Tauri IPC 命令：读取或生成本机设备 UUID，持久化到 identity.json
 /// 确保设备重置（清空 localStorage / 重装）后 UUID 不变
 #[tauri::command]
@@ -4869,7 +5002,12 @@ pub fn app_init_run() {
             };
             
             let _ = window.set_decorations(false);
-            
+
+            // WebView2 进程故障监控（P1 兜底）：GPU 进程退出优先交前端 JS 自愈、
+            // 连续失败升级 reload；渲染进程退出/无响应直接 reload。注册失败只记日志。
+            #[cfg(windows)]
+            install_webview2_process_watch(app.handle(), &window);
+
             let config_dir = match app.path().app_config_dir() {
                 Ok(d) => d,
                 Err(e) => {
@@ -5088,6 +5226,7 @@ pub fn app_init_run() {
             office_convert_docx_to_pdf_path,
             filetype_set_icons,
             device_detect_all,
+            device_gpu_budget_hint,
             get_device_uuid,
             telemetry_http_post,
             telemetry_http_get,

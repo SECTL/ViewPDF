@@ -129,7 +129,7 @@ console.log('\n=== 4. 接线 ===');
     ok('运动中不重算页位置缓存', pages.includes("window.__vpOpenTrace?.mark?.('positions:deferred'"));
     const cacheSrc = strip(read('src/modules/pdf/reader/cache.js'));
     ok('运动中不编码 L2',
-        /_dr_motion_active\?\.\(\) === true && this\._dr_flip_anim_timer == null/.test(cacheSrc));
+        /_dr_cache_paused\?\.\(\) === true \|\| this\._dr_flip_anim_timer !== null/.test(cacheSrc));
 
     // 首帧不等渲染线程的文档解析：大文档第二次解析可能比第一次更久。
     ok('首帧在 worker 文档未就绪时不等它（先主线程画）',

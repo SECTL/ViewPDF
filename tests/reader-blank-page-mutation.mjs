@@ -305,7 +305,7 @@ const M = [
     {
         label: '强制次数用尽后永久停手（不再自愈）',
         expect: '30 秒后软接管再试一次',
-        from: `                        if (now - (pd._dr_blank_soft_at || 0) >= 30000) {`,
+        from: `                        if (now - (pd._dr_blank_soft_at || 0) >= soft_every) {`,
         to: `                        if (false) {`,
     },
 ];

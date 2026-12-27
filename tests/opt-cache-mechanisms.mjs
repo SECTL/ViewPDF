@@ -303,16 +303,19 @@ async function run_k1(arm) {
     const enc0 = () => CODEC.encodes.length, dec0 = () => CODEC.decodes.length;
     // 轨迹（固定）：快速滑过 0..7（连续运动）→ 慢读 8..20（停稳）→ 回翻 20..0。
     motion = true;
+    r._dr_scroll_crossed_page = true;      // 快速滑过 0..7 属于跨页滑动
     const e0 = enc0(), d0 = dec0();
     for (let i = 0; i < 8; i++) view(i);
     await flush();
     stats.encodesDuringMotion += enc0() - e0;
     stats.decodesDuringMotion += dec0() - d0;
     motion = false;
+    r._dr_scroll_crossed_page = false;
     for (let i = 8; i <= 20; i++) { view(i); await flush(); }
     await flush();
     for (let i = 20; i >= 0; i--) {
         motion = i >= 15;   // 回翻头几页仍在滑动：解码不受运动门控，编码受
+        r._dr_scroll_crossed_page = motion;
         const e1 = enc0(), d1 = dec0();
         pages[i].is_visible = true; r.active_page_index = i;
         const hit = r._bitmap_cache_get(i, K1.W, 1);

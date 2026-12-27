@@ -94,6 +94,8 @@ const GROUPS = {
     'file-open-dedup.mjs',           // 打开前路径去重：不能把 loading 占位当「已打开」（点开即回主页）
     'worker-source-bytes.mjs',       // 渲染 Worker 直传原始字节（省两次全量拷贝）
     'render-main-host.mjs',          // 显示车道主线程宿主：预算/临时画布/合流/取消/缩略图路由（执行型）
+    'temp-ledger-reclaim.mjs',       // 临时画布账本孤儿回收：取消泄漏的回收/拒绝形状/双车道镜像（执行型）
+    'reload-backoff.mjs',            // 文档重载退避：不限次数只限节奏/成功复位/失败路径不漏计数（执行型）
     'render-host-scheduling.mjs',    // 渲染宿主调度：合流/抢占/队列上限/字节闸门/三通道取消（执行型）
     'zoom-probe-module.mjs',         // 放大白屏探针模块：不误报 / 收尾评估 / 命中即采集并自动停止（执行型）
     'worker-module-graph.mjs',       // worker 入口链模块图：说明符真实存在（区分大小写）/ new URL(import.meta.url)（执行型）
@@ -122,6 +124,7 @@ const GROUPS = {
     'dev-high-pressure.mjs',        // 开发者高压模式：设备像素 ×4（8K）、CSS 几何零变化、预算/回放/9 locale（执行型）
     'loaf-ric-attribution.mjs',     // 压力模式下 idle 回调超 100ms 的调用栈归因（执行型）
     'bitmap-display-transfer.mjs',  // 零拷贝显示：位图交给 bitmaprenderer / 让出 2D 画布 / 不支持回退（执行型）
+    'gpu-recovery.mjs',             // GPU 掉线检测/统一自愈/代次守卫 + 设备自动纹理上限（执行型）
     'update-resolve.mjs',
     'settings-update-i18n-probe.mjs', // 设置/配置回放/更新检查/i18n 深度探针（执行型，191 条）
     'stroke-width-scale.mjs',

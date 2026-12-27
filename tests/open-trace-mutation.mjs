@@ -68,7 +68,7 @@ const MUTATIONS = [
     F.render, (t) => t.replace('const motion_pause = is_prerender && this._dr_motion_active?.() === true;', 'const motion_pause = false;'),
     /运动中暂停预渲染/],
   ['运动中仍编码 L2',
-    F.cache, (t) => t.replace('        if (this._dr_motion_active?.() === true && this._dr_flip_anim_timer == null) return;\n', ''),
+    F.cache, (t) => t.replace('        if (this._dr_cache_paused?.() === true || this._dr_flip_anim_timer !== null) return;\n', ''),
     /运动中不编码 L2/],
   ['渲染线程打开耗时打点被删',
     F.host, (t) => t.replace("open_trace('render:open-done'", "void ('render:open-done'"),

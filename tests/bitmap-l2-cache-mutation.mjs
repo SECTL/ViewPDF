@@ -47,10 +47,10 @@ const M = [
         to: "        if (!entry) return;",
     },
     {
-        label: '手势期照常编码',
-        expect: '手势期不编码',
-        from: '        if (this._dr_renders_paused() || this._dr_flip_anim_timer !== null) return;\n        if (typeof this._in_mount_window',
-        to: '        if (typeof this._in_mount_window',
+        label: '跨页滑动 / 翻页期照常编码',
+        expect: '跨页滑动期不编码',
+        from: '        if (this._dr_cache_paused?.() === true || this._dr_flip_anim_timer !== null) return;\n        if (!entry || entry.placeholder) return;',
+        to: '        if (!entry || entry.placeholder) return;',
     },
     {
         label: '从未上过屏的页也编码（压缩副本没有消费者）',

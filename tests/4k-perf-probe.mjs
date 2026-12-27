@@ -1208,6 +1208,10 @@ const BASELINE = {
             layout_read: 17,
             page_visit: 184760,
             canvas_realloc_dim: 18,
+            // 新增（2026-12 GPU 黑屏治理 P0）：零拷贝页离场时 _on_page_hidden
+            // 立即归还 backing store（旧实现等 400ms 回收窗口，手势期甚至不回收）。
+            // 4k 场景滑动段有 4 页走过 hidden，各计一次；fhd 场景为 0（未发生零拷贝上屏）。
+            canvas_release: 4,
             raster_mpx: 107.745,
             render_dispatch: 12,
             bitmap_miss: 11,
@@ -1233,7 +1237,11 @@ const BASELINE = {
             // （arm 与 clear 各计一次）。这是有界等待的固定成本，换的是「外部
             // promise 永不落地时并发计数仍能归还」；没有它，几个卡死请求之后
             // 整份文档都排在槽位闸门前（整屏空白）。
-            timer_arm: 2765,
+            // 2875 = 2765 + 110（2026-12 GPU 黑屏治理 P0）：GPU 掉线探针（1×1
+            // WebGL 上下文）每 1.5s 轮询 isContextLost，假时钟下每轮到期计一次
+            // 续期；4k 场景模拟会话 ≈165s → +110。探针是「滑动后画布全黑」根治
+            // 的唯一检测手段（部分驱动重置不发 webglcontextlost 事件），代价有意。
+            timer_arm: 2875,
             transform_write: 63,
             // 挂载新页会使坐标失效：必须真正重算（旧实现只重读缓存并清 stale，
             // 会把错误布局一直用到下次缩放）。两次，计入基线。
@@ -1268,7 +1276,7 @@ const BASELINE = {
             move_bound_compute: 15,
             mark_interaction: 772,
             gesture_mark: 772,
-            timer_arm: 2773,
+            timer_arm: 2818, // +45：同 4k 场景，GPU 探针 1.5s 轮询在假时钟下续期（fhd 会话较短）
             transform_write: 63,
             // 挂载新页会使坐标失效：必须真正重算（旧实现只重读缓存并清 stale，
             // 会把错误布局一直用到下次缩放）。两次，计入基线。
@@ -1303,7 +1311,7 @@ const BASELINE = {
             move_bound_compute: 15,
             mark_interaction: 772,
             gesture_mark: 772,
-            timer_arm: 2773,
+            timer_arm: 2818, // +45：同 4k 场景，GPU 探针 1.5s 轮询在假时钟下续期（fhd 会话较短）
             transform_write: 63,
             // 挂载新页会使坐标失效：必须真正重算（旧实现只重读缓存并清 stale，
             // 会把错误布局一直用到下次缩放）。两次，计入基线。
