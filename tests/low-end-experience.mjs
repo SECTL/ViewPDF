@@ -10,7 +10,8 @@
  *   A. low 档预算：档位快照、开发者开关默认关、逐字段 ≤ low、声明常驻字节总账
  *   B. 1080p DPR1 画布开销：60 页滚动/翻页模拟的重分配次数与常驻上限
  *   C. 每帧主线程成本：可见性扫描 + 期望参数路径，200 页 vs 2000 页同视口同窗口
- *   D. 线程数：低配会话创建的 worker 实例有界；记录预取车道在 low 档仍被创建
+ *   D. 线程数：低配会话创建的 worker 实例有界；预取车道懒创建且受 __devPrerender
+ *      开关约束（2026-12-26 AGENTS.md 探针决策 C：默认不创建，开关打开仍工作）
  *   E. 总线/内存压力模型：默认关闭时低于天花板，打开开发者开关即越界（反证）
  *   F. 恢复：长滚动 + 内存压力后所有临时缓冲回到上限以内，总账无 over/count_over
  *
@@ -592,9 +593,11 @@ const sessionDoc = { _vpPdfUrl: 'http://127.0.0.1:9999/token', _vpRangeChunk: 65
     mgr._display._worker.onmessage({ data: { type: 'opened', id: dOpen.id } });
     eq('D0b display document opened', await opening, true);
     flush(); await tick();
-    const pOpen = mgr._prefetch?._worker?.posted.find((x) => x?.type === 'open');
-    ok('D0c prefetch open posted', !!pOpen);
-    mgr._prefetch._worker.onmessage({ data: { type: 'opened', id: pOpen.id } });
+    // 2026-12-26（AGENTS.md 探针决策 C）：预取车道改为懒创建并受 __devPrerender 约束。
+    // 低配会话默认不养第二个 worker——开关未打开时显示车道打开后既不排预取，
+    // 空闲窗口也不会创建预取宿主（预渲染请求按取消语义静默放弃）。
+    ok('D0c no prefetch lane without __devPrerender (lazy; low tier keeps one render thread)',
+        mgr._prefetch === null);
     await tick(); flush(); await tick();
 }
 for (let i = 0; i < 3; i++) {
@@ -610,17 +613,21 @@ eq('D1b _ensure_worker is memoized (5 calls create no thread)', created.length -
     const msg = maint._worker.posted.find((x) => x.type === 'stringify');
     maint._worker.onmessage({ data: { type: 'stringify-done', id: msg.id, json: '{"a":1}' } });
     eq('D0d maintenance worker roundtrip', await done, '{"a":1}');
-    eq('D1 worker instances created for the session (display + prefetch + maintenance)',
-        created.length, 3);
+    // 新契约：预取车道默认不再创建 → 低配会话只有 display + maintenance 两条应用线程。
+    eq('D1 worker instances created for the session (display + maintenance)',
+        created.length, 2);
     maint._on_worker_down('test cleanup');
 }
 {
-    const prefetch = mgr._prefetch;
-    ok('D2 FINDING: prefetch lane IS created on low tier (1 extra thread)',
-        prefetch !== null && prefetch !== undefined);
+    // 默认（无 __devPrerender）：不创建预取车道。探针实测低配会话多养一份文档
+    // 要 +2 个 JS 线程 / +40 次 Range 请求 / +4.0MB（≈2.27× 单文件），属负收益
+    // （AGENTS.md 2026-12-26 决策 C），低配默认路径必须钉住「不创建」。
+    ok('D2 FINDING: prefetch lane NOT created on low tier by default (dev switch off)',
+        mgr._prefetch === null);
     const prefetchDeclared = RENDER_LANE_BUDGETS.prefetch.canvas_bytes
         + RENDER_LANE_BUDGETS.prefetch.parsed_bytes;
-    console.log('      FINDING: low tier creates a prefetch lane worker: +1 app thread, '
+    console.log('      FINDING: low tier default session creates no prefetch worker; with '
+        + '__devPrerender on the lane is lazily created in an idle window: +1 app thread, '
         + 'declared ' + prefetchDeclared / MB + 'MiB ('
         + RENDER_LANE_BUDGETS.prefetch.canvas_bytes / MB + ' canvas + '
         + RENDER_LANE_BUDGETS.prefetch.parsed_bytes / MB + ' parsed) + '
@@ -629,8 +636,45 @@ eq('D1b _ensure_worker is memoized (5 calls create no thread)', created.length -
     eq('D2b prefetch lane declared memory', prefetchDeclared, 192 * MB);
 }
 flush(); await tick(); flush();
-eq('D3 no further workers after extra idle windows', created.length, 3);
+eq('D3 no further workers after extra idle windows', created.length, 2);
 mgr.destroy();
+{
+    // 正向覆盖（防「永远不创建」的过度修正）：__devPrerender 打开时，预取车道
+    // 仍在空闲窗口懒创建并完成 open 往返——开关打开时预取车道依旧工作。
+    WIN.__devPrerender = true;
+    const before = created.length;
+    const mgr2 = new PdfRenderLaneManager({
+        create_host: (lane, config) => new PdfRenderWorkerHost(config),
+        idle_schedule: (cb) => { idle.push(cb); return idle.length; },
+    });
+    const opening2 = mgr2.ensure_document(sessionDoc);
+    await tick();
+    const dOpen2 = mgr2._display._worker.posted.find((x) => x?.type === 'open');
+    ok('D4 dev-on: display open posted', !!dOpen2);
+    mgr2._display._worker.onmessage({ data: { type: 'opened', id: dOpen2.id } });
+    eq('D4b display document opened', await opening2, true);
+    // 懒创建：显示车道打开后预取宿主仍不存在，只在空闲窗口真正执行时才创建。
+    ok('D4c prefetch lane still not created before the idle window (lazy)', mgr2._prefetch === null);
+    flush(); await tick();
+    const pHost = mgr2._prefetch;
+    ok('D4d prefetch lane created in idle window when __devPrerender on',
+        !!pHost && pHost._worker != null);
+    const pOpen = pHost?._worker?.posted.find((x) => x?.type === 'open');
+    ok('D4e prefetch open posted', !!pOpen);
+    // 预取车道按需 Range 加载豁免（AGENTS.md「PDF 全量加载」）：open 必须带 onDemand，
+    // 懒创建出来的车道也不得退回整文件加载。
+    eq('D4f prefetch open is on-demand (no full-file load)', pOpen?.onDemand, true);
+    if (pOpen) {
+        pHost._worker.onmessage({ data: { type: 'opened', id: pOpen.id } });
+        await tick();
+    }
+    ok('D4g prefetch document opened (roundtrip completes)', mgr2._prefetch_ready === true);
+    eq('D4h dev-on session adds exactly display + prefetch threads', created.length - before, 2);
+    flush(); await tick(); flush();
+    eq('D4i no runaway workers after idle windows', created.length - before, 2);
+    mgr2.destroy();
+    delete WIN.__devPrerender;
+}
 
 /* ══════════ E. 总线/内存压力模型 ══════════ */
 section('E. bus/memory pressure model');

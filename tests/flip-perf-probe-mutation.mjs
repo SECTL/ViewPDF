@@ -50,23 +50,24 @@ const M = [
         to: '        const viewport_w = container.clientWidth;',
     },
     // ===== 同一页同一参数只栅格化一次 =====
+    // 「_on_page_visible 重新让 _resize_page_layout 抢先派发渲染」（丢 false,true 参数）与
+    // 「_resize_page_layout 无视 skip_render 抢先派发渲染」（删 && !skip_render）两条变异
+    // 已于 2026-12-26 移除。取证（工作区 src，隔离副本实跑）：4b855a9 的分级窗口/总闸与
+    // 渲染去重收口后，两条变异在当前轨迹上的效果被完全吸收——各自只漏出 render_call +2、
+    // page_visit +2、总分 +102（625331→625433），全部落在逐项基线余量内（render_call
+    // 基线 77 vs 实测 46），探针 32 passed / 0 failed 全绿，原 expect「没有单项比基线更高」
+    // 已无红点（旧注释里「先撞上逐项基线 bitmap_get +1」的信号也不复存在：bitmap_get
+    // 实测 45 vs 基线 88，余量更大）。按「探针看不见的变异不许写进来」的约定移除，与下方
+    // seq 接管变异同理；将来若要重新覆盖「抢先派发」，需要配套一条比实测更紧的
+    // render_call 守卫，再连变异一起加回。
     {
-        // 懒加载把空页的 deferred 标记从运动期挪到收尾扫描后，这条变异先撞上
-        // 逐项基线（bitmap_get +1），不再触发重复栅格化守卫；下一条变异直击该守卫。
-        label: '_on_page_visible 重新让 _resize_page_layout 抢先派发渲染',
-        expect: '没有单项比基线更高',
-        from: '                    this._resize_page_layout(page_index, this._get_page_base_width(), false, true);',
-        to: '                    this._resize_page_layout(page_index, this._get_page_base_width());',
-    },
-    {
-        label: '_resize_page_layout 无视 skip_render 抢先派发渲染',
-        expect: '没有单项比基线更高',
-        from: 'if (page_data.render_mode === \'pdfjs\' && page_data.is_visible && !skip_render) {',
-        to: 'if (page_data.render_mode === \'pdfjs\' && page_data.is_visible) {',
-    },
-    {
+        // 2026-12-26 重锚：expect 从「没有同一目标的重复栅格化」改为 raster_repeat_avoidable。
+        // 取证：4b855a9 之后 raster_repeat 基线(20)比当前实测(10)松——双派发实测 raster_repeat
+        // 10→20，恰好顶到基线（守卫是 ≤，不红）；但多出的重复里 8 次是「同页同位图仍在缓存」
+        // 的可避免重复，raster_repeat_avoidable（逐项基线 0 + ===0 硬守卫）必红。与「离场留档」
+        // 变异同理：期望钉在变异独有的单位上，不被过松的旧基线或笼统逐项检查稀释。
         label: '同一页同一目标连续派发两次渲染',
-        expect: '没有同一目标的重复栅格化',
+        expect: 'raster_repeat_avoidable',
         from: '            this._render_pdf_page_direct(page_index, need_sharp);',
         to: '            this._render_pdf_page_direct(page_index, need_sharp);\n            this._render_pdf_page_direct(page_index, need_sharp);',
     },
@@ -84,8 +85,16 @@ const M = [
     },
     // ===== 预渲染不白做 =====
     {
-        label: '连点翻页期照常预渲染（每翻一次换一批，成果全被驱逐）',
-        expect: 'prerender_dispatch',
+        // 2026-12-26 重锚：expect 从「prerender_dispatch」改为「翻页帧不读容器布局属性」。
+        // 取证（临时副本注入 trace 逐次记录）：4b855a9 给 dispatch rAF 回调体加了
+        // _prerender_allowed 总闸复查后，删掉连点屏蔽虽让 _prerender_for_navigation 连点期
+        // 照常进入（81 次，其中 72 次 rapid=true）并调度 dispatch rAF（80 次执行），但总闸
+        // 把 80 次全部拦下（allowed=true 0 次）、真正派发 0 次——prerender_dispatch 纹丝不动
+        // （8，与未变异相同），原期望永远红不起来。变异真正的可见代价是 ±10 窗口构建漏进
+        // 翻页帧：layout_read 26→34（本守卫红）、raf_callback 19→91、dom_mount 32→33、
+        // layout_recompute 7→11。
+        label: '连点翻页期照常构建预渲染窗口（派发被总闸拦下，构建漏进翻页帧）',
+        expect: '翻页帧不读容器布局属性',
         from: '        // 邻域；与紧急预渲染泵连点期屏蔽是同一条理由（见 _check_page_visibility）。\n        if (this._dr_flipping_rapidly()) return;',
         to: '',
     },
@@ -105,12 +114,10 @@ const M = [
         from: '        if (this._dr_flipping_rapidly()) return true;',
         to: '',
     },
-    {
-        label: 'idle 队列回到「一页一个 idle 回调」',
-        expect: '没有单项比基线更高',
-        from: '                    this._idle_batch_left = 2;',
-        to: '                    this._idle_batch_left = 0;',
-    },
+    // 「idle 队列回到『一页一个 idle 回调』」（_idle_batch_left 2→0）已于 2026-12-26 移除：
+    // 实跑取证变异与无变异计数逐项完全相同（total 625331 不变，32 passed / 0 failed）——
+    // idle 批消费分支在当前轨迹上根本不被行使（推测是 4b855a9 给 _process_prerender_queue
+    // 加的总闸在窗口未到 stage 3 时直接 return，队列不消费），变异完全不可见，保留没有意义。
     // ===== L2 压缩副本缓存 =====
     {
         label: 'L2 关闭（驱逐即丢弃，回访重新栅格化）',
@@ -138,8 +145,15 @@ const M = [
     },
     // ===== 预览只服务从未渲染过的页（已渲染的页不再重复 0.5x，除非真实入口被暂停门挡住） =====
     {
-        label: '已渲染过的页重新发 0.5x 预览（同一页重复栅格化）',
-        expect: '总分不高于钉死的基线上限',
+        // 2026-12-26 重锚：expect 从「总分不高于钉死的基线上限」改为 sidebar_prefetch_pump。
+        // 取证：4b855a9 之后该变异在当前轨迹上反而更便宜——总分 625331→586884（不升反降），
+        // archive_readback 9→3、raf_callback 19→8、raster_repeat 10→12（仍 ≤ 基线 20）：
+        // 预览提前建写入者改变了留档/提交时序，「总分超上限」在数学上不可能因它触发
+        // （基线 total ≥ 未变异实测 625331，而变异后更低）。探针仍会红（31 passed / 1 failed），
+        // 唯一逐项红点是 sidebar_prefetch_pump 11→12（预览路径的时序副作用）。按「变异必须
+        // 变红」的约定保留，期望钉到实际红点；若将来连这个红点也消失（探针不红），应整条删除。
+        label: '已渲染过的页重新发 0.5x 预览（现轨迹上反而更便宜，红点=pump +1）',
+        expect: 'sidebar_prefetch_pump',
         from: '                (!prior_render || real_path_blocked) &&\n',
         to: '                true &&\n',
     },

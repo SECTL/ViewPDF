@@ -61,12 +61,15 @@ const M = [
         expect: 'L4 取消后不再整页栅格化',
     },
     {
+        // 2026-12-26 决策 A 后 measure 恒走显示车道（render-lanes.js:480-482，
+        // 预取无兜底分支），旧变异（窗口调度忽略 measure 队列）已无可观测路径；
+        // 改钉路由本身：把 measure 重新路由回预取车道必须让基测试变红。
         id: 'L5',
-        label: '预取窗口只看 render 队列，忽略 measure 队列',
+        label: 'measure 重新路由到预取车道（回退 2026-12-26 决策 A：显示车道默认）',
         file: LANES,
-        from: 'return p.can_dispatch() || p.can_dispatch_measure();',
-        to: 'return p.can_dispatch();',
-        expect: 'L5 measure 最终被派发',
+        from: 'return this._display.measure(pageNum, rotation);',
+        to: 'return this._prefetch && this._prefetch.available !== false ? this._prefetch.measure(pageNum, rotation) : this._display.measure(pageNum, rotation);',
+        expect: 'L5 measure 派发到显示车道',
     },
     {
         id: 'L6',

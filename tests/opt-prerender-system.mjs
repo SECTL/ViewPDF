@@ -764,6 +764,13 @@ const windowMock = {
     cancelIdleCallback() {},
     matchMedia: () => ({ addEventListener() {} }),
 };
+// 预渲染开发者总开关（settings.devPrerender 的 window 镜像，src/main.js / src/init.js
+// 写入）：生产默认开启（_dr_prerender_switch_on / _prerender_switch_allows 都只认
+// 显式 false 才为关）。沙箱显式钉到 true，把「开关开」固化为探针环境契约的一部分：
+// 当前语义下 undefined 与 true 等价，但若未来收紧成 === true，未钉住的沙箱会
+// 静默退化成「开关关」、整条预渲染家族被门控而 A/B 两臂同时观测不到机制。
+// 开关本身的开/关行为由 flip-render-window.mjs 独立断言，不在本探针测量范围内。
+windowMock.__devPrerender = true;
 const performanceMock = { now: () => FAKE.now, memory: undefined };
 
 // 1) 真实 ResolutionController（DPR 唯一事实来源）
@@ -929,6 +936,21 @@ reader._get_active_folder = () => folderMock;
 reader._ensure_render_host = async () => renderHostMock;
 reader._pending_first_render = false;
 reader.apply_perf_tier('balanced');   // 真实方法：13 个字段 + 缓存/池清理
+// 翻页分级渲染窗口（flip-window.js，独立提交的机制）在本探针沙箱里保持「未武装」。
+// _dr_flip_window_begin 是它唯一的武装入口（navigation.js 的 _dr_note_flip 经
+// ?.() 调用），实例级桩掉即让窗口恒处 stage 0 = 预渲染全放行。
+//
+// 为什么必须隔离它（2026-12-26 结构有效性修复）：本探针 A/B 对比的是预渲染家族
+// 五个机制，而窗口契约规定每次程序化翻页同步把 stage 立回 1、挂起全部预渲染入口，
+// stage 3（重开预渲染并复位回 0）要等翻页停止 60000ms。±10 预暖的派发恰好排在
+// 翻页的下一帧 rAF——永远落在自己刚立起的 stage 1 窗口里，结构上不可能派发；
+// idle 队列 / 紧急泵同样在每次翻页后 ≥560ms 内被挂起，而探针假时钟预算
+// （翻页间隔 334ms、全程 ~10s）到不了 stage 3。于是两条臂都观测不到机制运转
+// （q3:A observed=0 → 结构有效性 INVALID），A/B 对比退化为空转。
+// 窗口自身的分级 / 复位 / 开关门控由 tests/flip-render-window.mjs 独立断言
+// （含「开关关闭：即使 stage 0 也不得派发预渲染」），不属于本探针的测量对象；
+// 这里隔离后两条臂环境完全一致，A/B 只差被测机制本身，对比语义不变。
+reader._dr_flip_window_begin = () => {};
 reader._dr_last_move_time = FAKE.now - 10;
 reader.dr_scale = 1;
 reader.dr_cached_inv_scale = 1;

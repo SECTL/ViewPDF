@@ -1422,6 +1422,26 @@ for (const u of UNITS) {
 //     bitmap_get / layout_recompute / overlay_invalidate：Beta6 的宽窗口与调度接线
 //     带来的结构性调用量，与预览无关；逐项仍被下面的防回退守卫钉住。
 // 硬守卫（100ms 可见性、无写入者白屏、落点/输出等价）保持不变并全部通过。
+//
+// ── 2026-12-26 重锚：archive_readback 7→9、raf_callback 17→19（4b855a9 分级窗口/总闸） ──
+// 归因方法：用本探针（HEAD 版，保持不变）逐一跑 git archive 导出的各提交 src（只变 src）：
+//   eb24d85（钉死 880290 的那轮）～ 8b2a524：archive_readback=7、raf_callback=17，32 passed / 0 failed；
+//   4b855a9「渲染/交互优化 (A1–A8) + 翻页分级渲染窗口(1 分钟后重开预渲染) + devPrerender 开关」起：
+//   9 / 19，31 passed / 1 failed；b6e9e87 / a42a87e / 9ca0d14(HEAD) 与工作区实测全部相同（9 / 19）。
+// 即两项超标是 4b855a9 这次**已提交**的行为变化所致，基线记录在它之前——过时基线，不是未提交回归。
+// 用户可见行为没变：visible / landing / firstContent / maxBlank / currentBlankNoWriter / maxLowres
+// 仍与 BASELINE_OUTPUT 逐项相等（对应守卫全部通过），100ms 首内容硬预算、无写入者白屏守卫全部通过。
+//   - archive_readback 7→9：留档回读的调用点与 reach 判据（cache.js _archive_page_bitmap）在 4b855a9
+//     前后逐项未变（DBG_ARCHIVE 调用栈完全一致）；是分级窗口、_on_page_visible 的可见集登记
+//     （_dr_prev_visible.add）与 _dr_flip_window_active 预览扩展改变了翻页轨迹上页面离场的时序，
+//     多 2 页走 GPU 回读留档。+2 属后台留档量（权重 2000 计入总分），用户不可见。
+//   - raf_callback 17→19：DBG_RAF 对比显示 4b855a9 的渲染宿主/渲染车道批量作业 rAF 回调
+//     7→9（+2，与计数差一致），同时翻页预渲染 dispatch rAF 因新增 _prerender_allowed 总闸复查
+//     少 1 次（9→8）。权重 20、总分占比 0.1%。
+// 其余 28 项实测全部不高于基线（如 raster_page 31≤50、prerender_dispatch 8≤51、page_visit
+// 10001≤22705），总分 625331 ≤ 880290。本次重锚只把这两项提到当前实测值，不放宽任何硬守卫；
+// total（880290）保持不动，仍作防回退上限——工作区 page_visit 比 HEAD 多 273 次页遍历
+// （未提交改动，权重 1，远低于基线、不构成失败项），为避免把未提交工作钉进基线，total 不重锚。
 const BASELINE = {
     total: 880290,
     units: {
@@ -1441,10 +1461,10 @@ const BASELINE = {
         bitmap_get: 88,
         bitmap_put: 41,
         bitmap_evict: 26,
-        archive_readback: 7,
+        archive_readback: 9,   // 2026-12-26 重锚（4b855a9），理由见本块上方注释
         l2_encode: 7,
         l2_decode: 10,
-        raf_callback: 17,
+        raf_callback: 19,   // 2026-12-26 重锚（4b855a9），理由见本块上方注释
         visibility_scan: 98,
         tile_dpr_update: 80,
         transform_write: 81,

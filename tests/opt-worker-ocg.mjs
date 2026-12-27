@@ -28,6 +28,39 @@ import * as pdfjsLib from '../src/modules/pdf/pdf.min.mjs';
 pdfjsLib.GlobalWorkerOptions.workerSrc =
     new URL('../src/modules/pdf/pdf.worker.min.mjs', import.meta.url).href;
 
+/* ── Node 24 环境适配（仅当缺失时补全局，不改任何 pdf.js 源码） ─────────────
+ * pdf.js 6.5.438 的主线程 + worker 构建依赖两个 Baseline-2026 原生方法：
+ *   1. Uint8Array.prototype.toHex()
+ *      worker 的 fingerprints getter 每次 getDocument 都会执行
+ *      （GetDocRequest → ensureDoc("fingerprints") → a.toHex()），
+ *      pdf.js 在 PR #17862 移除了自带的 toHexUtil、改用原生方法。
+ *   2. Map.prototype.getOrInsertComputed()
+ *      WorkerTransport 用它缓存 GetOptionalContentConfig 等 promise，
+ *      worker 内部（annotation map、chunk 请求等）也多处使用。
+ * 二者均为 ECMAScript 2027 / Baseline 2026：Chrome·Edge 145+、Firefox 144、
+ * Safari 26.2、Node.js 26+ 才有。本应用跑在 WebView2（Edge 145+）上所以真机
+ * 正常；而本测试在 Node 24 下经 fake-worker（主线程内 import worker 构建）
+ * 跑真实 pdf.js，Node 24.13.0 尚无这两个方法，getDocument 必然抛
+ * "a.toHex is not a function" / "getOrInsertComputed is not a function"。
+ * 按 MDN / ECMAScript 2027 语义补齐（getOrInsertComputed 的 callback 收到
+ * key 参数、仅在缺失时调用并存回结果），使 A 段能以真实 pdf.js 测量。
+ * ─────────────────────────────────────────────────────────────────────── */
+if (!Uint8Array.prototype.toHex) {
+    Uint8Array.prototype.toHex = function toHex() {
+        let s = '';
+        for (let i = 0; i < this.length; i++) s += this[i].toString(16).padStart(2, '0');
+        return s;
+    };
+}
+if (!Map.prototype.getOrInsertComputed) {
+    Map.prototype.getOrInsertComputed = function getOrInsertComputed(key, callback) {
+        if (this.has(key)) return this.get(key);
+        const value = callback(key);
+        this.set(key, value);
+        return value;
+    };
+}
+
 let pass = 0, fail = 0;
 const failures = [];
 function ok(label, cond, extra = '') {

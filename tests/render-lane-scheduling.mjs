@@ -10,14 +10,17 @@
  *   L2 派发闸门关闭时空闲窗口自我续排（无限 gated drain）
  *   L3 可见页抢占只给缩略图发 cancel，不释放它的槽位/字节/承诺
  *   L4 cancel 落在 _get_page 与 render_tasks.set 之间时被丢弃，整页照样栅格化
- *   L5 measure 路由到就绪的预取车道后永远不会被派发（_prefetch_wanted 只看 render）
+ *   L5 measure 被路由到预取车道导致派发停滞（2026-12-26 决策 A 后恒走显示车道，
+ *      该路由本身即回归；预取侧 measure 队列机制仍在，但管理器从不向其投递）
  *   L6 一次 measure 会按测量页号修剪**正文**页缓存
  *   L7 预取队列上限按 FIFO 淘汰，留下的是离目标最远的翻页预渲染
  *   L8 预取文档的 OPEN 不受显示车道闸门约束（显示在跑时照样 postMessage open）
  *
  * 执行方式：真实 PdfRenderLaneManager + 真实 PdfRenderWorkerHost（假 Worker），
  * 以及真实 render-worker.js 模块（Node 下 mock self / OffscreenCanvas / 一份
- * 自生成的极小 PDF）。绝不重写这些类。
+ * 自生成的极小 PDF；另补 pdf.js 6.5.438 需要而 Node 24 缺失的 Uint8Array#toHex
+ * 与 Map/WeakMap#getOrInsertComputed 垫片，否则 open/render 全部失败、
+ * L4/L6 场景拿空缓存空转）。绝不重写这些类。
  *
  * 用法：node tests/render-lane-scheduling.mjs
  */
@@ -225,6 +228,34 @@ globalThis.self = globalThis;
 globalThis.postMessage = (m) => { worker_msgs.push(m); };
 globalThis.addEventListener = () => {};
 
+// Node 24 环境适配（与 tests/opt-worker-ocg.mjs 同一套垫片，仅当缺失时补全局，
+// 不改任何 pdf.js 源码）：pdf.js 6.5.438 依赖两个 Baseline-2026/ES2027 方法
+// （Chrome·Edge 145+、Node 26+ 才有；pdf.js 在 PR #17862 移除了自带 toHexUtil）：
+//  - Uint8Array#toHex：worker 侧 getDocument 计算文档 fingerprints 时调用
+//    （shadow(this,"fingerprints",[a.toHex(),...])），缺失则**任何** open 都失败；
+//  - Map/WeakMap#getOrInsertComputed：解析路径与 CanvasGraphics 的路径缓存
+//    （static #Nn = new WeakMap）调用，缺失则**任何**栅格化都失败。
+// 本应用跑在 WebView2（Edge 145+）上真机正常，是 Node 24 测试环境的版本缺口。
+// 没有它们时 open/render 全报错、页缓存恒空，L4/L6 的守卫会拿空转当通过
+// （变异因此抓不到）。
+if (typeof Uint8Array.prototype.toHex !== 'function') {
+    Uint8Array.prototype.toHex = function toHex() {
+        let s = '';
+        for (let i = 0; i < this.length; i++) s += this[i].toString(16).padStart(2, '0');
+        return s;
+    };
+}
+for (const P of [Map.prototype, WeakMap.prototype]) {
+    if (typeof P.getOrInsertComputed !== 'function') {
+        P.getOrInsertComputed = function getOrInsertComputed(key, cb) {
+            if (this.has(key)) return this.get(key);
+            const v = cb(key);
+            this.set(key, v);
+            return v;
+        };
+    }
+}
+
 function make_pdf(page_count) {
     const objs = [];
     objs[1] = '<< /Type /Catalog /Pages 2 0 R >>';
@@ -316,6 +347,9 @@ console.log('\n=== L6 measure 修剪正文缓存 ===');
     }
     const main_cache = self.__vp_worker_memory._parsed_caches[0];
     const before = [...main_cache.keys()].sort((a, b) => a - b);
+    // 非空转前置：渲染必须真的把 1..3 页放进正文缓存。否则「measure 不动正文
+    // 缓存」恒真（空 === 空），对应变异（按测量页号修剪正文缓存）永远抓不到。
+    check('L6 前置：渲染已把 1..3 页放进正文缓存', before.join(',') === '1,2,3', `before=[${before}]`);
     await self.onmessage({ data: { type: 'measure', req: 200, pageNum: 20, rotation: 0 } });
     const after = [...main_cache.keys()].sort((a, b) => a - b);
 
@@ -326,32 +360,40 @@ console.log('\n=== L6 measure 修剪正文缓存 ===');
         after.join(',') !== before.join(','));
 }
 
-/* ══════════════════ L5 measure 在就绪预取车道永远不派发 ══════════════════ */
-console.log('\n=== L5 预取车道的 measure ===');
+/* ══════════════════ L5 measure 恒走显示车道（2026-12-26 决策 A） ══════════════════ */
+// 现契约（render-lanes.js:480-482）：mgr.measure() 无条件投递显示车道，预取
+// 侧没有兜底分支；预取宿主的 measure 队列机制（can_dispatch_measure 等）仍在，
+// 但管理器从不向其投递。旧场景钉的是「measure 路由到预取车道」的旧契约，
+// 已按决策 A 更新；变异侧用「重新路由到预取」验证本守卫能红。
+console.log('\n=== L5 measure 的车道路由 ===');
 {
     const ctx = mk_manager();
     await open_both(ctx);
+    const d = ctx.hosts.display;
     const p = ctx.hosts.prefetch;
     const mp = ctx.mgr.measure(3);
-    const idle_after_measure = ctx.idle.length;
-    // 跑一个 render 窗口（measure 与 render 同时在队时 render 优先）。
-    const rp = ctx.mgr.render(4, 800, 1, true);
-    ctx.flush_idle();
-    const render_req = [...p._inflight.keys()][0];
-    if (render_req != null) reply_render_done(p, render_req);
-    await settle(rp, 'l5-render');
-    ctx.flush_idle();
-    ctx.flush_idle();
-    const measures_posted = posted(p._worker, 'measure').length;
+    // 显示车道无派发闸门：measure() 同步入队并 _drain（render-worker-host.js:1009），
+    // 车道空闲时当场投递，不依赖空闲窗口。
+    const display_posted = posted(d._worker, 'measure').length;
+    const prefetch_posted = p ? posted(p._worker, 'measure').length : 0;
+    const mreq = posted(d._worker, 'measure').pop()?.msg.req;
+    if (mreq != null) {
+        d._worker.reply({ type: 'measured', req: mreq, width: 200, height: 200 });
+    }
+    const st = await settle(mp, 'l5-measure', 200);
 
-    check('L5 measure 最终被派发', measures_posted === 1, `posted=${measures_posted}`);
-    claim('L5', 'measure 在就绪预取车道永远不派发',
-        'measure_posted=1（有窗口为待测尺寸开启）',
-        `measure_posted=${measures_posted}, idle_after_measure=${idle_after_measure}`,
-        measures_posted === 0);
+    check('L5 measure 派发到显示车道', display_posted === 1, `posted=${display_posted}`);
+    check('L5 预取车道收不到 measure', prefetch_posted === 0, `posted=${prefetch_posted}`);
+    check('L5 measure 承诺按显示车道回包兑现',
+        settled_ok(st) && st.v?.width === 200 && st.v?.height === 200,
+        settled_ok(st) ? JSON.stringify(st.v ?? null) : 'timeout');
+
+    claim('L5', 'measure 被路由到预取车道导致派发停滞（旧缺陷形态；现契约恒走显示车道）',
+        'display_posted=1, prefetch_posted=0, 承诺按 {width:200,height:200} 兑现',
+        `display_posted=${display_posted}, prefetch_posted=${prefetch_posted}, settled=${settled_ok(st) ? JSON.stringify(st.v ?? null) : 'timeout'}`,
+        display_posted !== 1 || prefetch_posted !== 0);
 
     ctx.mgr.close_document();
-    await settle(mp, 'l5-measure');
 }
 
 /* ══════════════════ L7 预取队列上限淘汰最近的翻页预渲染 ══════════════════ */
