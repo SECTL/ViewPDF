@@ -483,6 +483,21 @@ const sidebar_methods = {
     },
 
     /**
+     * 懒加载图片的显式尺寸属性（Chrome CLS 审计「Lazy-loaded images should
+     * have explicit dimensions」的要求）：无属性时浏览器给 lazy 图分配 0×0
+     * 初始盒，src 到达后突然扩张引发布局偏移、挤压/裁切相邻内容。
+     * 缩略图的布局盒由条目高度决定（_sidebar_item_height_for 同源：页真实
+     * 宽高比），属性从这里写入同一组数字；CSS 的 100%×100% 仍主导布局，
+     * 属性只承担预分配与宽高比声明，二者不冲突。
+     */
+    _sidebar_thumb_img_dimensions(img, page) {
+        const aspect = page && page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
+        const size = this._sidebar_thumb_canvas_size(SIDEBAR_ITEM_CONTENT_W, aspect);
+        img.width = SIDEBAR_ITEM_CONTENT_W;
+        img.height = size.css_h;
+    },
+
+    /**
      * 第 i 页的条目高度（border-box）。缩略图区按该页真实宽高比算：
      * 横版页矮、竖版页高，条目本身就是一个缩小的页面。
      */
@@ -548,6 +563,9 @@ const sidebar_methods = {
             img.dataset.page = index;
             img.alt = page_label;
             img.loading = 'lazy';
+            // lazy 图必须带显式尺寸，否则 0×0 初始盒在 src 到达时引发布局偏移。
+            // 可选调用：单切方法执行的测试沙箱没有该 helper 时静默跳过。
+            this._sidebar_thumb_img_dimensions?.(img, page);
             thumb_el = img;
             item.classList.add('loading');
         } else {
@@ -1688,6 +1706,8 @@ const sidebar_methods = {
             img.dataset.page = page_index;
             img.alt = `第 ${page_index + 1} 页`;
             img.loading = 'lazy';
+            // 同上：lazy 图显式尺寸（页宽高比与条目高度同源；沙箱容错同上）
+            this._sidebar_thumb_img_dimensions?.(img, this.page_manager?.pages_list?.[page_index]);
             thumb_el.replaceWith(img);
         }
         img.src = src;
