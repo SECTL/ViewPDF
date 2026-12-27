@@ -1643,6 +1643,9 @@ fn install_webview2_process_watch(app: &tauri::AppHandle, window: &tauri::Webvie
                     "webview2-process-failed",
                     serde_json::json!({ "kind": kind_out.0, "name": kind_name }),
                 );
+                // 退出瞬间取证（纯观测）：同步采内存水位 + 每进程明细落盘，
+                // 命令行经 PowerShell 异步合并。不影响后续自愈/reload 逻辑。
+                spawn_process_failed_forensics(app_for_handler.clone(), kind_out.0, kind_name);
                 if is_gpu {
                     // GPU 进程退出：先交前端 JS 自愈（探针每 1.5s 重试重建），
                     // 连续 3 次才升级 reload——单次通常前端能自愈
@@ -1667,6 +1670,566 @@ fn install_webview2_process_watch(app: &tauri::AppHandle, window: &tauri::Webvie
     }) {
         log::warn!("WebView2 ProcessFailed 监控安装失败: {}", e);
     }
+}
+
+// ==================== WebView2 进程内存取证与周期采样（2026-12-27 GPU 进程退出事故） ====================
+//
+// 背景：2026-12-27 12:33:42 GpuProcessExited(kind=6) 累计 1 次，无 Crashpad 转储、
+// 无 TDR 事件——现有日志不足以判定退出机制（OOM？驱动重置？有意重启？）。
+// 本节是纯观测仪表化，不改变任何现有行为（自愈/reload/节流/emit 均不动）：
+// 1) ProcessFailed 退出瞬间（任意 kind）：同步采集系统内存水位 + 全部 msedgewebview2.exe
+//    进程的每进程内存明细，log 一行摘要并落 sidecar JSON；再 spawn 独立线程用 PowerShell
+//    拉命令行（识别 --type=gpu-process 角色）合并回 sidecar。回调线程只做纯 Win32 采样与
+//    小文件写入（毫秒级）；退出是稀有事件，PowerShell spawn 成本可接受。
+// 2) 周期采样：独立线程每 30s 采样一次（纯 Win32：Toolhelp 快照 + GetProcessMemoryInfo），
+//    超阈值 log::warn 一行；低于阈值静默，每 10 分钟一行 info 心跳（看爬升趋势）。
+//    主窗口销毁/应用退出时停线程。
+// 依赖说明：全部走已有 windows-sys 0.59 依赖的 feature（Foundation/ProcessStatus/
+// ToolHelp/Threading/SystemInformation），未新增顶层依赖；非 Windows 平台不受影响（cfg(windows) 门控）。
+
+/// 单个 msedgewebview2.exe 进程的内存明细（纯 Win32 采样结果，无命令行）
+#[cfg(windows)]
+struct WebView2ProcSample {
+    pid: u32,
+    ppid: u32,
+    /// 工作集（常驻物理内存）
+    working_set: u64,
+    /// 峰值工作集
+    peak_working_set: u64,
+    /// 私有提交内存（GetProcessMemoryInfo 的 PrivateUsage，OOM 判定关键指标）
+    private: u64,
+}
+
+/// 系统内存水位（GlobalMemoryStatusEx 快照）
+#[cfg(windows)]
+struct SystemMemWaterLevel {
+    total_phys: u64,
+    avail_phys: u64,
+    total_page_file: u64,
+    avail_page_file: u64,
+}
+
+/// 字节 → 兆（日志行用，{:.0} 取整 MB）
+#[cfg(windows)]
+fn bytes_to_mb(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+/// 系统内存水位：物理内存 + 提交（页面文件）总量与可用量。失败返回 None（调用方记日志）。
+#[cfg(windows)]
+fn system_mem_water_level() -> Option<SystemMemWaterLevel> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    unsafe {
+        let mut status = MEMORYSTATUSEX {
+            dwLength: 0,
+            dwMemoryLoad: 0,
+            ullTotalPhys: 0,
+            ullAvailPhys: 0,
+            ullTotalPageFile: 0,
+            ullAvailPageFile: 0,
+            ullTotalVirtual: 0,
+            ullAvailVirtual: 0,
+            ullAvailExtendedVirtual: 0,
+        };
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut status) == 0 {
+            return None;
+        }
+        Some(SystemMemWaterLevel {
+            total_phys: status.ullTotalPhys,
+            avail_phys: status.ullAvailPhys,
+            total_page_file: status.ullTotalPageFile,
+            avail_page_file: status.ullAvailPageFile,
+        })
+    }
+}
+
+/// 枚举全部 msedgewebview2.exe 进程并读取内存明细。
+/// 纯 Win32：Toolhelp 快照 + OpenProcess + GetProcessMemoryInfo（PROCESS_MEMORY_COUNTERS_EX，
+/// PrivateUsage 只在 EX 结构里）。不带命令行——PEB 读取过重，命令行只在退出瞬间经
+/// PowerShell 兜底采集。单进程已退出/无权限只跳过该进程，不中断整体。
+#[cfg(windows)]
+fn sample_webview2_processes() -> Vec<WebView2ProcSample> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let mut out = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut entry = PROCESSENTRY32W {
+            dwSize: 0,
+            cntUsage: 0,
+            th32ProcessID: 0,
+            th32DefaultHeapID: 0,
+            th32ModuleID: 0,
+            cntThreads: 0,
+            th32ParentProcessID: 0,
+            pcPriClassBase: 0,
+            dwFlags: 0,
+            szExeFile: [0; 260],
+        };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                // 按 NUL 截断后不区分大小写比较（WebView2 全部进程都叫 msedgewebview2.exe）
+                let name_end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..name_end]).to_ascii_lowercase();
+                if name == "msedgewebview2.exe" {
+                    // PROCESS_QUERY_LIMITED_INFORMATION 足够 GetProcessMemoryInfo（Vista+）
+                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+                    if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                        let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+                            cb: 0,
+                            PageFaultCount: 0,
+                            PeakWorkingSetSize: 0,
+                            WorkingSetSize: 0,
+                            QuotaPeakPagedPoolUsage: 0,
+                            QuotaPagedPoolUsage: 0,
+                            QuotaPeakNonPagedPoolUsage: 0,
+                            QuotaNonPagedPoolUsage: 0,
+                            PagefileUsage: 0,
+                            PeakPagefileUsage: 0,
+                            PrivateUsage: 0,
+                        };
+                        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+                        // windows-sys 0.59 的签名收 *mut PROCESS_MEMORY_COUNTERS，而 EX 结构是它的
+                        // 超集（C API 按 cb 大小识别结构版本），传 EX 指针即标准用法
+                        let counters_ptr =
+                            &mut counters as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS;
+                        if GetProcessMemoryInfo(h, counters_ptr, counters.cb) != 0 {
+                            out.push(WebView2ProcSample {
+                                pid: entry.th32ProcessID,
+                                ppid: entry.th32ParentProcessID,
+                                working_set: counters.WorkingSetSize as u64,
+                                peak_working_set: counters.PeakWorkingSetSize as u64,
+                                private: counters.PrivateUsage as u64,
+                            });
+                        }
+                        CloseHandle(h);
+                    }
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
+// ---- 周期采样（轻量，默认开） ----
+
+/// 采样间隔（秒）
+#[cfg(windows)]
+const MEM_SAMPLER_INTERVAL_SECS: u64 = 30;
+/// 告警阈值：全部 msedgewebview2.exe 进程私有内存合计（字节）。1.5GB——
+/// 8GB 内存机器正常使用通常 <800MB，持续超过说明异常堆积（按机器可调）。
+#[cfg(windows)]
+const MEM_SAMPLER_PRIVATE_WARN_BYTES: u64 = 1536 * 1024 * 1024;
+/// 告警阈值：系统提交内存占用百分比 =（页面文件总量-可用）/总量。90%——
+/// 提交内存耗尽是 Chromium 进程退出的直接原因之一（按机器可调）。
+#[cfg(windows)]
+const MEM_SAMPLER_COMMIT_WARN_PCT: u64 = 90;
+/// 心跳 info 日志间隔：每 MEM_SAMPLER_INTERVAL_SECS × N 秒一行（30s × 20 = 10 分钟）
+#[cfg(windows)]
+const MEM_SAMPLER_HEARTBEAT_TICKS: u32 = 20;
+
+/// 周期采样线程停止标志（循环内每秒检查一次）
+#[cfg(windows)]
+static WEBVIEW2_MEM_SAMPLER_STOP: AtomicBool = AtomicBool::new(false);
+/// 周期采样线程是否已启动（防重复启动）
+#[cfg(windows)]
+static WEBVIEW2_MEM_SAMPLER_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// 一轮采样：枚举 msedgewebview2 进程 + 系统水位，判阈值并记日志。
+/// 超阈值（私有合计或提交占用）→ warn 一行（带 top 私有进程）；
+/// 低于阈值静默，每 MEM_SAMPLER_HEARTBEAT_TICKS 轮一行 info 心跳（看爬升趋势）。
+#[cfg(windows)]
+fn sample_webview2_memory_tick(tick: u32) {
+    let Some(water) = system_mem_water_level() else {
+        log::warn!("WebView2 内存采样：GlobalMemoryStatusEx 失败，跳过本轮");
+        return;
+    };
+    let procs = sample_webview2_processes();
+    if procs.is_empty() {
+        // 没有 WebView2 进程（未启动/已全部退出）：无采样对象，静默
+        return;
+    }
+    let private_sum: u64 = procs.iter().map(|p| p.private).sum();
+    let ws_sum: u64 = procs.iter().map(|p| p.working_set).sum();
+    let commit_pct = if water.total_page_file > 0 {
+        water.total_page_file.saturating_sub(water.avail_page_file).saturating_mul(100)
+            / water.total_page_file
+    } else {
+        0
+    };
+    // top3 私有进程（日志摘要，定位哪个进程在堆积）
+    let mut top: Vec<&WebView2ProcSample> = procs.iter().collect();
+    top.sort_by(|a, b| b.private.cmp(&a.private));
+    top.truncate(3);
+    let top_str: String = top
+        .iter()
+        .map(|p| format!("{}={:.0}MB", p.pid, bytes_to_mb(p.private)))
+        .collect::<Vec<_>>()
+        .join(",");
+    if private_sum > MEM_SAMPLER_PRIVATE_WARN_BYTES || commit_pct >= MEM_SAMPLER_COMMIT_WARN_PCT {
+        log::warn!(
+            "WebView2 内存采样超阈值: 进程数={} 私有合计={:.0}MB 工作集合计={:.0}MB 提交={}% ({:.0}MB/{:.0}MB) 可用物理={:.0}MB/{:.0}MB top私有: {}",
+            procs.len(),
+            bytes_to_mb(private_sum),
+            bytes_to_mb(ws_sum),
+            commit_pct,
+            bytes_to_mb(water.total_page_file.saturating_sub(water.avail_page_file)),
+            bytes_to_mb(water.total_page_file),
+            bytes_to_mb(water.avail_phys),
+            bytes_to_mb(water.total_phys),
+            top_str
+        );
+    } else if tick % MEM_SAMPLER_HEARTBEAT_TICKS == 0 {
+        log::info!(
+            "WebView2 内存采样心跳: 进程数={} 私有合计={:.0}MB 工作集合计={:.0}MB 提交={}% 可用物理={:.0}MB",
+            procs.len(),
+            bytes_to_mb(private_sum),
+            bytes_to_mb(ws_sum),
+            commit_pct,
+            bytes_to_mb(water.avail_phys)
+        );
+    }
+}
+
+/// 启动 WebView2 内存周期采样线程（setup 时调用一次）。
+/// 独立 std::thread：每 MEM_SAMPLER_INTERVAL_SECS 秒采样一轮，超阈值 warn 一行，
+/// 否则静默，每 10 分钟 info 心跳。主窗口销毁/应用退出/停止标志置位时停线程。
+/// 纯观测：启动与采样失败只记日志，不影响主流程。
+#[cfg(windows)]
+fn start_webview2_memory_sampler(app: tauri::AppHandle) {
+    if WEBVIEW2_MEM_SAMPLER_STARTED.swap(true, Ordering::SeqCst) {
+        return; // 已启动过
+    }
+    std::thread::spawn(move || {
+        log::info!(
+            "WebView2 内存采样线程已启动（每 {}s 一次；私有合计 >{}MB 或提交 >{}% 告警；每 {} 分钟心跳）",
+            MEM_SAMPLER_INTERVAL_SECS,
+            MEM_SAMPLER_PRIVATE_WARN_BYTES / (1024 * 1024),
+            MEM_SAMPLER_COMMIT_WARN_PCT,
+            MEM_SAMPLER_INTERVAL_SECS * MEM_SAMPLER_HEARTBEAT_TICKS as u64 / 60
+        );
+        let mut tick: u32 = 0;
+        loop {
+            // 每次睡 1 秒、共 MEM_SAMPLER_INTERVAL_SECS 秒：停止标志能被及时响应
+            let mut stopped = WEBVIEW2_MEM_SAMPLER_STOP.load(Ordering::SeqCst);
+            for _ in 0..MEM_SAMPLER_INTERVAL_SECS {
+                if stopped {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                stopped = WEBVIEW2_MEM_SAMPLER_STOP.load(Ordering::SeqCst);
+            }
+            if stopped {
+                break;
+            }
+            // 主窗口已销毁（应用正在退出）：停止采样
+            if app.get_webview_window("main").is_none() {
+                log::info!("WebView2 内存采样：主窗口已销毁，采样线程退出");
+                break;
+            }
+            tick = tick.wrapping_add(1);
+            sample_webview2_memory_tick(tick);
+        }
+        log::info!("WebView2 内存采样线程已停止");
+    });
+}
+
+// ---- ProcessFailed 退出瞬间取证 ----
+
+/// sidecar 取证文件保留上限：文件名带毫秒时间戳（13 位定长），按名排序即时间序，
+/// 超出丢最旧。ProcessFailed 是稀有事件，20 份 ≈ 数百 KB，足够覆盖多起完整事故。
+#[cfg(windows)]
+const FORENSICS_KEEP_SIDECARS: usize = 20;
+
+/// 清理超量的 gpu-process-failed-*.json sidecar（只删本前缀文件，不碰其它日志/快照）。
+#[cfg(windows)]
+fn prune_forensics_sidecars(dir: &std::path::Path) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("gpu-process-failed-") && n.ends_with(".json"))
+        .collect();
+    if names.len() <= FORENSICS_KEEP_SIDECARS {
+        return;
+    }
+    names.sort();
+    for old in &names[..names.len() - FORENSICS_KEEP_SIDECARS] {
+        let _ = std::fs::remove_file(dir.join(old));
+    }
+}
+
+/// sidecar 取证文件目录：与日志器同目录（AppPaths.log_dir = config_dir/log）；
+/// 失败退到 dirs::config_dir()/SECTL.viewpdf/log（与 app_init_run 日志器同根）。
+#[cfg(windows)]
+fn webview2_forensics_log_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    if let Ok(paths) = AppPaths::new(app) {
+        return Some(paths.log_dir);
+    }
+    dirs::config_dir().map(|d| d.join("SECTL.viewpdf").join("log"))
+}
+
+/// ProcessFailed 退出瞬间取证（任意 kind）：纯观测，不改变自愈/reload 行为。
+/// 阶段一（同步，COM 回调线程上执行）：系统内存水位 + 全部 msedgewebview2 每进程
+/// 内存明细 → log 一行摘要 + sidecar JSON 落盘（纯 Win32 采样 + 小文件写入，毫秒级，
+/// 不阻塞回调）。阶段二（独立线程）：PowerShell Get-CimInstance 拉命令行（识别
+/// --type=gpu-process 角色）合并回 sidecar；退出是稀有事件，spawn 成本可接受。
+/// 所有失败只记日志不上抛。
+#[cfg(windows)]
+fn spawn_process_failed_forensics(app: tauri::AppHandle, kind: i32, kind_name: &str) {
+    let log_dir = webview2_forensics_log_dir(&app);
+    // ---- 阶段一：同步采样（回调线程上，毫秒级） ----
+    let water = system_mem_water_level();
+    let procs = sample_webview2_processes();
+    let private_sum: u64 = procs.iter().map(|p| p.private).sum();
+    let ws_sum: u64 = procs.iter().map(|p| p.working_set).sum();
+    let (commit_pct, commit_used, total_page) = match water.as_ref() {
+        Some(w) if w.total_page_file > 0 => (
+            w.total_page_file.saturating_sub(w.avail_page_file).saturating_mul(100) / w.total_page_file,
+            w.total_page_file.saturating_sub(w.avail_page_file),
+            w.total_page_file,
+        ),
+        _ => (0, 0, 0),
+    };
+    // top3 私有进程（日志摘要）
+    let mut top: Vec<&WebView2ProcSample> = procs.iter().collect();
+    top.sort_by(|a, b| b.private.cmp(&a.private));
+    top.truncate(3);
+    let top_str: String = top
+        .iter()
+        .map(|p| format!("{}={:.0}MB", p.pid, bytes_to_mb(p.private)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let sidecar_path = log_dir
+        .as_ref()
+        .map(|dir| dir.join(format!("gpu-process-failed-{}.json", ts_ms)));
+    let water_desc = match water.as_ref() {
+        Some(w) => format!(
+            "可用物理={:.0}MB/{:.0}MB 提交={}%({:.0}MB/{:.0}MB)",
+            bytes_to_mb(w.avail_phys),
+            bytes_to_mb(w.total_phys),
+            commit_pct,
+            bytes_to_mb(commit_used),
+            bytes_to_mb(total_page)
+        ),
+        None => "系统内存采集失败".to_string(),
+    };
+    // 一行摘要（关键数字全带上，日志里一眼定位）
+    log::warn!(
+        "WebView2 进程退出取证: {} (kind={}) WebView2进程数={} 私有合计={:.0}MB 工作集合计={:.0}MB | {} | top私有: {} | sidecar={}",
+        kind_name,
+        kind,
+        procs.len(),
+        bytes_to_mb(private_sum),
+        bytes_to_mb(ws_sum),
+        water_desc,
+        top_str,
+        sidecar_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "未落盘".to_string())
+    );
+    // sidecar JSON（原子写：tmp + rename，与 diag 快照同约定）
+    if let Some(dir) = log_dir.as_ref() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Some(path) = sidecar_path.as_ref() {
+        let system_memory = match water.as_ref() {
+            Some(w) => serde_json::json!({
+                "total_phys": w.total_phys,
+                "avail_phys": w.avail_phys,
+                "total_page_file": w.total_page_file,
+                "avail_page_file": w.avail_page_file,
+                "commit_pct": commit_pct,
+            }),
+            None => serde_json::json!({ "error": "GlobalMemoryStatusEx 失败" }),
+        };
+        let payload = serde_json::json!({
+            "ts_ms": ts_ms,
+            "ts_local": chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f %:z").to_string(),
+            "kind": kind,
+            "kind_name": kind_name,
+            "system_memory": system_memory,
+            "totals": {
+                "count": procs.len(),
+                "private_sum": private_sum,
+                "working_set_sum": ws_sum,
+            },
+            "webview2_processes": procs
+                .iter()
+                .map(|p| serde_json::json!({
+                    "pid": p.pid,
+                    "ppid": p.ppid,
+                    "working_set": p.working_set,
+                    "peak_working_set": p.peak_working_set,
+                    "private": p.private,
+                }))
+                .collect::<Vec<_>>(),
+        });
+        let tmp = path.with_extension("tmp");
+        match serde_json::to_string_pretty(&payload) {
+            Ok(body) => {
+                if std::fs::write(&tmp, body.as_bytes()).is_ok() {
+                    let _ = std::fs::rename(&tmp, path);
+                    log::info!("WebView2 进程退出取证：sidecar 已落盘 {}", path.display());
+                    if let Some(dir) = log_dir.as_ref() {
+                        prune_forensics_sidecars(dir);
+                    }
+                } else {
+                    log::warn!("WebView2 进程退出取证：sidecar 临时文件写入失败");
+                }
+            }
+            Err(e) => log::warn!("WebView2 进程退出取证：sidecar JSON 序列化失败: {}", e),
+        }
+    } else {
+        log::warn!("WebView2 进程退出取证：无法确定日志目录，sidecar 未落盘");
+    }
+    // ---- 阶段二：独立线程 PowerShell 拉命令行并合并回 sidecar ----
+    std::thread::spawn(move || {
+        let Some(sidecar) = sidecar_path else {
+            log::warn!("WebView2 进程退出取证：sidecar 路径缺失，跳过 CIM 命令行采集");
+            return;
+        };
+        // WMI 查询：全部 msedgewebview2.exe 的 pid/父 pid/命令行/内存，ConvertTo-Json 输出。
+        // stdout 重定向到暂存文件而非管道：命令行可能很长，避免管道写满阻塞子进程。
+        let script = "Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | Select-Object ProcessId,ParentProcessId,CommandLine,WorkingSetSize,PageFileUsage | ConvertTo-Json -Compress";
+        let cim_tmp = sidecar.with_extension("cim.tmp");
+        let out_file = match std::fs::File::create(&cim_tmp) {
+            Ok(f) => f,
+            Err(e) => {
+                log::warn!("WebView2 进程退出取证：CIM 暂存文件创建失败: {}", e);
+                return;
+            }
+        };
+        let mut child = match std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdout(std::process::Stdio::from(out_file))
+            .stderr(std::process::Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!("WebView2 进程退出取证：CIM 采集启动失败: {}", e);
+                let _ = std::fs::remove_file(&cim_tmp);
+                return;
+            }
+        };
+        // 15 秒超时：PowerShell 在锁定机器上可能卡住，不让线程无限等
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut timed_out = false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        timed_out = true;
+                        let _ = child.kill();
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                Err(e) => {
+                    log::warn!("WebView2 进程退出取证：CIM 子进程等待失败: {}", e);
+                    let _ = child.kill();
+                    let _ = std::fs::remove_file(&cim_tmp);
+                    return;
+                }
+            }
+        }
+        if timed_out {
+            log::warn!("WebView2 进程退出取证：CIM 命令行采集超时（15s），已终止");
+            let _ = std::fs::remove_file(&cim_tmp);
+            return;
+        }
+        let text = match std::fs::read_to_string(&cim_tmp) {
+            Ok(t) => t,
+            Err(e) => {
+                log::warn!("WebView2 进程退出取证：CIM 输出读取失败: {}", e);
+                let _ = std::fs::remove_file(&cim_tmp);
+                return;
+            }
+        };
+        let parsed: serde_json::Value = match serde_json::from_str(text.trim()) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("WebView2 进程退出取证：CIM 输出解析失败: {}", e);
+                let _ = std::fs::remove_file(&cim_tmp);
+                return;
+            }
+        };
+        // PowerShell 在只剩一个进程时返回单个对象（非数组）：归一成数组
+        let cim_arr: Vec<serde_json::Value> = match parsed {
+            serde_json::Value::Array(a) => a,
+            serde_json::Value::Null => Vec::new(),
+            other => vec![other],
+        };
+        // 角色统计：命令行 --type= 参数（gpu-process / renderer / 其余为 browser、utility 等）
+        let mut gpu = 0usize;
+        let mut render = 0usize;
+        let mut other = 0usize;
+        for p in &cim_arr {
+            let cl = p.get("CommandLine").and_then(|v| v.as_str()).unwrap_or("");
+            if cl.contains("--type=gpu-process") {
+                gpu += 1;
+            } else if cl.contains("--type=renderer") {
+                render += 1;
+            } else {
+                other += 1;
+            }
+        }
+        log::warn!(
+            "WebView2 进程退出取证：CIM 命令行已采集 gpu-process={} renderer={} 其他={} (共 {})",
+            gpu,
+            render,
+            other,
+            cim_arr.len()
+        );
+        // 合并回 sidecar（读 → 插入 cim_processes → 原子替换）；失败则保留原始 CIM 文件供事后翻查
+        let mut merged = false;
+        if let Ok(original) = std::fs::read_to_string(&sidecar) {
+            if let Ok(mut obj) = serde_json::from_str::<serde_json::Value>(&original) {
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert("cim_processes".to_string(), serde_json::Value::Array(cim_arr));
+                    let body = serde_json::to_string_pretty(&obj).unwrap_or(original);
+                    let tmp = sidecar.with_extension("tmp");
+                    if std::fs::write(&tmp, body.as_bytes()).is_ok() && std::fs::rename(&tmp, &sidecar).is_ok() {
+                        merged = true;
+                    }
+                }
+            }
+        }
+        if merged {
+            let _ = std::fs::remove_file(&cim_tmp);
+        } else {
+            let kept = sidecar.with_extension("cim.json");
+            let _ = std::fs::rename(&cim_tmp, &kept);
+            log::warn!("WebView2 进程退出取证：CIM 明细未合并进 sidecar，已保留原始文件 {}", kept.display());
+        }
+    });
 }
 
 // ==================== 设置窗口 ====================
@@ -5155,6 +5718,11 @@ pub fn app_init_run() {
             // 连续失败升级 reload；渲染进程退出/无响应直接 reload。注册失败只记日志。
             #[cfg(windows)]
             install_webview2_process_watch(app.handle(), &window);
+
+            // WebView2 内存周期采样（纯观测）：每 30s 一轮，超阈值 warn、每 10 分钟
+            // info 心跳；主窗口销毁即停。启动失败只记日志，不影响主流程。
+            #[cfg(windows)]
+            start_webview2_memory_sampler(app.handle().clone());
 
             let config_dir = match app.path().app_config_dir() {
                 Ok(d) => d,

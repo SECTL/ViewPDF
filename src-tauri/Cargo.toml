@@ -45,7 +45,19 @@ uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
-windows-sys = { version = "0.59", features = ["Win32_System_SystemInformation"] }
+# Win32_System_SystemInformation: GlobalMemoryStatusEx（系统内存水位）
+# Win32_Foundation: HANDLE/BOOL/CloseHandle
+# Win32_System_ProcessStatus: GetProcessMemoryInfo + PROCESS_MEMORY_COUNTERS_EX（每进程私有内存 PrivateUsage）
+# Win32_System_Diagnostics_ToolHelp: 进程枚举（CreateToolhelp32Snapshot/Process32FirstW/Process32NextW）
+# Win32_System_Threading: OpenProcess
+# 后四项供 WebView2 GPU 进程退出取证 + 内存周期采样（见 lib.rs 对应段落）
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_SystemInformation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }
 # 必须与 wry/tauri-runtime-wry 解析到的版本一致（0.39.x）：webview2-com 的
 # COM 接口类型按 windows-core 版本区分，0.38 与 0.39 是两个不兼容的类型族，
 # 混用会让 add_ProcessFailed 的 Param 绑定当场失败（见 install_webview2_process_watch）。
