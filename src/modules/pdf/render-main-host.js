@@ -62,6 +62,19 @@ function _temp_count_error(w, h, need, size, max) {
     return err;
 }
 
+// 临时画布**字节**上限的专属报错（与 _temp_count_error 并列）：数量闸只认个数，
+// 一块 8K 透明组画布与一块 1×1 同权；字节闸补上「总量」维度，防止 temp 在
+// 896MB 总预算内无界膨胀（纹理压力记账盲区的主项）。
+function _temp_byte_error(w, h, need, alive, cap) {
+    const err = new Error(`main temp canvas byte cap: ${alive}/${cap}B alive ` +
+        `(request ${w}x${h} needs ${need}B; orphan reclaim found none)`);
+    err.code = 'worker-memory';
+    err.memory = true;
+    err.temp_byte = true;
+    err.retryable = true;
+    return err;
+}
+
 // 孤儿判定的最小存活时长：活任务的 create→destroy 在同一算子段内同步完成
 // （毫秒级），存活超过 5 秒的临时画布记录几乎必然是取消/失败掐断算子流后
 // 永远等不到 destroy 的孤儿。reset 复用会刷新 born_at（活动即非孤儿）。
@@ -80,7 +93,8 @@ function _classify_render_error(err) {
     const out = new Error(String((err && err.message) || err));
     out.name = cancelled ? 'RenderingCancelledException' : 'WorkerRenderError';
     out.kind = cancelled ? 'cancelled' : tooLarge ? 'tooLarge'
-        : memory ? (err?.temp_count === true ? 'temp-count' : 'memory')
+        : memory ? (err?.temp_count === true ? 'temp-count'
+            : err?.temp_byte === true ? 'temp-byte' : 'memory')
             : gpu ? 'gpu' : parse ? 'parse' : 'other';
     out.code = err?.code || (cancelled ? null : 'worker-' + out.kind);
     out.memory = memory;
@@ -139,6 +153,12 @@ export class MainThreadRenderHost {
         // 计入同一本 canvas 账本，超预算/超数量结构拒绝而不是无上限分配。
         this._temp_records = new Map();
         this._temp_max = Math.max(1, Number(this._memory_budget?.temp_canvas_max) || 32);
+        // 临时画布独立字节闸（见 RENDER_LANE_BUDGETS.display.temp_byte_cap）：
+        // _temp_bytes 只记 temp，与整页画布共用的 _canvas_bytes（总预算）并联生效。
+        // 旧实现 temp 只有数量闸 + 896MB 总闸，快滑孤儿积压时可占到数百 MB 且
+        // 纹理压力守卫看不见（GPU 共享内存盲区）。0 = 不设字节闸（兼容旧调用方）。
+        this._temp_byte_cap = Math.max(0, Number(this._memory_budget?.temp_byte_cap) || 0);
+        this._temp_bytes = 0;
         // 孤儿回收计量（取证快照与诊断日志用）：累计回收条数 + 最近回收时刻
         this._temp_reclaims = 0;
         this._temp_last_reclaim_at = 0;
@@ -337,11 +357,19 @@ export class MainThreadRenderHost {
         if (this._temp_records.size >= this._temp_max) {
             throw _temp_count_error(width, height, bytes, this._temp_records.size, this._temp_max);
         }
+        // 字节闸：超限先回收孤儿（取消渲染泄漏的 temp 是积压主因），仍超才拒绝。
+        if (this._temp_byte_cap > 0 && this._temp_bytes + bytes > this._temp_byte_cap) {
+            this._reclaim_temp_orphans();
+            if (this._temp_bytes + bytes > this._temp_byte_cap) {
+                throw _temp_byte_error(width, height, bytes, this._temp_bytes, this._temp_byte_cap);
+            }
+        }
         if (this._canvas_budget_bytes > 0 &&
             this._canvas_bytes + bytes > this._canvas_budget_bytes) {
             throw _memory_error(width, height, bytes, this._canvas_budget_bytes);
         }
         this._canvas_bytes += bytes;
+        this._temp_bytes += bytes;
         return { bytes, canvas: null, born_at: performance.now() };
     }
 
@@ -378,7 +406,10 @@ export class MainThreadRenderHost {
         rec.bytes = 0;
         rec.entry = null;
         rec.canvas = null;
-        if (bytes) this._canvas_bytes = Math.max(0, this._canvas_bytes - bytes);
+        if (bytes) {
+            this._canvas_bytes = Math.max(0, this._canvas_bytes - bytes);
+            this._temp_bytes = Math.max(0, this._temp_bytes - bytes);
+        }
     }
 
     _resize_temp(rec, w, h) {
@@ -393,8 +424,11 @@ export class MainThreadRenderHost {
                 throw _memory_error(w, h, next, this._canvas_budget_bytes);
             }
             this._canvas_bytes += add;
+            this._temp_bytes += add;
         } else if (next < rec.bytes) {
-            this._canvas_bytes = Math.max(0, this._canvas_bytes - (rec.bytes - next));
+            const sub = rec.bytes - next;
+            this._canvas_bytes = Math.max(0, this._canvas_bytes - sub);
+            this._temp_bytes = Math.max(0, this._temp_bytes - sub);
         }
         rec.bytes = next;
     }

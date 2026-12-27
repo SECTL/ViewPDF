@@ -718,9 +718,19 @@ const cache_methods = {
         // L2 的副本付「整页编码画布 + 同步 drawImage + 全页 PNG 压缩」。
         // 预算为 0（L2 关闭）时没有可比较的预算，只按固定上限；关闭本身由上一行负责。
         // 放在 OffscreenCanvas 创建之前：被跳过的页连编码画布都不该分配。
-        const sourceCap = this._bitmap_l2_max_bytes > 0
+        let sourceCap = this._bitmap_l2_max_bytes > 0
             ? Math.min(BITMAP_L2_MAX_SOURCE_BYTES, this._bitmap_l2_max_bytes)
             : BITMAP_L2_MAX_SOURCE_BYTES;
+        // 低内存设备（RAM≤8GB）再夹编码画布（2026-12-27 GPU 退出根因修复）：单块 4K
+        // ~78MB 是 GPU 共享内存盲区的最大单项。事故缩放（0.61）下整页仅 ~3MB，本夹不
+        // 影响正常回访加速，只挡超大高 DPR 编码。设备信息缺失（Node 测试/未探测）不夹，
+        // 零回归。
+        if (sourceCap > 16 * 1024 * 1024) {
+            try {
+                const ramMB = (typeof window !== 'undefined') ? (Number(window.__gpuTotalRamMB) || 0) : 0;
+                if (ramMB > 0 && ramMB <= 8 * 1024) sourceCap = 16 * 1024 * 1024;
+            } catch (_) { /* 按不可用处理，不夹 */ }
+        }
         if (bmp.width * bmp.height * 4 > sourceCap) return;
         if (typeof OffscreenCanvas === 'undefined' || typeof createImageBitmap !== 'function') return;
         // 编码在途恒为 1：每份是一块整页 OffscreenCanvas（1080p ≈20MB、4K ≈78MB），
@@ -738,6 +748,10 @@ const cache_methods = {
         // 内存压力下不新增 L2（低内存机不得因本缓存更差）；已有条目由
         // _bitmap_l2_trim_under_pressure 在预算检查的同一节流点回收。
         if (this._bitmap_l2_memory_pressured()) return;
+        // 纹理压力级别 ≥1 时不新增 L2（2026-12-27 GPU 退出根因修复）：编码画布
+        // （整页 OffscreenCanvas）是 GPU 共享内存盲区，JS 堆压力（上一行）看不见它。
+        // 纹理守卫已升级时不得反手新增盲区——L2 纯为回访加速，跳过零正确性风险。
+        if ((this._texture_pressure_level || 0) >= 1) return;
         // 准入控制：L2 已满且本页没有旧副本时，编出来也会立刻被 evict 掉，
         // 白白付出编码画布 + 压缩成本。有旧副本则允许（put 会替换它）。
         if (this._bitmap_l2_bytes >= this._bitmap_l2_max_bytes
@@ -1209,6 +1223,12 @@ const cache_methods = {
         // 零拷贝显示层与 2D 画布同生命周期：先清位图并复位标志，
         // 避免已卸载页的画布继续持有整页纹理。
         this._dr_clear_display_bitmap(page_data);
+        // 同步从「在册整页画布」集合注销（2026-12-27 GPU 退出根因修复）：
+        // _dr_clear_display_bitmap 只把位图画布尺寸归零、不置 null 引用，而
+        // _enforce_live_page_canvas_cap 的剪除条件是 (!pdf_canvas && !bmp)——
+        // 二者不同时成立 → 集合条目永久累积。快照里 live=108/265 全是陈旧计数：
+        // 既误导取证读数，又让 cap/usage 遍历白走一遍已释放页。这里显式注销。
+        this._live_canvas_pages?.delete(page_index);
 
         // 位图留档只在 _on_page_hidden 做一次（画布仍挂着内容、尚未还池）。
         // 这里不再重复调用：离开视口的页 pdf_canvas 早已置 null，重复调用

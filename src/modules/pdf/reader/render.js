@@ -1232,7 +1232,13 @@ const render_methods = {
     _enforce_live_page_canvas_cap() {
         const pages = this.page_manager?.pages_list;
         if (!pages) return;
-        const max = this._live_page_canvas_max || 4;
+        // 高纹理压力（level≥2）时收紧在册整页画布上限（2026-12-27 GPU 退出根因修复）：
+        // 快滑振荡时守卫已升到 level 2，少驻留整页画布能直接压住显示画布分量
+        // （102↔230MB 摆动的主体）。只在高压档生效、只回收「不可见 + 无在途渲染 +
+        // 无挂起提交」的页（豁免条件与原逻辑完全一致，可见页绝不动），回访重渲、
+        // 零正确性风险；常压保持原上限。
+        const base_max = this._live_page_canvas_max || 4;
+        const max = (this._texture_pressure_level || 0) >= 2 ? Math.min(2, base_max) : base_max;
         // 只检查登记过的候选页（见 _dr_track_live_canvas）：未登记 = 从未经本文件
         // 拿到过画布，不需要为它读一次属性。
         const tracked = this._live_canvas_pages;

@@ -57,6 +57,12 @@ export const RENDER_LANE_BUDGETS = Object.freeze({
         page_cache_max: 24,
         near_term_radius: 10,
         temp_canvas_max: 32,
+        // 临时画布（SMask/透明组/图案内部画布）独立字节闸（2026-12-27 GPU 退出根因修复）：
+        // 旧实现临时画布只受「数量 32」+ 显示车道 canvas_bytes 总闸（896MB，是 256MB 纹理
+        // 上限的 3.5 倍）约束——快滑合流/取消渲染的孤儿积压时，temp 可在纹理压力记账之外
+        // 占到数百 MB（GPU 进程共享内存盲区的主项）。这里加专用字节闸，与总预算并联生效，
+        // 超限先回收孤儿再拒绝（retryable，有界重试兜底）。
+        temp_byte_cap: 96 * MB,
         pool_max_bytes: 32 * MB,
     }),
     prefetch: Object.freeze({
@@ -121,7 +127,22 @@ function _prefetch_memory_tier_allows() {
     try {
         if (typeof window === 'undefined') return true;
         if (window.__extremeLowSpecMode === true) return false;
-        if (window.__highMemoryMode === true) return true;
+        if (window.__highMemoryMode === true) {
+            // 8GB+核显（共享内存）脆弱栈不建预取车道（2026-12-27 GPU 退出根因修复）：
+            // 预取车道是独立 worker，带第二份 pdfDoc 解析 + 128MB 画布预算，全在
+            // 256MB 纹理压力记账之外（盲区）。低内存核显机上这份盲区叠加快滑积压，
+            // 把 GPU 进程共享内存推过临界。设备画像可用且 RAM≤8GB 且核显/共享内存/
+            // 虚拟适配器时不建；设备信息缺失（ramMB=0）保持现状（允许）零回归。
+            // 判型与 constants._gpu_texture_budget_auto_mb 同源。
+            const ramMB = Number(window.__gpuTotalRamMB) || 0;
+            const vramMB = Number(window.__gpuDedicatedVramMB) || 0;
+            const name = String(window.__gpuNameHint || '');
+            const sharedMem = !name
+                || /intel|uhd|iris|hd graphics|radeon.*graphics|vega|apple|adreno|mali|powervr|virtual|vmware|hyper-v|basic/i.test(name)
+                || vramMB <= 0;
+            if (ramMB > 0 && ramMB <= 8 * 1024 && sharedMem) return false;
+            return true;
+        }
         return window.__renderPerfTier !== 'low';
     } catch (_) {
         return true;
@@ -495,6 +516,7 @@ export class PdfRenderLaneManager {
             display: d ? {
                 available: d.available === true,
                 temp_size: d._temp_records?.size ?? null,
+                temp_bytes: d._temp_bytes ?? null,
                 temp_max: d._temp_max ?? null,
                 temp_reclaims: d._temp_reclaims ?? null,
                 temp_last_reclaim_at: d._temp_last_reclaim_at ?? null,

@@ -501,6 +501,10 @@ const pages_dom_methods = {
         // 位图层的引用与整页位图不能跟着游离的 DOM 一起漏掉：
         // 先释放，再卸载页元素。
         this._dr_clear_display_bitmap(pd);
+        // 同步从在册画布集合注销（理由见 _release_pdf_page_render 同款注释）：
+        // _unmount_page_element 是 _virtualize_page early-return 的兜底路径、
+        // 不经过 _release_pdf_page_render，需单独清理，否则这条路径留下陈旧条目。
+        this._live_canvas_pages?.delete(page_index);
         if (pd.page_element.parentNode) {
             pd.page_element.parentNode.removeChild(pd.page_element);
         }

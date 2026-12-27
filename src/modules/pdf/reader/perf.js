@@ -68,6 +68,18 @@ const perf_methods = {
                     auto_mb);
                 if (Number.isFinite(eff_mb) && eff_mb < TEXTURE_BUDGET_CAP_BYTES / (1024 * 1024)) {
                     mul = 2;
+                    // 8GB+核显（共享内存）特别脆弱栈：窗口倍数再收到 1（2026-12-27 GPU
+                    // 退出根因修复）。mul=2 时页窗口（预渲染/预加载/预挂载）仍会让低缩放
+                    // 深滚时几十页同时常驻——这正是快滑栅格化爆发（画布 4→108 振荡）的
+                    // 流入源。低内存核显机把 churn 窗口减半，用更低的预渲染命中率换 GPU
+                    // 共享内存余量。设备信息缺失（Node 测试/未探测）保持 mul=2，零回归。
+                    const ramMB = _w ? (Number(_w.__gpuTotalRamMB) || 0) : 0;
+                    const vramMB = _w ? (Number(_w.__gpuDedicatedVramMB) || 0) : 0;
+                    const gname = _w ? String(_w.__gpuNameHint || _w.__gpu_info || '') : '';
+                    const sharedMem = !gname
+                        || /intel|uhd|iris|hd graphics|radeon.*graphics|vega|apple|adreno|mali|powervr|virtual|vmware|hyper-v|basic/i.test(gname)
+                        || vramMB <= 0;
+                    if (ramMB > 0 && ramMB <= 8 * 1024 && sharedMem) mul = 1;
                 }
             } catch (_) {}
         }
@@ -346,12 +358,28 @@ const perf_methods = {
         }
         const deferred = typeof this._dr_deferred_commit_bytes === 'function'
             ? (this._dr_deferred_commit_bytes() || 0) : 0;
+        // GPU 侧盲区记账补全（2026-12-27 GPU 退出根因修复）：下面两项不在四项预算
+        // 里、却同样常驻 GPU 共享内存。不把它们计入分子，70%/90% 阈值会在真实占用
+        // 已是口径 2-3 倍时仍「以为很空闲」，守卫对真实压力失明。
+        // 1) L2 在途编码画布：并发恒 1，但单块 4K 即 ~78MB（阅读器侧记账）。
+        const l2_encode = this._bitmap_l2_encode_bytes || 0;
+        // 2) 显示车道 temp 画布账本字节：旧实现只受数量闸 + 896MB 总闸，快滑孤儿
+        //    积压可占数百 MB。经门面 lane_diag_snapshot 取回（framebuffer-stress
+        //    DL1 契约：阅读器侧禁止直接摸车道内部）。采集失败按 0 计，零回归。
+        let lane_temp = 0;
+        try {
+            const lane_snap = typeof this._render_host?.lane_diag_snapshot === 'function'
+                ? this._render_host.lane_diag_snapshot() : null;
+            lane_temp = lane_snap?.display?.temp_bytes || 0;
+        } catch (_) { /* 门面缺失/异常按 0 */ }
         return (this._bitmap_cache_bytes || 0)
             + (this._bitmap_l2_bytes || 0)
             + (this._display_canvas_pool_bytes || 0)
             + tiles
             + display
-            + deferred;
+            + deferred
+            + l2_encode
+            + lane_temp;
     },
 
     /**

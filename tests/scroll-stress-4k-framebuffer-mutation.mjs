@@ -77,10 +77,15 @@ const M = [
     {
         label: 'L2 编码源上限与 L2 预算脱钩（4K 整页照样编码）',
         file: 'src/modules/pdf/reader/cache.js',
-        from: '        const sourceCap = this._bitmap_l2_max_bytes > 0\n'
+        // 2026-12-27 锚点跟随源码演化：GPU 退出根因修复把 sourceCap 改成 let 并在
+        // 其后追加「低内存设备（RAM≤8GB）再夹 16MB 编码源」块（见 cache.js
+        // _bitmap_l2_capture）。不变式不变——源上限仍与 _bitmap_l2_max_bytes 取小，
+        // 本变异依旧把它脱钩成裸常量；夹块在探针环境是 no-op（harness 无
+        // __gpuTotalRamMB 镜像 → ramMB=0），不影响「脱钩后守卫变红」的可证性。
+        from: '        let sourceCap = this._bitmap_l2_max_bytes > 0\n'
             + '            ? Math.min(BITMAP_L2_MAX_SOURCE_BYTES, this._bitmap_l2_max_bytes)\n'
             + '            : BITMAP_L2_MAX_SOURCE_BYTES;',
-        to: '        const sourceCap = BITMAP_L2_MAX_SOURCE_BYTES;',
+        to: '        let sourceCap = BITMAP_L2_MAX_SOURCE_BYTES;',
         expect: '4K 整页超过 L2 预算：不建编码画布',
     },
     {
