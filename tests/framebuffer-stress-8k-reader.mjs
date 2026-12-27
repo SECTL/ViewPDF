@@ -1155,6 +1155,9 @@ async function main() {
             // （has_document）与空白页补扫能否 force 接管（has_page_request）。
             // 车道管理器已同义转发（render-lanes.js），不是绕过门面。
             'has_document', 'has_page_request',
+            // F4-A 取证管线（2026-12-26）：diag.js 经门面取车道账本快照，
+            // 不再直接摸 _display/_prefetch（实现见 render-lanes.js lane_diag_snapshot）。
+            'lane_diag_snapshot',
             'close_document', 'destroy', '_open_failed_doc',
         ]);
         const used = new Map();

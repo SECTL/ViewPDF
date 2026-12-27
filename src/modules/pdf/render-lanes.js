@@ -11,7 +11,9 @@
  * 职责划分：
  *  - 路由：is_prerender → 预取（缩略图除外，始终走显示车道以保证 cancel_thumb 可达）；
  *          其余（可见页 / 占位 / force / 缩略图）→ 显示；
- *          measure → 预取（预取不存在时回显示）。
+ *          measure → 显示（2026-12-26 决策 A：measure 路由到预取实测为负收益，
+ *          预取车道仅承担预渲染/缩略图取消等既有职责；宿主的 measure 机制仍在
+ *          但管理器不再投递）。
  *  - 仲裁：显示车道有需求（排队或在途）时，预取**停止派发新任务**；已在途的
  *          一页自然跑完，不取消（用户口径）。恢复只在显示空闲后的空闲窗口。
  *  - 隔离：两条车道各自的 available / 崩溃窗口 / 退避 / 打开代号 / 看门狗 /
@@ -479,6 +481,33 @@ export class PdfRenderLaneManager {
     /** 页面尺寸测量：始终走显示车道（主线程共享 pdfDoc），预取仅作兜底。 */
     measure(pageNum, rotation = 0) {
         return this._display.measure(pageNum, rotation);
+    }
+
+    /**
+     * 取证管线的车道诊断快照（F4-A）。阅读器侧禁止直接摸车道内部
+     * （framebuffer-stress DL1 门面契约守卫），diag.js 需要的宿主账本
+     * 状态一律经此门面方法取回。只读、无副作用；宿主缺失/字段缺失都
+     * 以 null 呈现，快照各段自带容错。
+     */
+    lane_diag_snapshot() {
+        const d = this._display;
+        return {
+            display: d ? {
+                available: d.available === true,
+                temp_size: d._temp_records?.size ?? null,
+                temp_max: d._temp_max ?? null,
+                temp_reclaims: d._temp_reclaims ?? null,
+                temp_last_reclaim_at: d._temp_last_reclaim_at ?? null,
+                canvas_bytes: d._canvas_bytes ?? null,
+                canvas_budget: d._canvas_budget_bytes ?? null,
+                admitted_pages: d._admitted_pages?.size ?? null,
+                active_canvases: d._active_canvases?.size ?? null,
+                inflight: d._inflight?.size ?? null,
+                queue: d._queue?.length ?? null,
+                thumb_queue: d._thumb_queue?.length ?? null,
+            } : null,
+            prefetch_available: this._prefetch?.available === true,
+        };
     }
 
     /** 取消一页的正文请求：两条车道都要收，页面卸载不区分车道。 */

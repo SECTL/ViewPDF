@@ -57,6 +57,28 @@ const annotations_methods = {
         });
     },
 
+    /**
+     * 把哨兵基线长度与当前状态重新对齐。
+     *
+     * undo/redo/clear/缓存恢复在操作期间抑制哨兵，但抑制只覆盖操作窗口本身：
+     * 哨兵节流 1s 一次，窗口内不一定有扫描——没有扫描时 `_diag_last_lens`
+     * 停留在操作前的长度，操作结束、抑制解除后的第一次扫描拿旧值对比，
+     * 就会误报「异常收缩」（真机签名：触发点 visibility，9->0）。旋转清空
+     * 更是设计行为、连抑制窗口都没有。所有这些路径在解除抑制/清空完成后
+     * 调用本方法重对齐基线；此后哨兵再报警就是真正的意外收缩。
+     */
+    _diag_resync_lens() {
+        const lens = this._diag_last_lens;
+        if (!lens) return;
+        try {
+            const pages = this.page_manager?.pages_list || [];
+            const indices = this._pages_with_strokes
+                ? this._pages_with_strokes
+                : pages.map((_, i) => i);
+            for (const i of indices) lens.set(i, pages[i]?.stroke_history?.length ?? 0);
+        } catch (_) {}
+    },
+
     /** 哨兵：stroke_history 长度非预期收缩时自动抓拍现场（undo/clear/缓存恢复期间抑制） */
     _dr_diag_sentinel(trigger) {
         this._diag_last_trigger = trigger;
@@ -308,6 +330,9 @@ const annotations_methods = {
                 this._rebuild_history_from_cache(cache_data.redo_stack, pages, history_state.redo_list);
             }
             this._diag_suppress = false;
+            // 恢复整体替换了 stroke_history：重对齐哨兵基线，避免下一次扫描
+            // 拿恢复前的长度误报「异常收缩」。
+            this._diag_resync_lens();
             this._dr_diag('cache-loaded', {
                 lens: 'sparse:' + this._pages_with_strokes.size
             });
@@ -328,6 +353,7 @@ const annotations_methods = {
             return null;
         } catch (err) {
             this._diag_suppress = false;
+            this._diag_resync_lens();   // 部分恢复也可能已替换数组：同样重对齐
             // 文件不存在或解析失败 → 无缓存，忽略
             if (err && err.code !== 'ENOENT' && !err.message?.includes('No such file')) {
                 console.error('[document_reader] 恢复批注缓存失败:', err);
@@ -567,6 +593,9 @@ const annotations_methods = {
             await history_handle_undo();
         } finally {
             this._diag_suppress = false;
+            // 解除抑制的同时重对齐哨兵基线：窗口内没有扫描时基线停留在
+            // 操作前长度，下一次扫描会误报「异常收缩」（见 _diag_resync_lens）。
+            this._diag_resync_lens();
         }
         this._dr_diag('undo', { page: this.active_page_index + 1 });
         this._update_button_status();
@@ -592,6 +621,7 @@ const annotations_methods = {
             await history_handle_redo();
         } finally {
             this._diag_suppress = false;
+            this._diag_resync_lens();   // 同 undo：解除抑制即重对齐基线
         }
         this._dr_diag('redo', { page: this.active_page_index + 1 });
         this._update_button_status();
@@ -624,6 +654,7 @@ const annotations_methods = {
             await history_execute_command(cmd, false);
         } finally {
             this._diag_suppress = false;
+            this._diag_resync_lens();   // 同 undo：解除抑制即重对齐基线
         }
         this._dr_diag('clear', { page: this.active_page_index + 1 });
         this._trim_undo_stack();

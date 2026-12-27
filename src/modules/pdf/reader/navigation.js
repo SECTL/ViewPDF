@@ -356,6 +356,11 @@ const navigation_methods = {
             if (swaps && pd.aspect_ratio > 0) pd.aspect_ratio = 1 / pd.aspect_ratio;
         }
 
+        // 旋转清空是设计行为（见函数头注释），但哨兵不知道：重对齐基线并记
+        // 一条日志事件——否则下一次可见性扫描会把整组设计性清零误报成
+        // 「笔画数异常收缩」（真机曾报 9->0 触发点 visibility）。
+        this._diag_resync_lens();
+        this._dr_diag('rotate-clear', { deg: next, pages: this.page_manager.pages_list.length });
         this._destroy_all_tiles();
         // 位图缓存里全是旧朝向的位图；留着会按 cache key 直接回贴。
         this._bitmap_cache_clear();

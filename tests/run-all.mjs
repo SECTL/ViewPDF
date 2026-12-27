@@ -96,6 +96,8 @@ const GROUPS = {
     'render-main-host.mjs',          // 显示车道主线程宿主：预算/临时画布/合流/取消/缩略图路由（执行型）
     'temp-ledger-reclaim.mjs',       // 临时画布账本孤儿回收：取消泄漏的回收/拒绝形状/双车道镜像（执行型）
     'reload-backoff.mjs',            // 文档重载退避：不限次数只限节奏/成功复位/失败路径不漏计数（执行型）
+    'diag-forensics.mjs',            // 取证快照管线：环形缓冲/两级节流/触发点接线/Rust 侧注入与轮转（执行型）
+    'annotation-sentinel.mjs',       // 批注哨兵：设计性清零（undo/clear/旋转/恢复）不再误报「异常收缩」（执行型）
     'render-host-scheduling.mjs',    // 渲染宿主调度：合流/抢占/队列上限/字节闸门/三通道取消（执行型）
     'zoom-probe-module.mjs',         // 放大白屏探针模块：不误报 / 收尾评估 / 命中即采集并自动停止（执行型）
     'worker-module-graph.mjs',       // worker 入口链模块图：说明符真实存在（区分大小写）/ new URL(import.meta.url)（执行型）

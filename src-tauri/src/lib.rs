@@ -3657,6 +3657,154 @@ async fn device_gpu_budget_hint(app: tauri::AppHandle) -> Option<serde_json::Val
     .and_then(|r| r)
 }
 
+// ==================== 取证快照（2026-12 黑屏/卡死事故 F4-A） ====================
+//
+// 为什么必须落盘：WebView 的 console.warn/error 不进 Rust 日志文件，事故时刻的
+// JS 侧证据（纹理占用、账本状态、GPU 代次、滚动位置、显示拓扑事件）全部丢失，
+// 事后只能靠猜。现在每个触发点（GPU 掉线/恢复、熔断动作、画布上下文丢失、
+// 显示拓扑变化）由前端组装结构化快照经 diag_write_snapshot 原子落盘到
+// config_dir/diag/，并追加一行索引——事故后直接对齐时间线。
+
+/// diag 目录保留的快照上限：文件名带毫秒时间戳，按名排序即时间序，
+/// 超出丢最旧。50 份 ≈ 数百 KB，足够覆盖多起完整事故。
+const DIAG_KEEP_SNAPSHOTS: usize = 50;
+/// 单份快照 payload 上限（字节）：前端自行组装，这里再兜一道防止异常字段撑爆磁盘。
+const DIAG_MAX_PAYLOAD_BYTES: usize = 512 * 1024;
+/// index.log 超过该字节数时收敛到最近 200 行（索引只用于快速翻时间线）。
+const DIAG_INDEX_MAX_BYTES: u64 = 32 * 1024;
+
+/// 列举 WebView2 崩溃转储目录（Crashpad reports）。diag_write_snapshot 的
+/// 服务端注入与 diag_list_crashdumps 命令共用同一份枚举。
+fn crashdump_entries(data_dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let reports = data_dir.join("EBWebView").join("Crashpad").join("reports");
+    let entries = match std::fs::read_dir(&reports) { Ok(e) => e, Err(_) => return Vec::new() };
+    let mut out = Vec::new();
+    for e in entries.filter_map(|e| e.ok()) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let meta = e.metadata().ok();
+        let modified_ms = meta.as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        out.push(serde_json::json!({
+            "name": name,
+            "bytes": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            "modified_ms": modified_ms,
+        }));
+    }
+    out.sort_by(|a, b| {
+        b["modified_ms"].as_u64().unwrap_or(0).cmp(&a["modified_ms"].as_u64().unwrap_or(0))
+    });
+    out
+}
+
+/// Tauri IPC 命令：写一份取证快照到 config_dir/diag/（原子替换 + 索引 + 轮转）。
+#[tauri::command]
+async fn diag_write_snapshot(app: tauri::AppHandle, reason: String, payload: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let paths = AppPaths::new(&app)?;
+        let diag_dir = paths.config_dir.join("diag");
+        std::fs::create_dir_all(&diag_dir).map_err(|e| format!("创建 diag 目录失败: {}", e))?;
+
+        // reason 进文件名：只留安全字符，防路径分隔符/非法字符
+        let safe_reason: String = reason.chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .collect();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis().to_string())
+            .unwrap_or_else(|_| "0".to_string());
+        let name = format!("snapshot-{}-{}.json", ts, safe_reason);
+
+        // 截断保护：按字符边界切，防止把 UTF-8 序列切成两半
+        let body = if payload.len() > DIAG_MAX_PAYLOAD_BYTES {
+            let mut end = DIAG_MAX_PAYLOAD_BYTES.min(payload.len());
+            while end > 0 && !payload.is_char_boundary(end) { end -= 1; }
+            format!("{{\"truncated\":true,\"original_bytes\":{},\"head\":{}}}",
+                payload.len(),
+                serde_json::to_string(&payload[..end]).unwrap_or_else(|_| "\"\"".to_string()))
+        } else {
+            payload
+        };
+
+        // 服务端注入崩溃转储有无：「GPU 进程硬崩溃 vs 合成表面/内存路径」的
+        // 判别铁证。放在命令里保证每份快照都带，前端不需要多一次往返；
+        // 截断后的 payload 不是合法 JSON，跳过注入原样写。
+        let body = match serde_json::from_str::<serde_json::Value>(&body) {
+            Ok(mut val) => match val.as_object_mut() {
+                Some(obj) => {
+                    let dumps = app.path().app_data_dir()
+                        .map(|d| crashdump_entries(&d))
+                        .unwrap_or_default();
+                    obj.insert("crashdumps".to_string(), serde_json::Value::Array(dumps));
+                    serde_json::to_string(&val).unwrap_or(body)
+                }
+                None => body,
+            },
+            Err(_) => body,
+        };
+
+        // 仓库约定：临时文件 + rename 原子替换（与配置写入同款），崩溃不留半份快照
+        let tmp = diag_dir.join(format!(".{}.tmp", name));
+        std::fs::write(&tmp, body.as_bytes()).map_err(|e| format!("写入快照失败: {}", e))?;
+        std::fs::rename(&tmp, diag_dir.join(&name))
+            .map_err(|e| format!("快照落盘失败: {}", e))?;
+
+        // 索引：一条一行，复盘时 tail 即见完整时间线；超长时收敛到最近 200 行
+        let index_path = diag_dir.join("index.log");
+        let line = format!("{} {} {}\n", ts, safe_reason, name);
+        use std::io::Write;
+        if let Ok(meta) = std::fs::metadata(&index_path) {
+            if meta.len() > DIAG_INDEX_MAX_BYTES {
+                if let Ok(text) = std::fs::read_to_string(&index_path) {
+                    let lines: Vec<&str> = text.lines().collect();
+                    let keep: Vec<&str> = lines[lines.len().saturating_sub(200)..].to_vec();
+                    let _ = std::fs::write(&index_path, keep.join("\n") + "\n");
+                }
+            }
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&index_path) {
+            let _ = f.write_all(line.as_bytes());
+        }
+
+        // 轮转：只保留最近 DIAG_KEEP_SNAPSHOTS 份
+        if let Ok(entries) = std::fs::read_dir(&diag_dir) {
+            let mut snaps: Vec<String> = entries.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("snapshot-") && n.ends_with(".json"))
+                .collect();
+            snaps.sort();
+            while snaps.len() > DIAG_KEEP_SNAPSHOTS {
+                let oldest = snaps.remove(0);
+                let _ = std::fs::remove_file(diag_dir.join(&oldest));
+            }
+        }
+
+        log::info!("[diag] 取证快照已落盘: {} (reason={})", name, reason);
+        Ok(name)
+    })
+    .await
+    .map_err(|e| format!("diag 任务失败: {}", e))?
+}
+
+/// Tauri IPC 命令：列举 WebView2 崩溃转储目录（Crashpad reports）。
+/// 2026-12 排查时曾人工确认该目录为空以「排除 GPU 进程硬崩溃」——取证管线
+/// 把它变成命令：快照触发时前端可顺带记录 dump 有无。有 dump = 进程级崩溃
+/// 铁证；为空 = 指向合成表面/内存路径。目录不存在（从未崩溃过）返回空表。
+#[tauri::command]
+async fn diag_list_crashdumps(app: tauri::AppHandle) -> Vec<serde_json::Value> {
+    tauri::async_runtime::spawn_blocking(move || -> Vec<serde_json::Value> {
+        // app_data_dir = %LOCALAPPDATA%/SECTL.viewpdf，EBWebView 挂在它下面
+        match app.path().app_data_dir() {
+            Ok(d) => crashdump_entries(&d),
+            Err(_) => Vec::new(),
+        }
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// Tauri IPC 命令：读取或生成本机设备 UUID，持久化到 identity.json
 /// 确保设备重置（清空 localStorage / 重装）后 UUID 不变
 #[tauri::command]
@@ -5227,6 +5375,8 @@ pub fn app_init_run() {
             filetype_set_icons,
             device_detect_all,
             device_gpu_budget_hint,
+            diag_write_snapshot,
+            diag_list_crashdumps,
             get_device_uuid,
             telemetry_http_post,
             telemetry_http_get,

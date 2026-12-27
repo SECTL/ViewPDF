@@ -223,7 +223,11 @@ const MUTATIONS = [
         label: '「有批注的页」集合被整体移除',
         file: 'modules/pdf/document_reader.js',
         anchor: 'const indices = this._pages_with_strokes\n            ? this._pages_with_strokes\n            : pages.map((_, i) => i);',
-        edits: [{ from: '_pages_with_strokes', to: '_annotated_pages', count: 6 }],
+        // count=8：2026-12-26 哨兵修复新增 _diag_resync_lens，其中同款扫描集
+        // 判断再引用 2 次（6 → 8）。锚点仍唯一：resync 副本的续行缩进不同
+        // （16 空格 vs 哨兵的 12 空格），不会误匹配。改名后守卫
+        // /_pages_with_strokes/ 全源失配 → 照常变红。
+        edits: [{ from: '_pages_with_strokes', to: '_annotated_pages', count: 8 }],
         expect: /诊断哨兵维护「有批注的页」集合/,
     },
 

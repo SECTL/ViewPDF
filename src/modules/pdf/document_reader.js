@@ -26,6 +26,7 @@ import { install_layout } from './reader/layout.js';
 import { install_navigation } from './reader/navigation.js';
 import { install_flip_window } from './reader/flip-window.js';
 import { install_perf } from './reader/perf.js';
+import { install_diag } from './reader/diag.js';
 
 class DocumentReaderManager {
     constructor() {
@@ -648,6 +649,11 @@ class DocumentReaderManager {
             // webglcontextlost/restored + isContextLost 轮询兜底）。
             // close() 成对拆除；掉线后的统一恢复入口见 render.js。
             this._dr_setup_gpu_watch();
+
+            // 取证快照管线（F4-A）：拓扑事件环形缓冲 + 监听挂接（close 成对拆除）。
+            // 触发点组装的结构化快照经 diag_write_snapshot 落盘 config_dir/diag/。
+            this._diag_init();
+            this._diag_attach_topology_listeners();
 
             // 渲染线程预热（阶段 A2）：把 worker 创建 + 文档投递/解析提前到 open 起点，
             // 与主线程 DOM 构建、面板动画、首屏解析并行。此后首帧 _render_pdf_page_direct
@@ -1368,6 +1374,9 @@ class DocumentReaderManager {
         // 旧代次的内容标记在新文档里本就无效）。
         this._dr_teardown_gpu_watch();
 
+        // 取证管线拆除（open 成对）：拓扑监听与环形缓冲不留到下一次打开
+        this._diag_teardown();
+
         if (this._wheel_raf_id !== null) {
             cancelAnimationFrame(this._wheel_raf_id);
             this._wheel_raf_id = null;
@@ -1641,6 +1650,7 @@ install_layout(DocumentReaderManager);
 install_navigation(DocumentReaderManager);
 install_flip_window(DocumentReaderManager);
 install_perf(DocumentReaderManager);
+install_diag(DocumentReaderManager);
 
 const documentReaderManager = new DocumentReaderManager();
 window.documentReaderManager = documentReaderManager;
