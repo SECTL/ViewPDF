@@ -367,7 +367,13 @@ const history_state = { undo_list: [], redo_list: [], on_state_change: null };
 const start = SRC.indexOf('const PDF_DPR_LADDER');
 const end = SRC.indexOf('\nconst documentReaderManager = new DocumentReaderManager();');
 if (start < 0 || end < 0) throw new Error('找不到 DocumentReaderManager 的类边界');
-class ImageBitmapMock { close() {} }
+// 真实 ImageBitmap 恒暴露 width/height（close 后归零——提交入口 C1 守卫与
+// idle-swap 排空守卫依赖的正是这个语义）。旧 mock 无尺寸属性，C1（2026-12-27）
+// 引入后种下的挂起提交全被误拒。构造传入维度，与调用侧 src_w/src_h 一致。
+class ImageBitmapMock {
+    constructor(w = 0, h = 0) { this.width = w; this.height = h; }
+    close() { this.width = 0; this.height = 0; }
+}
 const ReaderClass = new Function('window', 'document', 'performance', 'requestAnimationFrame',
     'cancelAnimationFrame', 'requestIdleCallback', 'setTimeout', 'clearTimeout',
     'ImageBitmap', 'createImageBitmap', 'localStorage', 'getComputedStyle',
@@ -662,7 +668,7 @@ function seedDeferredCommits() {
         pd.pdf_render_seq = 7;
         reader._dr_defer_commit({
             page_index: i, page_data: pd,
-            source: new ImageBitmapMock(), src_w: 944, src_h: 1335,
+            source: new ImageBitmapMock(944, 1335), src_w: 944, src_h: 1335,
             css_w: BASE_W, target_dpr: 1, my_seq: 7,
             is_prerender: true, cacheable: true, is_placeholder: false,
         });

@@ -1860,6 +1860,26 @@ const pages_render_methods = {
                             pd.pdf_render_promise = null;
                             pd.pdf_render_started_at = 0;
                             this._render_pdf_page_direct(pd.index, false);
+                        } else if (pd._dr_blank_soft_check == null) {
+                            // 退避未到点：自排一次「到点复查」定时器（2026-12-27）。
+                            // 否则升级后的静置节奏断裂——软接管派发的渲染落地 →
+                            // settled → rearm 只驱动一轮 tick（两轮即耗尽），下一次
+                            // 软接管到点时没有检查者（仿真对照：无此分支则第 2 次
+                            // 软接管永不发生）。回调自带到点复查（定时器合并/后台
+                            // 节流只会晚于排程时刻触发，复查是保险）：到点且页仍
+                            // 无内容才重新武装补扫；关文档/离场后的陈旧定时器靠
+                            // 闭包守卫无害化。
+                            const remain = Math.max(0, soft_every - (now - (pd._dr_blank_soft_at || 0)));
+                            pd._dr_blank_soft_check = setTimeout(() => {
+                                pd._dr_blank_soft_check = null;
+                                const t_now = performance.now();
+                                const t_every = Math.min(pd._dr_blank_soft_next || 30000, 300000);
+                                if (this.is_open && pd.is_visible &&
+                                    t_now - (pd._dr_blank_soft_at || 0) >= t_every &&
+                                    !this._dr_page_has_display_content(pd)) {
+                                    this._dr_arm_blank_sweep();
+                                }
+                            }, remain);
                         }
                         again = true;
                         continue;

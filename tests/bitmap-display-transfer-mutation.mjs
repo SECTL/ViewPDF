@@ -39,11 +39,25 @@ const MUTATIONS = [
     F.render, (t) => t.replace('if (cv && (cv.width || cv.height)) { cv.width = 0; cv.height = 0; }', ''),
     /2D 画布让出 backing store（宽）/],
   ['清除不复位 active 标志',
-    F.render, (t) => t.replace('page_data._dr_bmp_active = false;', ''),
+    F.render,
+    // 锚点必须带上下文唯一定位 _dr_clear_display_bitmap：裸串
+    // `page_data._dr_bmp_active = false;` 在 render.js 出现 3 次
+    // （_dr_recover_lost_canvas / _dr_transfer_to_display 失败路径 / 清除），
+    // replace 只打第一处会落进恢复函数，守卫（清除后标志复位）测不到 → MISSED。
+    (t) => t.replace('if (!page_data) return;\n        page_data._dr_bmp_active = false;',
+      'if (!page_data) return;'),
     /标志复位/],
   ['不支持 bitmaprenderer 时仍保留画布',
     F.render, (t) => t.replace("if (!ctx || typeof ctx.transferFromImageBitmap !== 'function') return null;", ''),
     /不建位图画布/],
+  // 2026-12-27 现场根因守卫：transfer 必须把画布属性同步为位图真实尺寸。
+  // 删掉同步块 → clear 后再 transfer 属性仍是 0 → 成图判定永判「无内容」
+  // （用例 5 与测试 1 的成图判定断言变红）。
+  ['transfer 不同步画布属性为位图尺寸（clear 后属性留 0）',
+    F.render,
+    (t) => t.replace('            if (c.width !== bmp_w || c.height !== bmp_h) {\n'
+        + '                c.width = bmp_w;\n                c.height = bmp_h;\n            }\n', ''),
+    /再转移恢复属性宽为位图宽/],
 ];
 
 const before = run();

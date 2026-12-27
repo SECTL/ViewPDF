@@ -203,6 +203,13 @@ console.log('\n=== A3. 渲染落地后的空白兜底 ===');
     pd._dr_blank_rearm = 3;
     eq('超过 3 次不再武装', r._dr_note_render_settled(0), false);
     eq('不再武装补扫', armed, 1);
+    // 2026-12-27 升级期豁免：strikes≥1（补扫已进入升级计数）时，阻尼由 strikes
+    // 升级 + 软接管退避承担，rearm 上限不再拦截——否则「提交永远不成图」的页会
+    // 在 strikes=6 之前把补扫驱动饿死（仿真反例：force 停在 4 次、无升级）。
+    pd._dr_blank_strikes = 1;
+    pd._dr_blank_rearm = 3;
+    eq('升级期豁免：rearm 上限不再拦截', r._dr_note_render_settled(0), true);
+    pd._dr_blank_strikes = 0;
     pd._dr_blank_rearm = 0;
     pd.pdf_canvas = { width: 10, height: 10 };
     pd._dr_canvas_painted = true;
@@ -210,6 +217,106 @@ console.log('\n=== A3. 渲染落地后的空白兜底 ===');
     pd.pdf_canvas = null;
     pd.is_visible = false;
     eq('不可见页不触发', r._dr_note_render_settled(0), false);
+}
+
+/* ═══════════ A4. 提交与升级计数（2026-12-27 现场根因守卫） ═══════════ */
+console.log('\n=== A4. 空提交不复位升级计数 / 零尺寸位图被拒 ===');
+{
+    const r = new Reader();
+    r.is_open = true;
+    r.active_page_index = 0;
+    r._deferred_commits = new Map();
+    r._dr_renders_paused = () => false;
+    r._pdf_desired_render_params = () => ({ css_w: 800, target_dpr: 1 });
+    r._resize_page_layout = () => {};
+    r._get_page_base_width = () => 800;
+    const pd = makePage({ pdf_canvas: makeCanvas(800, 1132) });
+    pd.pdf_render_seq = 7;
+    r.page_manager = { pages_list: [pd] };
+    pd._dr_blank_strikes = 3;
+    pd._dr_blank_force_at = 12345;
+    pd._dr_blank_strike_key = 'k';
+
+    // ① 空提交（2D 分支，src_w=0 → swap 成 0×0 画布）：不得复位升级计数。
+    // 本 rig 的画布桩没有 bitmaprenderer，零拷贝分支恒回退 2D——对 P0 守卫
+    // 语义等价。source 用普通对象（非 instanceof ImageBitmap）恰好绕过 C1，
+    // 专测 2D 分支的成图判定守卫。
+    const empty = { width: 0, height: 0 };
+    eq('空提交返回已提交',
+        r._pdf_commit_render_result(0, pd, empty, 0, 0, 800, 1, 7, false, true, false), true);
+    eq('空提交不复位 strikes', pd._dr_blank_strikes, 3);
+    eq('空提交不复位 force_at', pd._dr_blank_force_at, 12345);
+    eq('空提交不复位 strike_key', pd._dr_blank_strike_key, 'k');
+    eq('rearm（驱动通道）仍无条件复位', pd._dr_blank_rearm, 0);
+
+    // ② 有效提交（src_w>0 → 画布有尺寸且 painted）：五项照常复位。
+    pd.pdf_render_seq = 8;
+    const good = makeCanvas(800, 1132);
+    eq('有效提交返回 true',
+        r._pdf_commit_render_result(0, pd, good, 800, 1132, 800, 1, 8, false, true, false), true);
+    eq('有效提交复位 strikes', pd._dr_blank_strikes, 0);
+    eq('有效提交复位 force_at', pd._dr_blank_force_at, 0);
+    eq('有效提交复位 strike_key', pd._dr_blank_strike_key, null);
+    eq('有效提交复位 soft_next', pd._dr_blank_soft_next, 0);
+
+    // ③ C1：零尺寸 ImageBitmap 在提交入口被拒（不算「提交成功」）。
+    pd._dr_blank_strikes = 2;
+    pd.pdf_render_seq = 9;
+    eq('零尺寸位图提交被拒',
+        r._pdf_commit_render_result(0, pd, new ProbeBitmap(0, 0), 0, 0, 800, 1, 9, false, true, false),
+        false);
+    eq('被拒提交不复位 strikes', pd._dr_blank_strikes, 2);
+    // 对照：有效尺寸 ImageBitmap 不被拒（本 rig 回退 2D 分支，提交成功）。
+    pd.pdf_render_seq = 10;
+    eq('有效尺寸位图提交不被拒',
+        r._pdf_commit_render_result(0, pd, new ProbeBitmap(800, 1132), 800, 1132, 800, 1, 10, false, true, false),
+        true);
+    eq('有效尺寸位图提交复位 strikes（成图判定为真）', pd._dr_blank_strikes, 0);
+}
+
+/* ═══════════ A5. 软接管到点自排程（2026-12-27） ═══════════ */
+console.log('\n=== A5. 软接管到点自排程 ===');
+{
+    timers.length = 0;
+    NOW = 1000;
+    const pd = makePage({ pdf_canvas: null, _dr_bmp_active: false });
+    const r = makeScanReader(pd);
+    r._deferred_commits = new Map();
+    r._dr_blank_sweep_timer = null;
+    r._render_pdf_page_direct = (i, force) => r.render_calls.push({ i, force });
+    // strike_key 与 vis_key 一致：否则 sweep 的复位分支每轮把 strikes 打回。
+    pd._vis_key = 'k1';
+    pd._dr_blank_strike_key = 'k1';
+    pd._dr_blank_strikes = 6;                 // 直接进软接管分支
+    pd._dr_blank_soft_at = 0;
+    pd._dr_blank_soft_next = 0;
+
+    // ① 未到点：tick 不派发、自排复查定时器；测试桩立即触发定时器（忽略
+    //    延时），回调自带到点复查判未到点 → 空转，不死循环。
+    r._dr_arm_blank_sweep();
+    while (timers.length) timers.shift().fn();
+    eq('未到点：不派发软接管', r.render_calls.length, 0);
+    eq('未到点：复查定时器自清', pd._dr_blank_soft_check, null);
+
+    // ② 复查定时器排程后，时间推进越过到点，定时器再触发 → 重新武装补扫 → tick 派发。
+    pd._dr_blank_strikes = 6;
+    pd._dr_blank_soft_at = 0;
+    pd._dr_blank_soft_next = 0;
+    pd._dr_blank_soft_check = null;
+    NOW = 1000;                                // elapsed 1000 < 30000 → 未到点
+    r._dr_arm_blank_sweep();
+    timers.shift().fn();                       // tick：未到点 → 排复查定时器
+    ok('未到点：复查定时器已排程', pd._dr_blank_soft_check != null);
+    NOW += 30000;                              // 推进越过到点
+    const chk = timers.shift();                // 取出复查定时器
+    chk && chk.fn();                           // 触发：到点 → 重新武装
+    ok('到点：复查定时器重新武装补扫', r._dr_blank_sweep_timer != null);
+    while (timers.length) timers.shift().fn(); // tick：到点 → 软接管派发
+    eq('到点：软接管派发', r.render_calls.length, 1);
+    // 可选链取字段：变异/回归下 render_calls 可能为空，直接 [0].force 会 TypeError
+    // 崩掉整个 harness（同 assertBlankSweepForceCapped 的既有模式）。
+    eq('软接管不 force', r.render_calls[0]?.force, false);
+    NOW = 1000;
 }
 
 /* ═══════════ A. 可见页重试：早退只在「有内容或有写入者」时成立 ═══════════ */
@@ -411,6 +518,17 @@ function assertBlankSweepForceCapped() {
     // 而不是 TypeError 把整个 harness 打断在半个状态里。
     ok('软接管确实发起了一次渲染', r.render_calls.length >= 7, `calls=${r.render_calls.length}`);
     eq('软接管不 force（不取消旧任务）', r.render_calls[6]?.force, false);
+    // 软接管间隔指数退避（2026-12 卡死事故 F2）：首次 30s 后间隔翻倍到 60s。
+    // 尝试次数仍无界（不能永久停手），但持久失败不再每 30s 烧一次渲染。
+    NOW += 30000;
+    r._dr_arm_blank_sweep();
+    while (timers.length) timers.shift().fn();
+    eq('软接管退避：60s 间隔内不再重试', r.render_calls.length, 7);
+    NOW += 30000;
+    r._dr_arm_blank_sweep();
+    while (timers.length) timers.shift().fn();
+    eq('软接管退避：满 60s 再次接管', r.render_calls.length, 8);
+    eq('软接管退避：间隔继续翻倍', pd._dr_blank_soft_next, 120000);
     NOW = 1000;
 }
 

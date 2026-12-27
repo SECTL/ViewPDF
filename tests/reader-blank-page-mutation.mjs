@@ -33,7 +33,9 @@ const M = [
     {
         label: '空白兜底没有次数上限（可能空转）',
         expect: '超过 3 次不再武装',
-        from: `        if ((pd._dr_blank_rearm || 0) >= 3) return false;`,
+        // 2026-12-27：B2 增加升级期豁免（strikes≥1 不再受 rearm 上限约束），
+        // 锚点随源码同步更新；变异语义不变（上限整体移除）。
+        from: `        if ((pd._dr_blank_rearm || 0) >= 3 && !(pd._dr_blank_strikes > 0)) return false;`,
         to: `        if (false) return false;`,
     },
     {
@@ -305,8 +307,54 @@ const M = [
     {
         label: '强制次数用尽后永久停手（不再自愈）',
         expect: '30 秒后软接管再试一次',
-        from: `                        if (now - (pd._dr_blank_soft_at || 0) >= soft_every) {`,
-        to: `                        if (false) {`,
+        // 2026-12 F2：软接管间隔改为指数退避（soft_every = min(soft_next||30000, 300000)）。
+        // 2026-12-27：锚点改为派发调用本身——B1「到点复查定时器」给软接管加了
+        // 第二条 re-arm 路径，杀整个「到点」条件会让复查路径在测试桩的立即排干
+        // 语义下空转（挂起到超时、断言不执行）；杀派发调用仍忠实代表「软接管
+        // 永不发起」（到点分支照常更新 soft_at，只是不再发起渲染），且有界。
+        from: `                            this._render_pdf_page_direct(pd.index, false);`,
+        to: `                            // mutated`,
+    },
+    // ────────── 2026-12-27 现场死循环守卫（DeepSeek_V4.pdf 页 31） ──────────
+    {
+        label: '复位不看成图（空提交绕过升级）',
+        expect: '空提交不复位 strikes',
+        // 锚点带 2D 分支尾部（if (cacheable && src_w > 0)）与零拷贝分支的同构守卫块区分。
+        from: `            if (this._dr_page_has_display_content(page_data)) {
+                page_data._dr_blank_force_at = 0;
+                page_data._dr_blank_strikes = 0;
+                page_data._dr_blank_strike_key = null;
+                page_data._dr_blank_soft_at = 0;
+                page_data._dr_blank_soft_next = 0;
+            }
+
+            if (cacheable && src_w > 0) {`,
+        to: `            page_data._dr_blank_force_at = 0;
+            page_data._dr_blank_strikes = 0;
+            page_data._dr_blank_strike_key = null;
+            page_data._dr_blank_soft_at = 0;
+            page_data._dr_blank_soft_next = 0;
+
+            if (cacheable && src_w > 0) {`,
+    },
+    {
+        label: '零尺寸位图被当成成功提交',
+        expect: '零尺寸位图提交被拒',
+        from: `        if (typeof ImageBitmap !== 'undefined' && source instanceof ImageBitmap &&
+            !(source.width > 0 && source.height > 0)) return false;`,
+        to: `        if (false) return false;`,
+    },
+    {
+        label: '升级期 rearm 豁免不豁免（驱动饿死）',
+        expect: '升级期豁免：rearm 上限不再拦截',
+        from: `        if ((pd._dr_blank_rearm || 0) >= 3 && !(pd._dr_blank_strikes > 0)) return false;`,
+        to: `        if ((pd._dr_blank_rearm || 0) >= 3) return false;`,
+    },
+    {
+        label: '软接管到点不自排程（静置节奏断裂）',
+        expect: '未到点：复查定时器已排程',
+        from: `                        } else if (pd._dr_blank_soft_check == null) {`,
+        to: `                        } else if (false) {`,
     },
 ];
 

@@ -1160,7 +1160,11 @@ const render_methods = {
         if (!pd || pd.is_visible !== true) return false;
         if (this._dr_page_has_display_content(pd)) return false;
         if (this._dr_has_pending_commit(page_index)) return false;
-        if ((pd._dr_blank_rearm || 0) >= 3) return false;
+        // 升级期豁免（2026-12-27）：strikes≥1（空白补扫已进入升级计数）时，
+        // 阻尼由「strikes 升级 + 软接管退避」承担，不再受 rearm 上限约束——
+        // 否则「提交永远不成图」的页会在 strikes=6 之前把补扫驱动饿死（仿真
+        // 反例：force 停在 4 次、无升级）。strikes=0 的正常页维持原上限 3。
+        if ((pd._dr_blank_rearm || 0) >= 3 && !(pd._dr_blank_strikes > 0)) return false;
         pd._dr_blank_rearm = (pd._dr_blank_rearm || 0) + 1;
         this._dr_arm_blank_sweep?.();
         return true;
@@ -1355,7 +1359,25 @@ const render_methods = {
         const c = this._dr_bitmap_display_canvas(page_data);
         const ctx = page_data._dr_bmp_ctx;
         if (!c || !ctx) return false;
+        // 位图尺寸必须在 transfer 之前读取：transferFromImageBitmap 之后位图
+        // 被 detach（[[Detached]]=true），width/height 读取不可靠。
+        const bmp_w = bitmap.width, bmp_h = bitmap.height;
         try {
+            // transferFromImageBitmap 不更新画布 width/height 属性（HTML 规范
+            // 「set output bitmap」只替换输出位图、不触碰内容属性；Blink 源码
+            // 注释：replaces the output bitmap without changing Size()）——只有
+            // 内在尺寸跟随位图。成图判定与现场快照读的正是这两个属性：
+            // _dr_clear_display_bitmap 把它们归零后，任何后续 transfer 都无法
+            // 恢复 → 页面永判「无内容」→ 空白补扫 force 死循环（2026-12-27
+            // 现场，DeepSeek_V4.pdf 页 31）。属性在 transfer 之前同步：
+            // mode=valid 下改属性不重置内容（规范属性变更步骤仅 mode=blank 时
+            // 重置输出位图），且 transfer 随后覆盖输出位图，两种引擎实现下
+            // 语义都正确。同尺寸跳过赋值（属性重赋 = backing store 重分配，
+            // 是快滑期最大的单点开销）。
+            if (c.width !== bmp_w || c.height !== bmp_h) {
+                c.width = bmp_w;
+                c.height = bmp_h;
+            }
             ctx.transferFromImageBitmap(bitmap);
         } catch (_) {
             // 上下文失效（GPU 崩溃后）时丢弃这块画布，下次重建；
@@ -1420,6 +1442,14 @@ const render_methods = {
 
         // 页面已不在视口 → 跳过 swap，保留旧内容（后续 virtualization 会清理）
         if (!page_data.is_visible && !is_prerender) return false;
+
+        // 零尺寸位图拒收（与 _dr_drain_idle_swaps 的既有守卫同源）：0×0/已
+        // close 的 ImageBitmap 不得算「提交成功」——否则 transfer 不抛错、bmp
+        // 被「激活」却无内容，成功块还会复位升级计数，空白页进入 force 死循环
+        // （2026-12-27 现场）。调用方按「未提交」处理（worker 路径 close 位图）。
+        // 必须与 _dr_note_render_settled 的升级期 rearm 豁免同配，否则驱动饿死。
+        if (typeof ImageBitmap !== 'undefined' && source instanceof ImageBitmap &&
+            !(source.width > 0 && source.height > 0)) return false;
 
         // 手势期挂起提交：canvas 重分配 + 大位图 drawImage 落在手势帧内是
         // 平移/缩放掉帧的直接来源之一。仅挂起可安全持有的 ImageBitmap 结果
@@ -1508,11 +1538,19 @@ const render_methods = {
             page_data._render_retry_count = 0;
             this._note_render_success();
             page_data._dr_blank_rearm = 0;
-            page_data._dr_blank_force_at = 0;
-            page_data._dr_blank_strikes = 0;
-            page_data._dr_blank_strike_key = null;
-            page_data._dr_blank_soft_at = 0;
-            page_data._dr_blank_soft_next = 0;
+            // 升级状态只在「成图判定确认可见内容」时复位（2026-12-27 现场
+            // 根因）：此前任何 transfer 没抛错的提交都会无条件清零六项——提交
+            // 若没留下可显示内容（如画布属性被归零未恢复），strikes 每周期被打
+            // 回，>5 的软接管升级结构性不可达，空白页被无限 force 重渲。rearm
+            // 保持无条件：它是补扫的驱动通道，gate 住会「永久白屏」（驱动饿死，
+            // 见 _dr_note_render_settled 的升级期豁免）。
+            if (this._dr_page_has_display_content(page_data)) {
+                page_data._dr_blank_force_at = 0;
+                page_data._dr_blank_strikes = 0;
+                page_data._dr_blank_strike_key = null;
+                page_data._dr_blank_soft_at = 0;
+                page_data._dr_blank_soft_next = 0;
+            }
         } else {
             let canvas = page_data.pdf_canvas;
             if (!canvas) return false;
@@ -1580,11 +1618,16 @@ const render_methods = {
             page_data._render_retry_count = 0;
             this._note_render_success();
             page_data._dr_blank_rearm = 0;
-            page_data._dr_blank_force_at = 0;
-            page_data._dr_blank_strikes = 0;
-            page_data._dr_blank_strike_key = null;
-            page_data._dr_blank_soft_at = 0;
-            page_data._dr_blank_soft_next = 0;
+            // 与零拷贝分支同理：升级状态只在成图判定确认可见内容时复位。
+            // src_w=0 的边角（swap 成 0×0 画布、painted=true 但 cv.width>0 为
+            // 假）同样被守卫拦住。
+            if (this._dr_page_has_display_content(page_data)) {
+                page_data._dr_blank_force_at = 0;
+                page_data._dr_blank_strikes = 0;
+                page_data._dr_blank_strike_key = null;
+                page_data._dr_blank_soft_at = 0;
+                page_data._dr_blank_soft_next = 0;
+            }
 
             if (cacheable && src_w > 0) {
                 // 可见页不写位图缓存（2026-12）：同一内容的显示画布就在 DOM 里，

@@ -39,11 +39,14 @@ function make_bitmap_ctx(canvas) {
         transferFromImageBitmap(b) {
             this.transferred.push(b);
             b.transferred = true;
-            // 真实语义：画布的内在尺寸变成位图尺寸
-            if (canvas) {
-                canvas.width = b.width || 0;
-                canvas.height = b.height || 0;
-            }
+            // Chromium 真实语义：transfer 只替换输出位图，**不**更新画布的
+            // width/height 内容属性（HTML 规范「set output bitmap」不触碰属性；
+            // Blink 注释：replaces the output bitmap without changing Size()；
+            // 只有内在尺寸跟随位图）。旧桩在这里把「属性变成位图尺寸」当成
+            // 真实语义建模——守卫全绿却保护不了真机（2026-12-27 现场：属性被
+            // clear 归零后任何 transfer 都无法恢复 → 成图判定永判「无内容」→
+            // 补扫 force 死循环）。属性恢复是 _dr_transfer_to_display 自己的
+            // 职责（用例 5 守卫的正是它）。
         },
     };
 }
@@ -215,6 +218,23 @@ console.log('\n=== 4. 不支持 bitmaprenderer ===');
     eq('2D 画布原样保留（高）', pd.pdf_canvas.height, 140);
     eq('不建位图画布', pd._dr_bmp_canvas, undefined);
     eq('标志保持 false', pd._dr_bmp_active, undefined);
+}
+
+/* ══════════ 5. 清除后再转移：属性必须恢复（2026-12-27 现场根因） ══════════ */
+console.log('\n=== 5. 清除后再转移的属性恢复 ===');
+{
+    const doc = make_document(true);
+    const r = make_reader(doc);
+    const pd = make_page_data();
+    r._dr_transfer_to_display(pd, { width: 2048, height: 2900 }, 800);
+    r._dr_clear_display_bitmap(pd);           // 离场/2D 提交撤层：属性归零、引用保留
+    eq('清除后成图判定为 false', r._dr_page_has_display_content(pd), false);
+    r._dr_transfer_to_display(pd, { width: 2048, height: 2900 }, 800);  // 零拷贝再提交
+    eq('再转移恢复属性宽为位图宽', pd._dr_bmp_canvas.width, 2048);
+    eq('再转移恢复属性高为位图高', pd._dr_bmp_canvas.height, 2900);
+    ok('再转移后成图判定为 true（死循环根因守卫）',
+        r._dr_page_has_display_content(pd) === true);
+    eq('再转移复用同一块位图画布', doc.created.length, 1);
 }
 
 console.log('');
