@@ -81,7 +81,7 @@ const build = (opts = {}) => {
     _dr_gesture_vx: 0, _dr_gesture_vy: 0,
     _dr_multi_touch_active: false, _dr_last_move_time: null,
     _dr_is_zooming: false,
-    vis_calls: 0, transforms: 0, scale_applies: 0, pump_stops: 0,
+    vis_calls: 0, transforms: 0, scale_applies: 0, pump_stops: 0, settle_scans: 0,
     // 缩放收尾的观测面：overlay 恢复 / 挂起提交回贴 / will-change 释放。
     overlay_show: 0, overlay_sync: 0, flush_calls: 0, schedule_calls: 0,
     _zoom_complete_timer: null, _smooth_transform_timeout_id: null,
@@ -105,6 +105,9 @@ const build = (opts = {}) => {
     // 扫描槽位执行体（按需闸门）：本探针测惯性行为，闸门细节由
     // scroll-motion-redundancy 的 M11/M12 覆盖，这里保持「每次调用即扫描」。
     _dr_scan_slot() { self.vis_calls++; return true; },
+    // P0-1：停顿分支的收尾扫描延后一帧（settle rAF）。本探针只测惯性行为，
+    // 预约即计数；settle rAF 的执行体语义由 flip-perf.mjs §2 覆盖。
+    _dr_schedule_settle_scan() { self.settle_scans++; },
     _dr_sync_transform() { self.transforms++; },
     _dr_schedule_disable_smooth_transform() { self.schedule_calls++; },
     _dr_cancel_momentum() {
@@ -265,6 +268,8 @@ const fling = (mutate) => {
   eq('松手前已停顿时不起惯性', self._dr_momentum_raf, null);
   // 停顿分支应在任何停泵之前 return
   eq('  且不误停预渲染泵', self.pump_stops, 0);
+  // P0-1：停顿分支不再同步全量扫描，改约一个收尾扫描（延后一帧执行）
+  eq('  且收尾扫描改为延后预约（P0-1）', self.settle_scans, 1);
 }
 {
   const c = fling((s) => { s._dr_multi_touch_active = true; });   // 双指

@@ -259,7 +259,9 @@ const input_methods = {
                     this._dr_start_momentum();
                 } else {
                     this._dr_schedule_disable_smooth_transform();
-                    this._check_page_visibility();
+                    // P0-1：收尾扫描延后一帧（事件任务只留 O(1) 簿记）。手势已结束、
+                    // transform 已写完，延后一帧不改几何；resume（+120ms）兜底照旧。
+                    this._dr_schedule_settle_scan();
                 }
                 return;
             }
@@ -519,7 +521,8 @@ const input_methods = {
                     // _dr_cancel_zoom_debounce() 已取消了 150ms 的批量重绘，
                     // 早退（纯缩放 / 批注模式未开双指惯性 / 总开关关闭）不补这一步
                     // 就停在旧比例与旧 LOD 上。
-                    this._check_page_visibility();
+                    // P0-1：落盘扫描延后一帧（settle rAF），事件任务不再同步跑全量后处理。
+                    this._dr_schedule_settle_scan();
                     this._dr_schedule_disable_smooth_transform();
                 }
             }

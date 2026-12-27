@@ -157,6 +157,8 @@ await run_claim('M1', 'wheel-pan-runs-full-visibility-scan-every-frame', () => {
         const apply_scale = compile_method(MOTION, '_dr_apply_scale');
         const wheel_frame = compile_method(MOTION, '_dr_wheel_frame');
         const motion_scan = compile_method(MOTION, '_dr_motion_scan');
+        // P0-3 起 _dr_apply_scale 经 _dr_refresh_tile_dpr 刷瓦片 DPR（原内联块外提）。
+        const refresh_tile_dpr = compile_method(MOTION, '_dr_refresh_tile_dpr');
         let scans = 0;
         const self = {
             dr_scale: 1, dr_cached_inv_scale: 1, batch_draw: null,
@@ -183,6 +185,7 @@ await run_claim('M1', 'wheel-pan-runs-full-visibility-scan-every-frame', () => {
         self._dr_apply_scale = (impulse) => apply_scale.call(self, impulse);
         self._dr_wheel_frame = () => wheel_frame.call(self);
         self._dr_motion_scan = () => motion_scan.call(self);
+        self._dr_refresh_tile_dpr = () => refresh_tile_dpr.call(self);
 
         const FRAMES = 20, FRAME_MS = 16.7;
         for (let i = 0; i < FRAMES; i++) {
@@ -846,7 +849,7 @@ function build_scan_world({ page_count = 200, page_h = 1100, viewport_h = 1080,
     const methods = {};
     for (const name of ['_dr_scan_state_now', '_dr_scan_redundant', '_dr_note_scroll_motion',
         '_dr_motion_scan', '_dr_apply_scale', '_dr_wheel_frame', '_dr_start_momentum',
-        '_dr_cancel_momentum', '_dr_update_canvas_position']) {
+        '_dr_cancel_momentum', '_dr_update_canvas_position', '_dr_refresh_tile_dpr']) {
         methods[name] = compile_method(MOTION, name, helper_scope);
     }
     methods._dr_momentum_tick = compile_method(MOTION, '_dr_momentum_tick',

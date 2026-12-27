@@ -195,6 +195,9 @@ function c6_overlay_invalidations() {
         _update_overlay_size() { calls++; },
         _check_page_visibility() {},
         _check_texture_pressure() {},
+        // P0-3：_dr_apply_scale 经此刷瓦片 DPR（原内联块外提）。本场景瓦片集为空，
+        // 真实方法也是 no-op；C6 只数 overlay 失效次数，桩即可。
+        _dr_refresh_tile_dpr() {},
     };
     for (let i = 0; i < 10; i++) apply.call(self);
     return calls;

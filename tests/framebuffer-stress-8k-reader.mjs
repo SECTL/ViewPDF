@@ -1158,6 +1158,12 @@ async function main() {
             // F4-A 取证管线（2026-12-26）：diag.js 经门面取车道账本快照，
             // 不再直接摸 _display/_prefetch（实现见 render-lanes.js lane_diag_snapshot）。
             'lane_diag_snapshot',
+            // P0-2 泵限流（2026-12-27）：lane_status（render-lanes.js:588）是门面
+            // PdfRenderLaneManager 上的公开只读诊断方法——阅读器经门面调用它正是
+            // DL1 要求的「只经门面 API、不摸车道内部」，与 lane_diag_snapshot /
+            // has_document / has_page_request 同类先例。且它是取「显示车道独有
+            // demand」的唯一途径（has_page_request 覆盖两车道，会误伤）。
+            'lane_status',
             'close_document', 'destroy', '_open_failed_doc',
         ]);
         const used = new Map();

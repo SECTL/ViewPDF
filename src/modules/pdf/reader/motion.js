@@ -495,10 +495,39 @@ const motion_methods = {
                 && performance.now() < (this._dr_mount_block_until || 0));
     },
 
+    /**
+     * 可见页瓦片 DPR 刷新。P0-3 自 _dr_apply_scale 外提：keydown/导航路径把它延后到
+     * 收尾 rAF（_schedule_dpr_update 内每可见页 gBCR 是 keydown 长帧的主要成分之一），
+     * 同步段与延后段共用同一实现。
+     *
+     * 仅遍历已初始化 tile 的页面（跳过无 tile 页面，200+ 页文档性能提升显著）。
+     * 缩放未变时只刷新**可见页**：完全离屏页的可见瓦片集为空（
+     * _get_page_visible_rect 对空交集返回整页兜底，见那里的几何异常说明），
+     * 对它们重算 DPR 只会把整页瓦片升到目标档再等 idle 回收——纯显存与
+     * 重建开销。可见页进入视野时本就会走这里（is_visible 为真），
+     * 缩放真的变化时才扫描邻近页，让它们在滚入前就绪。
+     */
+    _dr_refresh_tile_dpr() {
+        // 窗口尺寸变化中不更新瓦片 DPR：每一帧的 scale 都是中间值，重建的瓦片
+        // 下一帧就作废。重量级 resize 稳定后会以最终 scale 统一刷新。
+        if (!this._dr_resize_in_progress?.()) {
+            const s = this.dr_scale;
+            const scale_changed = s !== this._dr_tile_dpr_scale;
+            this._dr_tile_dpr_scale = s;
+            for (const i of this._pages_with_tiles) {
+                const pd = this.page_manager.pages_list[i];
+                if (!pd) continue;
+                if (!pd.is_visible &&
+                    !(scale_changed && this._is_page_near_active(i, this._tile_keep_distance))) continue;
+                pd.tile_renderer?.update_visible_tile_dpr(s, false, true);
+            }
+        }
+    },
+
     /** 应用当前缩放比到 wrapper transform + TileRenderer LOD
      *  @param {boolean} impulse - 冲量位移，透传给 _dr_sync_transform（见其注释）。
      *   拖拽/惯性/滚轮/捏合等真实手势路径保持默认 false。 */
-    _dr_apply_scale(impulse = false) {
+    _dr_apply_scale(impulse = false, opts = null) {
         const tr = this._nav_trace_start?.();
         const s = this.dr_scale;
         this.dr_cached_inv_scale = 1 / s;
@@ -522,25 +551,19 @@ const motion_methods = {
             return;
         }
 
-        // 仅遍历已初始化 tile 的页面（跳过无 tile 页面，200+ 页文档性能提升显著）。
-        // 缩放未变时只刷新**可见页**：完全离屏页的可见瓦片集为空（
-        // _get_page_visible_rect 对空交集返回整页兜底，见那里的几何异常说明），
-        // 对它们重算 DPR 只会把整页瓦片升到目标档再等 idle 回收——纯显存与
-        // 重建开销。可见页进入视野时本就会走这里（is_visible 为真），
-        // 缩放真的变化时才扫描邻近页，让它们在滚入前就绪。
-        // 窗口尺寸变化中不更新瓦片 DPR：每一帧的 scale 都是中间值，重建的瓦片
-        // 下一帧就作废。重量级 resize 稳定后会以最终 scale 统一刷新。
-        if (!this._dr_resize_in_progress?.()) {
-            const scale_changed = s !== this._dr_tile_dpr_scale;
-            this._dr_tile_dpr_scale = s;
-            for (const i of this._pages_with_tiles) {
-                const pd = this.page_manager.pages_list[i];
-                if (!pd) continue;
-                if (!pd.is_visible &&
-                    !(scale_changed && this._is_page_near_active(i, this._tile_keep_distance))) continue;
-                pd.tile_renderer?.update_visible_tile_dpr(s, false, true);
-            }
+        // P0-3：keydown/导航路径——同步段到 transform 写入为止。瓦片 DPR 循环与可见性
+        // 扫描延后到收尾 rAF（_dr_schedule_settle_scan 的 payload 驱动 _dr_run_settle）。
+        // 翻页动画依赖「整段无 await、同一同步块写完 transform」（_dr_flip_animate_start
+        // 注释），这段不能再拆。
+        if (opts?.defer_post_transform === true) {
+            // 交互后顺带复核纹理压力（内部 500ms 节流，开销可忽略）——与扫描无关，留在同步段。
+            this._check_texture_pressure?.();
+            this._nav_trace_end?.(tr, 'scale:apply', { scale: +s.toFixed(4), deferred: true });
+            return;
         }
+
+        // 瓦片 DPR 刷新（P0-3：块体移至 _dr_refresh_tile_dpr，同步段与收尾延后段共用）。
+        this._dr_refresh_tile_dpr();
         this._nav_trace_mark?.(tr, 'tiles');
 
         // 更新 active 页面的 overlay 尺寸（getBoundingClientRect 已包含 transform 缩放）。
@@ -903,6 +926,18 @@ const motion_methods = {
         // 但切标签/旋转不经过 close。下次扫描从空集重建。
         this._dr_prev_visible = null;
 
+        // P0-1/P0-3：在途的收尾扫描预约与翻页目标同属「未兑现的运动」：切标签后
+        // 旧预约不得落到新视图，旧翻页目标不得让新视图的同索引页被误豁免运动期降密度。
+        // （_dr_flip_target 平时只在 _scroll_to_page 的 settle 窗口内有值，但 P0-3 把
+        //  清除延后到了 settle rAF——视图切换可能落在窗口中间。）
+        if (this._dr_settle_scan_raf != null) {
+            cancelAnimationFrame(this._dr_settle_scan_raf);
+            this._dr_settle_scan_raf = null;
+        }
+        this._dr_settle_scan_pending = false;
+        this._dr_settle_payload = null;
+        this._dr_flip_target = -1;
+
         this._dr_cancel_momentum();
         // 与 _dr_cancel_momentum 的区别：那里必须保留 _dr_wheel_vx/vy（其定时器
         // 回调正是靠它们起步），这里定时器已被取消，残值只会污染新文档的第一轮
@@ -1039,7 +1074,8 @@ const motion_methods = {
             this._dr_gesture_vx = 0;
             this._dr_gesture_vy = 0;
             this._dr_schedule_disable_smooth_transform();
-            this._check_page_visibility();
+            // P0-1：停顿收尾扫描延后一帧（pointerup 事件任务不再同步全量扫描）。
+            this._dr_schedule_settle_scan();
             return false;
         }
         this._dr_cancel_momentum();

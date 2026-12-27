@@ -118,8 +118,10 @@ const M = [
     {
         label: '惯性没启动时不补收尾扫描',
         expect: '仍然补扫可见性',
-        from: '                    this._check_page_visibility();\n                    this._dr_schedule_disable_smooth_transform();\n                }\n            }\n        };',
-        to: '                }\n            }\n        };',
+        // P0-1 后 onPinchCompleted 的落盘扫描经 _dr_schedule_settle_scan（延后一帧），
+        // harness 排空 rafQueue 后断言扫描确已发生——删掉预约即被抓。
+        from: '                    this._dr_schedule_settle_scan();\n                    this._dr_schedule_disable_smooth_transform();\n                }\n            }\n        };',
+        to: '                    this._dr_schedule_disable_smooth_transform();\n                }\n            }\n        };',
     },
 ];
 

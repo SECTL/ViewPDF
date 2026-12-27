@@ -164,6 +164,7 @@ class DocumentReaderManager {
         this._dr_last_scroll_t = 0;             // 最后一次有效位移时间戳
         this._dr_prerender_pumping = false;     // 紧急预渲染泵是否运转
         this._dr_prerender_pump_raf = null;     // 紧急预渲染泵 rAF ID
+        this._dr_pump_last_dispatch_t = 0;   // P0-2 泵最近派发时刻
         this._sidebar_virtual_threshold = 160;
         // 条目高度按每页宽高比算（`_sidebar_item_height_for`）：虚拟窗口用前缀和
         // 定位，不再假设固定步长。三个字段由 `_sidebar_build_metrics` 一次填好。
@@ -349,12 +350,17 @@ class DocumentReaderManager {
         this._dr_flip_win_gen = 0;          // 窗口所属视图代号（迟到回调据此作废）
         this._dr_flip_win_main_timer = null;  // stage 2 定时器（翻页停止 + 200ms）
         this._dr_flip_win_other_timer = null; // stage 3 定时器（翻页停止 + 60000ms，触发后复位窗口）
-        // 程序化翻页的瞬时目标页索引（仅 _scroll_to_page 的 apply_scale 期间有效）。
+        // 程序化翻页的瞬时目标页索引（自 _scroll_to_page 置位起、有效至收尾扫描
+        // （P0-3 延后段）之后；异常路径与视图 abort 同步复位）。
         // 翻页目标必须立即按全量 DPR 栅格化：它是离散落点、用户正要盯着看，
         // 走运动期降密度只会「先 0.75x、停手 420ms 后再 force 升 1.25x」——
         // 两次栅格化 + 两次画布 backing store 重分配（后者是 ~200ms 帧饿元凶）。
         // 与 _dr_flipping_rapidly 的连点窗口无关：后者只管批注瓦片错峰。
         this._dr_flip_target = -1;
+        // P0-1：收尾扫描 rAF 预约（幂等）+ P0-3 附加工作 payload
+        this._dr_settle_scan_pending = false;
+        this._dr_settle_scan_raf = null;
+        this._dr_settle_payload = null;
         // 运动期页面栅格化降密度（滑动/连点时用，停止后自动升回全量）。
         // 取值 0.75：阶梯档值，1920 窗口 A4 单页 45MB → 11MB（4 倍），
         // 常驻纹理随 ~17 个包裹从 ~765MB 降到 ~190MB。依据见 _pdf_motion_dpr_active。

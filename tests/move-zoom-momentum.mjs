@@ -137,6 +137,14 @@ function flush_raf() {
     return true;
 }
 
+/** 排空全部排队 rAF（快照 + 清空 + 逐个调用，仿 flip-perf.mjs §2 的批处理）。
+ *  P0-1 的收尾扫描延后一帧（settle rAF）——涉及扫描计数的断言必须先排空。 */
+function drain_rafs() {
+    const batch = [...rafs.values()];
+    rafs.clear();
+    for (const cb of batch) cb();
+}
+
 function run_momentum(self, max_frames = 2000) {
     let frames = 0;
     while (self._dr_momentum_raf != null && frames < max_frames) {
@@ -254,6 +262,9 @@ function make(over = {}) {
         '_dr_cancel_momentum', '_dr_cancel_wheel_momentum', '_dr_start_momentum',
         '_dr_momentum_tick', '_dr_update_pinch_velocity', '_dr_handle_wheel',
         '_dr_wheel_frame', '_dr_cancel_zoom_debounce',
+        // P0-1：onPinchCompleted 的落盘扫描改经 settle 预约（延后一帧）。装真实
+        // 方法体——rAF 已由本文件注入（rafs），排空队列即执行真实 _dr_run_settle。
+        '_dr_schedule_settle_scan', '_dr_run_settle',
     ]) {
         self[name] = method_with(name);
     }
@@ -431,7 +442,10 @@ console.log('\n=== 5. onPinchCompleted：早退也必须收尾 ===');
     const s = make();
     pinch_complete(s, { count: 0, vx: 0, vy: 0 });
     ok('移动模式纯缩放 → 不启动惯性', s._dr_momentum_raf === null);
-    ok('  仍然补扫可见性', s.vis_calls >= 1);
+    // P0-1：落盘扫描延后一帧（settle rAF）——事件任务只预约不扫描。
+    // 排空 rafQueue（快照 + 清空 + 逐个调用，仿 flip-perf.mjs §2 的批处理）后再断言扫描确已发生。
+    drain_rafs();
+    ok('  仍然补扫可见性（P0-1：延后到收尾 rAF，排空后）', s.vis_calls >= 1);
     ok('  仍然释放 smooth-transform', s.schedule_calls >= 1);
     ok('  _dr_is_zooming 同样被收尾', s._dr_is_zooming === false);
 }

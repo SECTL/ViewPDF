@@ -519,7 +519,7 @@ console.log('--- 冲量位移豁免（impulse）不变量 ---');
   eq('_dr_sync_transform 仍保留仅缩放冻结分支',
      /if \(this\._dr_last_transform\.scale !== this\.dr_scale\)[\s\S]{0,160}mark_interaction\(\)/.test(sync), true);
   eq('_dr_apply_scale 有 impulse 形参并透传',
-     /_dr_apply_scale\s*\(\s*impulse\s*=\s*false\s*\)/.test(apply) &&
+     /_dr_apply_scale\s*\(\s*impulse\s*=\s*false/.test(apply) &&
      /this\._dr_sync_transform\(impulse\)/.test(apply), true);
 
   // 冲量路径必须显式传 true；且这些函数体内不得残留裸调用
@@ -530,7 +530,7 @@ console.log('--- 冲量位移豁免（impulse）不变量 ---');
     eq(`${fn} 存在`, b.length > 0, true);
     eq(`${fn} 内无裸 _dr_apply_scale()`, /_dr_apply_scale\(\s*\)/.test(b), false);
   }
-  eq('_scroll_to_page 冲量翻页', /_dr_apply_scale\(true\)/.test(method('_scroll_to_page') || ''), true);
+  eq('_scroll_to_page 冲量翻页', /_dr_apply_scale\(true[,)]/.test(method('_scroll_to_page') || ''), true);
   eq('_handle_reader_resize 冲量 resize', /_dr_apply_scale\(true\)/.test(method('_handle_reader_resize') || ''), true);
   eq('_on_reader_geometry_changed 冲量 resize', /_dr_apply_scale\(true\)/.test(method('_on_reader_geometry_changed') || ''), true);
 
@@ -637,7 +637,7 @@ console.log('--- 翻页预渲染扇出上限（2026-10-02 翻页延迟）---');
   // _prerender_for_navigation 的第一道守卫就是「连点期间不预渲染」。
   // 旧顺序下每次翻页都把自己判成连点，±10 预渲染 / DOM 预挂载全部死掉。
   eq('_scroll_to_page 必须先预渲染再记连点窗口（翻页仍要 stamp 连点窗口）',
-     /this\._prerender_for_navigation\(page_index\);\s*\n\s*this\._dr_note_flip\(\);/.test(method('_scroll_to_page') || ''), true);
+     /this\._prerender_for_navigation\(page_index\);\s*\n\s*this\._dr_note_flip\(\);/.test(method('_dr_finalize_navigation') || ''), true);
 
   eq('连点期间屏蔽紧急预渲染泵（远页深前瞻与可见页抢线程槽位）',
      /if \(moving && this\._dr_moving_frames >= 2 && !this\._dr_flipping_rapidly\(\)[\s\S]{0,80}_dr_start_prerender_pump\(\)/.test(vis), true);

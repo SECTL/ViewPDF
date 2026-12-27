@@ -24,10 +24,19 @@ const M = [
         to: '            if (page_data.pdf_render_css_width > 0 || is_prerender) return d;',
     },
     {
-        label: '_scroll_to_page 的 finally 被去掉（标记残留）',
-        expect: 'apply_scale 返回后标记已复位',
-        from: '        this._dr_flip_target = page_index;\n        try {\n            this._dr_apply_scale(true);\n        } finally {\n            this._dr_flip_target = -1;\n        }',
-        to: '        this._dr_flip_target = page_index;\n        this._dr_apply_scale(true);',
+        label: '收尾段不清理翻页目标（连点目标页被钉 0.75x 双栅格化）',
+        expect: '收尾扫描后标记已复位',
+        from: '        if (payload?.flip_target != null && this._dr_flip_target === payload.flip_target) {\n            this._dr_flip_target = -1;\n        }',
+        to: '        // mutated: flip target clear removed',
+    },
+    {
+        // 顺序变异（P0-3 硬约束）：清除块移到扫描之前 → 收尾扫描执行时目标页已
+        // 失去豁免（clamp_motion 按运动期上限钉 0.75x）。被 flip-perf §2 的
+        // 「收尾扫描执行时目标页豁免仍生效」顺序断言抓到。
+        label: '收尾段先清标记再扫描（目标页失去豁免 → 0.75x + 升清补扫双栅格化）',
+        expect: '收尾扫描执行时目标页豁免仍生效',
+        from: '        this._check_page_visibility();\n        if (payload?.flip_target != null && this._dr_flip_target === payload.flip_target) {\n            this._dr_flip_target = -1;\n        }',
+        to: '        if (payload?.flip_target != null && this._dr_flip_target === payload.flip_target) {\n            this._dr_flip_target = -1;\n        }\n        this._check_page_visibility();',
     },
     {
         label: '活动页提交直通被去掉（退回 48ms 挂起）',

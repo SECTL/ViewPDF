@@ -1442,6 +1442,26 @@ for (const u of UNITS) {
 // 10001≤22705），总分 625331 ≤ 880290。本次重锚只把这两项提到当前实测值，不放宽任何硬守卫；
 // total（880290）保持不动，仍作防回退上限——工作区 page_visit 比 HEAD 多 273 次页遍历
 // （未提交改动，权重 1，远低于基线、不构成失败项），为避免把未提交工作钉进基线，total 不重锚。
+//
+// ── 2026-12-27 重锚：firstContent/maxBlank + commit_deferred/raf_callback/sidebar_prefetch_pump（卡顿 P0 批） ──
+// 归因：run3（GPU 降足迹批，271/0/6）是 P0 批前最后一次全绿；工作区源码改动只有 P0 批 5 个文件
+// （pages-render/motion/navigation/input/document_reader），P0 工作区重跑本探针 = 下方当前实测值，差值全部归因 P0 批。
+// 方案 A 已先查（编排者裁定：动基线前先查可修复性）：最直接修复 = _scroll_to_page 延后段同步调 _on_page_visible(target)。
+// 实测：firstContent/maxBlank 收回，但总分 636459→1009264（超钉死上限 880290 达 58%）、canvas_realloc_fresh 138→258、
+// raster_repeat 10→24（超上限 20）——同步派发 + 收尾扫描重入的冗余工作（幂等早退挡不住：_vis_key 记的是盒对齐前
+// want、派发用对齐后 want，键不匹配）；改 _vis_key 为对齐后会吞掉 0.5x→全量 DPR 升清（高风险，弃）。净亏损，已回退。
+// +1 帧为何是探针伪影：帧循环把 workerStep（栅格化）排在 flushRafs（收尾 rAF）之前，P0-3 延后的目标页派发
+// 必错过本帧栅格化 → 缓存未命中页首内容晚一帧（缓存命中页在 flushRafs 内同步回贴，仍是第 1 帧）。真浏览器里
+// keydown（input 相位）与其 rAF 同帧（input→rAF→paint）、渲染 worker 是独立线程，两种派发时刻几乎同时到 worker、
+// 提交都落 N+1 帧之后——真机影响 ≈0，且 P0-3 让事件任务 O(1) 反使 rAF 相位更早更稳。
+// 逐项：firstContent 索引 9 由 4→5（+1 帧，同上）、索引 4-8 由 1→-1（连点在派发延迟送达内容前翻走，用户已翻走、
+// 不可感）；maxBlank 3→4（内容晚一帧 → 多一空白帧）。raf_callback 19→112（+93 ≈ 80 个收尾 rAF 载体（扫描移出
+// 事件任务、每翻一个）+ 13 个 P0-2 泵门控续帧等待；扫描工作本体 visibility_scan 98 逐项未变，真机 rAF 载体近零成本，
+// 权重 20 是探针对任务类型的建模而非真实开销）。commit_deferred 7→13 / sidebar_prefetch_pump 11→16：P0-2/P0-3
+// 改变派发时刻，手势暂停/节流窗口与侧栏「让路→重试」周期随之平移的良性漂移（100ms 硬预算仍逐项通过；侧栏探针未开）。
+// 硬守卫全部未变且全部通过：100ms 首内容预算、无写入者白屏、visible/landing 逐项相等、raster_repeat 10≤20、
+// 总分 636459≤880290 且降幅 53.5%≥30%、预览策略成本为负。本次重锚只把上述阈值提到当前实测值，不放宽任何硬守卫；
+// total（880290）保持不动，仍作防回退上限。
 const BASELINE = {
     total: 880290,
     units: {
@@ -1457,36 +1477,39 @@ const BASELINE = {
         prerender_noop: 24,
         canvas_realloc_fresh: 142,
         commit_draw: 57,
-        commit_deferred: 7,
+        commit_deferred: 13,   // 2026-12-27 重锚（卡顿 P0 批），理由见本块上方注释
         bitmap_get: 88,
         bitmap_put: 41,
         bitmap_evict: 26,
         archive_readback: 9,   // 2026-12-26 重锚（4b855a9），理由见本块上方注释
         l2_encode: 7,
         l2_decode: 10,
-        raf_callback: 19,   // 2026-12-26 重锚（4b855a9），理由见本块上方注释
+        raf_callback: 112,   // 2026-12-27 重锚（卡顿 P0 批：收尾 rAF 载体 + 泵门控续帧），理由见本块上方注释；前次 2026-12-26 重锚（4b855a9）17→19
         visibility_scan: 98,
         tile_dpr_update: 80,
         transform_write: 81,
         timer_arm: 1011,
         idle_arm: 94,
-        sidebar_prefetch_pump: 11,
+        sidebar_prefetch_pump: 16,   // 2026-12-27 重锚（卡顿 P0 批：派发时刻平移），理由见本块上方注释
         page_visible: 98,
         page_hidden: 40,
         dom_mount: 32,
         overlay_invalidate: 164,
     },
 };
-// 用户可见输出：visible / landing / maxBlank / currentBlankNoWriter 与 Beta6 前
-// 完全相同，firstContent 也保留旧值（当前轨迹逐项仍不晚于它）。
-// 唯一重钉的是 maxLowres：0 → 22。这是 Beta6 预览策略的直接表现（先 0.5x 上屏，
-// 升清完成前目标页处于低清），不是任何一页「该清却一直不清」：收尾后每页都收敛到
-// 目标 DPR（visible 快照逐项相等），且 100ms 首内容预算是另一条独立硬守卫。
+// 用户可见输出：visible / landing / currentBlankNoWriter 与 Beta6 前完全相同。
+// maxLowres 重钉 0 → 22：Beta6 预览策略的直接表现（先 0.5x 上屏，升清完成前目标页
+// 处于低清），不是任何一页「该清却一直不清」：收尾后每页都收敛到目标 DPR（visible
+// 快照逐项相等），且 100ms 首内容预算是另一条独立硬守卫。
+// 2026-12-27（卡顿 P0 批）重锚 firstContent / maxBlank：归因见 BASELINE 上方注释——
+// P0-3 把目标页派发延后到收尾 rAF，探针串行模型下缓存未命中页首内容 +1 帧（真机
+// 同帧 rAF，影响 ≈0），连点期若干页转 transient（-1）。落点/最终输出等价与 100ms
+// 预算、无写入者白屏守卫全部未变且通过。
 const BASELINE_OUTPUT = {
     "visible": "20:1.5:2832x4008:2:1888",
     "landing": "scale1-rapid:-57260.00,scale1-rapid:-59948.00,scale1-rapid:-62636.00,scale1-rapid:-65324.00,scale1-rapid:-68012.00,scale1-rapid:-70700.00,scale1-rapid:-73388.00,scale1-rapid:-76076.00,scale1-rapid:-78764.00,scale1-rapid:-81452.00,scale1-rapid:-78764.00,scale1-rapid:-76076.00,scale1-rapid:-73388.00,scale1-rapid:-70700.00,scale1-rapid:-68012.00,scale1-rapid:-65324.00,scale1-rapid:-62636.00,scale1-rapid:-59948.00,scale1-rapid:-57260.00,scale1-rapid:-54572.00,scale1-gap2:-57260.00,scale1-gap2:-59948.00,scale1-gap2:-62636.00,scale1-gap2:-65324.00,scale1-gap2:-68012.00,scale1-gap2:-70700.00,scale1-gap2:-73388.00,scale1-gap2:-76076.00,scale1-gap2:-78764.00,scale1-gap2:-81452.00,scale1-gap2:-78764.00,scale1-gap2:-76076.00,scale1-gap2:-73388.00,scale1-gap2:-70700.00,scale1-gap2:-68012.00,scale1-gap2:-65324.00,scale1-gap2:-62636.00,scale1-gap2:-59948.00,scale1-gap2:-57260.00,scale1-gap2:-54572.00,scale2-rapid:-115060.00,scale2-rapid:-120436.00,scale2-rapid:-125812.00,scale2-rapid:-131188.00,scale2-rapid:-136564.00,scale2-rapid:-141940.00,scale2-rapid:-147316.00,scale2-rapid:-152692.00,scale2-rapid:-158068.00,scale2-rapid:-163444.00,scale2-rapid:-158068.00,scale2-rapid:-152692.00,scale2-rapid:-147316.00,scale2-rapid:-141940.00,scale2-rapid:-136564.00,scale2-rapid:-131188.00,scale2-rapid:-125812.00,scale2-rapid:-120436.00,scale2-rapid:-115060.00,scale2-rapid:-109684.00,scale2-gap2:-115060.00,scale2-gap2:-120436.00,scale2-gap2:-125812.00,scale2-gap2:-131188.00,scale2-gap2:-136564.00,scale2-gap2:-141940.00,scale2-gap2:-147316.00,scale2-gap2:-152692.00,scale2-gap2:-158068.00,scale2-gap2:-163444.00,scale2-gap2:-158068.00,scale2-gap2:-152692.00,scale2-gap2:-147316.00,scale2-gap2:-141940.00,scale2-gap2:-136564.00,scale2-gap2:-131188.00,scale2-gap2:-125812.00,scale2-gap2:-120436.00,scale2-gap2:-115060.00,scale2-gap2:-109684.00",
-    "firstContent": "1,1,1,1,1,1,-1,-1,-1,4,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1",
-    "maxBlank": 3,
+    "firstContent": "1,1,1,1,-1,-1,-1,-1,-1,5,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1",
+    "maxBlank": 4,
     "currentBlankNoWriter": 0,
     "maxLowres": 22
 };

@@ -160,17 +160,53 @@ const navigation_methods = {
         // 续期，页面一直停在模糊态。
         //
         // 目标页豁免运动期降密度：_render_pdf_page_direct 的期望参数在首个 await
-        // 之前同步算出，故 _dr_flip_target 只需覆盖本次 apply_scale 的调用期。
-        // 用 try/finally 保证异常路径也不残留（残留会让后续滚动中的远页永久走
+        // 之前同步算出，而派发渲染的可见性扫描已延后到收尾 rAF（P0-3），故
+        // _dr_flip_target 必须活到那次扫描之后——提前清除会让目标页失去豁免，
+        // 连点期 _dr_flipping_rapidly 激活运动期上限，目标页被钉 0.75x、hold 到期
+        // 升清补扫再 force 重渲 = 双栅格化。清除职责由收尾段承担（_dr_run_settle
+        // 条件清除）；同步段只保证异常路径不残留（残留会让后续滚动中的远页永久走
         // 全量 DPR，显存失控）。
         this._dr_flip_target = page_index;
-        try {
-            this._dr_apply_scale(true);
-        } finally {
-            this._dr_flip_target = -1;
+        if (this._dr_is_zooming) {
+            // 捏合进行中：保持旧同步路径。缩放期可见性语义是 visible_only 补扫
+            // （离场页画布留到缩放结束批量刷新，见 _dr_motion_scan 注释），收尾段的
+            // 全量扫描会绕过该不变量；捏合期间的键盘导航是极端组合，语义安全优先。
+            try {
+                this._dr_apply_scale(true);
+            } finally {
+                this._dr_flip_target = -1;
+            }
+            this._nav_trace_mark?.(tr, 'apply');
+            this._dr_finalize_navigation(page_index);
+            this._nav_trace_mark?.(tr, 'prerender');
+            this._nav_trace_end?.(tr, 'nav:scroll', { page: page_index + 1 });
+            return;
         }
+        // P0-3：keydown/导航路径拆分——同步段到 transform 写入为止（翻页动画依赖
+        // 「整段无 await、同一同步块写完 transform」）；瓦片 DPR、可见性扫描、±10
+        // 预渲染、连点窗口全部延后到收尾 rAF。一次 keydown 从「全量扫描 + 每可见页
+        // gBCR 循环 + 预挂载扇出 + 派发」收缩到几何 + transform 簿记。
+        try {
+            this._dr_apply_scale(true, { defer_post_transform: true });
+        } catch (err) {
+            // 同步段异常：收尾段未武装，标记立即复位（残留会让后续滚动中的远页
+            // 永久走全量 DPR），异常照旧外传。
+            this._dr_flip_target = -1;
+            throw err;
+        }
+        this._dr_schedule_settle_scan({
+            flip_target: page_index,
+            tiles_dpr: true,
+            nav_page: page_index,
+        });
         this._nav_trace_mark?.(tr, 'apply');
+        this._nav_trace_end?.(tr, 'nav:scroll', { page: page_index + 1, deferred: true });
+    },
 
+    /**
+     * 程序化翻页的落点收尾（同步路径与收尾延后路径共用；顺序是语义）。
+     */
+    _dr_finalize_navigation(page_index) {
         // 记录翻页方向：预渲染选页按方向优先（后退时先选 target-1，前进先选
         // target+1），否则字节预算只够一页时永远留给 +1，后退翻页反而没有就绪邻页。
         // active_page_index 此时通常仍是起点页（可见性扫描随后才更新），
@@ -187,10 +223,6 @@ const navigation_methods = {
         // 内的连点仍被挡下（窗口由上一次 _dr_note_flip 开着）。
         this._prerender_for_navigation(page_index);
         this._dr_note_flip();
-        // 打点放在两步之后（顺序本身是语义：预渲染必须看到上一轮的连点窗口），
-        // 这段耗时已包含预渲染与连点窗口记录。
-        this._nav_trace_mark?.(tr, 'prerender');
-        this._nav_trace_end?.(tr, 'nav:scroll', { page: page_index + 1 });
     },
 
     _update_page_indicator() {

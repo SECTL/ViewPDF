@@ -89,8 +89,8 @@ const M = [
   {
     label: 'abort 不作废旧视图的可见差集（新文档按旧页索引误回收）',
     expect: 'abort 作废旧视图的可见差集快照',
-    from: '        this._dr_prev_visible = null;\n\n        this._dr_cancel_momentum();',
-    to: '\n        this._dr_cancel_momentum();',
+    from: '        this._dr_prev_visible = null;\n\n        // P0-1/P0-3：在途的收尾扫描预约',
+    to: '        // P0-1/P0-3：在途的收尾扫描预约',
   },
   {
     label: 'abort 不自增视图代号（迟到的收尾无法被识别）',

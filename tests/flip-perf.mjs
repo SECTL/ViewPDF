@@ -5,7 +5,7 @@
  * 本文件把真实的 document_reader.js 装进 vm，直接执行：
  *   1. _pdf_desired_render_params：翻页目标页（_dr_flip_target）豁免运动期降密度，
  *      非目标页仍降到运动期上限；目标页参数在首个 await 前同步算出。
- *   2. _scroll_to_page：_dr_flip_target 只在 apply_scale 调用期有效，异常路径也复位。
+ *   2. _scroll_to_page：_dr_flip_target 有效至收尾扫描（P0-3）之后；异常路径同步复位。
  *   3. _pdf_commit_render_result：可见活动页的真实提交直通 48ms 全局节流；
  *      预渲染提交仍被节流；手势期挂起优先级不变。
  *
@@ -111,8 +111,8 @@ console.log('=== 1. _pdf_desired_render_params：翻页目标豁免 ===');
     eq('已有内容页不受影响', withContent.target_dpr, 1.25);
 }
 
-/* ══════════ 2. _scroll_to_page 的瞬时标记 ══════════ */
-console.log('\n=== 2. _scroll_to_page：_dr_flip_target 只在 apply_scale 期有效 ===');
+/* ══════════ 2. _scroll_to_page 的瞬时标记（P0-3：清除延后到收尾段） ══════════ */
+console.log('\n=== 2. _scroll_to_page：_dr_flip_target 有效至收尾扫描之后 ===');
 {
     const r = new Reader();
     r.is_open = true;
@@ -126,9 +126,27 @@ console.log('\n=== 2. _scroll_to_page：_dr_flip_target 只在 apply_scale 期�
     r._dr_apply_scale = () => { seen.push(r._dr_flip_target); };
     r._dr_note_flip = () => {};
     r._prerender_for_navigation = () => {};
+    // 收尾段依赖的 mock：空瓦片集（P0-3 延后段的 _dr_refresh_tile_dpr）+ 扫描计数。
+    // 顺序断言：扫描执行时记录 _dr_flip_target——目标页的渲染派发在首个 await 前
+    // 同步算期望参数，clamp_motion 的豁免在扫描时刻必须仍生效（P0-3 硬约束，
+    // 提前清除 = 目标页被钉 0.75x + 升清补扫双栅格化）。
+    r._pages_with_tiles = new Set();
+    let scans = 0;
+    const seenAtScan = [];
+    r._check_page_visibility = () => { scans++; seenAtScan.push(r._dr_flip_target); };
+
     await r._scroll_to_page(0);
     eq('apply_scale 期间标记为目标页', seen.join(','), '0');
-    eq('apply_scale 返回后标记已复位', r._dr_flip_target, -1);
+    eq('同步段不清标记（P0-3：清除延后到收尾 rAF）', r._dr_flip_target, 0);
+    // 排空收尾 rAF（快照 + 清空 + 逐个调用，同 annotate-pinch-blank-probe 的批处理）
+    {
+        const batch = [...rafQueue.values()];
+        rafQueue.clear();
+        for (const fn of batch) fn();
+    }
+    eq('收尾扫描执行一次', scans, 1);
+    eq('收尾扫描执行时目标页豁免仍生效', seenAtScan.join(','), '0');
+    eq('收尾扫描后标记已复位', r._dr_flip_target, -1);
 
     // 异常路径同样复位（残留会让后续滚动中的远页永久走全量 DPR）
     r._dr_apply_scale = () => { throw new Error('boom'); };
@@ -138,9 +156,12 @@ console.log('\n=== 2. _scroll_to_page：_dr_flip_target 只在 apply_scale 期�
     eq('异常路径也复位 _dr_flip_target', r._dr_flip_target, -1);
 }
 
-/* ══════════ 2b. _scroll_to_page：预渲染先于连点窗口 ══════════ */
+/* ══════════ 2b. _scroll_to_page：预渲染先于连点窗口（P0-3：两者移入收尾段） ══════════ */
 // 执行真实 _prerender_for_navigation 的守卫：它第一行就是「连点期间不预渲染」。
 // 若 _dr_note_flip 先跑，窗口在调用前几微秒刚立起，每次翻页都被自己挡掉。
+// P0-3：预渲染/连点窗口经 _dr_finalize_navigation 延后到收尾 rAF——顺序约束不变，
+// 故每次翻页后排空 rafQueue 再断言（M[8] 换序变异仍被本节抓到：换序 → note_flip
+// 先立窗口 → 预渲染被挡 → cancels 停在 0）。
 console.log('\n=== 2b. _scroll_to_page：预渲染看到的是上一轮翻页状态 ===');
 {
     const r = new Reader();
@@ -160,12 +181,23 @@ console.log('\n=== 2b. _scroll_to_page：预渲染看到的是上一轮翻页状
     r._scroll_container = { clientHeight: 900, clientWidth: 1600 };
     r._zoom_wrapper = { style: {} };
     r._dr_apply_scale = () => {};
+    // 收尾段依赖的 mock：空瓦片集 + 扫描 no-op（真实预渲染在收尾 rAF 里执行）。
+    r._pages_with_tiles = new Set();
+    r._check_page_visibility = () => {};
     const cancels = [];
     r._render_host = { cancel_queued_prerenders(keep) { cancels.push(keep.size); } };
 
+    const drainRaf = () => {
+        const batch = [...rafQueue.values()];
+        rafQueue.clear();
+        for (const fn of batch) fn();
+    };
+
     await r._scroll_to_page(0);
+    drainRaf();
     eq('首次翻页真的走到预渲染（连点窗口未开启）', cancels.length, 1);
     await r._scroll_to_page(0);
+    drainRaf();
     eq('紧接着的第二翻被连点守卫挡下（窗口由第一翻开启）', cancels.length, 1);
 }
 

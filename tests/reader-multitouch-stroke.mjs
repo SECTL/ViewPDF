@@ -123,7 +123,7 @@ function build({ draw_mode = 'comment' } = {}) {
     _dr_tile_init_queue: new Set(),
     points: [],
     commands: [],
-    counts: { submit: 0, start_stroke: 0, on_page_visible: 0, indicator: 0, sync_buttons: 0, ensure_tiles: 0, momentum: 0 },
+    counts: { submit: 0, start_stroke: 0, on_page_visible: 0, indicator: 0, sync_buttons: 0, ensure_tiles: 0, momentum: 0, settle: 0 },
     batch_draw: {
       _tileRenderer: null,
       batch_draw_create_command(...args) { s.commands.push(args); },
@@ -148,6 +148,9 @@ function build({ draw_mode = 'comment' } = {}) {
     _dr_sync_transform_schedule() {}, _dr_schedule_disable_smooth_transform() {},
     _dr_enable_smooth_transform() {},
     _dr_update_move_bound() {}, _dr_start_momentum() { this.counts.momentum++; }, _check_page_visibility() {},
+    // P0-1：拖拽抬手（慢收尾）的可见性扫描延后一帧（settle rAF，input.js 调用点）。
+    // 本探针只测多指归属隔离，预约即计数即可。
+    _dr_schedule_settle_scan() { this.counts.settle++; },
   };
   s._dr_begin_pan = (ev) => drBeginPan.call(s, ev, perfMock);
   return s;

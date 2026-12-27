@@ -86,6 +86,66 @@ const pages_render_methods = {
         return true;
     },
 
+    /**
+     * P0-1：收尾扫描延后一帧（幂等 rAF 预约）。
+     *
+     * pointerup 慢收尾 / 捏合抬手 / 惯性停顿分支三处事件任务里的同步全量扫描改经本方法：
+     * 手势已结束、transform 已写完，扫描延后一帧不改几何；渲染启动受 120ms 暂停门控
+     * （占位豁免门控，render.js _render_pdf_page_direct 入口），实际启动时刻不变；
+     * resume 扫描（+120ms）兜底照旧。事件任务从「扫描+全套后处理+派发」收缩到 O(1) 簿记。
+     *
+     * 扫描语义与原调用点**完全一致**（裸全量扫描，不挂按需闸门）：按需闸门
+     * （_dr_scan_slot）依赖 33ms 槽位状态快照，而捏合抬手处最近一次扫描可能是
+     * visible_only（无 hidden 差集），挂闸门会错误跳过收尾所需的全量扫描。
+     * 扫描次数削减是 P1-1/P2-1 的职责，本方法只负责把扫描移出事件任务。
+     *
+     * @param {object|null} payload - P0-3 附加工作（见 _dr_run_settle）。同帧多次预约
+     *        合并（幂等），payload 后到覆盖先到（连点翻页取最后落点）；裸扫描请求
+     *        不清除已有 payload。
+     */
+    _dr_schedule_settle_scan(payload = null) {
+        if (payload) this._dr_settle_payload = payload;
+        if (this._dr_settle_scan_pending === true) return;
+        this._dr_settle_scan_pending = true;
+        // 视图代号：切标签/旋转/关文档都经 _dr_abort_gesture 自增；已入队的预约
+        // 不得落到新视图（abort 同时复位本预约的 pending/raf/payload 与 flip_target）。
+        const gen = this._dr_view_generation || 0;
+        const run = () => {
+            this._dr_settle_scan_raf = null;
+            if (gen !== (this._dr_view_generation || 0)) return;
+            this._dr_settle_scan_pending = false;
+            if (!this.is_open) return;
+            const pay = this._dr_settle_payload;
+            this._dr_settle_payload = null;
+            this._dr_run_settle(pay);
+        };
+        if (typeof requestAnimationFrame === 'function') {
+            this._dr_settle_scan_raf = requestAnimationFrame(run);
+        } else {
+            run();   // 测试桩/无 rAF 环境：降级同步执行（与 _prerender_for_navigation 的兜底同例）
+        }
+    },
+
+    /**
+     * 收尾 rAF 执行体。顺序是语义：
+     *  1. 瓦片 DPR 循环（P0-3 自 _dr_apply_scale 同步段延后；与原相对顺序「瓦片先于扫描」一致）；
+     *  2. 可见性扫描——翻页目标页的渲染派发在首个 await 前同步算期望参数，
+     *     clamp_motion 的 _dr_flip_target 豁免此刻必须仍生效；
+     *  3. 清除 _dr_flip_target——**必须在扫描之后**：提前清除会让目标页失去豁免，
+     *     连点期 _dr_flipping_rapidly 激活运动期上限（render.js _pdf_motion_dpr_active），
+     *     目标页被钉 0.75x、hold 到期升清补扫再 force 重渲 = 双栅格化；
+     *  4. 导航收尾（nav_dir → 预渲染 → 连点窗口；预渲染必须先于 note_flip，
+     *     顺序约束钉在 _dr_finalize_navigation 注释）。
+     */
+    _dr_run_settle(payload) {
+        if (payload?.tiles_dpr === true) this._dr_refresh_tile_dpr();
+        this._check_page_visibility();
+        if (payload?.flip_target != null && this._dr_flip_target === payload.flip_target) {
+            this._dr_flip_target = -1;
+        }
+        if (payload?.nav_page != null) this._dr_finalize_navigation(payload.nav_page);
+    },
+
     _check_page_visibility(options) {
         // visible_only 记在实例字段上：hidden 差集块被多个测试按源码切片单独
         // 执行（flip-hidden-release / reader-blank-page），块内不能引用方法参数。
@@ -1295,6 +1355,7 @@ const pages_render_methods = {
         if (this._dr_prerender_pumping || !this._prerender_enabled || this._open_prerender_locked) return;
         if (this._prerender_allowed?.() === false) return;
         this._dr_prerender_pumping = true;
+        this._dr_pump_last_dispatch_t = 0;   // P0-2：新泵会话首次派发立即（前缘优先）
         this._dr_prerender_pump_tick();
     },
 
@@ -1448,6 +1509,32 @@ const pages_render_methods = {
             });
             return;
         }
+
+        // P0-2：快滑期泵派发限流，把帧预算还给 transform rAF。
+        // 泵自身已 promise 串行（占位整页栅格化完成才派下一页，见宿主 _run_render）；
+        // 本门控补的是「泵 × 可见性扫描」的并发维度：快滑期 33ms 扫描持续为新入视口页
+        // 派发占位，泵若同时派发，主线程并行两条栅格化 rAF 算子流（真机实测每块
+        // 109-226ms），与 transform rAF 争同一帧预算（帧饿 619ms 的主要流入源之一）。
+        // 两道门，均默认放行（mock 无 lane_status / 无派发时间戳时行为与改动前全同——
+        // M9 / opt-* / 4k-perf-probe 等抽取执行真实泵 tick 的探针依赖这一点）：
+        //  ① 显示车道有需求（排队/在途，含扫描注入的占位）→ 本帧不派发、rAF 续帧等待；
+        //     前缘覆盖由泵 1-3 屏前瞻窗口 + 扫描占位兜底（3600px/s 极快滑 150ms 才走
+        //     540px < 1 屏，占位仍赶在页入视口前完成）。
+        //  ② 最小派发间隔（速度自适应 60-200ms）：首次派发不受间隔限制（前缘优先）。
+        const pump_now = performance.now();
+        const lane_demand = this._render_host?.lane_status?.().display?.demand === true;
+        const last_dispatch = this._dr_pump_last_dispatch_t || 0;
+        const first_dispatch = !(last_dispatch > 0);
+        const min_interval = Math.min(200, Math.max(60,
+            4000 / (Math.abs(this._dr_scroll_vel || 0) + 1)));
+        if (lane_demand || (!first_dispatch && pump_now - last_dispatch < min_interval)) {
+            this._dr_prerender_pump_raf = requestAnimationFrame(() => {
+                this._dr_prerender_pump_raf = null;
+                this._dr_prerender_pump_tick();
+            });
+            return;
+        }
+        this._dr_pump_last_dispatch_t = pump_now;
 
         this._dr_prerender_pump_raf = requestAnimationFrame(() => {
             this._dr_prerender_pump_raf = null;
