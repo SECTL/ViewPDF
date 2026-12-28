@@ -10,8 +10,9 @@
 // dpr-harness）。每组都在这里显式登记。
 
 import path from 'node:path';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -321,6 +322,23 @@ const args = process.argv.slice(2);
 const only = args.find(a => a.startsWith('--group='))?.split('=')[1];
 const skipSlow = args.includes('--skip-slow');
 const listOnly = args.includes('--list');
+const jobsArg = args.find(a => a.startsWith('--jobs=') || a.startsWith('-j'));
+const parseJobs = () => {
+  if (!jobsArg) return null;
+  if (jobsArg.startsWith('--jobs=')) return Number(jobsArg.slice('--jobs='.length));
+  if (jobsArg === '-j') {
+    const i = args.indexOf('-j');
+    const n = Number(args[i + 1]);
+    return Number.isFinite(n) ? n : null;
+  }
+  if (jobsArg.startsWith('-j')) return Number(jobsArg.slice(2));
+  return null;
+};
+const requestedJobs = parseJobs();
+const cpuDefault = Math.max(2, Math.min(os.availableParallelism?.() || os.cpus().length || 4, 8));
+const defaultJobs = Number.isFinite(requestedJobs) && requestedJobs > 0
+  ? Math.max(1, Math.floor(requestedJobs))
+  : cpuDefault;
 
 if (listOnly) {
   for (const [g, files] of Object.entries(GROUPS)) {
@@ -330,45 +348,90 @@ if (listOnly) {
   process.exit(0);
 }
 
+function runOne(file) {
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    const child = spawn(process.execPath, [path.join('tests', file)], {
+      cwd: ROOT,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: process.env,
+    });
+    let out = '';
+    const cap = (chunk) => {
+      out += chunk;
+      // keep tail to avoid unbounded memory on noisy tests
+      if (out.length > 256 * 1024) out = out.slice(-128 * 1024);
+    };
+    child.stdout.on('data', cap);
+    child.stderr.on('data', cap);
+    let settled = false;
+    const finish = (code, signal, err) => {
+      if (settled) return;
+      settled = true;
+      const sec = ((Date.now() - t0) / 1000).toFixed(1);
+      resolve({ file, code: code ?? 1, signal, err, sec, out });
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      finish(1, 'SIGTERM', new Error('timeout'));
+    }, 600000);
+    child.on('error', (err) => { clearTimeout(timer); finish(1, null, err); });
+    child.on('close', (code, signal) => { clearTimeout(timer); finish(code, signal, null); });
+  });
+}
+
+async function runPool(files, concurrency) {
+  const results = new Array(files.length);
+  let next = 0;
+  const worker = async () => {
+    while (true) {
+      const i = next++;
+      if (i >= files.length) return;
+      results[i] = await runOne(files[i]);
+    }
+  };
+  const n = Math.max(1, Math.min(concurrency, files.length || 1));
+  await Promise.all(Array.from({ length: n }, worker));
+  return results;
+}
+
 let pass = 0, fail = 0, skip = 0;
 const failures = [];
 for (const [group, files] of Object.entries(GROUPS)) {
   if (only && group !== only) continue;
   console.log('\n==== ' + group + ' ====');
+  const runnable = [];
   for (const f of files) {
     if (group === 'legacy' || group === 'spec' || (group === 'slow' && skipSlow)) {
-      const why = group === 'legacy' ? '过期设计，见文件头'
-        : group === 'spec' ? '规格/自检查工具，需手写触发'
+      const why = group === 'legacy' ? 'legacy design (see file header)'
+        : group === 'spec' ? 'spec/self-check tool (not a regression test)'
         : '--skip-slow';
       console.log('SKIP  ' + f + '  (' + why + ')');
       skip++;
       continue;
     }
-    const t0 = Date.now();
-    let out = '';
-    try {
-      // cwd 是仓库根（脚本内部都用相对根的路径读源文件），所以必须给完整相对路径
-      out = execFileSync(process.execPath, [path.join('tests', f)], {
-        cwd: ROOT, encoding: 'utf8', timeout: 600000,
-      });
-      const sec = ((Date.now() - t0) / 1000).toFixed(1);
-      console.log('PASS  ' + f.padEnd(42) + sec + 's');
+    runnable.push(f);
+  }
+  // Mutation tests patch the worktree; keep them sequential for safety.
+  // Slow tests (cargo builds) also default to sequential.
+  const groupJobs = (group === 'mutation' || group === 'slow') ? 1 : defaultJobs;
+  const results = await runPool(runnable, groupJobs);
+  for (const r of results) {
+    if (r.code === 0) {
+      console.log('PASS  ' + r.file.padEnd(42) + r.sec + 's');
       pass++;
-    } catch (e) {
-      const sec = ((Date.now() - t0) / 1000).toFixed(1);
-      out = (e.stdout || '') + (e.stderr || '');
-      console.log('FAIL  ' + f.padEnd(42) + sec + 's');
-      failures.push(f);
+    } else {
+      console.log('FAIL  ' + r.file.padEnd(42) + r.sec + 's');
+      failures.push(r.file);
       fail++;
-    }
-    // 失败时把最后几行留作诊断，成功时吃掉避免刷屏
-    if (failures.includes(f)) {
-      console.log(out.split('\n').filter(l => l.trim()).slice(-6).map(l => '        ' + l).join('\n'));
+      const tail = (r.out || '').split('\n').filter(l => l.trim()).slice(-6).map(l => '        ' + l).join('\n');
+      if (tail) console.log(tail);
+      if (r.err && r.err.message === 'timeout') console.log('        (timeout)');
     }
   }
 }
 
-console.log('\n==================== 汇总 ====================');
-console.log(`  PASS ${pass}   FAIL ${fail}   SKIP ${skip}`);
-if (failures.length) console.log('  失败: ' + failures.join(', '));
+console.log('\n==================== summary ====================');
+console.log(`  PASS ${pass}   FAIL ${fail}   SKIP ${skip}   JOBS ${defaultJobs}`);
+if (failures.length) console.log('  FAILURES: ' + failures.join(', '));
 if (fail) process.exitCode = 1;
