@@ -26,6 +26,9 @@ const render_methods = {
         if (!page_el) return;
 
         if (!page_el.querySelector('.doc-reader-pdf-canvas')) {
+            // 全局 20 画布口径：满额时先不建画布（页保持无画布，可见性扫描
+            // 会在名额释放后重试）；绝不绕过 cache.js 的 reserve 闸门新建。
+            if (this._dr_pdf_canvas_reserve_slot?.() === false) return;
             const canvas = document.createElement('canvas');
             canvas.className = 'doc-reader-pdf-canvas';
             // 默认 300×150 画布没有有效 backing store：首次渲染的预尺寸化会把它
@@ -1055,6 +1058,7 @@ const render_methods = {
 
                 // 离屏预渲染：先渲染到临时 canvas，保留显示 canvas 旧内容避免白屏
                 const tempCanvas = this._acquire_temp_canvas(render_w, render_h);
+                if (!tempCanvas) throw new Error('pdf canvas budget exhausted');
                 try {
                     const tempCtx = tempCanvas.getContext('2d', { alpha: false });
                     tempCtx.setTransform(1, 0, 0, 1, 0, 0);
@@ -1342,6 +1346,9 @@ const render_methods = {
      */
     _dr_bitmap_display_canvas(page_data) {
         if (page_data._dr_bmp_canvas) return page_data._dr_bmp_canvas;
+        // 全局 20 画布口径：满额时放弃零拷贝层，回退 2D 画布路径
+        // （行为与不支持 bitmaprenderer 时完全一致）。
+        if (this._dr_pdf_canvas_reserve_slot?.() === false) return null;
         try {
             const c = document.createElement('canvas');
             c.className = 'doc-reader-pdf-bitmap';

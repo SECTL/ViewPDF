@@ -546,12 +546,16 @@ const sidebar_methods = {
         const thumbnail_src = page.thumbnail_url || page.image_url;
         let thumb_el;
         if (page.render_mode === 'pdfjs') {
-            const canvas = document.createElement('canvas');
-            canvas.className = 'dr-page-sidebar-thumb dr-page-sidebar-pdf-thumb is-loading';
-            canvas.dataset.page = index;
-            canvas.setAttribute('role', 'img');
-            canvas.setAttribute('aria-label', page_label);
-            thumb_el = canvas;
+            // 全局 20 画布口径：PDF 缩略图占位**不再是 canvas**。非虚拟化侧边栏
+            // 一次可建 160 个条目，每页一块占位画布会直接击穿全局名额。占位用
+            // 同 class/dataset 的 div（外观与加载态完全一致），真正栅格化时才从
+            // 受限额的临时画布池取一块工作画布，编码成 blob 后立即归还。
+            const placeholder = document.createElement('div');
+            placeholder.className = 'dr-page-sidebar-thumb dr-page-sidebar-pdf-thumb is-loading';
+            placeholder.dataset.page = index;
+            placeholder.setAttribute('role', 'img');
+            placeholder.setAttribute('aria-label', page_label);
+            thumb_el = placeholder;
             item.classList.add('loading');
         } else if (thumbnail_src) {
             // 图片页不再直接使用全分辨率原图（正文的 image_url 可达数千像素，
@@ -787,6 +791,14 @@ const sidebar_methods = {
         // 旧朝向/旧文档的在途缩略图必须作废：它们稍后 resolve 时会往已移除的
         // 条目节点上画，且位图已经申请好了——黑窗的那一类竞态就发生在这里。
         this._sidebar_thumb_reset();
+        // 单飞缩略图工作画布：归还 temp 池（受池字节/数量上限约束）。
+        if (this._sidebar_scratch_canvas) {
+            const c = this._sidebar_scratch_canvas;
+            this._sidebar_scratch_canvas = null;
+            try { this._release_temp_canvas?.(c); } catch (_) {
+                try { c.width = 0; c.height = 0; } catch (__) {}
+            }
+        }
         this._sidebar_item_cache.clear();
         // 度量数组是 O(页数) 的：条目都释放了就不该继续留着整份前缀和
         // （下次打开侧边栏时 _sidebar_build_metrics 会按新文档重建）。
@@ -1100,12 +1112,15 @@ const sidebar_methods = {
         for (const i of candidates) {
             if (budget <= 0) break;
             budget--;
-            const canvas = document.createElement('canvas');
-            canvas.className = 'dr-page-sidebar-thumb dr-page-sidebar-pdf-thumb is-loading';
-            canvas.dataset.page = String(i);
-            // 游离 canvas 没有布局宽度：显式给出与真实条目一致的栅格化宽度
-            canvas.dataset.cssW = String(SIDEBAR_THUMB_MAX_W);
-            this._sidebar_thumb_enqueue(i, canvas, true);
+            // 全局 20 画布口径：预取排队项不再预先创建游离 canvas（一轮最多
+            // 4 个、窗口 ±1 最多 3 个，积压时同样击穿名额）。入队的是无布局的
+            // div 占位，消费时才从受限额临时画布池取工作画布；dataset.cssW
+            // 保留与真实条目一致的栅格化宽度。
+            const placeholder = document.createElement('div');
+            placeholder.className = 'dr-page-sidebar-thumb dr-page-sidebar-pdf-thumb is-loading';
+            placeholder.dataset.page = String(i);
+            placeholder.dataset.cssW = String(SIDEBAR_THUMB_MAX_W);
+            this._sidebar_thumb_enqueue(i, placeholder, true);
         }
         // 窗口很小（±1 最多 3 页），一轮就能全部入队；这条续期只在窗口
         // 被调大时才需要（旧 ±NAV_PRERENDER_DISTANCE 靠它排完剩余候选）。
@@ -1343,7 +1358,22 @@ const sidebar_methods = {
             : (image.naturalWidth / image.naturalHeight) || SIDEBAR_ITEM_DEFAULT_ASPECT;
         // 高度上限与设备像素预算统一在这里执行（见 _sidebar_thumb_canvas_size）
         const { canvas_w, canvas_h } = this._sidebar_thumb_canvas_size(css_w, aspect);
-        const canvas = document.createElement('canvas');
+        // 全局 20 画布口径：图片页缩略图同样走受限额的临时画布池；局部测试
+        // 沙箱没有池方法时退回直接创建（只此一处）。
+        let canvas = null;
+        let pooled = false;
+        try {
+            canvas = this._acquire_temp_canvas?.(canvas_w, canvas_h) || null;
+            pooled = !!canvas;
+        } catch (_) {
+            canvas = null;
+        }
+        if (!canvas) {
+            if (this._dr_pdf_canvas_reserve_slot?.() === false) return null;
+            canvas = document.createElement('canvas');
+        }
+        this._sidebar_scratch_canvas = canvas;
+        try {
         canvas.width = canvas_w;
         canvas.height = canvas_h;
         const ctx = canvas.getContext('2d', { alpha: false });
@@ -1379,6 +1409,84 @@ const sidebar_methods = {
         this._sidebar_thumbnail_cache.set(page_index, url);
         this._sidebar_thumbnail_cache_evict();
         return url;
+        } finally {
+            if (this._sidebar_scratch_canvas === canvas) this._sidebar_scratch_canvas = null;
+            // 池画布必须回池（内部按字节/数量裁剪）；直接创建的画布只存在于
+            // 没有池方法的局部测试沙箱，保持原尺寸供断言读取，生产路径不会走到。
+            if (pooled) this._release_temp_canvas?.(canvas);
+        }
+    },
+
+    /**
+     * 为非 canvas 的缩略图占位（div）取一块受限额的工作画布。
+     * 单飞队列同一时刻只处理一个缩略图，因此全局只需要 1 块工作画布：
+     * 复用同一块可避免每张缩略图都做“借出/归还/再申请”的名额抖动，也避免
+     * 页面画布占满主线程名额时 borrow 失败导致缩略图全空白。
+     * @returns {{canvas: object, persistent: boolean}|null}
+     */
+    _sidebar_acquire_scratch(target) {
+        const page = this.page_manager?.pages_list?.[Number(target?.dataset?.page)];
+        const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
+            Math.round(target?.clientWidth || target?.closest?.('.dr-page-sidebar-item')?.clientWidth || Number(target?.dataset?.cssW) || SIDEBAR_THUMB_MAX_W)));
+        const aspect = page && page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
+        const { canvas_w, canvas_h } = this._sidebar_thumb_canvas_size(css_w, aspect);
+
+        // 复用单飞工作画布（已计入 live count，不重复占名额）。
+        let canvas = this._sidebar_scratch_canvas || null;
+        if (canvas && canvas.tagName === 'CANVAS') {
+            if (canvas.width !== canvas_w) canvas.width = canvas_w;
+            if (canvas.height !== canvas_h) canvas.height = canvas_h;
+            if (canvas.dataset && typeof canvas.dataset === 'object') canvas.dataset.cssW = String(css_w);
+            else canvas.dataset = { cssW: String(css_w) };
+            return { canvas, persistent: true };
+        }
+
+        // 优先从 temp 池拿（pop 后不再算池内，改由 _sidebar_scratch_canvas 计入）。
+        try {
+            canvas = this._acquire_temp_canvas?.(canvas_w, canvas_h) || null;
+        } catch (_) {
+            canvas = null;
+        }
+        // 名额满但池里有可回收对象时，直接借用显示池/冷备里的 canvas（已计入 live count）。
+        if (!canvas) {
+            const pools = [this._display_canvas_pool, this._display_canvas_spill];
+            for (const pool of pools) {
+                if (!Array.isArray(pool) || pool.length === 0) continue;
+                const c = pool.pop();
+                if (!c) continue;
+                if (pool === this._display_canvas_pool) {
+                    this._display_canvas_pool_bytes = Math.max(0,
+                        (this._display_canvas_pool_bytes || 0) - ((c.width || 0) * (c.height || 0) * 4));
+                }
+                if (c.width !== canvas_w) c.width = canvas_w;
+                if (c.height !== canvas_h) c.height = canvas_h;
+                canvas = c;
+                break;
+            }
+        }
+        if (!canvas) {
+            // 最后才尝试新建：reserve 会先释放池/冷备/L2。
+            if (this._dr_pdf_canvas_reserve_slot?.() !== false) {
+                try { canvas = document.createElement('canvas'); } catch (_) { canvas = null; }
+            }
+        }
+        if (!canvas) return null;
+        if (canvas.width !== canvas_w) canvas.width = canvas_w;
+        if (canvas.height !== canvas_h) canvas.height = canvas_h;
+        if (canvas.dataset && typeof canvas.dataset === 'object') canvas.dataset.cssW = String(css_w);
+        else canvas.dataset = { cssW: String(css_w) };
+        this._sidebar_scratch_canvas = canvas;
+        return { canvas, persistent: true };
+    },
+
+    /** 归还缩略图工作画布：单飞期间保持常驻复用，不立即释放名额。 */
+    _sidebar_release_scratch(scratch) {
+        const canvas = scratch?.canvas;
+        if (!canvas) return;
+        // persistent scratch: keep for reuse; only clear contents between uses.
+        if (scratch.persistent && this._sidebar_scratch_canvas === canvas) return;
+        if (this._sidebar_scratch_canvas === canvas) this._sidebar_scratch_canvas = null;
+        this._release_temp_canvas?.(canvas);
     },
 
     /**
@@ -1389,9 +1497,20 @@ const sidebar_methods = {
      */
     async _sidebar_apply_page_bitmap_thumb(page_index, thumb_el) {
         const gen = this._sidebar_thumb_gen;
-        const blob_promise = this._sidebar_paint_cached_bitmap(page_index, thumb_el);
-        if (!blob_promise) return false;
-        const blob_url = await blob_promise;
+        // 占位是 div（全局画布名额）时，借用一块受限额的工作画布完成 drawImage
+        // 与 toBlob；调用方传入 canvas 的旧路径（测试/历史调用）行为完全不变。
+        const scratch = (thumb_el && thumb_el.tagName !== 'CANVAS')
+            ? this._sidebar_acquire_scratch?.(thumb_el) : null;
+        if (thumb_el && thumb_el.tagName !== 'CANVAS' && !scratch) return false;
+        const paint_target = scratch ? scratch.canvas : thumb_el;
+        const blob_promise = this._sidebar_paint_cached_bitmap(page_index, paint_target);
+        if (!blob_promise) { this._sidebar_release_scratch?.(scratch); return false; }
+        let blob_url = null;
+        try {
+            blob_url = await blob_promise;
+        } finally {
+            this._sidebar_release_scratch?.(scratch);
+        }
         // 画布像素在同步段已拷贝完成：从这里起不再引用缓存位图，它随时可被 LRU 关闭。
         if (gen !== this._sidebar_thumb_gen) {
             // 期间关侧边栏/换文档/旋转：缓存已清空，旧朝向的缩略图不得写回。
@@ -1483,7 +1602,7 @@ const sidebar_methods = {
     async _render_page_sidebar_pdf_thumbnail(page_index, canvas) {
         const page = this.page_manager.pages_list[page_index];
         const folder = this._get_active_folder();
-        if (!page || !folder?.pdfDoc || !canvas || canvas.tagName !== 'CANVAS') return;
+        if (!page || !folder?.pdfDoc || !canvas) return;
 
         // 检查缓存（命中刷新 LRU 顺序）
         const cached_url = this._sidebar_thumbnail_cache.get(page_index);
@@ -1494,183 +1613,200 @@ const sidebar_methods = {
             return;
         }
 
-        // —— 优先：渲染线程路径 ——
-        // 缩略图的 getPage + 栅格化整条管线原本跑在主线程（打开侧边栏时
-        // 每页 24~45ms 的栅格化全落主线程）。渲染线程已持有该文档
-        // （ensure_document 按文档身份记忆，零额外拷贝），缩略图复用之：
-        // is_prerender 档 = 队尾派发、不抢占可见页渲染、队列有上限。
-        // 主线程只剩小画布 drawImage + toBlob（~1ms）。
-        const worker_host = (this._render_host && this._render_host.available)
-            ? this._render_host
-            : await this._ensure_render_host();
-        if (worker_host) {
-            const opened = await worker_host.ensure_document(folder.pdfDoc);
-            if (opened) {
-                const render_gen = this._sidebar_thumb_gen;
-                let bitmap = null; // 任何路径拿到位图后都必须在 finally 里 close
-                try {
-                    const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
-                        Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || Number(canvas.dataset.cssW) || SIDEBAR_THUMB_MAX_W)));
-                    const aspect = page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
-                    // 尺寸/倍率统一算：高度夹到条目上限，并按设备像素预算压低倍率。
-                    // 派发给 worker 的必须是压低后的 dpr，否则栅格化本身仍然超额。
-                    const { dpr, canvas_w, canvas_h } = this._sidebar_thumb_canvas_size(css_w, aspect);
-                    // coalesce_key：缩略图是独立消费方，不能与正文共用按页合流记录
-                    // （共用时它会取消正文可见页的在途渲染，而那个取消无人重试 → 空白）。
-                    // lane:'thumb' 让它进宿主的缩略图专用车道（只吃余量槽位），
-                    // 侧边栏图片渲染不再与正文抢渲染槽位。
-                    const res = await worker_host.render(
-                        page.page_num, css_w, dpr, true, this._page_rotation,
-                        { coalesce_key: 'thumb', lane: 'thumb' });
-                    bitmap = res?.bitmap || null;
-                    // 渲染期间关了侧边栏 / 换了文档 / 旋转了：位图直接丢弃，
-                    // 不再申请画布 backing store，也不往已移除的 DOM 上画。
-                    if (render_gen !== this._sidebar_thumb_gen) return;
-                    // 渲染期间缓存已被其他路径填充：直接用缓存，丢弃位图
-                    const raced_cached = this._sidebar_thumbnail_cache.get(page_index);
-                    if (raced_cached !== undefined) {
-                        this._sidebar_thumbnail_cache.delete(page_index);
-                        this._sidebar_thumbnail_cache.set(page_index, raced_cached);
-                        this._set_sidebar_thumbnail_src(canvas, page_index, raced_cached);
+        // 全局 20 画布口径：占位是 div 时借用受限额的工作画布；调用方直接传
+        // canvas 的旧路径（测试/历史调用）work === canvas，行为完全不变。
+        let scratch = null;
+        let work = canvas;
+        if (canvas.tagName !== 'CANVAS') {
+            scratch = this._sidebar_acquire_scratch?.(canvas);
+            if (!scratch) {
+                canvas.classList?.remove('is-loading');
+                canvas.closest?.('.dr-page-sidebar-item')?.classList?.remove('loading');
+                return;
+            }
+            work = scratch.canvas;
+        }
+        try {
+            // —— 优先：渲染线程路径 ——
+            // 缩略图的 getPage + 栅格化整条管线原本跑在主线程（打开侧边栏时
+            // 每页 24~45ms 的栅格化全落主线程）。渲染线程已持有该文档
+            // （ensure_document 按文档身份记忆，零额外拷贝），缩略图复用之：
+            // is_prerender 档 = 队尾派发、不抢占可见页渲染、队列有上限。
+            // 主线程只剩小画布 drawImage + toBlob（~1ms）。
+            const worker_host = (this._render_host && this._render_host.available)
+                ? this._render_host
+                : await this._ensure_render_host();
+            if (worker_host) {
+                const opened = await worker_host.ensure_document(folder.pdfDoc);
+                if (opened) {
+                    const render_gen = this._sidebar_thumb_gen;
+                    let bitmap = null; // 任何路径拿到位图后都必须在 finally 里 close
+                    try {
+                        const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
+                            Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || Number(canvas.dataset.cssW) || SIDEBAR_THUMB_MAX_W)));
+                        const aspect = page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
+                        // 尺寸/倍率统一算：高度夹到条目上限，并按设备像素预算压低倍率。
+                        // 派发给 worker 的必须是压低后的 dpr，否则栅格化本身仍然超额。
+                        const { dpr, canvas_w, canvas_h } = this._sidebar_thumb_canvas_size(css_w, aspect);
+                        // coalesce_key：缩略图是独立消费方，不能与正文共用按页合流记录
+                        // （共用时它会取消正文可见页的在途渲染，而那个取消无人重试 → 空白）。
+                        // lane:'thumb' 让它进宿主的缩略图专用车道（只吃余量槽位），
+                        // 侧边栏图片渲染不再与正文抢渲染槽位。
+                        const res = await worker_host.render(
+                            page.page_num, css_w, dpr, true, this._page_rotation,
+                            { coalesce_key: 'thumb', lane: 'thumb' });
+                        bitmap = res?.bitmap || null;
+                        // 渲染期间关了侧边栏 / 换了文档 / 旋转了：位图直接丢弃，
+                        // 不再申请画布 backing store，也不往已移除的 DOM 上画。
+                        if (render_gen !== this._sidebar_thumb_gen) return;
+                        // 渲染期间缓存已被其他路径填充：直接用缓存，丢弃位图
+                        const raced_cached = this._sidebar_thumbnail_cache.get(page_index);
+                        if (raced_cached !== undefined) {
+                            this._sidebar_thumbnail_cache.delete(page_index);
+                            this._sidebar_thumbnail_cache.set(page_index, raced_cached);
+                            this._set_sidebar_thumbnail_src(canvas, page_index, raced_cached);
+                            return;
+                        }
+                        // 倍率与画布尺寸已由上面的 _sidebar_thumb_canvas_size 定好
+                        // （普通档 1x；高清档按显示密度，受设备像素预算约束）。
+                        work.width = canvas_w;
+                        work.height = canvas_h;
+                        work.style.width = '100%';
+                        work.style.height = '100%';
+                        const ctx = work.getContext('2d', { alpha: false });
+                        ctx.setTransform(1, 0, 0, 1, 0, 0);
+                        // 与复用路径同一口径：缩放绘制一律高质量采样（默认 'low'）。
+                        ctx.imageSmoothingEnabled = true;
+                        ctx.imageSmoothingQuality = 'high';
+                        ctx.fillStyle = '#fff';
+                        ctx.fillRect(0, 0, canvas_w, canvas_h);
+                        // 位图（页面原始比例）等比装入同比例框，正常情况正好铺满
+                        if (res.width > 0 && res.height > 0) {
+                            const fit = Math.min(canvas_w / res.width, canvas_h / res.height);
+                            const dw = Math.max(1, Math.round(res.width * fit));
+                            const dh = Math.max(1, Math.round(res.height * fit));
+                            ctx.drawImage(bitmap,
+                                Math.round((canvas_w - dw) / 2), Math.round((canvas_h - dh) / 2), dw, dh);
+                        }
+                        const blob_url = await new Promise(resolve => {
+                            work.toBlob(blob => {
+                                const url = blob ? URL.createObjectURL(blob) : null;
+                                if (url) (this._sidebar_thumb_blob_bytes ??= new Map()).set(url, Number(blob.size) || 0);
+                                resolve(url);
+                            }, 'image/jpeg', 0.7);
+                        });
+                        if (blob_url) {
+                            this._sidebar_thumbnail_cache.set(page_index, blob_url);
+                            this._sidebar_thumbnail_cache_evict();
+                            this._set_sidebar_thumbnail_src(canvas, page_index, blob_url);
+                        } else {
+                            canvas.dataset.rendered = 'true';
+                            canvas.classList.remove('is-loading');
+                            canvas.closest('.dr-page-sidebar-item')?.classList.remove('loading');
+                        }
                         return;
-                    }
-                    // 倍率与画布尺寸已由上面的 _sidebar_thumb_canvas_size 定好
-                    // （普通档 1x；高清档按显示密度，受设备像素预算约束）。
-                    canvas.width = canvas_w;
-                    canvas.height = canvas_h;
-                    canvas.style.width = '100%';
-                    canvas.style.height = '100%';
-                    const ctx = canvas.getContext('2d', { alpha: false });
-                    ctx.setTransform(1, 0, 0, 1, 0, 0);
-                    // 与复用路径同一口径：缩放绘制一律高质量采样（默认 'low'）。
-                    ctx.imageSmoothingEnabled = true;
-                    ctx.imageSmoothingQuality = 'high';
-                    ctx.fillStyle = '#fff';
-                    ctx.fillRect(0, 0, canvas_w, canvas_h);
-                    // 位图（页面原始比例）等比装入同比例框，正常情况正好铺满
-                    if (res.width > 0 && res.height > 0) {
-                        const fit = Math.min(canvas_w / res.width, canvas_h / res.height);
-                        const dw = Math.max(1, Math.round(res.width * fit));
-                        const dh = Math.max(1, Math.round(res.height * fit));
-                        ctx.drawImage(bitmap,
-                            Math.round((canvas_w - dw) / 2), Math.round((canvas_h - dh) / 2), dw, dh);
-                    }
-                    const blob_url = await new Promise(resolve => {
-                        canvas.toBlob(blob => {
-                            const url = blob ? URL.createObjectURL(blob) : null;
-                            if (url) (this._sidebar_thumb_blob_bytes ??= new Map()).set(url, Number(blob.size) || 0);
-                            resolve(url);
-                        }, 'image/jpeg', 0.7);
-                    });
-                    if (blob_url) {
-                        this._sidebar_thumbnail_cache.set(page_index, blob_url);
-                        this._sidebar_thumbnail_cache_evict();
-                        this._set_sidebar_thumbnail_src(canvas, page_index, blob_url);
-                    } else {
-                        canvas.dataset.rendered = 'true';
-                        canvas.classList.remove('is-loading');
-                        canvas.closest('.dr-page-sidebar-item')?.classList.remove('loading');
-                    }
-                    return;
-                } catch (err) {
-                    if (err?.name === 'RenderingCancelledException') {
-                        throw err; // 取消属预期路径，交给上层统一吞掉
-                    }
-                    console.warn('[DocumentReader] 缩略图渲染线程失败，回退主线程:', err);
-                } finally {
-                    // 位图只在这里释放：resolve 后任何异常/提前 return（缓存命中、
-                    // 代号变更、drawImage/toBlob 抛错）都不会再漏 ImageBitmap。
-                    // 漏一个位图就少释放一份 GPU 纹理，攒够几个足以把渲染进程拖崩。
-                    if (bitmap) {
-                        try { bitmap.close(); } catch (_) {}
-                        bitmap = null;
+                    } catch (err) {
+                        if (err?.name === 'RenderingCancelledException') {
+                            throw err; // 取消属预期路径，交给上层统一吞掉
+                        }
+                        console.warn('[DocumentReader] 缩略图渲染线程失败，回退主线程:', err);
+                    } finally {
+                        // 位图只在这里释放：resolve 后任何异常/提前 return（缓存命中、
+                        // 代号变更、drawImage/toBlob 抛错）都不会再漏 ImageBitmap。
+                        // 漏一个位图就少释放一份 GPU 纹理，攒够几个足以把渲染进程拖崩。
+                        if (bitmap) {
+                            try { bitmap.close(); } catch (_) {}
+                            bitmap = null;
+                        }
                     }
                 }
             }
-        }
 
-        // —— 回退：主线程 pdf.js 渲染路径（渲染线程不可用/失败时） ——
-        let pdf_page = this._pdf_page_cache.get(page_index);
-        if (!pdf_page) {
-            pdf_page = await folder.pdfDoc.getPage(page.page_num);
-            this._pdf_page_cache.set(page_index, pdf_page);
-            this._pdf_page_cache_evict();
-        }
-        try {
-            // 与整页渲染同一口径：有效旋转 = /Rotate + 用户旋转（见 _page_view_rot）。
-            // 少了 /Rotate，缩略图会和正文朝向不一致——正文倒的页缩略图却是正的。
-            const rot = this._page_view_rot(pdf_page);
-            const base_viewport = pdf_page.getViewport({ scale: 1, rotation: rot });
-            // 与渲染线程路径同口径：宽封顶 + 页面自身比例 + 普通 1x / 高清按显示密度
-            // （见 _sidebar_thumb_canvas_size）
-            const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
-                Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || Number(canvas.dataset.cssW) || SIDEBAR_THUMB_MAX_W)));
-            const aspect = page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
-            // 高度上限与设备像素预算统一在这里执行
-            const { canvas_w, canvas_h } = this._sidebar_thumb_canvas_size(css_w, aspect);
-            const page_scale = Math.min(canvas_w / base_viewport.width, canvas_h / base_viewport.height);
-            const viewport = pdf_page.getViewport({ scale: page_scale, rotation: rot });
-            const offset_x = Math.round((canvas_w - viewport.width) / 2);
-            const offset_y = Math.round((canvas_h - viewport.height) / 2);
+            // —— 回退：主线程 pdf.js 渲染路径（渲染线程不可用/失败时） ——
+            let pdf_page = this._pdf_page_cache.get(page_index);
+            if (!pdf_page) {
+                pdf_page = await folder.pdfDoc.getPage(page.page_num);
+                this._pdf_page_cache.set(page_index, pdf_page);
+                this._pdf_page_cache_evict();
+            }
+            try {
+                // 与整页渲染同一口径：有效旋转 = /Rotate + 用户旋转（见 _page_view_rot）。
+                // 少了 /Rotate，缩略图会和正文朝向不一致——正文倒的页缩略图却是正的。
+                const rot = this._page_view_rot(pdf_page);
+                const base_viewport = pdf_page.getViewport({ scale: 1, rotation: rot });
+                // 与渲染线程路径同口径：宽封顶 + 页面自身比例 + 普通 1x / 高清按显示密度
+                // （见 _sidebar_thumb_canvas_size）
+                const css_w = Math.max(120, Math.min(SIDEBAR_THUMB_MAX_W,
+                    Math.round(canvas.clientWidth || canvas.closest('.dr-page-sidebar-item')?.clientWidth || Number(canvas.dataset.cssW) || SIDEBAR_THUMB_MAX_W)));
+                const aspect = page.aspect_ratio > 0 ? page.aspect_ratio : SIDEBAR_ITEM_DEFAULT_ASPECT;
+                // 高度上限与设备像素预算统一在这里执行
+                const { canvas_w, canvas_h } = this._sidebar_thumb_canvas_size(css_w, aspect);
+                const page_scale = Math.min(canvas_w / base_viewport.width, canvas_h / base_viewport.height);
+                const viewport = pdf_page.getViewport({ scale: page_scale, rotation: rot });
+                const offset_x = Math.round((canvas_w - viewport.width) / 2);
+                const offset_y = Math.round((canvas_h - viewport.height) / 2);
 
-            canvas.width = canvas_w;
-            canvas.height = canvas_h;
-            canvas.style.width = '100%';
-            canvas.style.height = '100%';
+                work.width = canvas_w;
+                work.height = canvas_h;
+                work.style.width = '100%';
+                work.style.height = '100%';
 
-            const ctx = canvas.getContext('2d', { alpha: false });
-            ctx.setTransform(1, 0, 0, 1, 0, 0);
-            // 与复用路径同一口径：pdf.js 视口按目标尺寸算，但取整后仍可能缩放。
-            ctx.imageSmoothingEnabled = true;
-            ctx.imageSmoothingQuality = 'high';
-            ctx.fillStyle = '#fff';
-            ctx.fillRect(0, 0, canvas_w, canvas_h);
+                const ctx = work.getContext('2d', { alpha: false });
+                ctx.setTransform(1, 0, 0, 1, 0, 0);
+                // 与复用路径同一口径：pdf.js 视口按目标尺寸算，但取整后仍可能缩放。
+                ctx.imageSmoothingEnabled = true;
+                ctx.imageSmoothingQuality = 'high';
+                ctx.fillStyle = '#fff';
+                ctx.fillRect(0, 0, canvas_w, canvas_h);
 
-            // annotationMode 显式给 0（DISABLE）：缩略图不需要批注图形，省掉进
-            // operator list 的那部分工作。
-            // ⚠️ 它**挡不住** "AnnotationBorderStyle.setWidth" 告警刷屏：
-            // pdf.js 6.5.438 的 worker getOperatorList 无条件
-            // `await Promise.all([S, this._parsedAnnotations, q])` 解析整页 /Annots，
-            // annotationMode 只决定图形是否进 list。真正的闸门是 verbosity
-            // （见 main.js 的 PDFJS_VERBOSITY）。
-            const task = pdf_page.render({
-                canvasContext: ctx,
-                viewport,
-                transform: [1, 0, 0, 1, offset_x, offset_y],
-                annotationMode: 0
-            });
-            // 与主线程整页渲染同口径：缩略图任务同样可能被取消（换文档时
-            // pdfDoc.destroy() 会 cancel 该页所有在途任务，宿主侧也可能提前放弃）。
-            // 创建后立刻挂 noop catch 消除 "Uncaught (in promise)"；下方 await
-            // 仍收到取消异常，交给 _load_page_sidebar_thumbnail 的清理分支。
-            const thumb_promise = task.promise;
-            thumb_promise.catch(() => {});
-            await thumb_promise;
+                // annotationMode 显式给 0（DISABLE）：缩略图不需要批注图形，省掉进
+                // operator list 的那部分工作。
+                // ⚠️ 它**挡不住** "AnnotationBorderStyle.setWidth" 告警刷屏：
+                // pdf.js 6.5.438 的 worker getOperatorList 无条件
+                // `await Promise.all([S, this._parsedAnnotations, q])` 解析整页 /Annots，
+                // annotationMode 只决定图形是否进 list。真正的闸门是 verbosity
+                // （见 main.js 的 PDFJS_VERBOSITY）。
+                const task = pdf_page.render({
+                    canvasContext: ctx,
+                    viewport,
+                    transform: [1, 0, 0, 1, offset_x, offset_y],
+                    annotationMode: 0
+                });
+                // 与主线程整页渲染同口径：缩略图任务同样可能被取消（换文档时
+                // pdfDoc.destroy() 会 cancel 该页所有在途任务，宿主侧也可能提前放弃）。
+                // 创建后立刻挂 noop catch 消除 "Uncaught (in promise)"；下方 await
+                // 仍收到取消异常，交给 _load_page_sidebar_thumbnail 的清理分支。
+                const thumb_promise = task.promise;
+                thumb_promise.catch(() => {});
+                await thumb_promise;
 
-            // 将渲染结果转换为blob URL并缓存
-            const blob_url = await new Promise(resolve => {
-                canvas.toBlob(blob => {
-                    const url = blob ? URL.createObjectURL(blob) : null;
-                    if (url) (this._sidebar_thumb_blob_bytes ??= new Map()).set(url, Number(blob.size) || 0);
-                    resolve(url);
-                }, 'image/jpeg', 0.7);
-            });
+                // 将渲染结果转换为blob URL并缓存
+                const blob_url = await new Promise(resolve => {
+                    work.toBlob(blob => {
+                        const url = blob ? URL.createObjectURL(blob) : null;
+                        if (url) (this._sidebar_thumb_blob_bytes ??= new Map()).set(url, Number(blob.size) || 0);
+                        resolve(url);
+                    }, 'image/jpeg', 0.7);
+                });
 
-            if (blob_url) {
-                this._sidebar_thumbnail_cache.set(page_index, blob_url);
-                this._sidebar_thumbnail_cache_evict();
-                // 使用缓存的blob URL替换canvas
-                this._set_sidebar_thumbnail_src(canvas, page_index, blob_url);
-            } else {
-                canvas.dataset.rendered = 'true';
-                canvas.classList.remove('is-loading');
-                canvas.closest('.dr-page-sidebar-item')?.classList.remove('loading');
+                if (blob_url) {
+                    this._sidebar_thumbnail_cache.set(page_index, blob_url);
+                    this._sidebar_thumbnail_cache_evict();
+                    // 使用缓存的blob URL替换canvas
+                    this._set_sidebar_thumbnail_src(canvas, page_index, blob_url);
+                } else {
+                    canvas.dataset.rendered = 'true';
+                    canvas.classList.remove('is-loading');
+                    canvas.closest('.dr-page-sidebar-item')?.classList.remove('loading');
+                }
+            } finally {
+                // 只在非缓存页 cleanup（缓存页保持内部数据就绪）
+                if (!this._pdf_page_cache.has(page_index)) {
+                    pdf_page.cleanup?.();
+                }
             }
         } finally {
-            // 只在非缓存页 cleanup（缓存页保持内部数据就绪）
-            if (!this._pdf_page_cache.has(page_index)) {
-                pdf_page.cleanup?.();
-            }
+            this._sidebar_release_scratch?.(scratch);
         }
     },
 
@@ -1918,7 +2054,8 @@ const sidebar_methods = {
         const page = this.page_manager?.pages_list?.[page_index];
         let placeholder = thumb;
         if (!page || page.render_mode === 'pdfjs') {
-            placeholder = document.createElement('canvas');
+            // 与 _create_page_sidebar_item 同口径：占位不是 canvas（全局画布名额）。
+            placeholder = document.createElement('div');
             placeholder.className = 'dr-page-sidebar-thumb dr-page-sidebar-pdf-thumb is-loading';
             placeholder.dataset.page = String(page_index);
             placeholder.setAttribute('role', 'img');

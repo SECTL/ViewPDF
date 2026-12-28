@@ -311,6 +311,38 @@ export const RENDER_PERF_TIERS = {
 export const RENDER_PERF_TIER_NAMES = ['low', 'balanced', 'high'];
 
 /**
+ * PDF.js 画布与渲染并发的**全局硬上限**（2026-12-28 用户口径）。
+ *
+ * 画布口径 = 同一时刻仍持有 backing store 的 PDF 相关画布：正文/占位显示画布、
+ * 主线程渲染宿主的整页与临时画布、阅读器临时/显示/冷备池、L2 编码画布、
+ * 侧边栏缩略图工作画布，以及预取 worker 内的画布。批注瓦片与全局批注覆盖层
+ * 不属于 PDF.js 栅格化产物，不计入本上限（它们由各自的像素预算约束）。
+ *
+ * 静态分摊（worker 是独立线程，无法与主线程共享一个同步计数器，故按最坏
+ * 常驻量分区；两侧各自设闸，合计不超过全局值）：
+ *   - 主线程 16：显示宿主在途整页 ≤2 + 宿主临时 ≤4，阅读器在册整页 ≤4，
+ *     临时池/显示池/冷备/L2/侧边栏工作画布共享剩余名额（cache.js 的
+ *     `_dr_pdf_canvas_*` 守卫在每次新建前记账，满额先归还池，仍满才拒绝）。
+ *   - 预取 worker 4：整页画布池 1 + 在途整页 1（预取车道 `_max_inflight=1`）
+ *     + 临时画布 2（render-worker.js 的 WORKER_TEMP_CANVAS_MAX）。
+ *
+ * 并发口径 = 同时处于栅格化中的页数：显示宿主 2（含侧边栏缩略图车道）
+ * + 预取 worker 1 + 阅读器主线程回退 `_RENDER_MAX + 1` ≤ 3 + 侧边栏主线程
+ * 回退单飞 1，合计 ≤ 7，永远低于 8。任何一项上调都必须重新核对这个和。
+ * 侧边栏打开后：缩略图渲染并行数最多 10（占 20 个 canvas 预算中的 10 个槽位）。
+ */
+export const PDF_CANVAS_MAX_COUNT = 20;
+export const PDF_CANVAS_MAIN_MAX_COUNT = 16;
+export const PDF_CANVAS_WORKER_MAX_COUNT = 4;
+export const PDF_RENDER_MAX_CONCURRENCY = 8;
+export const PDF_RENDER_DISPLAY_MAX_INFLIGHT = 2;
+export const PDF_RENDER_PREFETCH_MAX_INFLIGHT = 1;
+export const PDF_RENDER_SIDEBAR_MAX_INFLIGHT = 10;
+export const PDF_RENDER_SIDEBAR_CANVAS_BUDGET = 10;
+/** 阅读器主线程回退的在途上限（_RENDER_MAX 本体；实际闸门为它 + 1）。 */
+export const PDF_RENDER_MAIN_FALLBACK_MAX_INFLIGHT = 3;
+
+/**
  * 聚合纹理预算硬上限（字节）。
  *
  * L1 位图、L2 压缩副本、显示画布池、批注瓦片各自有上限，但**总和**没有：

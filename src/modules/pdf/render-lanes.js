@@ -28,6 +28,10 @@
 
 import { PdfRenderWorkerHost } from './render-worker-host.js';
 import { MainThreadRenderHost } from './render-main-host.js';
+import {
+    PDF_RENDER_PREFETCH_MAX_INFLIGHT,
+    PDF_RENDER_SIDEBAR_MAX_INFLIGHT,
+} from './reader/constants.js';
 
 const MB = 1024 * 1024;
 
@@ -229,11 +233,12 @@ export class PdfRenderLaneManager {
             dispatch_gate: () => this._prefetch_dispatch_allowed(),
         });
         if (!host || host.available === false) return null;
-        // 预取车道节流：同时只跑一个任务，排队也收窄。
-        host._max_inflight = 1;
+        // 预取车道节流：同时只跑一个任务，排队也收窄。并发分区见 constants.js
+        // （全局 ≤8：显示宿主 2 + 预取 1 + 主线程回退 ≤3 + 侧边栏回退 1）。
+        host._max_inflight = Math.max(1, PDF_RENDER_PREFETCH_MAX_INFLIGHT);
         host._prerender_max_inflight = 1;
         host._prerender_queue_max = 8;
-        host._measure_max_inflight = 1;
+        host._measure_max_inflight = Math.max(1, PDF_RENDER_SIDEBAR_MAX_INFLIGHT);
         host._measure_queue_max = 8;
         this._prefetch = host;
         if (this._inflight_cap > 0) {

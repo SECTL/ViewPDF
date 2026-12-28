@@ -16,6 +16,10 @@
  * 像素上限收敛回退分辨率（8K 整页同步栅格化会冻死主线程）。
  */
 import { open_trace } from '../perf/open-trace.js';
+import {
+    PDF_RENDER_DISPLAY_MAX_INFLIGHT,
+    PDF_RENDER_SIDEBAR_MAX_INFLIGHT,
+} from './reader/constants.js';
 
 function _cancelled_error() {
     const err = new Error('render cancelled');
@@ -120,7 +124,9 @@ export class PdfRenderWorkerHost {
         this._pending = new Map();      // reqId -> {resolve, reject, pageNum}（已入队未派发）
         this._inflight = new Map();     // reqId -> {resolve, reject, pageNum}（已派发给 worker）
         this._by_page = new Map();      // 合流 key -> reqId（默认 pageNum；独立消费方带前缀），取消按页定位
-        this._max_inflight = 2;         // 在途渲染上限：与主线程路径 _RENDER_MAX 口径一致
+        // 在途渲染上限：与主线程路径 _RENDER_MAX 口径一致，并受全局 ≤8 并发
+        // 的显示车道分区约束（见 reader/constants.js 的 PDF_RENDER_* 常量）。
+        this._max_inflight = Math.max(1, Math.min(2, PDF_RENDER_DISPLAY_MAX_INFLIGHT));
         // 在途位图的字节上限（0 = 只按条数，旧行为）。条数上限完全不懂位图多大：
         // 1080p 一页 ≈20MB、4K fit-width 一页 ≈78MB，两条在途就从 40MB 变成 156MB，
         // 且与显示画布、L1、挂起提交同时存在。由阅读器按位图缓存预算注入
@@ -139,7 +145,7 @@ export class PdfRenderWorkerHost {
         // 现在它只吃「主队列空出来的余量槽位」，且最多 1 个在途；正文请求到达
         // 时会优先牺牲缩略图（见 render() 的抢占段）。
         this._thumb_queue = [];
-        this._thumb_max_inflight = 1;
+        this._thumb_max_inflight = Math.max(1, PDF_RENDER_SIDEBAR_MAX_INFLIGHT);
         // 页面尺寸回填（measure）走独立低优先级队列：三条车道全空才派发，
         // 绝不抢占可见页的栅格化槽位。上限 2，与渲染在途量同阶。
         this._measure_queue = [];
@@ -1033,6 +1039,8 @@ export class PdfRenderWorkerHost {
         }
         while (this._inflight.size < this._max_inflight && this._queue.length > 0) {
             const item = this._queue[0];
+            // 侧边栏缩略图是用户可见内容：有缩略图等待时，预渲染让路。
+            if (item.is_prerender && this._thumb_queue.length > 0) break;
             if (item.is_prerender && prerender_inflight >= this._prerender_max_inflight) break;
             // 字节闸门：已有在途位图时，不再叠加一份会超过上限的请求。
             // 条数上限（2）对位图大小一无所知，4K 两条在途 = 156MB 常驻。
@@ -1111,18 +1119,20 @@ export class PdfRenderWorkerHost {
         if (this._thumb_queue.length === 0) return;
         // 正文队首正被字节闸门挡住（它还持有在途字节，只是派发不出去）：
         // 缩略图不得占空槽，否则取消确认到达后正文还要再等一次缩略图栅格化。
-        // 字节阻塞的项仍留在 _queue 里，下面的让路规则今天也覆盖它；这里显式
-        // 判一次，使守卫不依赖「队列非空」这个巧合。
         const head = this._queue[0];
-        if (head && this._byte_gate_blocked(head.est_bytes)) return;
-        // 正文还有活：缩略图一律让路（哪怕槽位空着也不抢跑，免得
-        // 正文下一帧到达时又要多等一次缩略图栅格化）。
-        if (this._queue.length > 0) return;
+        if (head && !head.is_prerender && this._byte_gate_blocked(head.est_bytes)) return;
+        // 可见正文仍在排队时让路；纯预渲染排队不阻塞缩略图（打开侧边栏时用户可见）。
+        if (this._queue.some(it => !it.is_prerender)) return;
         let thumb_inflight = 0;
         for (const p of this._inflight.values()) {
             if (p?.is_thumb) thumb_inflight++;
         }
-        let budget = Math.min(this._thumb_max_inflight, this._max_inflight - this._inflight.size) - thumb_inflight;
+        // 侧边栏打开时缩略图可并行占用预算槽位（用户要求：20 画布中 10 个给侧边栏）。
+        // 有可见正文排队时仍受常规总在途上限保护；无可见正文排队时允许扩到缩略图上限。
+        const effectiveMax = this._queue.some(it => !it.is_prerender)
+            ? this._max_inflight
+            : Math.max(this._max_inflight, this._thumb_max_inflight);
+        let budget = Math.min(this._thumb_max_inflight, effectiveMax - this._inflight.size) - thumb_inflight;
         while (budget > 0 && this._thumb_queue.length > 0) {
             const item = this._thumb_queue.shift();
             if (!this._dispatch(item)) continue;
@@ -1155,7 +1165,7 @@ export class PdfRenderWorkerHost {
 
     /** 手势期限流：并发上限 2→1，降低后台栅格化与合成线程的 CPU/GPU 争用 */
     set_throttled(on) {
-        const next = on ? 1 : 2;
+        const next = Math.max(1, Math.min(on ? 1 : 2, PDF_RENDER_DISPLAY_MAX_INFLIGHT));
         if (this._max_inflight === next) return;
         this._max_inflight = next;
         if (!on) this._drain(); // 解除限流后立即补发积压请求

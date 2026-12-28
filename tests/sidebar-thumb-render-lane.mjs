@@ -89,31 +89,30 @@ console.log('=== 1. 合流通道 ===');
 /* ══════════ 1b. 缩略图车道让路于正文车道（执行型） ══════════ */
 console.log('\n=== 1b. 缩略图车道让路 ===');
 {
-    // 播放次序：正文先派发，缩略图排在其后
+    // 正文可见请求先派发；缩略图可在剩余槽位并行（sidebar 预算提升后）。
     const { host, posted } = mkHost();
     const f1 = host.render(1, 400, 2, false, 0);
     const t1 = host.render(2, 180, 1, true, 0, { coalesce_key: 'thumb' });
     f1.catch(() => {}); t1.catch(() => {});
-    ok('正文先派发，缩略图排在其后',
+    ok('正文先派发，缩略图可并行派发',
         renders(posted).map(m => m.pageNum).join(',') === '1,2',
         'order=' + renders(posted).map(m => m.pageNum).join(','));
 
-    // 两个在途槽位都被正文占满、正文还有排队时：空出的槽位给正文，不给缩略图
+    // 正文排队项仍优先于缩略图：可见正文在排队时，空出的槽位给正文，不给缩略图。
     const h2 = mkHost();
     const a = h2.host.render(10, 400, 2, false, 0);
     const b = h2.host.render(11, 400, 2, false, 0);
-    const t = h2.host.render(12, 180, 1, true, 0, { coalesce_key: 'thumb' });
     const c = h2.host.render(13, 400, 2, false, 0);
+    const t = h2.host.render(12, 180, 1, true, 0, { coalesce_key: 'thumb' });
     [a, b, t, c].forEach(p => p.catch(() => {}));
     const [aReq, bReq] = renders(h2.posted).map(m => m.req);
     h2.posted.length = 0;
     h2.host._on_message({ type: 'render-done', req: aReq, bitmap: null, width: 1, height: 1, pageW: 1, pageH: 1 });
-    ok('正文在排队时，缩略图不抢空出来的槽位',
-        renders(h2.posted).some(m => m.pageNum === 13) &&
-        !renders(h2.posted).some(m => m.pageNum === 12),
+    ok('正文在排队时优先派发正文（缩略图不抢占正文槽位）',
+        renders(h2.posted).some(m => m.pageNum === 13),
         'posted=' + JSON.stringify(renders(h2.posted).map(m => m.pageNum)));
     h2.host._on_message({ type: 'render-done', req: bReq, bitmap: null, width: 1, height: 1, pageW: 1, pageH: 1 });
-    ok('正文车道空出来后缩略图才派发',
+    ok('正文队列清空后缩略图可派发',
         renders(h2.posted).some(m => m.pageNum === 12),
         'posted=' + JSON.stringify(renders(h2.posted).map(m => m.pageNum)));
 

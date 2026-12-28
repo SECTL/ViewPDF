@@ -4,6 +4,8 @@
  * 从 document_reader.js 拆分（纯搬家，行为不变）。方法通过 install_cache()
  * 安装到 DocumentReaderManager.prototype 上，this 语义与拆分前一致。
  */
+import { PDF_CANVAS_MAIN_MAX_COUNT } from './constants.js';
+
 /**
  * L2 可编码源位图的原始字节上限（宽 × 高 × 4）。
  *
@@ -79,11 +81,131 @@ const cache_methods = {
         // blob URL 保留在 dataset.src，页面再次可见时复用；移除 src 后浏览器可回收解码纹理。
     },
 
+    // ====== PDF 画布全局名额（主线程分区，见 constants.js 的 20 画布口径） ======
+
+    /**
+     * 主线程当前持有的 PDF 相关画布数。口径 = 仍有 backing store / 仍被 DOM 或
+     * 队列引用的画布：在册整页画布、临时池、显示池、冷备、L2 编码画布、显示
+     * 渲染宿主的在途整页与临时画布、侧边栏 DOM 占位与排队中的工作画布。
+     * 批注瓦片与全局批注覆盖层不属于 PDF.js 栅格化产物，不计入。
+     */
+    _dr_pdf_canvas_live_count() {
+        let n = 0;
+        const pages = this.page_manager?.pages_list;
+        const tracked = this._live_canvas_pages;
+        if (tracked && pages) {
+            for (const idx of tracked) {
+                const pd = pages[idx];
+                if (!pd) continue;
+                const bmp = pd._dr_bmp_canvas;
+                const has_bmp = pd._dr_bmp_active === true && bmp &&
+                    bmp.width > 0 && bmp.height > 0;
+                if (pd.pdf_canvas?.width > 0 || has_bmp) n++;
+            }
+        }
+        n += (this._canvas_pool?.length || 0);
+        n += (this._display_canvas_pool?.length || 0);
+        n += (this._display_canvas_spill?.length || 0);
+        if ((this._bitmap_l2_encoding || 0) > 0) n++;
+        // 显示渲染宿主（门面或宿主本体）的账本：整页在途 + pdf.js 临时画布。
+        const host = this._render_host?._display || this._render_host;
+        n += (host?._admitted_pages?.size || 0);
+        n += (host?._temp_records?.size || 0);
+        // 侧边栏：DOM 里的占位画布 + 队列/在途里尚未上屏的工作画布。
+        if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+            const list = document.querySelectorAll('.dr-page-sidebar-thumb');
+            for (const el of list) {
+                if (el && el.tagName === 'CANVAS') n++;
+            }
+        }
+        const seen = new Set();
+        const count_item = (it) => {
+            const el = it?.img;
+            if (el && el.tagName === 'CANVAS' && !seen.has(el)) {
+                seen.add(el);
+                n++;
+            }
+        };
+        for (const it of (this._sidebar_thumb_queue || [])) count_item(it);
+        count_item(this._sidebar_thumb_active);
+        // 侧边栏单飞工作画布（div 占位经 _sidebar_acquire_scratch 借出）。
+        if (this._sidebar_scratch_canvas) n++;
+        return n;
+    },
+
+    _dr_pdf_canvas_max() {
+        const v = Number(this._pdf_canvas_main_max);
+        return (Number.isFinite(v) && v > 0) ? v : PDF_CANVAS_MAIN_MAX_COUNT;
+    },
+
+    /** 还能再新建一块主线程 PDF 画布吗（不创建、不记账，只判定）。 */
+    _dr_pdf_canvas_can_create() {
+        return this._dr_pdf_canvas_live_count() < this._dr_pdf_canvas_max();
+    },
+
+    /**
+     * 为一次新建腾出名额：先回收最不可用的在册整页画布，再按「冷备 → 临时池
+     * → 显示池最小者」的顺序显式归还 backing store。返回是否已腾出（调用方
+     * 之后必须再判一次 can_create，宿主账本/队列画布可能无法由本方法回收）。
+     */
+    _dr_pdf_canvas_make_room(needed = 1) {
+        const max = this._dr_pdf_canvas_max();
+        const target = max - Math.max(1, needed | 0);
+        this._enforce_live_page_canvas_cap?.();
+        const release = (c) => {
+            if (!c) return;
+            try { c.width = 0; c.height = 0; } catch (_) {}
+        };
+        for (;;) {
+            if (this._dr_pdf_canvas_live_count() <= target) return true;
+            if (this._display_canvas_spill?.length) {
+                release(this._display_canvas_spill.shift());
+                continue;
+            }
+            if (this._canvas_pool?.length) {
+                release(this._canvas_pool.shift());
+                continue;
+            }
+            if (this._display_canvas_pool?.length) {
+                let mi = 0;
+                for (let i = 1; i < this._display_canvas_pool.length; i++) {
+                    if (this._display_canvas_pool[i].width * this._display_canvas_pool[i].height <
+                        this._display_canvas_pool[mi].width * this._display_canvas_pool[mi].height) mi = i;
+                }
+                const victim = this._display_canvas_pool.splice(mi, 1)[0];
+                this._display_canvas_pool_bytes = Math.max(0,
+                    this._display_canvas_pool_bytes - victim.width * victim.height * 4);
+                victim.__pooled = false;
+                release(victim);
+                continue;
+            }
+            // 剩下的都是「正在用」的画布（在册页 / 宿主在途 / 侧边栏工作画布）：
+            // 本方法不强行掐断，交给调用方拒绝或降级。
+            return false;
+        }
+    },
+
+    /**
+     * 新建前的统一闸门：有空额直接放行；满额先腾池；仍满返回 false。
+     * 调用方必须按各自语义降级（拒绝渲染 / 返回 null / 跳过 L2 / 用 div 占位），
+     * 绝不能绕过本方法直接 createElement。
+     */
+    _dr_pdf_canvas_reserve_slot() {
+        if (this._dr_pdf_canvas_can_create()) return true;
+        this._dr_pdf_canvas_make_room(1);
+        return this._dr_pdf_canvas_live_count() < this._dr_pdf_canvas_max();
+    },
+
     // ====== Canvas 池（复用离屏 canvas，减少 GC 压力） ======
 
     _acquire_temp_canvas(width, height) {
         let canvas = this._canvas_pool.pop();
         if (!canvas) {
+            // 全局 20 画布口径：满额时先归还池/冷备/在册画布，仍满才拒绝。
+            // 主线程回退渲染依赖它抛错走失败重试，绝不无上限新建。
+            if (!this._dr_pdf_canvas_reserve_slot()) {
+                throw new Error(`pdf canvas budget exhausted: ${this._dr_pdf_canvas_live_count()}/${this._dr_pdf_canvas_max()}`);
+            }
             canvas = document.createElement('canvas');
         }
         // 同尺寸不重赋：canvas.width/height 赋值会重新分配 backing store，
@@ -196,6 +318,9 @@ const cache_methods = {
             if (wipe) this._wipe_display_canvas(s);
             return s;
         }
+        // 全局 20 画布口径：满额时先归还池/冷备/在册画布；仍满返回 null，
+        // 调用方（预尺寸化/提交）按「暂不换画布」处理，下一轮可见性扫描重试。
+        if (!this._dr_pdf_canvas_reserve_slot()) return null;
         const c = document.createElement('canvas');
         c.className = 'doc-reader-pdf-canvas';
         c.width = w;
@@ -758,6 +883,9 @@ const cache_methods = {
             && !this._page_bitmap_l2.has(page_index)) return;
 
         const w = bmp.width, h = bmp.height;
+        // 全局 20 画布口径：编码画布也要占一个主线程名额。满额时跳过 L2
+        // （它只是回访加速层，跳过后行为与没有 L2 完全一致）。
+        if (!this._dr_pdf_canvas_reserve_slot()) return;
         let canvas;
         try {
             canvas = new OffscreenCanvas(w, h);

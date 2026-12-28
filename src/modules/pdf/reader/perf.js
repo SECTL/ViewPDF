@@ -111,7 +111,12 @@ const perf_methods = {
         const l2_enabled = this._high_memory_mode
             || (typeof window !== 'undefined' && window.__devL2BitmapCache === true);
         this._bitmap_l2_max_bytes = (l2_enabled && !this._extreme_low_spec) ? l2_cap : 0;
-        this._RENDER_MAX = p.render_max;
+        // 主线程回退在途上限受全局 ≤8 并发分区约束（见 constants.js）。
+        // 实例字段由 document_reader 构造器从 constants.js 写入；方法体被测试
+        // 单独切出时没有该字段，回退到同值常量 3。
+        const _fallback_cap = Number(this._pdf_render_fallback_max) > 0
+            ? Number(this._pdf_render_fallback_max) : 3;
+        this._RENDER_MAX = Math.min(p.render_max, _fallback_cap - 1);
         this._canvas_pool_max = p.canvas_pool_max;
         // 显示画布池与瓦片像素预算：此前写死在构造函数，切档不生效
         this._display_canvas_pool_max_bytes = p.display_canvas_pool_bytes * mul;
@@ -142,7 +147,7 @@ const perf_methods = {
             // 由 render.js 的预算守卫短路。PNG 编解码本身就是 CPU 成本，
             // 这类机器内存第一。
             this._bitmap_l2_max_bytes = e.bitmap_l2_bytes;
-            this._RENDER_MAX = e.render_max;
+            this._RENDER_MAX = Math.min(e.render_max, _fallback_cap - 1);
             this._canvas_pool_max = e.canvas_pool_max;
             this._display_canvas_pool_max_bytes = e.display_canvas_pool_bytes;
             this._display_canvas_pool_max_count = e.display_canvas_pool_count;

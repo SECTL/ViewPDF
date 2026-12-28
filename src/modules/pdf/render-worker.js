@@ -42,7 +42,10 @@ const WORKER_CANVAS_MAX_PIXELS = 268435456;
 const WORKER_CANVAS_BUDGET_BYTES = 1024 * 1024 * 1024;
 // pdf.js 同时持有的临时画布条数上限：字节账本管不住大量 1×1 小画布
 // （每块还有对象与 2D context 的固定开销），条数必须单独封顶。
-const WORKER_TEMP_CANVAS_MAX = 32;
+// 全局 20 画布口径（reader/constants.js）给预取 worker 静态分区 4：
+// 整页画布池 1 + 在途整页 1（预取车道 _max_inflight=1）+ 临时画布 2。
+// 车道预算（display 32 / prefetch 8）只能把这里进一步收紧，不能放大。
+const WORKER_TEMP_CANVAS_MAX = 2;
 // 孤儿临时画布的最小存活时长（与主线程宿主 render-main-host.js 同口径）：
 // 取消渲染掐断 pdf.js 算子流后，已 create 未 destroy 的记录成为永久孤儿；
 // 活任务的画布毫秒级即用即毁，reset 复用会刷新 born_at，超过该时长未动的

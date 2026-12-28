@@ -11,7 +11,7 @@
 import { DocumentReaderPageManager } from './document_reader_page.js';
 import { create_hybrid_pipeline } from './hybrid/pipeline.js';
 import { history_init_manager, history_handle_state_change, history_state } from '../history.js';
-import { PDF_RASTER_MAX_DEV_W_DEFAULT, PDF_RASTER_ZOOM_HEADROOM, DOM_VIRTUALIZE_MIN_PAGES, PREMOUNT_NEAR_PAGES } from './reader/constants.js';
+import { PDF_RASTER_MAX_DEV_W_DEFAULT, PDF_RASTER_ZOOM_HEADROOM, DOM_VIRTUALIZE_MIN_PAGES, PREMOUNT_NEAR_PAGES, PDF_CANVAS_MAIN_MAX_COUNT, PDF_RENDER_MAIN_FALLBACK_MAX_INFLIGHT } from './reader/constants.js';
 import { install_annotations } from './reader/annotations.js';
 import { install_pages_dom } from './reader/pages-dom.js';
 import { install_pages_render } from './reader/pages-render.js';
@@ -411,6 +411,10 @@ class DocumentReaderManager {
         // 常驻整页画布上限（含零拷贝层之外的所有页）。8K 压力下一页数百 MB，
         // 反复缩放会同时留下多块；超过时释放最远的不可见页（见 render.js）。
         this._live_page_canvas_max = 4;
+        // 主线程 PDF 画布全局名额（reader/constants.js 的 20 = 主线程 16 + worker 4）。
+        // cache.js 的 _dr_pdf_canvas_* 守卫在每次新建前按它记账；满额先归还池，
+        // 仍满才拒绝/降级（侧边栏占位退化为 div，L2 跳过编码）。
+        this._pdf_canvas_main_max = PDF_CANVAS_MAIN_MAX_COUNT;
         // 放大清晰度余量：上限 = 基准 × min(1+(scale-1), 余量)。默认 2。
         // 运行时可调（__zoomHeadroom / __setZoomHeadroom）——余量越大放大越锐，
         // 但 2x 以上时单页纹理向 300MB 级别飞涨，GPU 侧扛不住。
@@ -449,7 +453,10 @@ class DocumentReaderManager {
         // 跨页并发渲染上限：限制同时在途的 PDF.js 渲染数，摊平首屏/滚动时
         // 多页同现的渲染峰值（避免 getPage + drawImage 在主线程堆叠卡顿），首屏活动页优先
         this._render_in_flight = 0;
-        this._RENDER_MAX = 2;
+        // 主线程回退在途上限：全局 ≤8 并发里分给「不经渲染宿主的直接
+        // pdf_page.render」的额度（实际闸门为 _RENDER_MAX + 1，见 render.js）。
+        this._pdf_render_fallback_max = PDF_RENDER_MAIN_FALLBACK_MAX_INFLIGHT;
+        this._RENDER_MAX = Math.min(2, this._pdf_render_fallback_max - 1);
         // 单个渲染等待外部依赖（渲染线程回复 / pdf.js 任务）的上限：永不落地
         // 的 await 会让并发计数永不归还，最终整份文档排在闸门前。见 _await_bounded。
         this._render_wait_max_ms = 20000;

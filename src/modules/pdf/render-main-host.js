@@ -15,8 +15,19 @@
  * 896MiB 口径），超过就结构化拒绝（worker-memory），绝不因为搬到主线程就放开。
  */
 
+import {
+    PDF_CANVAS_MAIN_MAX_COUNT,
+    PDF_RENDER_DISPLAY_MAX_INFLIGHT,
+    PDF_RENDER_SIDEBAR_MAX_INFLIGHT,
+} from './reader/constants.js';
+
 const MAX_CANVAS_DIM = 16384;
 const MAX_CANVAS_PIXELS = 268435456;
+
+/** 本宿主在主线程 16 个 PDF 画布名额里的临时画布分区（见 constants.js 注释）。 */
+const MAIN_HOST_TEMP_CANVAS_MAX = 4;
+/** 在途整页离屏画布上限：与 _max_inflight 同口径，账本再兜一层。 */
+const MAIN_HOST_PAGE_CANVAS_MAX = 4;
 
 function _cancelled_error() {
     const err = new Error('main render cancelled');
@@ -62,6 +73,17 @@ function _temp_count_error(w, h, need, size, max) {
     return err;
 }
 
+/** 在途整页离屏画布的数量闸（全局 20 画布口径的主线程分区，见 constants.js）。 */
+function _page_count_error(w, h, need, size, max) {
+    const err = new Error(`main page canvas count limit: ${size}/${max} alive ` +
+        `(request ${w}x${h} needs ${need}B)`);
+    err.code = 'worker-memory';
+    err.memory = true;
+    err.page_count = true;
+    err.retryable = true;
+    return err;
+}
+
 // 临时画布**字节**上限的专属报错（与 _temp_count_error 并列）：数量闸只认个数，
 // 一块 8K 透明组画布与一块 1×1 同权；字节闸补上「总量」维度，防止 temp 在
 // 896MB 总预算内无界膨胀（纹理压力记账盲区的主项）。
@@ -93,8 +115,9 @@ function _classify_render_error(err) {
     const out = new Error(String((err && err.message) || err));
     out.name = cancelled ? 'RenderingCancelledException' : 'WorkerRenderError';
     out.kind = cancelled ? 'cancelled' : tooLarge ? 'tooLarge'
-        : memory ? (err?.temp_count === true ? 'temp-count'
-            : err?.temp_byte === true ? 'temp-byte' : 'memory')
+        : memory ? (err?.page_count === true ? 'page-count'
+            : err?.temp_count === true ? 'temp-count'
+                : err?.temp_byte === true ? 'temp-byte' : 'memory')
             : gpu ? 'gpu' : parse ? 'parse' : 'other';
     out.code = err?.code || (cancelled ? null : 'worker-' + out.kind);
     out.memory = memory;
@@ -127,13 +150,14 @@ export class MainThreadRenderHost {
         this._pending = new Map();
         this._inflight = new Map();
         this._by_page = new Map();
-        this._max_inflight = 2;
+        // 全局渲染并发 ≤ 8 的显示车道分区（含侧边栏缩略图车道；见 constants.js）。
+        this._max_inflight = Math.max(1, Math.min(2, PDF_RENDER_DISPLAY_MAX_INFLIGHT));
         this._max_inflight_bytes = 0;
         this._inflight_bytes = 0;
         this._prerender_queue_max = 24;
         this._prerender_max_inflight = 1;
         this._thumb_queue = [];
-        this._thumb_max_inflight = 1;
+        this._thumb_max_inflight = Math.max(1, PDF_RENDER_SIDEBAR_MAX_INFLIGHT);
         this._measure_queue = [];
         this._measure_pending = new Map();
         this._measure_max_inflight = 2;
@@ -152,7 +176,13 @@ export class MainThreadRenderHost {
         // pdf.js 整页渲染内部申请的临时画布（透明组 / SMask / 平铺图案等）同样
         // 计入同一本 canvas 账本，超预算/超数量结构拒绝而不是无上限分配。
         this._temp_records = new Map();
-        this._temp_max = Math.max(1, Number(this._memory_budget?.temp_canvas_max) || 32);
+        // 数量闸取「车道预算、主线程分区、全局主线程名额」三者最小：预算只能
+        // 收紧，不能借主线程合并突破 20 画布的全局口径。
+        this._temp_max = Math.max(1, Math.min(
+            Number(this._memory_budget?.temp_canvas_max) || 32,
+            MAIN_HOST_TEMP_CANVAS_MAX,
+            PDF_CANVAS_MAIN_MAX_COUNT));
+        this._page_max = MAIN_HOST_PAGE_CANVAS_MAX;
         // 临时画布独立字节闸（见 RENDER_LANE_BUDGETS.display.temp_byte_cap）：
         // _temp_bytes 只记 temp，与整页画布共用的 _canvas_bytes（总预算）并联生效。
         // 旧实现 temp 只有数量闸 + 896MB 总闸，快滑孤儿积压时可占到数百 MB 且
@@ -326,6 +356,11 @@ export class MainThreadRenderHost {
     _admit_page(w, h) {
         this._check_size(w, h);
         const bytes = w * h * 4;
+        // 数量闸先于字节闸：在途整页画布同时受「最多几页在渲染」与全局画布
+        // 名额约束。正常路径由 _max_inflight 兜住，这里防账本被旁路写穿。
+        if (this._admitted_pages.size >= this._page_max) {
+            throw _page_count_error(w, h, bytes, this._admitted_pages.size, this._page_max);
+        }
         if (this._canvas_budget_bytes > 0 &&
             this._canvas_bytes + bytes > this._canvas_budget_bytes) {
             throw _memory_error(w, h, bytes, this._canvas_budget_bytes);
@@ -567,6 +602,8 @@ export class MainThreadRenderHost {
         }
         while (this._inflight.size < this._max_inflight && this._queue.length > 0) {
             const item = this._queue[0];
+            // 侧边栏缩略图是用户可见内容：有缩略图等待时，预渲染让路。
+            if (item.is_prerender && this._thumb_queue.length > 0) break;
             if (item.is_prerender && prerender_inflight >= this._prerender_max_inflight) break;
             if (this._max_inflight_bytes > 0 && this._inflight.size > 0 &&
                 this._byte_gate_blocked(item.est_bytes)) {
@@ -591,13 +628,20 @@ export class MainThreadRenderHost {
     _drain_thumbs() {
         if (this._thumb_queue.length === 0) return;
         const head = this._queue[0];
-        if (head && this._byte_gate_blocked(head.est_bytes)) return;
-        if (this._queue.length > 0) return;
+        // 正文可见请求被字节闸门挡住时，缩略图不得抢空槽。
+        if (head && !head.is_prerender && this._byte_gate_blocked(head.est_bytes)) return;
+        // 可见正文仍在排队时让路；纯预渲染排队不阻塞缩略图（打开侧边栏时用户可见）。
+        if (this._queue.some(it => !it.is_prerender)) return;
         let thumb_inflight = 0;
         for (const p of this._inflight.values()) {
             if (p?.is_thumb) thumb_inflight++;
         }
-        let budget = Math.min(this._thumb_max_inflight, this._max_inflight - this._inflight.size) - thumb_inflight;
+        // 侧边栏打开时缩略图可并行占用预算槽位（用户要求：20 画布中 10 个给侧边栏）。
+        // 有可见正文排队时仍受常规总在途上限保护；无可见正文排队时允许扩到缩略图上限。
+        const effectiveMax = this._queue.some(it => !it.is_prerender)
+            ? this._max_inflight
+            : Math.max(this._max_inflight, this._thumb_max_inflight);
+        let budget = Math.min(this._thumb_max_inflight, effectiveMax - this._inflight.size) - thumb_inflight;
         while (budget > 0 && this._thumb_queue.length > 0) {
             const item = this._thumb_queue.shift();
             if (this._dispatch(item)) budget--;
@@ -823,7 +867,7 @@ export class MainThreadRenderHost {
     }
 
     set_throttled(on) {
-        const next = on ? 1 : 2;
+        const next = Math.max(1, Math.min(on ? 1 : 2, PDF_RENDER_DISPLAY_MAX_INFLIGHT));
         if (this._max_inflight === next) return;
         this._max_inflight = next;
         if (!on) this._drain();
