@@ -37,7 +37,6 @@ export class DocumentReaderPageManager {
             pdf_render_css_width: 0,
             pdf_render_promise: null,
             pdf_render_task: null,
-            pdf_text_layer: null,
             page_element: null,
             index: index
         }));
@@ -96,7 +95,6 @@ export class DocumentReaderPageManager {
             page.pdf_render_css_width = 0;
             page.pdf_render_promise = null;
             page.pdf_render_task = null;
-            page.pdf_text_layer = null;
             page.page_element = null;
         }
         this.pages_list = [];
