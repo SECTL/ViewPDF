@@ -1171,6 +1171,34 @@ export class PdfRenderWorkerHost {
         if (!on) this._drain(); // 解除限流后立即补发积压请求
     }
 
+    /**
+     * 取消所有在途/排队的主渲染任务（不含缩略图/测量队列）。
+     * 用于快速滚动跨页时停止无用高清渲染，避免浪费 worker/GPU。
+     */
+    cancel_inflight_renders(reason = 'cancel_inflight_renders') {
+        // 清空主队列
+        for (const item of this._queue) {
+            const p = this._pending.get(item.reqId);
+            this._pending.delete(item.reqId);
+            if (item.key != null && this._by_page.get(item.key) === item.reqId) this._by_page.delete(item.key);
+            if (p) { try { p.reject(_cancelled_error()); } catch (_) {} }
+        }
+        this._queue.length = 0;
+
+        // 取消在途主渲染（跳过 thumb；measure 不在 inflight）
+        for (const [reqId, old] of Array.from(this._inflight.entries())) {
+            const key = old?.key;
+            if (typeof key === 'string' && key.startsWith('thumb:')) continue;
+            this._inflight.delete(reqId);
+            this._release_inflight_bytes(old);
+            if (key != null && this._by_page.get(key) === reqId) this._by_page.delete(key);
+            this._settle_entry(old);
+            try { old.reject(_cancelled_error()); } catch (_) {}
+            try { this._worker?.postMessage({ type: 'cancel', req: reqId }); } catch (_) {}
+        }
+        this._drain();
+    }
+
     /** 取消指定页的最新一次请求（队列中直接出队；在途中向 worker 发 cancel） */
     cancel_render(pageNum) {
         const reqId = this._by_page.get(pageNum);
