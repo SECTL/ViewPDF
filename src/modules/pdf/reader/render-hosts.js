@@ -1,8 +1,9 @@
 /**
- * 文档阅读器 · 渲染/维护线程宿主、加载与进度 UI、toast、失败处理、活动文档重载
+ * 文档阅读器 — 渲染线程宿主与浮层/遮罩 UI（toast、失败提示、活动文档切换）。
+ * 维护 JSON 走同步路径（维护 worker 已移除）；_ensure_maintenance_host 保留为兼容死路径。
  *
- * 从 document_reader.js 拆分（纯搬家，行为不变）。方法通过 install_render_hosts()
- * 安装到 DocumentReaderManager.prototype 上，this 语义与拆分前一致。
+ * 从 document_reader.js 抽出，继续通过 install_render_hosts()
+ * 安装到 DocumentReaderManager.prototype 上，this 指向阅读器实例不变。
  */
 const render_hosts_methods = {
     /**
