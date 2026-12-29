@@ -71,7 +71,10 @@ const pages_render_methods = {
     _refresh_stale_page_positions() {
         if (!this._page_positions?.stale) return false;
         // 运动/缩放期间都延后：缩放收尾的重量级通道会统一重算（旧行为也是如此）。
-        if ((this._dr_motion_active?.() === true || this._dr_is_zooming === true) &&
+        // 窗口 resize 期间同理：容器宽度已变但页盒/锚点尚未由重量通道统一重算，
+        // 此时按新宽度重算 _page_positions 会让可见性扫描把 active_page_index 漂走。
+        if (((this._dr_motion_active?.() === true || this._dr_is_zooming === true) ||
+            this._dr_resize_in_progress?.() === true) &&
             this._page_positions.tops?.length === this.page_manager.pages_list.length) {
             this._page_positions_deferred = true;
             window.__vpOpenTrace?.mark?.('positions:deferred');
@@ -496,6 +499,8 @@ const pages_render_methods = {
             nearest_page >= 0 ? nearest_page : this.active_page_index, dir);
 
         // 去抖文档级 cleanup（滚动停止约 3 秒后释放 PDF.js 内部缓存）
+        // 快速滑动渲染策略：记录跨页距离（>8页时取消当前高清渲染）
+        this._dr_note_scroll_render_frame?.();
         this._dr_arm_doc_cleanup();
     },
 
@@ -1214,11 +1219,7 @@ const pages_render_methods = {
         // 可见集取扫描维护的 _dr_prev_visible（动画期是并集，再按 is_visible 收敛），
         // 不遍历全文档：翻页是热路径，O(页数) 的循环在长文档上纯属浪费。
         {
-            const keep_visible = new Set();
-            for (const i of this._dr_prev_visible || []) {
-                if (pages[i]?.is_visible) keep_visible.add(i);
-            }
-            this._render_host?.cancel_queued_prerenders?.(keep_visible);
+            this._dr_cancel_queued_prerenders_keep_visible?.();
         }
 
         if (prerender_indices.length === 0) return;
