@@ -603,6 +603,25 @@ const render_methods = {
             (motion_pause || (!is_prerender && this._dr_renders_paused()))) {
             return;
         }
+        // 快速滑动渲染策略：
+        // - aggressive(超低配)：滚动中暂停所有图片渲染；停止后仅低清；100ms后高清
+        // - balanced(普通)：滚动中暂停高清、保留低清；停止后低清；100ms后高清
+        // - highmem(高内存)：不禁低清晰（不强制降级），但仍遵守停稳100ms后再升高清
+        const _scrollMode = (typeof this._dr_scroll_render_mode === 'function') ? this._dr_scroll_render_mode() : (this._dr_scroll_render_phase || 'highres');
+        const _scrollProfile = (typeof this._dr_scroll_render_profile === 'function') ? this._dr_scroll_render_profile() : ((this._high_memory_mode === true) ? 'highmem' : (this._extreme_low_spec === true ? 'aggressive' : 'balanced'));
+        if (_scrollMode === 'scrolling') {
+            if (_scrollProfile === 'aggressive') return; // 超低配：暂停所有图片渲染
+            if (!is_placeholder) return; // 普通/高内存：滚动中暂停高清，仅低清
+        }
+        if (_scrollMode === 'lowres' && !is_placeholder) {
+            if (_scrollProfile !== 'highmem') {
+                // 停止滑动后先出低清图：将高清请求降级为低分辨率占位渲染
+                if (!(this._pending_first_render && page_index === this.active_page_index)) {
+                    is_placeholder = true;
+                }
+            }
+            // highmem: 不降清晰
+        }
         // 翻页分级渲染窗口（flip-window.js）：stage 1 只放行 0.5x 占位，
         // stage 3 之前不放行任何预渲染 / 预暖。占位是防白屏路径，永远豁免。
         if (!is_placeholder && this._dr_flip_window_blocks_render?.(is_prerender, page_index) === true) {
@@ -1589,15 +1608,30 @@ const render_methods = {
                     css_w, target_dpr, my_seq, is_prerender, cacheable, is_placeholder });
                 return true;
             }
-            if (!_ph_stretch && (canvas.width !== src_w || canvas.height !== src_h)) {
-                this._dr_swap_display_canvas(page_data, src_w, src_h);
-                // 换帧后必须从页上重取：局部变量还是被换下的旧画布，
-                // 把位图画进旧画布 = 新画布永远空白（换帧等于白换）。
-                canvas = page_data.pdf_canvas || canvas;
+            const needs_resize = (canvas.width !== src_w || canvas.height !== src_h);
+            // 页面 backing store 尺寸定死：仅窗口/全屏(容器几何变化)或首次初始化允许重配。
+            const allow_backing_resize = !(canvas.width > 0 && canvas.height > 0)
+                || page_data._dr_canvas_painted !== true
+                || page_data._dr_backing_resize_ok === true
+                || this._dr_resize_in_progress?.() === true;
+            let resized_backing = false;
+            if (!_ph_stretch && needs_resize) {
+                if (allow_backing_resize) {
+                    this._dr_swap_display_canvas(page_data, src_w, src_h);
+                    // 换帧后必须从页上重取：局部变量还是被换下的旧画布，
+                    // 把位图画进旧画布 = 新画布永远空白（换帧等于白换）。
+                    canvas = page_data.pdf_canvas || canvas;
+                    resized_backing = true;
+                    page_data._dr_backing_resize_ok = false;
+                }
+                // else: backing store 固定，下面按现有画布尺寸缩放绘制（不清黑、不重分配）。
+            } else if (needs_resize && allow_backing_resize) {
+                // _ph_stretch 但首次无尺寸的情况不会走到这里；保留给未来分支安全。
+                page_data._dr_backing_resize_ok = false;
             }
             const ctx = canvas.getContext('2d', { alpha: false });
             ctx.setTransform(1, 0, 0, 1, 0, 0);
-            if (_ph_stretch) {
+            if (_ph_stretch || (needs_resize && !resized_backing)) {
                 ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
             } else {
                 ctx.drawImage(source, 0, 0);
@@ -1723,24 +1757,101 @@ const render_methods = {
     // 对每个可见页重触发 _on_page_visible（含升清 force 判定），被挂起的
     // 渲染全部恢复，无状态丢失。
 
+    _dr_scroll_render_mode() {
+        return this._dr_scroll_render_phase || 'highres';
+    },
+
+    _dr_scroll_render_profile() {
+        if (this._high_memory_mode === true) return 'highmem';
+        if (this._extreme_low_spec === true) return 'aggressive';
+        return 'balanced';
+    },
+
+    _dr_request_highres_visible_pages() {
+        if (!this.is_open) return;
+        const pages = this.page_manager?.pages_list || [];
+        for (let i = 0; i < pages.length; i++) {
+            const pd = pages[i];
+            if (!pd || !pd.is_visible || pd.render_mode !== 'pdfjs') continue;
+            // 触发高清渲染（非 placeholder）；内部会按 desired_dpr/缓存判断是否需要
+            try { this._render_pdf_page_direct(i, false, false, false); } catch (_) {}
+        }
+    },
+
+    _dr_clear_scroll_highres_timer() {
+        if (this._dr_scroll_highres_timer !== null && this._dr_scroll_highres_timer !== undefined) {
+            clearTimeout(this._dr_scroll_highres_timer);
+            this._dr_scroll_highres_timer = null;
+        }
+    },
+
+    _dr_schedule_highres_after_settle(delay_ms = 100) {
+        this._dr_clear_scroll_highres_timer?.();
+        this._dr_scroll_highres_timer = setTimeout(() => {
+            this._dr_scroll_highres_timer = null;
+            if (!this.is_open) return;
+            if (this._dr_scroll_render_mode() !== 'lowres') return;
+            if (this._dr_motion_active?.() === true || this._dr_is_zooming || this._dr_resize_in_progress?.() === true || performance.now() < (this._render_pause_until || 0)) {
+                // 还没真正停稳（例如缩放/resize/再次手势）则稍后再试
+                this._dr_schedule_highres_after_settle(50);
+                return;
+            }
+            this._dr_scroll_render_phase = 'highres';
+            this._dr_highres_phase_started = true;
+            this._dr_highres_started_anchor_page = Number.isInteger(this.active_page_index) ? this.active_page_index : 0;
+            // 停稳 100ms 后开始高清渲染（先恢复/扫描，再强制触发可见页高清请求）
+            this._dr_on_render_resume();
+            this._dr_request_highres_visible_pages?.();
+        }, delay_ms);
+    },
+
+    _dr_cancel_queued_prerenders_keep_visible() {
+        const keep_visible = new Set();
+        if (this._dr_prev_visible) {
+            for (const pi of this._dr_prev_visible) {
+                if (this.page_manager.pages_list[pi]?.is_visible) keep_visible.add(pi);
+            }
+        }
+        this._render_host?.cancel_queued_prerenders?.(keep_visible);
+    },
+
+    _dr_cancel_highres_renders(reason = 'scroll-cross-page') {
+        try {
+            // 取消排队/在途主渲染（cancel_inflight_renders 会清主队列并取消在途主渲染）
+            this._render_host?.cancel_inflight_renders?.('highres-scroll-cancel:' + reason);
+        } catch (_) {}
+    },
+
+    _dr_note_scroll_render_frame() {
+        const mode = this._dr_scroll_render_mode();
+        const cur = Number.isInteger(this.active_page_index) ? this.active_page_index : 0;
+        if (mode === 'scrolling') {
+            if (!Number.isInteger(this._dr_scroll_stop_anchor_page)) this._dr_scroll_stop_anchor_page = cur;
+            const anchor = Number.isInteger(this._dr_highres_started_anchor_page)
+                ? this._dr_highres_started_anchor_page
+                : (Number.isInteger(this._dr_scroll_stop_anchor_page) ? this._dr_scroll_stop_anchor_page : cur);
+            const crossed = Math.abs(cur - anchor);
+            if (this._dr_highres_phase_started && crossed > 8) {
+                this._dr_cancel_highres_renders('crossed>8');
+            }
+            return;
+        }
+        // 非滚动态记录锚点
+        this._dr_scroll_stop_anchor_page = cur;
+    },
+
     _dr_renders_paused() {
-        // 窗口尺寸变化期间同样暂停：几何是瞬态，按中间尺寸栅格化必然作废。
-        // 旧位图由 CSS 缩放继续显示（分辨率不变，只是显示尺寸变了），
-        // 稳定后的重量级 resize 统一处理。
+        // 窗口尺寸变化期间同样暂停：resize 瞬态会产出中间尺寸栅格化结果，
+        // 对于一帧后会立刻作废。位图随 CSS 缩放继续显示（分辨率不变，只是显示尺寸变了）；
+        // 稳定后的那次 resize 统一重渲染。
+        const scrolling = this._dr_scroll_render_mode() === 'scrolling';
+        const aggressiveScrollBlock = scrolling && this._dr_scroll_render_profile() === 'aggressive';
         return this._dr_is_zooming
             || this._dr_resize_in_progress?.() === true
+            || aggressiveScrollBlock
             || performance.now() < this._render_pause_until;
     },
 
-    /**
-     * 缓存类工作（L1 离场留档回读 / L2 无损编码）的暂停判据。
-     *
-     * 与渲染暂停分开：同页内的纯平移虽然要暂停渲染启动，但缓存仍可照常
-     * 工作；只有连续滑动确实跨到其它页（_dr_scroll_crossed_page 由
-     * _check_page_visibility 在活动页切换前标记）才暂停缓存，避免跨页
-     * 渲染期间再去抢 GPU 回读 / PNG 编码的预算。
-     * 缩放与 resize 的暂停语义保持原样：几何是瞬态，按中间尺寸缓存必然作废。
-     */
     _dr_cache_paused() {
         if (this._dr_is_zooming === true || this._dr_resize_in_progress?.() === true) return true;
         if (this._dr_scroll_crossed_page !== true) return false;
@@ -1753,24 +1864,28 @@ const render_methods = {
 
     /** 手势帧标记：平移/惯性/滚轮每帧调用，续期静默期限并确保恢复定时器在途 */
     _dr_mark_render_gesture() {
-        // 用户介入即接管：翻页动画的 duration 必须在此清掉，否则手势帧写出的
-        // transform 会被一个已失效的动画时长拖成橡皮糖。
+        // 用户输入接管：将页码滚动的 duration 期间内的权重置零，
+        // 以防止 transform 被一次失效的动画定时器合成出过期位置。
         this._dr_flip_animate_cancel();
         const now = performance.now();
-        // 手势开始（边沿，不是每帧）：排队中的预渲染在滑动期间只会作废，还与
-        // 正文抢渲染线程，立即取消。可见页的排队预渲染不能取消——它可能正是
-        // 该页的写入者（同 _prerender_for_navigation 的理由）。
+        // 缩放抑制已开始移除：原先每帧取消排队中的预渲染在滚动期间只制造抖动
+        // （不断撤销渲染线程），改为在可见页稳定后由队列预渲染补足。此处仅保留
+        // 同页大写入（渲染线程忙时）：同 _prerender_for_navigation 的理由。
         const was_moving = now < (this._render_pause_until || 0);
         if (!was_moving) {
-            // 新一轮连续运动的起点：跨页标记归零，同页平移不再暂停缓存。
+            // 新一段滚动运动起点：换页清冷锚点，同页平移不清空档案。
             this._dr_scroll_crossed_page = false;
-            const keep_visible = new Set();
-            const pages = this.page_manager?.pages_list || [];
-            for (const i of this._dr_prev_visible || []) {
-                if (pages[i]?.is_visible) keep_visible.add(i);
-            }
-            this._render_host?.cancel_queued_prerenders?.(keep_visible);
+            this._dr_scroll_stop_anchor_page = Number.isInteger(this.active_page_index) ? this.active_page_index : 0;
+            this._dr_cancel_queued_prerenders_keep_visible?.();
         }
+        // 滑动开始：暂停所有图片渲染；仅在停止滑动后进入低清渲染阶段。
+        const wasHighres = this._dr_scroll_render_phase === 'highres' || (this._dr_scroll_render_phase == null);
+        if (wasHighres) {
+            this._dr_highres_started_anchor_page = Number.isInteger(this.active_page_index) ? this.active_page_index : (this._dr_scroll_stop_anchor_page || 0);
+            this._dr_highres_phase_started = true;
+        }
+        this._dr_scroll_render_phase = 'scrolling';
+        this._dr_clear_scroll_highres_timer?.();
         this._render_pause_until = now + 120;
         // 挂载门控的连续移动窗口挂在这里：这是「正在连续滑动」的唯一权威信号。
         // 单独维护、各输入源分别打戳会踩坑 —— 程序化翻页（impulse）根本不经过
@@ -1791,8 +1906,10 @@ const render_methods = {
 
     _dr_on_render_resume() {
         if (!this.is_open) return;
-        if (this._dr_renders_paused()) {
-            // 手势仍在继续（期限被后续手势帧续期）：顺延到真实期限，不再固定 170ms
+        const pauseWindowActive = performance.now() < (this._render_pause_until || 0);
+        const hardPaused = this._dr_is_zooming || this._dr_resize_in_progress?.() === true || pauseWindowActive;
+        if (hardPaused) {
+            // 仍在手势期：将超时的续期推到实际窗口；不再套固定 170ms
             const wait = Math.max(16, (this._render_pause_until || 0) - performance.now() + 8);
             this._render_resume_timer = setTimeout(() => {
                 this._render_resume_timer = null;
@@ -1801,118 +1918,52 @@ const render_methods = {
             return;
         }
         this._render_host?.set_throttled?.(false);
-        // 手势已彻底收尾：跨页暂停标记归零，后续停稳补扫与缓存恢复正常。
+        // 本轮滚动已结束：换页清冷锚点，避免停顿期同扫回缓存预热。
         this._dr_scroll_crossed_page = false;
-        // 手势已结束：运动期 hold 当场作废。恢复回调在 hold 到期前约 20ms 就跑，
-        // 留着它会让空白可见页先按 0.75x 栅格化，hold 到期后升清补扫又强制全量
-        // 重渲一次（同一页两次栅格化 + 两次画布 backing store 重分配）。
-        this._dr_motion_dpr_until = 0;
-        this._dr_motion_dpr_gesture = false;
-        // 先回贴挂起提交（逐帧限量）
+
+        const mode = (typeof this._dr_scroll_render_mode === 'function') ? this._dr_scroll_render_mode() : (this._dr_scroll_render_phase || 'highres');
+        if (mode === 'scrolling') {
+            // 停止滑动：先只渲染低分辨率图片
+            this._dr_scroll_render_phase = 'lowres';
+            this._dr_highres_phase_started = false;
+            this._dr_scroll_stop_anchor_page = Number.isInteger(this.active_page_index) ? this.active_page_index : 0;
+        }
+
+        // 先回放暂存的提交（若有）
         this._dr_flush_deferred_commits();
-        // 再启动瓦片错峰排空（同步置 draining 标志）——顺序关键：随后的补扫
-        // 发现的新页会因 draining=true 入队而非同步初始化，全部走每帧一页
+        // 清空升级排队闸门：同步标记 draining 标志，阻止重启排队；
+        // 本步两次扫描由本页作为 drain 起点跑完一整轮、每帧一页。
         this._dr_drain_tile_init_queue();
-        // 最后补扫恢复被挂起的渲染启动 + 把新可见页送入瓦片错峰队列
+        // 补扫恢复可见页渲染需求 + 更新可见页批注瓦片（分辨率）
         this._check_page_visibility();
-        // 运动期降密度在 hold 到期后还要升清，而本回调早于它（见
-        // _dr_arm_motion_upgrade）。必须在这里武装，否则静止后无人补扫，
-        // 页面永久停留在低密度档。
+        // 运动内降质的瓦片 hold 到此已结束，恢复后必须补一轮升级，
+        // 否则会留下无永不过期的低质画面（_dr_arm_motion_upgrade 的注释里写了
+        // 这点，它是上一轮快扫后收尾的唯一正当通道；这里补的是那一跳）。
         this._dr_arm_motion_upgrade();
-        // 停手后的权威补扫已完成：再给一次空白页自愈机会。此前补扫只在
-        // 缩放收尾武装，于是「滑到某页后一直空白、缩放一下才恢复」正是
-        // 没有缩放就没有自愈的口子。
+        // 停稳后空白页自愈兜底。前置补扫只在
+        // 运动结束后立即装上了校正器，若某页被一直刷白，则要等这一轮才恢复。
+        // 没有白页就没有开销。
         this._dr_arm_blank_sweep?.();
-        // 补扫之后再续批回收——用 rIC 让出：恢复帧已有挂起提交回贴+瓦片错峰
-        // 两件事，回收批（单页最重 ~12ms）叠上去会突破帧预算。执行时重验
-        // is_visible，已回可见页自动跳过。
+        // 补扫之后再做回收。这里 rIC 让出主线程恢复帧画面提交（按钮+瓦片升级
+        // 已排入），同步回收会强占一轮 ~12ms，让交互继续卡顿。执行时再次
+        // is_visible（已回可见页自动跳过）。
         if (this._recycle_worklist.length > 0) {
             const drain_fn = () => this._drain_recycle_worklist();
             if (window.requestIdleCallback) {
                 window.requestIdleCallback(drain_fn, { timeout: 1000 });
             } else {
-                setTimeout(drain_fn, 0);
+                setTimeout(drain_fn, 60);
             }
         }
-        // 滑动已停：把运动期推迟的纹理压力检查补上（force 跳过运动让路）。
-        if (this._texture_pressure_deferred === true) {
-            this._check_texture_pressure?.(true);
+
+        // 停稳后 100ms 才开始渲染高清图
+        if (((typeof this._dr_scroll_render_mode === 'function') ? this._dr_scroll_render_mode() : (this._dr_scroll_render_phase || 'highres')) === 'lowres') {
+            if (this._dr_scroll_highres_timer == null) {
+                this._dr_schedule_highres_after_settle(100);
+            }
         }
     },
 
-    /** 手势期记录一页待补建的批注瓦片（去重；补建于恢复后错峰执行） */
-    _dr_defer_tile_init(page_index) {
-        // 无笔迹页零成本出队：直接标记 deferred 不入队（与 _init_page_tiles
-        // 的空页判定同一条件）。快滑常连续穿过数十个无批注页，入队会让它们
-        // 以 1页/帧 的排空速度挤占有批注页的初始化窗口。
-        // 缓存未就绪时不做此判定：批注可能稍后经缓存恢复，仍入队由
-        // _init_page_tiles 的真实判定兜底（那里 cache_ready=false 会原样返回）。
-        const page_data = this.page_manager.pages_list[page_index];
-        if (page_data && page_data.render_mode === 'pdfjs' && this._cache_ready &&
-            page_data.stroke_history.length === 0) {
-            page_data.is_tiles_initialized = true;
-            page_data._tiles_deferred = true;
-            return;
-        }
-        this._dr_tile_init_queue.add(page_index);
-    },
-
-    /**
-     * 错峰排空延后的批注瓦片初始化：每帧最多一页（rebuild_all 无法抢占，
-     * 按页分段是唯一的错峰手段）。手势再次开始时暂停排空，等下一轮恢复。
-     * 已滚离视口的页跳过（滚回时 _on_page_visible 会重新入队或直接同步建）。
-     */
-    _dr_drain_tile_init_queue() {
-        if (this._dr_tile_init_draining) return;
-        if (this._dr_tile_init_queue.size === 0) return;
-        this._dr_tile_init_draining = true;
-        const step = () => {
-            this._dr_tile_init_draining = false;
-            if (!this.is_open) {
-                this._dr_tile_init_queue.clear();
-                return;
-            }
-            // 新手势开始：剩余页等下一轮恢复补扫再排空
-            if (this._dr_renders_paused()) return;
-            // 同帧连续出队零成本页：无笔迹（→标记 deferred）、不可见、已初始化
-            // 的页直接跳过不占帧槽；只有真实初始化（布局对齐 + TileRenderer 创建
-            // + 全量栅格化）才占用当帧（每帧一页）。否则快滑穿过大量无批注页后，
-            // 排空会先花几十帧消化空页，真正有批注的页迟迟建不了瓦片。
-            while (true) {
-                let page_index = -1;
-                for (const i of this._dr_tile_init_queue) { page_index = i; break; }
-                if (page_index < 0) break;
-                this._dr_tile_init_queue.delete(page_index);
-                const pd = this.page_manager.pages_list[page_index];
-                if (!pd || !pd.is_visible || pd.is_tiles_initialized
-                    || pd.render_mode !== 'pdfjs') continue;
-                if (this._cache_ready && pd.stroke_history.length === 0) {
-                    pd.is_tiles_initialized = true;
-                    pd._tiles_deferred = true;
-                    continue;
-                }
-                this._resize_page_layout(page_index, this._get_page_base_width());
-                this._init_page_tiles(page_index);
-                this._update_overlay_size(page_index);
-                break;
-            }
-            if (this._dr_tile_init_queue.size > 0) {
-                this._dr_tile_init_draining = true;
-                requestAnimationFrame(step);
-            }
-        };
-        requestAnimationFrame(step);
-    },
-
-    /**
-     * pending 守卫是否有真实挂起任务支撑。
-     *
-     * 只认布尔标志不够：_dr_commit_pending 可能在「任务已被丢弃但标志未清」
-     * 的窗口里残留（隐藏/卸载、挂起表溢出、同页新任务取代、回贴循环异常）。
-     * 此时页面回视，占位分支因标志跳过、真实渲染因 pending 守卫直接返回，
-     * 新挂的空白画布整段手势期无人上屏 —— 即缩放/移动时的偶发白屏。
-     * 以挂起表为唯一权威，标志只是它的投影，可自愈任何残留。
-     */
     _dr_has_pending_commit(page_index) {
         // 回贴快照在途的任务同样算挂起：_dr_flush_deferred_commits 把整表搬进
         // 局部数组后 _deferred_commits 是空的（见 _dr_flush_jobs）。只认表的话，
@@ -2304,8 +2355,15 @@ const render_methods = {
                 break;
             }
         }
-        canvas.width = src_w;
-        canvas.height = src_h;
+        // 无同尺寸池画布时的兜底：仅在允许重配的调用路径下才原地 resize。
+        // alpha:false canvas resize 会清成黑底；普通翻页/重渲染不应走到这里。
+        if (canvas.width !== src_w || canvas.height !== src_h) {
+            const allow = !(canvas.width > 0 && canvas.height > 0) || page_data._dr_backing_resize_ok === true || this._dr_resize_in_progress?.() === true;
+            if (allow) {
+                canvas.width = src_w;
+                canvas.height = src_h;
+            }
+        }
         return canvas;
     },
 
