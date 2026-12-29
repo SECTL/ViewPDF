@@ -209,11 +209,13 @@ class RealtimeBatchDrawManager {
     }
 
     batch_draw_create_command(type, fromX, fromY, toX, toY, color, lineWidth, pressure) {
+        const now = performance.now();
         const idx = this.pendingCount++;
         if (idx >= this.pendingCommands.length) {
             this.pendingCommands.push({
                 type, fromX, fromY, toX, toY, color, lineWidth, pressure,
-                originalLineWidth: lineWidth
+                originalLineWidth: lineWidth,
+                t: now
             });
         } else {
             const cmd = this.pendingCommands[idx];
@@ -224,13 +226,15 @@ class RealtimeBatchDrawManager {
             cmd.toY = toY;
             cmd.color = color;
             cmd.lineWidth = lineWidth;
+            cmd.t = now;
             // 池化对象必须逐字段覆盖：上一笔的压力残留会让新笔画被误判
             cmd.pressure = pressure;
             cmd.originalLineWidth = lineWidth;
         }
 
         // 最后一次移动的时刻：收笔时据此判断尾部是否已经停顿。
-        this._last_point_time = performance.now();
+        this._last_point_time = now;
+        this._lastCmdTime = now;
 
         if (this.is_adaptive && this.pendingCount === 1) {
             const targetFps = this.batch_draw_calc_target_fps(1);
@@ -394,7 +398,7 @@ class RealtimeBatchDrawManager {
 
         const curTime = performance.now();
         const batchTimeSpan = Math.max(1, curTime - lastMoveTime);
-        const perSegTime = Math.min(batchTimeSpan / count, 8);
+        const fallbackPerSegTime = Math.min(batchTimeSpan / count, 8);
         lastMoveTime = curTime;
 
         if (this.overlay.ctx) {
@@ -414,22 +418,32 @@ class RealtimeBatchDrawManager {
         let lastMidX = this._lastMidX;
         let lastMidY = this._lastMidY;
 
-        if (this._penEffectMode === 'limited') {
-            const prev = this._segmentTimes.length > 0 ? this._segmentTimes[this._segmentTimes.length - 1] : 0;
-            for (let i = 0; i < count; i++) {
-                this._segmentTimes.push(prev + perSegTime * (i + 1));
-            }
-        }
+        // Use per-command timestamps for speed/width estimation.
+        // Averaging batchTimeSpan/count makes speed depend on batch size and can
+        // collapse width to the minimum (ink-break look) on normal strokes.
+        let prevCmdTime = Number.isFinite(this._lastBatchCmdTime) ? this._lastBatchCmdTime : (curTime - Math.min(batchTimeSpan, 16));
+        let lastCmdT = prevCmdTime;
 
         for (let i = 0; i < count; i++) {
             const cmd = commands[i];
+            const cmdT = Number.isFinite(cmd.t) ? cmd.t : (prevCmdTime + fallbackPerSegTime);
+            let dt = cmdT - prevCmdTime;
+            if (!(dt > 0)) dt = fallbackPerSegTime;
+            dt = Math.max(1, Math.min(32, dt));
+            prevCmdTime = cmdT;
+            if (cmdT > lastCmdT) lastCmdT = cmdT;
+
+            if (this._penEffectMode === 'limited') {
+                const prev = this._segmentTimes.length > 0 ? this._segmentTimes[this._segmentTimes.length - 1] : 0;
+                this._segmentTimes.push(prev + dt);
+            }
 
             const fromX = cmd.fromX, fromY = cmd.fromY;
             const toX = cmd.toX, toY = cmd.toY;
 
             let lineWidth = cmd.lineWidth;
             if (this._realFeelState && cmd.type === 'draw') {
-                // 真实笔感：独立模型（压力 0.6–1.4、速度曲线、首尾包络），
+                // 真实笔感：独立模型（压力 0.6–1.4、速度曲线、首尾包络）。
                 // 不经过旧模式的任何参数。
                 const dx = toX - fromX;
                 const dy = toY - fromY;
@@ -438,13 +452,13 @@ class RealtimeBatchDrawManager {
                     base: cmd.lineWidth,
                     pressure: cmd.pressure != null ? cmd.pressure : 0.5,
                     dist,
-                    dt: perSegTime,
+                    dt,
                 });
             } else if (this._penEffectMode === 'full' && cmd.type === 'draw') {
                 const dx = toX - fromX;
                 const dy = toY - fromY;
                 const dist = Math.sqrt(dx * dx + dy * dy);
-                const rawSpeed = dist / perSegTime;
+                const rawSpeed = dist / dt;
                 this._speedBuffer.push(rawSpeed);
                 if (this._speedBuffer.length > 3) {
                     this._speedBuffer.shift();
@@ -610,6 +624,7 @@ class RealtimeBatchDrawManager {
         this._strokeStart = false;
 
         this.lastBatchMoveTime = curTime;
+        this._lastBatchCmdTime = (typeof lastCmdT === 'number' && Number.isFinite(lastCmdT)) ? lastCmdT : curTime;
 
         const drawEnd = performance.now();
         const drawTime = drawEnd - drawStart;
@@ -680,6 +695,7 @@ class RealtimeBatchDrawManager {
         this.lastColor = null;
         this.lastLineWidth = null;
         this.lastBatchMoveTime = 0;
+        this._lastCmdTime = 0;
         this._penEffectMode = 'off';
         this._strokeStart = true;
         this._totalSegments = 0;
@@ -706,6 +722,7 @@ class RealtimeBatchDrawManager {
         this._realFeelState = null;
         this._realFeelAllDraw = true;
         this._last_point_time = 0;
+        this._lastCmdTime = performance.now();
         if (window.DRAW_CONFIG?.penRealFeelEnabled === true) {
             if (window.PenFeel) {
                 this._realFeelState = window.PenFeel.create_state();
