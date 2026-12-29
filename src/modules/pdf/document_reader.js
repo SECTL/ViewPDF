@@ -569,9 +569,8 @@ class DocumentReaderManager {
         this._render_fallback_reasons = [];
         this._vp_first_render_path = null;          // 'worker' | 'main'，首帧实际走的路
 
-        // 维护线程宿主（懒创建，见 _ensure_maintenance_host）：
-        // 批注缓存的 JSON.stringify/parse 等序列化任务在独立线程完成，
-        // 与渲染线程分离——序列化任务不挤占栅格化线程的并发槽位，
+        // 维护线程宿主状态（Decision B：worker 路径已移除，保留空槽位兼容旧引用/测试契约）。
+        // 实际 JSON 序列化/反序列化走 _maint_stringify/_maint_parse 同步路径。
         // 主线程也不被大 JSON 阻塞。失败语义同渲染线程：纯加速层。
         this._maint_host = null;
         this._maint_host_loading = null;
