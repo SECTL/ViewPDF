@@ -45,10 +45,6 @@ const render_methods = {
             if (page_data.pdf_canvas) this._dr_track_live_canvas?.(page_data.index);
         }
 
-        // 文本层已移除，清理遗留 DOM 节点
-        const existing = page_el.querySelector('.doc-reader-text-layer');
-        if (existing) existing.remove();
-        page_data.pdf_text_layer = null;
     },
 
     /**
