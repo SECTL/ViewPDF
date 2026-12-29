@@ -554,6 +554,12 @@ export class PdfRenderLaneManager {
         this._maybe_schedule_prefetch();
     }
 
+    cancel_inflight_renders(reason = 'cancel_inflight_renders') {
+        this._display?.cancel_inflight_renders?.(reason);
+        this._prefetch?.cancel_inflight_renders?.(reason);
+        this._maybe_schedule_prefetch?.();
+    }
+
     set_throttled(on) {
         this._throttled = on === true;
         this._display.set_throttled(this._throttled);
