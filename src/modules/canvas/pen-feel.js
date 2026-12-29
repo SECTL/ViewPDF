@@ -7,38 +7,48 @@
  * 模型：
  *   width = base × pressureFactor × speedFactor × entryEnvelope
  *   收笔时再乘 exitEnvelope（末 EXIT_SEGMENTS 段）。
- *   各段缓动统一使用 width_ease：中间变化慢、两端变化快。
+ *   各段缓动统一使用 width_ease：分段贝塞尔（toe/常用稳定区/shoulder），
+ *   中间常用区变化更慢，减少同速率下粗细抖动。
  *
  * 所有函数都是纯函数（state 由调用方持有），可以逐项单测。
  */
 
 export const PEN_FEEL = {
-    PRESSURE_MIN: 0.6,       // 压力动态范围：最轻
-    PRESSURE_MAX: 1.4,       // 最重（p=0.5 → 1.0 中性，鼠标不受影响）
-    SPEED_MIN_RATIO: 0.35,   // 最快时的宽度下限
+    PRESSURE_MIN: 0.72,      // 压力动态范围：最轻（收敛范围，减少同速抖动）
+    PRESSURE_MAX: 1.28,      // 最重（p=0.5 → 1.0 中性，鼠标不受影响）
+    PRESSURE_SMOOTH: 0.28,   // 压力 EMA：抑制数位笔微抖，保留按压响应
+    PRESSURE_DEADBAND: 0.012,// 压力死区：过滤极小噪声
+    SPEED_MIN_RATIO: 0.58,      // 极速时的宽度比例（保留笔锋但避免断墨）   // 最快时的宽度下限
     SPEED_SMOOTH: 0.35,      // 速度 EMA 权重
     ENTRY_SEGMENTS: 4,       // 起笔包络段数
-    ENTRY_MIN: 0.3,          // 起笔最细
+    ENTRY_MIN: 0.55,         // 起笔最细（避免起笔断墨）          // 起笔最细
     EXIT_SEGMENTS: 6,        // 收笔包络段数
-    EXIT_MIN: 0.15,          // 收笔最细
+    EXIT_MIN: 0.28,          // 收笔最细（避免收笔断墨）          // 收笔最细
     TAIL_PAUSE_MS: 20,       // 尾部停顿判定：超过它就不做强制收笔
 };
 
 const clamp01 = (v) => Math.max(0, Math.min(1, Number(v) || 0));
 
 /**
- * 宽度缓动曲线：对称三次贝塞尔，控制点 (1/3, 0.7)、(2/3, 0.3)。
- * 由于 x 控制点为 1/3、2/3，x(t) = t 恒等，直接对 y 求值即可：
- *   f(0)=0、f(1)=1、f(0.5)=0.5、单调递增；
- *   两端斜率 2.1，中点斜率 0.45 —— 两端变化快、中间变化慢。
- * （原 smoothstep t*t*(3-2t) 的斜率分布正好相反：两端 0、中点 1.5。）
+ * 宽度/压力响应曲线：对称三段三次贝塞尔（分段 Bezier）。
+ * 分段：toe(0~0.25) / 常用稳定区(0.25~0.75) / shoulder(0.75~1)。
+ *   f(0)=0、f(0.5)=0.5、f(1)=1、单调递增、中心对称；
+ *   中间常用区斜率更低（更稳），两端过渡区斜率更高（保留笔触响应）。
  */
 export function width_ease(t) {
     const x = clamp01(t);
-    const inv = 1 - x;
-    return 3 * inv * inv * x * 0.7
-        + 3 * inv * x * x * 0.3
-        + x * x * x;
+    const bez3 = (u, p0, p1, p2, p3) => {
+        const v = 1 - u;
+        return v * v * v * p0 + 3 * v * v * u * p1 + 3 * v * u * u * p2 + u * u * u * p3;
+    };
+    // 对称三段：两端过渡 + 中间常用区低斜率（更稳，不易忽粗忽细）
+    if (x <= 0.25) {
+        return bez3(x / 0.25, 0, 0.08, 0.24, 0.30);
+    }
+    if (x >= 0.75) {
+        return bez3((x - 0.75) / 0.25, 0.70, 0.76, 0.92, 1.0);
+    }
+    return bez3((x - 0.25) / 0.5, 0.30, 0.42, 0.58, 0.70);
 }
 
 /** 压力因子：0..1 经 width_ease 映射到 0.6..1.4；0.5 恰好为 1（鼠标/无压感中性） */
@@ -55,8 +65,8 @@ export function pressure_factor(pressure) {
  */
 export function speed_factor(speed, baseWidth) {
     const speedScale = Math.max(0.4, Math.min(2.5, (Number(baseWidth) || 5) / 4));
-    const maxSpeed = 1.5 * speedScale;
-    const minSpeed = 0.15 * speedScale;
+    const maxSpeed = 4.0 * speedScale;
+    const minSpeed = 0.2 * speedScale;
     const v = Number(speed) || 0;
     if (!(v > minSpeed)) return 1;
     if (v >= maxSpeed) return PEN_FEEL.SPEED_MIN_RATIO;
@@ -76,11 +86,11 @@ export function entry_factor(index) {
 
 /** 新建一份笔感状态（每条笔画一份） */
 export function create_state() {
-    return { speed: 0, segments: 0 };
+    return { speed: 0, pressure: null, segments: 0 };
 }
 
 /**
- * 单段宽度（含速度平滑与起笔包络；收笔包络在 apply_exit 里统一处理）。
+ * 单段宽度（含速度/压力平滑与起笔包络；收笔包络在 apply_exit 里统一处理）。
  * @param {object} state - create_state() 的返回值
  * @param {{base:number, pressure:number, dist:number, dt:number}} seg
  * @returns {number}
@@ -91,7 +101,20 @@ export function segment_width(state, { base, pressure, dist, dt }) {
     state.speed = state.speed > 0
         ? state.speed + (speed - state.speed) * PEN_FEEL.SPEED_SMOOTH
         : speed;
-    const w = b * pressure_factor(pressure) * speed_factor(state.speed, b)
+
+    const rawP = clamp01(pressure);
+    if (state.pressure == null) {
+        state.pressure = rawP;
+    } else {
+        const delta = rawP - state.pressure;
+        if (Math.abs(delta) > PEN_FEEL.PRESSURE_DEADBAND) {
+            // 小抖动强平滑；大幅 intentional 按压快速跟随
+            const k = Math.abs(delta) > 0.12 ? 0.55 : PEN_FEEL.PRESSURE_SMOOTH;
+            state.pressure += delta * k;
+        }
+    }
+
+    const w = b * pressure_factor(state.pressure) * speed_factor(state.speed, b)
         * entry_factor(state.segments);
     state.segments++;
     return Math.max(0.5, w);
