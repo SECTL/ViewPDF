@@ -457,6 +457,13 @@ class RealtimeBatchDrawManager {
                 }
             }
 
+            // 可变宽度量化：减少实时 stroke() 断批次数（同速抖动/微小变化会造成卡顿）。
+            // 仅影响画笔段；橡皮宽度是命中半径，保持原值。
+            if (cmd.type === 'draw' && (this._realFeelState || this._penEffectMode === 'full' || this._penEffectMode === 'limited')) {
+                const step = lineWidth >= 10 ? 1 : 0.5;
+                lineWidth = Math.max(0.5, Math.round(lineWidth / step) * step);
+            }
+
             lastLineWidth = lineWidth;
             // 真实笔感只给「画」笔画做收笔包络：橡皮的宽度是命中半径，不能收。
             if (this._realFeelState && cmd.type !== 'draw') this._realFeelAllDraw = false;
