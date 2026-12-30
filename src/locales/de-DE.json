@@ -517,7 +517,13 @@
     "canvasSpillHint": "Experimenteller Mechanismus, standardmäßig aus: behält Leinwände von Seiten außerhalb des Sichtbereichs statt sie sofort freizugeben und vermeidet so die Neuallokation des Backing-Stores. Tauscht GPU-/Arbeitsspeicher gegen weniger Neuallokationen.",
     "prerender": "Vorrendern (zum Debuggen ausschalten)",
     "prerenderHint": "Entwickler-Schalter, standardmäßig an: Ausschalten stoppt alles Vorrendern (Idle-Warteschlange, Seiten-Vorwärmen, Notfall-Pumpe, Prefetch-Lane). Sichtbare Seiten und das Hauptrendern bleiben unberührt; Leistungsstufen gelten weiterhin.",
-    "restartRequired": "Neustart erforderlich"
+    "restartRequired": "Neustart erforderlich",
+    "prerenderNav": "Nachbarseiten-Vorwärmen beim Blättern",
+    "prerenderNavHint": "Entwickler-Schalter, standardmäßig an: Ausschalten stoppt das Vor-Rendern benachbarter Seiten beim Umblättern (±N Seiten um das Ziel). Sichtbare Seiten und Hauptrendering sind nicht betroffen.",
+    "prerenderScroll": "Scroll-/Leerlauf-Vorrendering",
+    "prerenderScrollHint": "Entwickler-Schalter, standardmäßig an: Ausschalten stoppt die dringende Scroll-Vorrender-Pumpe und die Leerlauf-Vorrender-Warteschlange. Sichtbare Seiten und Hauptrendering sind nicht betroffen.",
+    "prerenderPrefetch": "Prefetch-Lane (zweiter Worker)",
+    "prerenderPrefetchHint": "Entwickler-Schalter, standardmäßig an: Ausschalten verhindert Erstellung/Nutzung der Prefetch-Lane (zweiter PDF-Worker/Dokument) für Vorrendering; bei niedriger Speicherstufe wird sie ohnehin nicht erstellt."
   },
   "config": {
     "recoveryTitle": "Einstellungen wiederhergestellt",

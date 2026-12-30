@@ -488,7 +488,13 @@
     "presetDefault": "（預設）",
     "presetDisabled": "（關閉）",
     "displayDefault": "顯示器預設",
-    "backToMain": "←"
+    "backToMain": "←",
+    "prerenderNav": "翻頁鄰頁預熱",
+    "prerenderNavHint": "開發者開關，預設開啟：關閉後停止翻頁時的鄰頁預熱預渲染（目標頁附近 ±N 頁）。可見頁與主渲染不受影響。",
+    "prerenderScroll": "捲動/閒置預渲染",
+    "prerenderScrollHint": "開發者開關，預設開啟：關閉後停止捲動時的緊急預渲染泵和閒置預渲染佇列。可見頁與主渲染不受影響。",
+    "prerenderPrefetch": "預取車道（第二 worker）",
+    "prerenderPrefetchHint": "開發者開關，預設開啟：關閉後不建立/使用預取車道（第二個 PDF worker/文件）做預渲染；低記憶體檔位本來就不會建立。"
   },
   "config": {
     "recoveryTitle": "配置已恢復",

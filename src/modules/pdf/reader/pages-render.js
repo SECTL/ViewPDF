@@ -1163,7 +1163,7 @@ const pages_render_methods = {
     _prerender_for_navigation(target_index) {
         if (!this._prerender_enabled) return;
         // 总闸：开发者开关关闭 / 翻页分级窗口未到 stage 3 时整段不派发。
-        if (this._prerender_allowed?.() === false) return;
+        if (this._prerender_nav_allowed?.() === false) return;
         // 连点期间不预渲染：翻页是每帧一次的目标移动，预渲染每翻一次就换一批
         // （上一批刚排队就被下一次取消），而位图缓存只装得下最近几页，成果在
         // 到达前必然被驱逐。此时唯一真正需要的是目标页自己的渲染，它由
@@ -1290,7 +1290,7 @@ const pages_render_methods = {
             Math.abs(a - target_index) - Math.abs(b - target_index));
         const dispatch = () => {
             if (!this.is_open || !this._prerender_enabled) return;
-            if (this._prerender_allowed?.() === false) return;
+            if (this._prerender_nav_allowed?.() === false) return;
             for (const idx of prerender_indices) {
                 if (!selected.has(idx)) continue;
                 const pd = this.page_manager.pages_list[idx];

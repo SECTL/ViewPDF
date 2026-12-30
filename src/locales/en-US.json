@@ -517,7 +517,13 @@
     "presetDefault": " (default)",
     "presetDisabled": " (disabled)",
     "displayDefault": "Display Default",
-    "backToMain": "←"
+    "backToMain": "←",
+    "prerenderNav": "Page-turn neighbor prewarm",
+    "prerenderNavHint": "Developer switch, on by default: turning it off stops neighbor pre-rendering around page turns (±N pages near the target). Visible pages and main rendering are unaffected.",
+    "prerenderScroll": "Scroll/idle prerendering",
+    "prerenderScrollHint": "Developer switch, on by default: turning it off stops the urgent scroll prerender pump and the idle prerender queue. Visible pages and main rendering are unaffected.",
+    "prerenderPrefetch": "Prefetch lane (second worker)",
+    "prerenderPrefetchHint": "Developer switch, on by default: turning it off prevents creating/using the prefetch lane (a second PDF worker/document) for prerendering; low-memory tiers do not create it anyway."
   },
   "config": {
     "recoveryTitle": "Settings Recovered",

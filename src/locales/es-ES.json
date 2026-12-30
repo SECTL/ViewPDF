@@ -517,7 +517,13 @@
     "canvasSpillHint": "Mecanismo experimental, desactivado por defecto: conserva los lienzos de páginas fuera de pantalla en lugar de liberarlos de inmediato, evitando reasignar el almacenamiento de respaldo. Cambia GPU/memoria por menos reasignaciones.",
     "prerender": "Pre-renderizado (desactivar para depurar)",
     "prerenderHint": "Interruptor de desarrollador, activado por defecto: al desactivarlo se detiene todo el pre-renderizado (cola idle, precalentamiento de página, bomba de emergencia, carril de prefetch). Las páginas visibles y el renderizado principal no se ven afectados; los niveles de rendimiento siguen aplicándose.",
-    "restartRequired": "Reinicio requerido"
+    "restartRequired": "Reinicio requerido",
+    "prerenderNav": "Precalentamiento de páginas vecinas al pasar página",
+    "prerenderNavHint": "Interruptor de desarrollador, activado por defecto: al desactivarlo se detiene el pre-renderizado de páginas vecinas al cambiar de página (±N páginas cerca del objetivo). Las páginas visibles y el renderizado principal no se ven afectados.",
+    "prerenderScroll": "Pre-renderizado en desplazamiento/inactividad",
+    "prerenderScrollHint": "Interruptor de desarrollador, activado por defecto: al desactivarlo se detiene la bomba urgente de pre-renderizado durante el desplazamiento y la cola de pre-renderizado en inactividad. Las páginas visibles y el renderizado principal no se ven afectados.",
+    "prerenderPrefetch": "Carril de precarga (segundo worker)",
+    "prerenderPrefetchHint": "Interruptor de desarrollador, activado por defecto: al desactivarlo se evita crear/usar el carril de precarga (un segundo worker/documento PDF) para pre-renderizado; los perfiles de poca memoria no lo crean de todos modos."
   },
   "config": {
     "recoveryTitle": "Ajustes recuperados",

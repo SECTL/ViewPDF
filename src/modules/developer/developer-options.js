@@ -59,8 +59,11 @@ async function developer_options_load() {
                 devL2BitmapCache: s.devL2BitmapCache === true,
                 devAnnotationPreload: s.devAnnotationPreload === true,
                 devCanvasSpill: s.devCanvasSpill === true,
-                // 正向键：默认开启，只有显式 false 才回显为关。
+                // 预渲染（按功能拆分，正向键）：兼容旧 devPrerender 总开关。
                 devPrerender: s.devPrerender !== false,
+                devPrerenderNav: (s.devPrerenderNav ?? (s.devPrerender !== false)) !== false,
+                devPrerenderScroll: (s.devPrerenderScroll ?? (s.devPrerender !== false)) !== false,
+                devPrerenderPrefetch: (s.devPrerenderPrefetch ?? (s.devPrerender !== false)) !== false,
             };
             // 默认开启：只有显式关闭过（=== false）才回显为关。
             savedInAppUpdate = s.inAppUpdate !== false;
@@ -215,20 +218,45 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
 
     // 实验性渲染开关：键名即 Rust settings 键，也是主窗口 settings-changed
     // 分支据以重放档位预算的判据。默认全关，只认显式 true。
+    // 预渲染开关（按功能拆分，默认都开启；兼容旧 devPrerender 总开关）。
+    const _devPrerenderMaster = (experimentalFlags.devPrerender ?? true) !== false;
+    const PRERENDER_SWITCHES = [
+        { key: 'devPrerenderNav', id: 'devPrerenderNavToggle', label: 'developer.prerenderNav', hint: 'developer.prerenderNavHint', defaultOn: _devPrerenderMaster },
+        { key: 'devPrerenderScroll', id: 'devPrerenderScrollToggle', label: 'developer.prerenderScroll', hint: 'developer.prerenderScrollHint', defaultOn: _devPrerenderMaster },
+        { key: 'devPrerenderPrefetch', id: 'devPrerenderPrefetchToggle', label: 'developer.prerenderPrefetch', hint: 'developer.prerenderPrefetchHint', defaultOn: _devPrerenderMaster },
+    ];
+    const prerenderRows = PRERENDER_SWITCHES.map((sw) => {
+        const toggle = _devEl('input', { id: sw.id, attrs: { type: 'checkbox' } });
+        toggle.setAttribute('switch', '');
+        if ((experimentalFlags[sw.key] ?? sw.defaultOn) === true) toggle.checked = true;
+        if (typeof HTMLInputElement !== 'undefined' && !('switch' in HTMLInputElement.prototype)) {
+            toggle.setAttribute('role', 'switch');
+        }
+        return _devEl('div', { className: 'sp-setting-item sp-flex-start' }, [
+            _devEl('label', { className: 'sp-setting-label', for: sw.id, text: _tk(sw.label) }),
+            _devEl('div', { style: 'display:flex;flex-direction:column;align-items:flex-end;gap:4px;' }, [
+                _devEl('label', { className: 'sp-toggle-switch' }, [
+                    toggle,
+                    _devEl('span', { className: 'sp-toggle-slider' })
+                ]),
+                _devEl('span', { className: 'sp-setting-hint', text: _tk(sw.hint) })
+            ])
+        ]);
+    });
+
+    // 实验性渲染开关：一一对应 Rust settings 键，也参与 settings-changed
+    // 广播，支持在地重放的等位预算再据。
     const EXPERIMENTAL_SWITCHES = [
         { key: 'devL2BitmapCache', id: 'devL2BitmapCacheToggle', label: 'developer.l2BitmapCache', hint: 'developer.l2BitmapCacheHint' },
         { key: 'devAnnotationPreload', id: 'devAnnotationPreloadToggle', label: 'developer.annotationPreload', hint: 'developer.annotationPreloadHint' },
         { key: 'devCanvasSpill', id: 'devCanvasSpillToggle', label: 'developer.canvasSpill', hint: 'developer.canvasSpillHint' },
-        // 正向键：默认开启（defaultOn），只有显式 false 才关。它只停预渲染，
-        // 不影响可见页与主渲染。
-        { key: 'devPrerender', id: 'devPrerenderToggle', label: 'developer.prerender', hint: 'developer.prerenderHint', defaultOn: true },
     ];
     // 与高压开关同一构造方式：原生 checkbox + switch 属性，标签旁挂「实验性」徽标。
     const experimentalRows = EXPERIMENTAL_SWITCHES.map((sw) => {
         const toggle = _devEl('input', { id: sw.id, attrs: { type: 'checkbox' } });
         toggle.setAttribute('switch', '');
-        // 缺省值按开关自己的方向：三个实验开关默认关，预渲染总开关默认开。
-        if ((experimentalFlags[sw.key] ?? sw.defaultOn ?? false) === true) toggle.checked = true;
+        // 缺省值按开关自己的方向：实验开关默认关。
+        if ((experimentalFlags[sw.key] ?? false) === true) toggle.checked = true;
         if (typeof HTMLInputElement !== 'undefined' && !('switch' in HTMLInputElement.prototype)) {
             toggle.setAttribute('role', 'switch');
         }
@@ -248,8 +276,6 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
         ]);
     });
 
-    // 应用内快捷更新：默认开启。普通设置页不再暴露，只有开发者选项里能改
-    // （出问题时用来快速回退到完整安装包路径）。
     const inAppUpdateToggle = _devEl('input', { id: 'devInAppUpdateToggle', attrs: { type: 'checkbox' } });
     inAppUpdateToggle.setAttribute('switch', '');
     if (inAppUpdateEnabled !== false) inAppUpdateToggle.checked = true;
@@ -313,6 +339,8 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
                 })
             ])
         ]),
+
+        ...prerenderRows,
 
         ...experimentalRows,
 
@@ -418,6 +446,16 @@ function developer_options_show_main(currentWidthRatio, currentMaxScale, devMode
 
     // 实验性渲染开关：与高压模式同一保存入口（settings_save_all_local 会广播
     // settings-changed，主窗口据此重放 apply_perf_tier 并重算缓存/画布池上限）。
+    // 预渲染开关（按功能拆分）：同一保存入口，settings_save_all_local 会广播 settings-changed。
+    PRERENDER_SWITCHES.forEach((sw) => {
+        const toggle = document.getElementById(sw.id);
+        if (!toggle) return;
+        toggle.addEventListener('change', () => {
+            saveDeveloperSetting({ [sw.key]: toggle.checked });
+        });
+    });
+
+    // 实验性渲染开关：同一保存入口，settings_save_all_local 会广播 settings-changed。
     EXPERIMENTAL_SWITCHES.forEach((sw) => {
         const toggle = document.getElementById(sw.id);
         if (!toggle) return;

@@ -83,18 +83,18 @@ export const RENDER_LANE_BUDGETS = Object.freeze({
 const INFLIGHT_DISPLAY_SHARE = 0.75;
 
 /**
- * 预渲染总开关（开发者实验，默认开启）：只认显式 false。
- * 与阅读器 flip-window.js 的 _dr_prerender_switch_on 同源同义。
- * 档位策略（_prefetch_memory_tier_allows）不受它影响：开关打开时低档位
- * 仍然不建预取车道，开关只负责「整体停掉预渲染」。
+ * 预取车道开关（开发者实验，默认开启）：只认显式 false。
+ * 控制第二 worker/第二 PDF 文档的预取车道；与页面预渲染调度开关拆分。
+ * 档位策略（_prefetch_memory_tier_allows）不受它影响。
  */
-function _prerender_switch_allows() {
+function _prefetch_switch_allows() {
     try {
-        return typeof window === 'undefined' || window.__devPrerender !== false;
+        return typeof window === 'undefined' || window.__devPrerenderPrefetch !== false;
     } catch (_) {
         return true;
     }
 }
+function _prerender_switch_allows() { return _prefetch_switch_allows(); }
 
 /** 预取车道按取消语义静默拒绝：调用方对 RenderingCancelledException 已有处理。 */
 function _lane_cancelled_error() {
@@ -275,8 +275,8 @@ export class PdfRenderLaneManager {
         if (this._destroyed) return;
         // 内存档位闸门（用户口径）：低内存设备默认不养第二个 worker。
         // 预渲染请求随后被静默放弃（render() 在 !host 且档位不允许时的分支）。
-        // 新增：仅在首次真正需要预渲染时再懒创建，受 __devPrerender 开关约束。
-        if (typeof window !== 'undefined' && window.__devPrerender !== true) return;
+        // 新增：仅在首次真正需要预渲染时再懒创建，受预取车道开关约束。
+        if (!_prefetch_switch_allows()) return;
         if (!_prefetch_memory_tier_allows()) {
             this._disable_prefetch_lane();
             return;

@@ -185,9 +185,14 @@ async function settings_load_config() {
             window.__devL2BitmapCache = settings.devL2BitmapCache === true;
             window.__devAnnotationPreload = settings.devAnnotationPreload === true;
             window.__devCanvasSpill = settings.devCanvasSpill === true;
-            // 预渲染总开关（正向键）：缺省/undefined = 开，只有显式 false 才关。
-            // 与上面三个不同，它不影响档位预算，只被预渲染入口读取。
-            window.__devPrerender = settings.devPrerender !== false;
+            // 预渲染开关（正向键，按功能拆分）：缺省/undefined = 开，只有显式 false 才关。
+            // 兼容旧 devPrerender：旧开关为 false 时，新开关默认也关闭。
+            const _devPrerenderMaster = settings.devPrerender !== false;
+            window.__devPrerenderNav = (settings.devPrerenderNav ?? _devPrerenderMaster) !== false;
+            window.__devPrerenderScroll = (settings.devPrerenderScroll ?? _devPrerenderMaster) !== false;
+            window.__devPrerenderPrefetch = (settings.devPrerenderPrefetch ?? _devPrerenderMaster) !== false;
+            // 兼容旧镜像（表示“任一预渲染功能开启”）
+            window.__devPrerender = window.__devPrerenderNav && window.__devPrerenderScroll && window.__devPrerenderPrefetch;
             // 聚合纹理预算上限（MB）：L1/L2/显示池/瓦片四项总和的天花板。
             // 缺省 1024 与 Rust 默认值一致；非法值回落到常量。
             window.__gpuTextureBudgetMB = Number(settings.gpuTextureBudgetMB) > 0

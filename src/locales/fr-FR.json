@@ -517,7 +517,13 @@
     "canvasSpillHint": "Mécanisme expérimental, désactivé par défaut : conserve les canevas des pages hors écran au lieu de les libérer immédiatement, évitant de réallouer le stockage de rendu. Échange du GPU/de la mémoire contre moins de réallocations.",
     "prerender": "Prérendu (désactiver pour diagnostiquer)",
     "prerenderHint": "Commutateur développeur, activé par défaut : le désactiver arrête tout prérendu (file idle, préchauffage de page, pompe d'urgence, voie de préchargement). Les pages visibles et le rendu principal ne sont pas affectés ; les profils de performance restent appliqués.",
-    "restartRequired": "Redémarrage requis"
+    "restartRequired": "Redémarrage requis",
+    "prerenderNav": "Pré-chauffage des pages voisines au changement de page",
+    "prerenderNavHint": "Commutateur développeur, activé par défaut : le désactiver arrête le prérendu des pages voisines lors du changement de page (±N pages autour de la cible). Les pages visibles et le rendu principal ne sont pas affectés.",
+    "prerenderScroll": "Prérendu défilement/inactivité",
+    "prerenderScrollHint": "Commutateur développeur, activé par défaut : le désactiver arrête la pompe de prérendu urgente pendant le défilement et la file d'attente de prérendu en inactivité. Les pages visibles et le rendu principal ne sont pas affectés.",
+    "prerenderPrefetch": "Voie de préchargement (deuxième worker)",
+    "prerenderPrefetchHint": "Commutateur développeur, activé par défaut : le désactiver empêche la création/l'utilisation de la voie de préchargement (deuxième worker/document PDF) pour le prérendu ; les profils faible mémoire ne la créent de toute façon pas."
   },
   "config": {
     "recoveryTitle": "Paramètres récupérés",

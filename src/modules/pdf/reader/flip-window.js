@@ -152,41 +152,64 @@ const flip_window_methods = {
         return !this._dr_flip_window_main_open();
     },
 
-    /* ===== 预渲染总开关（开发者实验，默认开启） ===== */
+    /* ===== 预渲染开关（开发者实验，默认开启，按功能拆分） ===== */
 
-    /** 开关是否允许预渲染：只认显式 false（缺省/undefined = 开）。 */
+    /** 翻页邻页预热开关：只认显式 false（缺省/undefined = 开）。 */
+    _dr_prerender_nav_switch_on() {
+        return typeof window === 'undefined' || window.__devPrerenderNav !== false;
+    },
+
+    /** 滚动/空闲预渲染（队列 + 紧急泵）开关：只认显式 false。 */
+    _dr_prerender_scroll_switch_on() {
+        return typeof window === 'undefined' || window.__devPrerenderScroll !== false;
+    },
+
+    /** 兼容旧调用：默认指滚动/空闲预渲染开关。 */
     _dr_prerender_switch_on() {
-        return typeof window === 'undefined' || window.__devPrerender !== false;
+        return this._dr_prerender_scroll_switch_on();
     },
 
     /**
-     * 预渲染的唯一总闸：档位开关 + 开发者开关 + 翻页窗口 stage 3。
-     * 所有预渲染入口（idle 队列 / ±10 预暖 / 紧急泵 / 预取车道派发）都必须经过它。
-     * 档位策略（_prerender_enabled / 车道创建）保持原样，本闸不覆盖档位。
+     * 滚动/空闲预渲染总闸：档位开关 + 开发者开关 + 翻页窗口 stage 3。
+     * idle 队列 / 紧急泵 / 预渲染执行都经过它。
      */
     _prerender_allowed() {
         return this._prerender_enabled === true
-            && this._dr_prerender_switch_on()
+            && this._dr_prerender_scroll_switch_on()
+            && this._dr_flip_window_other_open();
+    },
+
+    /**
+     * 翻页邻页预热总闸：档位开关 + 开发者开关 + 翻页窗口 stage 3。
+     * 仅 _prerender_for_navigation 使用。
+     */
+    _prerender_nav_allowed() {
+        return this._prerender_enabled === true
+            && this._dr_prerender_nav_switch_on()
             && this._dr_flip_window_other_open();
     },
 
     /**
      * 开发者开关在运行时变化（main.js settings-changed）后的即时收尾。
-     * 关闭：清掉待派发队列、停泵、撤销排队中的预渲染（在途请求由车道自行收尾）。
+     * 关闭滚动/空闲预渲染：清掉待派发队列、停泵、撤销排队中的预渲染。
      * 开启：在当前窗口允许时补扫一次并续跑 idle 队列。
      */
     _dr_on_prerender_switch() {
-        if (!this._dr_prerender_switch_on()) {
+        if (!this._dr_prerender_scroll_switch_on()) {
             this._prerender_queue = [];
             this._is_prerendering = false;
             this._dr_stop_prerender_pump?.();
             this._render_host?.cancel_queued_prerenders?.();
-            return;
+        } else if (this._dr_flip_window_other_open()) {
+            this._check_page_visibility();
+            if (this._prerender_queue?.length > 0 && !this._is_prerendering) {
+                this._process_prerender_queue?.();
+            }
         }
-        if (!this._dr_flip_window_other_open()) return;
-        this._check_page_visibility();
-        if (this._prerender_queue?.length > 0 && !this._is_prerendering) {
-            this._process_prerender_queue?.();
+
+        // 翻页预热开关关闭时仅撤销已排队的预渲染请求；不清空 scroll 队列状态。
+        if (!this._dr_prerender_nav_switch_on()) {
+            this._render_host?.cancel_queued_prerenders?.();
         }
     },
 };

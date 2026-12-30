@@ -1653,11 +1653,16 @@ function main_setup_pdf_file_open() {
                 window.__renderPerfTier, window.__highMemoryMode === true,
                 window.__extremeLowSpecMode === true);
         }
-        // 预渲染总开关（开发者排查用，正向键、默认开启）：只同步镜像并让阅读器
-        // 立即收尾，不重放 apply_perf_tier —— 它不改缓存/画布池上限，重放只会
-        // 白清一次位图缓存。阅读器负责停泵/清队/续跑（见 flip-window.js）。
-        if (settings.devPrerender !== undefined) {
-            window.__devPrerender = settings.devPrerender !== false;
+        // 预渲染开关（开发者排查用，正向键、默认开启，按功能拆分）：只同步镜像
+        // 并让阅读器立即收尾，不重放 apply_perf_tier —— 不改缓存/画布池上限。
+        // 阅读器负责停泵/清队/续跑（见 flip-window.js）。
+        if (settings.devPrerender !== undefined || settings.devPrerenderNav !== undefined ||
+            settings.devPrerenderScroll !== undefined || settings.devPrerenderPrefetch !== undefined) {
+            const _devPrerenderMaster = settings.devPrerender !== false;
+            window.__devPrerenderNav = (settings.devPrerenderNav ?? _devPrerenderMaster) !== false;
+            window.__devPrerenderScroll = (settings.devPrerenderScroll ?? _devPrerenderMaster) !== false;
+            window.__devPrerenderPrefetch = (settings.devPrerenderPrefetch ?? _devPrerenderMaster) !== false;
+            window.__devPrerender = window.__devPrerenderNav && window.__devPrerenderScroll && window.__devPrerenderPrefetch;
             window.documentReaderManager?._dr_on_prerender_switch?.();
         }
 

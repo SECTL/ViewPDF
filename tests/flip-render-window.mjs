@@ -332,7 +332,7 @@ async function callRender(r, i, force = false, isPre = false, isPh = false) {
 
     // 开发者总开关关闭：即使 stage 0 也不得派发预渲染
     const r2 = makeReader();
-    WIN.__devPrerender = false;
+    WIN.__devPrerenderScroll = false;
     try {
         const p2 = setupRenderProbe(r2);
         await callRender(r2, 2, false, true, false);
@@ -342,7 +342,7 @@ async function callRender(r, i, force = false, isPre = false, isPh = false) {
         await callRender(r2, 2, false, false, false);
         eq('开关关闭：整页主渲染不受影响', JSON.stringify(p2.fired),
             JSON.stringify(['placeholder', 'full:2']));
-    } finally { delete WIN.__devPrerender; }
+    } finally { delete WIN.__devPrerenderScroll; }
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -490,16 +490,16 @@ async function runEntryPoints(r) {
     ok('默认（缺省）行为：_prerender_page 派发 > 0', on.direct > 0, JSON.stringify(on));
     ok('默认（缺省）行为：idle 队列消费派发 > 0', on.pq_dispatch > 0, JSON.stringify(on));
     FAKE.now = 40000; FAKE.rafs.length = 0; FAKE.idles.length = 0;
-    WIN.__devPrerender = true;
+    WIN.__devPrerenderNav = true; WIN.__devPrerenderScroll = true; WIN.__devPrerenderPrefetch = true;
     const rTrue = makeReader();
     const tr = await runEntryPoints(rTrue);
-    delete WIN.__devPrerender;
+    delete WIN.__devPrerenderNav; delete WIN.__devPrerenderScroll; delete WIN.__devPrerenderPrefetch;
     eq('显式 true 与缺省逐项一致', JSON.stringify(tr), JSON.stringify(on));
     FAKE.now = 40000; FAKE.rafs.length = 0; FAKE.idles.length = 0;
-    WIN.__devPrerender = false;
+    WIN.__devPrerenderNav = false; WIN.__devPrerenderScroll = false; WIN.__devPrerenderPrefetch = false;
     const rOff = makeReader();
     const off = await runEntryPoints(rOff);
-    delete WIN.__devPrerender;
+    delete WIN.__devPrerenderNav; delete WIN.__devPrerenderScroll; delete WIN.__devPrerenderPrefetch;
     eq('开关关闭：idle 队列保持空', off.idle_queue, 0);
     eq('开关关闭：idle 队列零派发', off.idle_dispatch, 0);
     eq('开关关闭：±10 预暖不排 rAF', off.nav_raf, false);
@@ -509,7 +509,7 @@ async function runEntryPoints(r) {
     eq('开关关闭：idle 队列消费零派发', off.pq_dispatch, 0);
     // 1 分钟恢复段也必须服从开关
     FAKE.now = 50000; FAKE.timers.clear();
-    WIN.__devPrerender = false;
+    WIN.__devPrerenderScroll = false;
     const rStage = makeReader();
     setupPrerenderEntry(rStage);
     let processed = 0;
@@ -517,10 +517,10 @@ async function runEntryPoints(r) {
     rStage._dr_flip_window_begin();
     advance(360 + 200 + 59800);
     eq('开关关闭时，60s 恢复段不驱动预渲染', processed, 0);
-    delete WIN.__devPrerender;
+    delete WIN.__devPrerenderScroll;
     // 运行时收尾：关 → 清队/停泵/撤销排队；开 → 在窗口允许时续跑
     FAKE.now = 60000; FAKE.timers.clear();
-    WIN.__devPrerender = false;
+    WIN.__devPrerenderScroll = false;
     const rSwitch = makeReader();
     setupPrerenderEntry(rSwitch);
     rSwitch._prerender_queue = [6, 7];
@@ -531,13 +531,13 @@ async function runEntryPoints(r) {
     eq('运行时关闭：清空 idle 队列', rSwitch._prerender_queue.length, 0);
     eq('运行时关闭：停泵', rSwitch._dr_prerender_pumping, false);
     eq('运行时关闭：撤销渲染线程里排队的预渲染', cancelled, 1);
-    WIN.__devPrerender = true;
+    WIN.__devPrerenderScroll = true;
     rSwitch._prerender_queue = [6];
     let processed2 = 0;
     rSwitch._process_prerender_queue = () => { processed2++; };
     rSwitch._dr_on_prerender_switch();
     eq('运行时打开：续跑 idle 队列', processed2, 1);
-    delete WIN.__devPrerender;
+    delete WIN.__devPrerenderScroll;
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -617,7 +617,7 @@ const posted = (w, type) => w.posted.filter((x) => x.msg.type === type);
         hosts.prefetch._worker.reply({ type: 'render-done', req: id, bitmap: { close() {} }, width: 8, height: 8 });
         await tick();
     }
-    globalThis.window = { __devPrerender: false };
+    globalThis.window = { __devPrerenderPrefetch: false };
     const wantedOrig = mgr._prefetch_wanted.bind(mgr);
     mgr._prefetch_wanted = () => true;   // 让预取窗口排队的判定不影响本项：只看派发闸门
     try {
@@ -647,16 +647,25 @@ console.log('\n=== 8. 开发者开关接线 ===');
         !!defaults && /"devPrerender":\s*true/.test(defaults[0]));
     const init = stripComments(read('src/init.js'));
     ok('init.js 镜像：正向键，缺省为开',
-        init.includes('window.__devPrerender = settings.devPrerender !== false;'));
+        init.includes('window.__devPrerenderNav = (settings.devPrerenderNav ?? _devPrerenderMaster) !== false;')
+        && init.includes('window.__devPrerenderScroll = (settings.devPrerenderScroll ?? _devPrerenderMaster) !== false;'));
     const main = stripComments(read('src/main.js'));
     ok('main.js settings-changed 同步镜像',
-        main.includes('window.__devPrerender = settings.devPrerender !== false;'));
+        main.includes('window.__devPrerenderNav = (settings.devPrerenderNav ?? _devPrerenderMaster) !== false;')
+        && main.includes('window.__devPrerenderScroll = (settings.devPrerenderScroll ?? _devPrerenderMaster) !== false;')
+        && main.includes('window.__devPrerenderPrefetch = (settings.devPrerenderPrefetch ?? _devPrerenderMaster) !== false;'));
     ok('main.js settings-changed 调用阅读器即时收尾',
-        /settings\.devPrerender !== undefined[\s\S]{0,400}?_dr_on_prerender_switch/.test(main));
+        /settings\.devPrerenderNav !== undefined[\s\S]{0,900}?_dr_on_prerender_switch\?\.\(\)/.test(main)
+        && /devPrerenderScroll/.test(main) && /devPrerenderPrefetch/.test(main));
     const dev = stripComments(read('src/modules/developer/developer-options.js'));
-    ok('开发者页登记开关（键名即 Rust 键）',
-        /key: 'devPrerender', id: 'devPrerenderToggle'/.test(dev));
-    ok('开发者页回显为正向默认开', /devPrerender: s\.devPrerender !== false/.test(dev));
+    ok('开发者页登记拆分后的预渲染开关（键名即 Rust 键）',
+        /key: 'devPrerenderNav', id: 'devPrerenderNavToggle'/.test(dev)
+        && /key: 'devPrerenderScroll', id: 'devPrerenderScrollToggle'/.test(dev)
+        && /key: 'devPrerenderPrefetch', id: 'devPrerenderPrefetchToggle'/.test(dev));
+    ok('开发者页回显兼容旧 devPrerender 默认开',
+        /devPrerenderNav:\s*\(s\.devPrerenderNav \?\? \(s\.devPrerender !== false\)\) !== false/.test(dev)
+        && /devPrerenderScroll:\s*\(s\.devPrerenderScroll \?\? \(s\.devPrerender !== false\)\) !== false/.test(dev)
+        && /devPrerenderPrefetch:\s*\(s\.devPrerenderPrefetch \?\? \(s\.devPrerender !== false\)\) !== false/.test(dev));
     const localeDir = path.join(ROOT, 'src/locales');
     const files = fs.readdirSync(localeDir).filter((f) => f.endsWith('.json')).sort();
     eq('语言包数量', files.length, 9);
@@ -705,14 +714,19 @@ console.log('\n=== 9. 开发者面板（执行型）===');
     vm.runInContext(read('src/modules/developer/developer-options.js'), sandbox, { filename: 'developer-options.js' });
     const show = sandbox.developer_options_show_main;
     show(0.4, 4, true, 60, 30, false, false, {});
-    const toggle = doc.getElementById('devPrerenderToggle');
-    ok('面板构造出预渲染开关', !!toggle);
-    eq('缺省时回显为开（正向键）', toggle?.checked, true);
-    doc.getElementById('devPrerenderToggle').checked = false;
-    doc.getElementById('devPrerenderToggle').dispatch('change');
-    eq('关闭后保存到 devPrerender', JSON.stringify(saved), JSON.stringify([{ devPrerender: false }]));
+    const navToggle = doc.getElementById('devPrerenderNavToggle');
+    const scrollToggle = doc.getElementById('devPrerenderScrollToggle');
+    const prefetchToggle = doc.getElementById('devPrerenderPrefetchToggle');
+    ok('面板构造出拆分后的预渲染开关', !!(navToggle && scrollToggle && prefetchToggle));
+    eq('缺省时回显为开（正向键）', [navToggle?.checked, scrollToggle?.checked, prefetchToggle?.checked].join(','), 'true,true,true');
+    doc.getElementById('devPrerenderScrollToggle').checked = false;
+    doc.getElementById('devPrerenderScrollToggle').dispatch('change');
+    eq('关闭后保存到 devPrerenderScroll', JSON.stringify(saved), JSON.stringify([{ devPrerenderScroll: false }]));
     show(0.4, 4, true, 60, 30, false, false, { devPrerender: false });
-    eq('显式 false 回显为关', doc.getElementById('devPrerenderToggle').checked, false);
+    eq('旧 devPrerender=false 兼容回显为关',
+        [doc.getElementById('devPrerenderNavToggle').checked,
+         doc.getElementById('devPrerenderScrollToggle').checked,
+         doc.getElementById('devPrerenderPrefetchToggle').checked].join(','), 'false,false,false');
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -727,7 +741,7 @@ console.log('\n=== 10. 源码不变式 ===');
     ok('预渲染入口都经过总闸', (() => {
         const pr = stripComments(read('src/modules/pdf/reader/pages-render.js'));
         return /_schedule_prerender\(page_indices, active_page\) \{[\s\S]{0,400}?_prerender_allowed/.test(pr) &&
-            /_prerender_for_navigation\(target_index\) \{[\s\S]{0,400}?_prerender_allowed/.test(pr) &&
+            /_prerender_for_navigation\(target_index\) \{[\s\S]{0,400}?_prerender_nav_allowed/.test(pr) &&
             /_dr_start_prerender_pump\(\) \{[\s\S]{0,400}?_prerender_allowed/.test(pr) &&
             /_dr_prerender_pump_tick\(\) \{[\s\S]{0,600}?_prerender_allowed/.test(pr) &&
             /async _prerender_page\(page_index, skip_mount_gate = false\) \{[\s\S]{0,400}?_prerender_allowed/.test(pr) &&
