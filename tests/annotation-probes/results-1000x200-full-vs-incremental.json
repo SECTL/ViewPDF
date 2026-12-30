@@ -1,0 +1,96 @@
+{
+  "when": "2026-12-29T01:31:59.117Z",
+  "node": "v26.13.0",
+  "platform": "win32",
+  "arch": "x64",
+  "case": {
+    "strokes": 1000,
+    "pointsPerStroke": 200,
+    "totalPoints": 200000
+  },
+  "derived": {
+    "fullColdMs": 29.823829999999997,
+    "fullWarmMs": 15.999266666666665,
+    "fullColdUsPerStroke": 29.823829999999997,
+    "fullWarmUsPerStroke": 15.999266666666664,
+    "incremental1TileColdMs": 0.03431249999999978,
+    "incremental1TileWarmMs": 0.016225083333333428,
+    "incremental4TileColdMs": 0.054696000000000154,
+    "ratioFullColdToIncremental1TileCold": 869.1826593806976,
+    "ratioFullWarmToIncremental1TileWarm": 986.0822491923456
+  },
+  "results": [
+    {
+      "name": "FULL render: 1000x200 all strokes -> 1 ctx (cold cache)",
+      "note": "(full rebuild baseline)",
+      "n": 10,
+      "min": 22.295100000000048,
+      "avg": 29.823829999999997,
+      "median": 30.71180000000001,
+      "p95": 34.88760000000002,
+      "p99": 34.88760000000002,
+      "max": 39.735299999999995,
+      "stddev": 5.796915528632451
+    },
+    {
+      "name": "FULL render: 1000x200 all strokes -> 1 ctx (warm cache)",
+      "note": "(path cache warm)",
+      "n": 15,
+      "min": 12.107399999999984,
+      "avg": 15.999266666666665,
+      "median": 14.831500000000005,
+      "p95": 20.245299999999986,
+      "p99": 20.245299999999986,
+      "max": 30.294399999999996,
+      "stddev": 4.499971741047061
+    },
+    {
+      "name": "INCREMENTAL render: +1 stroke x200 -> 1 tile ctx (cold cache)",
+      "note": "(new stroke added, 1 tile)",
+      "n": 60,
+      "min": 0.01630000000000109,
+      "avg": 0.03431249999999978,
+      "median": 0.02501999999999498,
+      "p95": 0.065300000000002,
+      "p99": 0.07147999999999684,
+      "max": 0.13232999999999037,
+      "stddev": 0.020069667878416002
+    },
+    {
+      "name": "INCREMENTAL render: +1 stroke x200 -> 1 tile ctx (warm cache)",
+      "note": "(same stroke object cached)",
+      "n": 60,
+      "min": 0.012229999999999564,
+      "avg": 0.016225083333333428,
+      "median": 0.012824999999998,
+      "p95": 0.025184999999999035,
+      "p99": 0.030279999999999065,
+      "max": 0.13085499999999683,
+      "stddev": 0.015418734559285637
+    },
+    {
+      "name": "INCREMENTAL render: +1 stroke x200 -> 4 tiles (cold cache)",
+      "note": "(stroke spans 4 tiles)",
+      "n": 40,
+      "min": 0.051980000000003204,
+      "avg": 0.054696000000000154,
+      "median": 0.05338000000001557,
+      "p95": 0.0588399999999865,
+      "p99": 0.06063999999998941,
+      "max": 0.07649999999998727,
+      "stddev": 0.004057014173006581
+    },
+    {
+      "name": "INCREMENTAL render: +1 stroke x200 -> 9 tiles (cold cache)",
+      "note": "(worst-ish tile span case)",
+      "n": 30,
+      "min": 0.11306666666666843,
+      "avg": 0.13047444444445092,
+      "median": 0.11943333333336643,
+      "p95": 0.17286666666666406,
+      "p99": 0.18499999999998332,
+      "max": 0.19353333333333467,
+      "stddev": 0.022434523137229444
+    }
+  ]
+}
