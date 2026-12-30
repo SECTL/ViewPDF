@@ -1820,38 +1820,56 @@ class TileRenderer {
         }
         const halfWidth = maxWidth / 2;
         // includeEmpty=true：落笔必须能写进还没有画布的空白块（懒分配由这里补建）。
-        const infos = this.infos_for_segment(
+        let infos = this.infos_for_segment(
             stroke.bounds.minX, stroke.bounds.minY,
             stroke.bounds.maxX, stroke.bounds.maxY,
             halfWidth, true
         );
         if (infos.length === 0) return;
 
-        /* 单 tile —— 直接渲染，无需 offscreen 中间层 */
-        if (infos.length === 1) {
-            // 首次分配必须一开始就是目标 DPR（理由见 _ensure_tile_canvas）；
-            // 已有画布时传 0，避免在落笔热路径上 realloc 丢旧内容。
-            const info = this._ensure_tile_canvas(infos[0],
-                infos[0].canvas ? 0 : this._calc_target_dpr(this._lastScale || 1));
-            const ctx = info.ctx;
-            const rect = info.rect;
-            const dpr = info.dpr;
-            ctx.save();
-            ctx.setTransform(dpr, 0, 0, dpr, -rect.x * dpr, -rect.y * dpr);
-            window.main_render_strokes_to_context(ctx, [stroke]);
-            ctx.restore();
-            this.dirty.delete(info.key);
+        // 不可见且尚未分配的 tile：跳过分配/绘制，仅标脏。
+        // 四叉树已插入该 stroke，进入视口时 rebuild_tile 会创建画布并完整重绘。
+        // 已有画布的不可见 tile 仍走增量直绘（比标脏后全量重建便宜）。
+        const visibleKeys = this._lastVisibleKeys;
+        if (visibleKeys && visibleKeys.size > 0) {
+            let deferred = false;
+            for (let i = 0; i < infos.length; i++) {
+                const info = infos[i];
+                if (!info.canvas && !visibleKeys.has(info.key)) {
+                    // 不可见空 tile：延迟到进入视口时重建。
+                    this.dirty.add(info.key);
+                    infos[i] = null;
+                    deferred = true;
+                } else if (!info.canvas && this.dirty.has(info.key)) {
+                    // 此前被延迟过，现在首次进入可见路径：必须全量重建以包含所有已入四叉树的笔画。
+                    this.rebuild_tile(info);
+                    infos[i] = null;
+                    deferred = true;
+                }
+            }
+            if (deferred) infos = infos.filter(Boolean);
+            if (infos.length === 0) {
+                this._enforce_byte_budget();
+                this._release_speculative_pools();
+                return;
+            }
+        }
+
+        /* 单/双 tile —— 直接逐 tile 渲染，避免 offscreen 分配 + blit 开销。
+         * 扇出 <= 2 时两次直绘比 1 次离屏渲染 + 分配/clear + N 次 drawImage 更便宜。
+         * 多 tile 同 DPR 时仍走 offscreen 单次渲染+blit（扇出越大收益越高）。 */
+        if (infos.length <= 2) {
+            this._render_stroke_per_tile(stroke, infos);
             this._enforce_byte_budget();
             this._release_speculative_pools();
             return;
         }
 
-        /* 多 tile —— 同 DPR 前提下用 offscreen canvas 预渲染后 blit */
-        /* 注：不存在多显示器混合 DPR 场景，无需对 DPR 分组 */
         const mainDpr = infos[0].dpr;
         if (infos.some(i => i.dpr !== mainDpr)) {
             this._render_stroke_per_tile(stroke, infos);
             this._enforce_byte_budget();
+            this._release_speculative_pools();
             return;
         }
 
