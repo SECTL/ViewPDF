@@ -753,40 +753,39 @@ const input_methods = {
 
         const bounds = stroke.bounds;
         if (from_x < bounds.minX) bounds.minX = from_x;
-        if (to_x < bounds.minX) bounds.minX = to_x;
         if (from_y < bounds.minY) bounds.minY = from_y;
-        if (to_y < bounds.minY) bounds.minY = to_y;
         if (from_x > bounds.maxX) bounds.maxX = from_x;
-        if (to_x > bounds.maxX) bounds.maxX = to_x;
         if (from_y > bounds.maxY) bounds.maxY = from_y;
+        if (to_x < bounds.minX) bounds.minX = to_x;
+        if (to_y < bounds.minY) bounds.minY = to_y;
+        if (to_x > bounds.maxX) bounds.maxX = to_x;
         if (to_y > bounds.maxY) bounds.maxY = to_y;
 
-        let currentWidth = stroke.lineWidth;
-
+        // 更新输入状态（插值/批绘依赖这些值）；batch_draw 存在时仅维护必要状态，
+        // 不重复构建 variableWidths（实时宽度由 batch-draw 维护，提交时接管 storedWidths）。
         if (stroke.type === 'draw') {
-            this.current_pressure = pressure;
+            this.current_pressure = Number.isFinite(Number(pressure)) ? Number(pressure) : 0.5;
             this.last_line_width = this.current_line_width;
-            currentWidth = stroke.lineWidth * (0.9 + pressure * 0.2);
+            const currentWidth = stroke.lineWidth * (0.9 + this.current_pressure * 0.2);
             this.current_line_width = currentWidth;
-            // 每点都要重置成折算后的基础宽：不折算的话实时预览线宽与最终提交的
-            // stroke.variableWidths 会差 inv_scale 的倒数倍 —— 抬笔瞬间线宽跳一下。
-            //
-            // inv_scale 在一笔之内是锁存的（捏合会先取消笔画），同一个值只算
-            // 一次就够；这里按值比较，真变了（如书写中 Ctrl+0）仍然重算。
             if (this._stroke_width_inv !== this.dr_cached_inv_scale) {
+                const inv = this.dr_cached_inv_scale;
+                this._stroke_width_inv = (inv && inv > 0) ? inv : 1;
                 const DRAW_CONFIG = window.DRAW_CONFIG;
-                this._stroke_width_inv = this.dr_cached_inv_scale;
-                this.cached_draw_line_width = DRAW_CONFIG.penWidth * this.dr_cached_inv_scale;
+                if (DRAW_CONFIG) this.cached_draw_line_width = DRAW_CONFIG.penWidth * this._stroke_width_inv;
             }
+            if (!this.batch_draw) stroke.variableWidths.push(currentWidth);
         } else if (stroke.type === 'erase') {
             if (this._stroke_width_inv !== this.dr_cached_inv_scale) {
+                const inv = this.dr_cached_inv_scale;
+                this._stroke_width_inv = (inv && inv > 0) ? inv : 1;
                 const DRAW_CONFIG = window.DRAW_CONFIG;
-                this._stroke_width_inv = this.dr_cached_inv_scale;
-                this.cached_draw_line_width = DRAW_CONFIG.eraserSize * this.dr_cached_inv_scale;
+                if (DRAW_CONFIG) this.cached_draw_line_width = DRAW_CONFIG.eraserSize * this._stroke_width_inv;
             }
+            if (!this.batch_draw) stroke.variableWidths.push(stroke.lineWidth);
+        } else {
+            if (!this.batch_draw) stroke.variableWidths.push(stroke.lineWidth);
         }
-
-        stroke.variableWidths.push(currentWidth);
 
         stroke.points.push({ fromX: from_x, fromY: from_y, toX: to_x, toY: to_y });
     },
@@ -826,6 +825,21 @@ const input_methods = {
                     console.warn('[真实笔感] storedWidths 与 points 长度不一致，成品回退压力宽度',
                         stored_widths.length, stroke.points.length);
                 }
+            }
+
+            // 预计算最大渲染宽度：tile-renderer.add_stroke 命中测试用，避免每笔再全量扫描宽度数组
+            {
+                const widthsForMax = (stroke.storedWidths && stroke.storedWidths.length === stroke.points.length)
+                    ? stroke.storedWidths
+                    : (stroke.variableWidths && stroke.variableWidths.length === stroke.points.length ? stroke.variableWidths : null);
+                let maxRenderWidth = Math.max(stroke.lineWidth || 5, stroke.eraserSize || 5);
+                if (widthsForMax) {
+                    for (let i = 0; i < widthsForMax.length; i++) {
+                        const w = widthsForMax[i];
+                        if (w > maxRenderWidth) maxRenderWidth = w;
+                    }
+                }
+                stroke.maxRenderWidth = maxRenderWidth;
             }
 
             const page = this.page_manager.get_current_page();

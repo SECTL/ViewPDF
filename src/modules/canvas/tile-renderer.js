@@ -1803,12 +1803,20 @@ class TileRenderer {
         // lineWidth × 1.1，笔锋还会另改），只用基础线宽会让跨越瓦片边界的粗笔
         // 漏掉相邻块：单块路径没有 clip，越界部分直接画进错误的瓦片再被画布
         // 边界裁掉，表现为笔迹在瓦片接缝处被切掉一条。
-        let maxWidth = Math.max(stroke.lineWidth || 5, stroke.eraserSize || 5);
-        for (const widths of [stroke.storedWidths, stroke.variableWidths]) {
-            if (!widths) continue;
-            for (let i = 0; i < widths.length; i++) {
-                if (widths[i] > maxWidth) maxWidth = widths[i];
+        let maxWidth = Number.isFinite(stroke.maxRenderWidth) ? stroke.maxRenderWidth : 0;
+        if (!(maxWidth > 0)) {
+            maxWidth = Math.max(stroke.lineWidth || 5, stroke.eraserSize || 5);
+            // 优先 storedWidths（实时/提交权威值），缺失时回退 variableWidths；避免双数组全量扫描
+            const widths = (stroke.storedWidths && stroke.storedWidths.length)
+                ? stroke.storedWidths
+                : (stroke.variableWidths && stroke.variableWidths.length ? stroke.variableWidths : null);
+            if (widths) {
+                for (let i = 0; i < widths.length; i++) {
+                    if (widths[i] > maxWidth) maxWidth = widths[i];
+                }
             }
+            // 缓存到 stroke 上：后续 add_stroke/重建命中同一对象时免扫描
+            stroke.maxRenderWidth = maxWidth;
         }
         const halfWidth = maxWidth / 2;
         // includeEmpty=true：落笔必须能写进还没有画布的空白块（懒分配由这里补建）。

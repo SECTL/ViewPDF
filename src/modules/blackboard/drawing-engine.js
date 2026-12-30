@@ -263,6 +263,21 @@ export class DrawingEngine {
                         console.warn('[真实笔感] storedWidths 与 points 长度不一致，成品回退压力宽度',
                             stored_widths.length, stroke.points.length);
                     }
+
+                    // 预计算最大渲染宽度：tile-renderer.add_stroke 命中测试用，避免全量扫描宽度数组
+                    {
+                        const widthsForMax = (stroke.storedWidths && stroke.storedWidths.length === stroke.points.length)
+                            ? stroke.storedWidths
+                            : (stroke.variableWidths && stroke.variableWidths.length === stroke.points.length ? stroke.variableWidths : null);
+                        let maxRenderWidth = Math.max(stroke.lineWidth || 5, stroke.eraserSize || 5);
+                        if (widthsForMax) {
+                            for (let i = 0; i < widthsForMax.length; i++) {
+                                const w = widthsForMax[i];
+                                if (w > maxRenderWidth) maxRenderWidth = w;
+                            }
+                        }
+                        stroke.maxRenderWidth = maxRenderWidth;
+                    }
                 }
 
                 const stroke_history = this.coord.get_stroke_history();
