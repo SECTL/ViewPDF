@@ -1505,6 +1505,23 @@ const render_methods = {
             return true;
         }
 
+        // Annotation drawing is active: defer non-critical PDF bitmap commits briefly to
+        // avoid competing with annotation RAF on the main thread. Same class as gesture
+        // deferral (cacheable ImageBitmap, non-placeholder). Never drop: job stays queued
+        // and flushes on end-draw / existing settle-highres/resume paths.
+        if (!is_placeholder && cacheable && this._dr_annotation_drawing_active() &&
+            !this._dr_force_blank_commit &&
+            typeof ImageBitmap !== 'undefined' && source instanceof ImageBitmap) {
+            page_data._dr_commit_pending = true;
+            window.__vpOpenTrace?.mark?.('commit:defer', {
+                page: page_index + 1, reason: 'drawing', bytes: src_w * src_h * 4,
+            });
+            this._dr_defer_commit({ page_index, page_data, source, src_w, src_h,
+                css_w, target_dpr, my_seq, is_prerender, cacheable, is_placeholder,
+                gpu_epoch: this._dr_gpu_epoch || 0 });
+            return true;
+        }
+
         // 全局提交节流（2026-09-25 真机数据驱动，勿删）：非手势期的全幅提交
         // 洪峰同样打爆合成器上传管线——真机实测每条「重分配+全幅 drawImage」
         // commit（8~20MB 纹理）前后跟随 300~600ms rAF 帧饿（rAF空洞计数随
@@ -1840,6 +1857,15 @@ const render_methods = {
         this._dr_scroll_stop_anchor_page = cur;
     },
 
+    _dr_annotation_drawing_active() {
+        if (this.is_drawing) return true;
+        if (typeof this._dr_is_drawing === 'function') {
+            try { if (this._dr_is_drawing()) return true; } catch (_) {}
+        }
+        const bd = this.batch_draw;
+        return !!(bd && (bd.is_drawing === true || bd._drawing === true || bd._active === true || bd.active === true));
+    },
+
     _dr_renders_paused() {
         // 窗口尺寸变化期间同样暂停：resize 瞬态会产出中间尺寸栅格化结果，
         // 对于一帧后会立刻作废。位图随 CSS 缩放继续显示（分辨率不变，只是显示尺寸变了）；
@@ -2130,19 +2156,24 @@ const render_methods = {
         // 页面停在模糊占位直到下一次手势（实测「快滑后模糊要点一下才刷新」根因）。
         // 手势期挂起不调度：手势帧内回贴正是手势门要避免的事，且 flush 内提交
         // 会撞手势门重新挂起白耗帧；交给 _dr_on_render_resume 统一回贴。
-        if (!this._dr_renders_paused()) this._dr_schedule_deferred_flush();
+        if (!this._dr_renders_paused()) {
+            if (this._dr_annotation_drawing_active()) this._dr_schedule_deferred_flush(32);
+            else this._dr_schedule_deferred_flush();
+        }
     },
 
     /** rAF 幂等调度一次挂起提交回贴。flush 内提交经 bypass 旗标直通节流门，
      * 不会再走挂起路径，无自递归；若 flush 运行中新手势开始，提交撞手势门
      * 由 flush 自身留在快照里重试（不重新挂起），等待恢复后继续。 */
-    _dr_schedule_deferred_flush() {
+    _dr_schedule_deferred_flush(delay_ms = 0) {
         if (this._dr_flush_scheduled) return;
         this._dr_flush_scheduled = true;
-        requestAnimationFrame(() => {
+        const run = () => {
             this._dr_flush_scheduled = false;
             this._dr_flush_deferred_commits();
-        });
+        };
+        if (delay_ms > 0) setTimeout(run, delay_ms);
+        else requestAnimationFrame(run);
     },
 
     /** 快照任务离开回贴循环（提交/丢弃/放回）：撤销它对 pending 守卫的占位。
@@ -2276,7 +2307,12 @@ const render_methods = {
                     // 只因落笔而让出（不是手势暂停）：抬笔没有统一的 flush 入口，
                     // 用 rAF 续批自轮询，抬笔后的下一帧自动回贴。每帧一次空转，
                     // 无分配、无 DOM 读。
-                    if (!this._dr_renders_paused()) this._dr_schedule_deferred_flush();
+                    if (!this._dr_renders_paused()) {
+                        // Drawing-active path: coalesce with a short delay (no per-frame storm).
+                        // Not-paused means a resume callback is not guaranteed, so schedule here.
+                        if (this._dr_annotation_drawing_active()) this._dr_schedule_deferred_flush(32);
+                        else this._dr_schedule_deferred_flush();
+                    }
                     return;
                 }
                 i++;
