@@ -700,7 +700,10 @@ function check_overlay_coverage(A) {
         const need = box_need(st.boxBefore, st.oldW, st.oldH);
         const fits = !!need && st.canvasPx + need.w * need.h <= A.budget;
         const got = st.snaps.length > 0;
-        if (got !== fits) badPolicy++;
+        // 空内容无需快照（resize+clear 即可）；有内容且装得下才快照；装不下不快照。
+        const hasContent = !box_empty(st.boxBefore);
+        const expectSnapshot = hasContent && !!need && fits;
+        if (got !== expectSnapshot) badPolicy++;
         policyLog.push(`DPR ${st.dpr}: canvas=${st.canvasPx}` +
             (need ? ` need=${need.w}x${need.h}` : ' need=null') +
             ` fits=${fits} snapshot=${got}`);

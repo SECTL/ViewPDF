@@ -296,7 +296,10 @@ class OverlayManager {
         // 但稳态是否保留由方法末尾的预算检查决定（超预算立刻归还）。
         let snapshot = null;
         let snapRect = null;
-        if (this.ctx && !this._idleHidden && oldPixelW > 0 && oldPixelH > 0) {
+        // 仅在有已记录内容时才做昂贵的快照/恢复：idleHidden 或无内容边界表示画布逻辑为空，
+        // width/height 赋值会清空 backing store，直接 resize+clear 即可。
+        const hasKnownContent = !this._idleHidden && this._contentDevice != null;
+        if (this.ctx && hasKnownContent && oldPixelW > 0 && oldPixelH > 0) {
             snapRect = this._snapshot_rect(oldPixelW, oldPixelH);
             if (snapRect) {
                 // 只增不减：区域在一笔之内会逐帧变大，按 64px 取整后一张 scratch
@@ -335,12 +338,12 @@ class OverlayManager {
             this.ctx.save();
             this.ctx.setTransform(1, 0, 0, 1, 0, 0);
             if (sizeChanged) {
-                // 逻辑尺寸也变了：1:1 回写（同旧实现的语义）
+                // 逻辑尺寸也变了：1:1 回写（同旧实现的行为）
                 this.ctx.imageSmoothingEnabled = false;
                 this.ctx.drawImage(snapshot, 0, 0, snapRect.w, snapRect.h,
                     snapRect.x, snapRect.y, snapRect.w, snapRect.h);
             } else {
-                // 仅 DPR 变化：等比回写，像素级无损（不降采样、不关平滑）
+                // 仅 DPR 变化：等比回写，保持物理覆盖（避免注释与实现漂移）
                 this.ctx.imageSmoothingEnabled = true;
                 const kx = this.canvas.width / oldPixelW;
                 const ky = this.canvas.height / oldPixelH;
@@ -349,28 +352,34 @@ class OverlayManager {
             }
             this.ctx.restore();
             this.ctx.imageSmoothingEnabled = false;
-        }
 
-        // 回写后内容在新画布上的包围盒：DPR 变化按比例放大，尺寸变化保持原位
-        if (this._contentDevice && snapRect) {
-            const kx = oldPixelW > 0 ? this.canvas.width / oldPixelW : 1;
-            const ky = oldPixelH > 0 ? this.canvas.height / oldPixelH : 1;
-            if (sizeChanged) {
-                this._contentDevice = {
-                    x0: Math.max(0, this._contentDevice.x0),
-                    y0: Math.max(0, this._contentDevice.y0),
-                    x1: Math.min(this.canvas.width, this._contentDevice.x1),
-                    y1: Math.min(this.canvas.height, this._contentDevice.y1),
-                };
-            } else {
-                this._contentDevice = {
-                    x0: this._contentDevice.x0 * kx, y0: this._contentDevice.y0 * ky,
-                    x1: this._contentDevice.x1 * kx, y1: this._contentDevice.y1 * ky,
-                };
+            // 回写后内容在新画布上的包围盒：DPR 变化按比例放大，尺寸变化保持原位
+            if (this._contentDevice && snapRect) {
+                const kx = oldPixelW > 0 ? this.canvas.width / oldPixelW : 1;
+                const ky = oldPixelH > 0 ? this.canvas.height / oldPixelH : 1;
+                if (sizeChanged) {
+                    this._contentDevice = {
+                        x0: Math.max(0, this._contentDevice.x0),
+                        y0: Math.max(0, this._contentDevice.y0),
+                        x1: Math.min(this.canvas.width, this._contentDevice.x1),
+                        y1: Math.min(this.canvas.height, this._contentDevice.y1),
+                    };
+                } else {
+                    this._contentDevice = {
+                        x0: this._contentDevice.x0 * kx, y0: this._contentDevice.y0 * ky,
+                        x1: this._contentDevice.x1 * kx, y1: this._contentDevice.y1 * ky,
+                    };
+                }
+            }
+        } else {
+            // 未恢复快照：若像素缓冲被重分配则内容已清空；无已知内容也不保留 stale bounds。
+            const pixelSizeChanged = (newPixelW !== oldPixelW || newPixelH !== oldPixelH);
+            if (pixelSizeChanged || !hasKnownContent) {
+                this._contentDevice = null;
             }
         }
 
-        // 稳态硬上限：主画布 + 快照 scratch 不得超过预算。scratch 只是复用优化，
+
         // 放不下就显式归还（下次需要时再分配），绝不让它把覆盖层总量顶出预算。
         if (this._snapshotCanvas) {
             const scratchPx = this._snapshotCanvas.width * this._snapshotCanvas.height;
@@ -549,7 +558,10 @@ class OverlayManager {
         if (!this.ctx) return;
         // 已清空并隐藏：画布必为空，再清一次（尤其是不带脏区的全量清）纯属空转。
         // 任何绘制前都会先 sync_transform() 解除隐藏，所以这里不会漏清真实内容。
-        if (this._idleHidden) return;
+        if (this._idleHidden) {
+            this._contentDevice = null;
+            return;
+        }
 
         const dpr = this.dpr;
         if (this._transformScale > 0) {
