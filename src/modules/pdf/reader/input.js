@@ -203,8 +203,21 @@ const input_methods = {
                 // 压力在两端之间线性插值。轨迹形状不变，只让圆角连接与逐段宽度
                 // 连续；点数与命令数同步增加，storedWidths 的长度契约不受影响。
                 const dist = Math.sqrt(dist2);
-                const step = Math.max(0.5, 3 * inv);
-                const maxSeg = this._STROKE_INTERP_MAX || 16;
+                const nowTs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+                const rawDt = this._interp_last_ts > 0 ? (nowTs - this._interp_last_ts) : 16;
+                const moveDt = (rawDt > 0 && rawDt < 500) ? rawDt : 16;
+                this._interp_last_ts = nowTs;
+                let step = Math.max(0.5, 3 * inv);
+                let maxSeg = this._STROKE_INTERP_MAX || 16;
+                // 高刷新率/快速连发时事件本身已很密集：提高步长并收紧上限，避免段数爆炸；
+                // 慢速书写（常见 16ms+）保持原有细分，避免折线感。
+                if (moveDt < 8) {
+                    step = Math.max(0.5, 5 * inv);
+                    maxSeg = 6;
+                } else if (moveDt < 14) {
+                    step = Math.max(0.5, 4 * inv);
+                    maxSeg = 10;
+                }
                 const n = Math.max(1, Math.min(maxSeg, Math.ceil(dist / step)));
                 const p0 = this._interp_pressure ?? this.current_pressure ?? 0.5;
                 const p1 = this.current_pressure ?? 0.5;
@@ -737,6 +750,9 @@ const input_methods = {
         this.current_pressure = 0.5;
         this.current_line_width = DRAW_CONFIG.penWidth * inv_scale;
         this.last_line_width = DRAW_CONFIG.penWidth * inv_scale;
+        this._interp_last_ts = 0;
+        this._interp_last_dist = 0;
+        this._interp_pressure = undefined;
 
         this.cached_draw_type = type;
         this.cached_draw_color = type === 'draw' ? DRAW_CONFIG.penColor : '#000000';
