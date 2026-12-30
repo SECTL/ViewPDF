@@ -392,6 +392,11 @@ class RealtimeBatchDrawManager {
 
         const getPenEffect = window.get_pen_effect_mode;
         this._penEffectMode = getPenEffect ? getPenEffect() : 'off';
+        const penEffectMode = this._penEffectMode;
+        const realFeelState = this._realFeelState;
+        const penFeelSegWidth = (realFeelState && window.PenFeel) ? window.PenFeel.segment_width : null;
+        // Reusable object to avoid per-segment allocation in realFeel path.
+        const rfSeg = penFeelSegWidth ? { base: 0, pressure: 0.5, dist: 0, dt: 0 } : null;
 
         let lastLineWidth = currentLineWidth || 5;
         let lastMoveTime = this.lastBatchMoveTime || performance.now() - 16;
@@ -401,10 +406,11 @@ class RealtimeBatchDrawManager {
         const fallbackPerSegTime = Math.min(batchTimeSpan / count, 8);
         lastMoveTime = curTime;
 
-        if (this.overlay.ctx) {
-            this.overlay.ctx.globalCompositeOperation = 'source-over';
-            this.overlay.ctx.lineCap = 'round';
-            this.overlay.ctx.lineJoin = 'round';
+        const overlayCtx = this.overlay.ctx;
+        if (overlayCtx) {
+            overlayCtx.globalCompositeOperation = 'source-over';
+            overlayCtx.lineCap = 'round';
+            overlayCtx.lineJoin = 'round';
         }
 
         // 擦除段只存一份扁平坐标 [x1,y1,x2,y2,w] × N，瓦片表只记段下标：
@@ -417,6 +423,13 @@ class RealtimeBatchDrawManager {
         let batchColor = null;
         let lastMidX = this._lastMidX;
         let lastMidY = this._lastMidY;
+        let dirtyBounds = this._dirtyBoundsCanvas;
+        const storedWidths = this._storedWidths;
+        const segmentTimes = this._segmentTimes;
+        const speedBuffer = this._speedBuffer;
+        const ellipseMode = this.ellipseMode;
+        let realFeelAllDraw = this._realFeelAllDraw;
+        const strokeStart = this._strokeStart;
 
         // Use per-command timestamps for speed/width estimation.
         // Averaging batchTimeSpan/count makes speed depend on batch size and can
@@ -433,73 +446,71 @@ class RealtimeBatchDrawManager {
             prevCmdTime = cmdT;
             if (cmdT > lastCmdT) lastCmdT = cmdT;
 
-            if (this._penEffectMode === 'limited') {
-                const prev = this._segmentTimes.length > 0 ? this._segmentTimes[this._segmentTimes.length - 1] : 0;
-                this._segmentTimes.push(prev + dt);
+            if (penEffectMode === 'limited') {
+                const prev = segmentTimes.length > 0 ? segmentTimes[segmentTimes.length - 1] : 0;
+                segmentTimes.push(prev + dt);
             }
 
             const fromX = cmd.fromX, fromY = cmd.fromY;
             const toX = cmd.toX, toY = cmd.toY;
+            const cType = cmd.type;
 
             let lineWidth = cmd.lineWidth;
-            if (this._realFeelState && cmd.type === 'draw') {
+            if (realFeelState && cType === 'draw') {
                 // 真实笔感：独立模型（压力 0.6–1.4、速度曲线、首尾包络）。
                 // 不经过旧模式的任何参数。
                 const dx = toX - fromX;
                 const dy = toY - fromY;
                 const dist = Math.sqrt(dx * dx + dy * dy);
-                lineWidth = window.PenFeel.segment_width(this._realFeelState, {
-                    base: cmd.lineWidth,
-                    pressure: cmd.pressure != null ? cmd.pressure : 0.5,
-                    dist,
-                    dt,
-                });
-            } else if (this._penEffectMode === 'full' && cmd.type === 'draw') {
+                rfSeg.base = cmd.lineWidth;
+                rfSeg.pressure = cmd.pressure != null ? cmd.pressure : 0.5;
+                rfSeg.dist = dist;
+                rfSeg.dt = dt;
+                lineWidth = penFeelSegWidth(realFeelState, rfSeg);
+            } else if (penEffectMode === 'full' && cType === 'draw') {
                 const dx = toX - fromX;
                 const dy = toY - fromY;
                 const dist = Math.sqrt(dx * dx + dy * dy);
                 const rawSpeed = dist / dt;
-                this._speedBuffer.push(rawSpeed);
-                if (this._speedBuffer.length > 3) {
-                    this._speedBuffer.shift();
+                speedBuffer.push(rawSpeed);
+                if (speedBuffer.length > 3) {
+                    speedBuffer.shift();
                 }
-                const speed = this._speedBuffer.reduce((a, b) => a + b, 0) / this._speedBuffer.length;
+                const speed = speedBuffer.reduce((a, b) => a + b, 0) / speedBuffer.length;
                 lineWidth = this._calc_pen_line_width(speed, cmd.lineWidth, lastLineWidth, dist);
 
-                if (this._strokeStart) {
+                if (strokeStart) {
                     lineWidth = this._apply_start_taper(lineWidth, cmd.lineWidth, i, count);
                 }
             }
 
             // 可变宽度量化：减少实时 stroke() 断批次数（同速抖动/微小变化会造成卡顿）。
             // 仅影响画笔段；橡皮宽度是命中半径，保持原值。
-            if (cmd.type === 'draw' && (this._realFeelState || this._penEffectMode === 'full' || this._penEffectMode === 'limited')) {
+            if (cType === 'draw' && (realFeelState || penEffectMode === 'full' || penEffectMode === 'limited')) {
                 const step = lineWidth >= 10 ? 1 : 0.5;
                 lineWidth = Math.max(0.5, Math.round(lineWidth / step) * step);
             }
 
             lastLineWidth = lineWidth;
             // 真实笔感只给「画」笔画做收笔包络：橡皮的宽度是命中半径，不能收。
-            if (this._realFeelState && cmd.type !== 'draw') this._realFeelAllDraw = false;
+            if (realFeelState && cType !== 'draw') realFeelAllDraw = false;
 
             // 记录每段实际渲染宽度：收笔时作为 stroke.storedWidths 精确回放，
             // 保证烘焙结果与实时预览一致。缺失此记录会让提交时长度不匹配、
             // 烘焙回退到另一套宽度算法——落笔瞬间宽度轮廓跳变（预览≠成品）
-            if (cmd.type === 'draw') {
-                this._storedWidths.push(lineWidth);
-            } else if (cmd.type === 'erase') {
-                this._storedWidths.push(lineWidth);
+            if (cType === 'draw' || cType === 'erase') {
+                storedWidths.push(lineWidth);
             }
 
-            if (cmd.type !== currentType || cmd.color !== currentColor) {
-                currentType = cmd.type;
+            if (cType !== currentType || cmd.color !== currentColor) {
+                currentType = cType;
                 currentColor = cmd.color;
             }
 
-            if (cmd.type === 'erase') {
+            if (cType === 'erase') {
                 /* 刷出上一个绘制批处理 */
-                if (this.overlay.ctx && !batchFirst) {
-                    this.overlay.ctx.stroke();
+                if (overlayCtx && !batchFirst) {
+                    overlayCtx.stroke();
                     batchFirst = true;
                 }
                 const tr = this._get_active_tile_renderer();
@@ -520,10 +531,10 @@ class RealtimeBatchDrawManager {
                         entry.push(segIndex);
                     }
                 }
-            } else if (this.overlay.ctx) {
-                const ctx = this.overlay.ctx;
+            } else if (overlayCtx) {
+                const ctx = overlayCtx;
 
-                if (this.ellipseMode) {
+                if (ellipseMode) {
                     this._draw_segment_ellipse(ctx, fromX, fromY, toX, toY, lineWidth, cmd.color || currentColor);
                 } else {
                     const needsBreak = batchFirst ||
@@ -562,13 +573,13 @@ class RealtimeBatchDrawManager {
             const maxX = Math.max(fromX, toX) + halfW;
             const minY = Math.min(fromY, toY) - halfW;
             const maxY = Math.max(fromY, toY) + halfW;
-            if (!this._dirtyBoundsCanvas) {
-                this._dirtyBoundsCanvas = { x: minX, y: minY, x2: maxX, y2: maxY };
+            if (!dirtyBounds) {
+                dirtyBounds = { x: minX, y: minY, x2: maxX, y2: maxY };
             } else {
-                if (minX < this._dirtyBoundsCanvas.x) this._dirtyBoundsCanvas.x = minX;
-                if (minY < this._dirtyBoundsCanvas.y) this._dirtyBoundsCanvas.y = minY;
-                if (maxX > this._dirtyBoundsCanvas.x2) this._dirtyBoundsCanvas.x2 = maxX;
-                if (maxY > this._dirtyBoundsCanvas.y2) this._dirtyBoundsCanvas.y2 = maxY;
+                if (minX < dirtyBounds.x) dirtyBounds.x = minX;
+                if (minY < dirtyBounds.y) dirtyBounds.y = minY;
+                if (maxX > dirtyBounds.x2) dirtyBounds.x2 = maxX;
+                if (maxY > dirtyBounds.y2) dirtyBounds.y2 = maxY;
             }
 
             if (i === count - 1) {
@@ -580,14 +591,16 @@ class RealtimeBatchDrawManager {
         }
 
         /* 提交最后一个批处理路径 */
-        if (this.overlay.ctx && !batchFirst) {
-            this.overlay.ctx.stroke();
+        if (overlayCtx && !batchFirst) {
+            overlayCtx.stroke();
         }
 
         // 把本帧已画内容的包围盒交给覆盖层：DPR / 视口尺寸变化时
         // _apply_geometry 只快照这块区域，而不是 4K 下的整张覆盖层。
-        if (this._dirtyBoundsCanvas && this.overlay.note_content_bounds) {
-            this.overlay.note_content_bounds(this._dirtyBoundsCanvas);
+        this._dirtyBoundsCanvas = dirtyBounds;
+        this._realFeelAllDraw = realFeelAllDraw;
+        if (dirtyBounds && this.overlay.note_content_bounds) {
+            this.overlay.note_content_bounds(dirtyBounds);
         }
 
         if (eraseByTile && eraseByTile.size > 0) {
