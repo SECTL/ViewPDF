@@ -896,6 +896,9 @@ const input_methods = {
             await this.batch_draw.batch_draw_handle_end();
             this.batch_draw.batch_draw_delete_all();
         }
+        // Drawing ended: allow deferred PDF commits to flush on existing paths.
+        // Coalesced flush is harmless when there is nothing pending.
+        this._dr_schedule_deferred_flush?.();
         this._update_button_status();
     },
 };
