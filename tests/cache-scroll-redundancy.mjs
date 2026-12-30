@@ -584,6 +584,7 @@ async function probe_c10() {
     inst._in_mount_window = () => true;
     inst._bitmap_l2_memory_pressured = () => false;
     inst._bitmap_l2_put = () => {};       // 不在本 claim 的考察范围
+    inst._dr_pdf_canvas_reserve_slot = () => true;
 
     const entry = {
         bitmap: { width: 2000, height: 2800 },

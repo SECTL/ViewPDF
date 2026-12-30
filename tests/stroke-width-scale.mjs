@@ -121,8 +121,25 @@ const run = () => {
     savePoint.call(r, 0, 0, 10, 10, 0.5);
     near(`scale=${scale}: 每点重置的预览宽已折算（不折算则抬笔瞬间线宽跳变）`,
       r.cached_draw_line_width, 5 * inv);
-    eq(`scale=${scale}: variableWidths 与基础宽同量纲`,
-      r.current_stroke.variableWidths.length > 0, true);
+    // batch_draw 存在时宽度由 batch-draw 维护（storedWidths 权威），reader 不重复存 variableWidths
+    eq(`scale=${scale}: batch_draw 存在时不重复存 variableWidths（storedWidths 权威）`,
+      r.current_stroke.variableWidths.length, 0);
+    eq(`scale=${scale}: points 仍正常记录`,
+      r.current_stroke.points.length, 1);
+  }
+  {
+    // 无 batch_draw 时保留 variableWidths 回退（兼容旧/无实时批绘路径）
+    const scale = 2, inv = 0.5;
+    const r0 = {
+      dr_scale: scale, dr_cached_inv_scale: inv,
+      batch_draw: null,
+      current_pressure: 0.5, current_line_width: 5 * inv, last_line_width: 5 * inv,
+      current_stroke: { type: 'draw', lineWidth: 5 * inv, variableWidths: [], points: [], bounds: { minX: 0, minY: 0, maxX: 0, maxY: 0 } },
+      cached_draw_line_width: 5 * inv,
+    };
+    savePoint.call(r0, 0, 0, 10, 10, 0.5);
+    eq('无 batch_draw: variableWidths 回退仍记录', r0.current_stroke.variableWidths.length, 1);
+    eq('无 batch_draw: points 仍记录', r0.current_stroke.points.length, 1);
   }
   {
     // 预览宽必须与当前线宽同量纲，否则 batch-draw 画出来的预览与最终不一致

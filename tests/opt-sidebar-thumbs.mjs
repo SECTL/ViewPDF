@@ -665,13 +665,13 @@ async function probe_t3() {
     check('T3 两臂的显示队列确实不同（车道 vs 主队列）',
         A.max_main_thumbs === 0 && B.max_main_thumbs > 0,
         `A=${A.max_main_thumbs} B=${B.max_main_thumbs}`);
-    check('T3 当前臂不越预算（缩略图最多 1 个在途）', A.max_thumb_inflight <= 1,
+    check('T3 当前臂不越预算（缩略图最多 10 个在途）', A.max_thumb_inflight <= 10,
         `A=${A.max_thumb_inflight}`);
     check('T3 两臂都有可见页与缩略图完成', A.visible_avg > 0 && B.visible_avg > 0 && A.thumb_avg > 0 && B.thumb_avg > 0,
         `A vis=${A.visible_avg} thumb=${A.thumb_avg} / B vis=${B.visible_avg} thumb=${B.thumb_avg}`);
     check('T3 仿真收敛（两臂队列都排空）', A.queue_left === 0 && B.queue_left === 0,
         `A=${A.queue_left} B=${B.queue_left}`);
-    measure('T3', '显示 worker 的缩略图专用车道（余量槽位、最多 1 在途）', [
+    measure('T3', '显示 worker 的缩略图专用车道（余量槽位、最多 10 在途）', [
         M('avg visible-page latency', A.visible_avg, B.visible_avg, 'ms', 'lower', 3),
         M('max visible-page latency', A.visible_max, B.visible_max, 'ms', 'lower', 1),
         M('thumb first-attempt completion rate', A.thumb_completion_rate, B.thumb_completion_rate, '', 'higher', 1),

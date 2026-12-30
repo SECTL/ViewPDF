@@ -40,7 +40,7 @@ const run = () => {
 
 const MUTATIONS = [
   ['压力不再产生宽度差',
-    F.feel, (t) => t.replace('PRESSURE_MIN: 0.6', 'PRESSURE_MIN: 1.0'),
+    F.feel, (t) => t.replace('PRESSURE_MIN: 0.72', 'PRESSURE_MIN: 1.0'),
     /最轻 = 下限/],
   ['收笔不收缩',
     F.feel, (t) => t.replace('EXIT_MIN: 0.15', 'EXIT_MIN: 1'),
