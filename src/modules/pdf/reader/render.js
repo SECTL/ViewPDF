@@ -1990,6 +1990,71 @@ const render_methods = {
         }
     },
 
+    /** 手势期记录一页待补建的批注瓦片（去重；补建于恢复后错峰执行） */
+    _dr_defer_tile_init(page_index) {
+        // 无笔迹页零成本出队：直接标记 deferred 不入队（与 _init_page_tiles
+        // 的空页判定同一条件）。快滑常连续穿过数十个无批注页，入队会让它们
+        // 以 1页/帧 的排空速度挤占有批注页的初始化窗口。
+        // 缓存未就绪时不做此判定：批注可能稍后经缓存恢复，仍入队由
+        // _init_page_tiles 的真实判定兜底（那里 cache_ready=false 会原样返回）。
+        const page_data = this.page_manager.pages_list[page_index];
+        if (page_data && page_data.render_mode === 'pdfjs' && this._cache_ready &&
+            page_data.stroke_history.length === 0) {
+            page_data.is_tiles_initialized = true;
+            page_data._tiles_deferred = true;
+            return;
+        }
+        if (!this._dr_tile_init_queue) this._dr_tile_init_queue = new Set();
+        this._dr_tile_init_queue.add(page_index);
+    },
+
+    /**
+     * 错峰排空延后的批注瓦片初始化：每帧最多一页（rebuild_all 无法抢占，
+     * 按页分段是唯一的错峰手段）。手势再次开始时暂停排空，等下一轮恢复。
+     * 已滚离视口的页跳过（滚回时 _on_page_visible 会重新入队或直接同步建）。
+     */
+    _dr_drain_tile_init_queue() {
+        if (this._dr_tile_init_draining) return;
+        if (!this._dr_tile_init_queue || this._dr_tile_init_queue.size === 0) return;
+        this._dr_tile_init_draining = true;
+        const step = () => {
+            this._dr_tile_init_draining = false;
+            if (!this.is_open) {
+                this._dr_tile_init_queue.clear();
+                return;
+            }
+            // 新手势开始：剩余页等下一轮恢复补扫再排空
+            if (this._dr_renders_paused()) return;
+            // 同帧连续出队零成本页：无笔迹（→标记 deferred）、不可见、已初始化
+            // 的页直接跳过不占帧槽；只有真实初始化（布局对齐 + TileRenderer 创建
+            // + 全量栅格化）才占用当帧（每帧一页）。否则快滑穿过大量无批注页后，
+            // 排空会先花几十帧消化空页，真正有批注的页迟迟建不了瓦片。
+            while (true) {
+                let page_index = -1;
+                for (const i of this._dr_tile_init_queue) { page_index = i; break; }
+                if (page_index < 0) break;
+                this._dr_tile_init_queue.delete(page_index);
+                const pd = this.page_manager.pages_list[page_index];
+                if (!pd || !pd.is_visible || pd.is_tiles_initialized
+                    || pd.render_mode !== 'pdfjs') continue;
+                if (this._cache_ready && pd.stroke_history.length === 0) {
+                    pd.is_tiles_initialized = true;
+                    pd._tiles_deferred = true;
+                    continue;
+                }
+                this._resize_page_layout(page_index, this._get_page_base_width());
+                this._init_page_tiles(page_index);
+                this._update_overlay_size(page_index);
+                break;
+            }
+            if (this._dr_tile_init_queue.size > 0) {
+                this._dr_tile_init_draining = true;
+                requestAnimationFrame(step);
+            }
+        };
+        requestAnimationFrame(step);
+    },
+
     _dr_has_pending_commit(page_index) {
         // 回贴快照在途的任务同样算挂起：_dr_flush_deferred_commits 把整表搬进
         // 局部数组后 _deferred_commits 是空的（见 _dr_flush_jobs）。只认表的话，

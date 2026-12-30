@@ -409,6 +409,7 @@ fn handle_client(mut stream: TcpStream) -> std::io::Result<()> {
             .to_string();
         let registered = tokens().lock().ok().and_then(|m| m.get(&token).cloned());
 
+        let peer = stream.peer_addr().ok().map(|a| a.to_string()).unwrap_or_else(|| "-".to_string());
         let (entry, path, size) = match registered {
             Some(e) => {
                 let path = e.path.clone();
@@ -416,8 +417,16 @@ fn handle_client(mut stream: TcpStream) -> std::io::Result<()> {
                 (e, path, size)
             }
             None => {
-                // 非法 token / 错误方法属于信任边界事件，必须留痕（warn）
-                log::warn!("[pdf-stream] 拒绝请求 method={} uri={}（token 不匹配或方法不允许）", method, uri);
+                // 非法 token / 错误方法属于信任边界事件，必须留痕（warn）。
+                // 但本地端口扫描/探针（如 IDENTIFY、空 token 的随机请求）会高频刷屏：
+                // 仅对“像真实文档请求”的 GET/HEAD /document.pdf 记 warn，其余降级 debug。
+                let looks_like_doc = (method == "GET" || method == "HEAD")
+                    && uri.split('?').next().unwrap_or("").ends_with("/document.pdf");
+                if looks_like_doc {
+                    log::warn!("[pdf-stream] 拒绝请求 peer={} method={} uri={}（token 不匹配）", peer, method, uri);
+                } else {
+                    log::debug!("[pdf-stream] 忽略非文档探针请求 peer={} method={} uri={}（token 不匹配或方法不允许）", peer, method, uri);
+                }
                 let body = b"not found";
                 write!(
                     stream,
@@ -429,7 +438,7 @@ fn handle_client(mut stream: TcpStream) -> std::io::Result<()> {
             }
         };
         if method != "GET" && method != "HEAD" {
-            log::warn!("[pdf-stream] 拒绝请求 method={} uri={}（token 不匹配或方法不允许）", method, uri);
+            log::warn!("[pdf-stream] 拒绝请求 peer={} method={} uri={}（方法不允许）", peer, method, uri);
             let body = b"method not allowed";
             write!(
                 stream,
