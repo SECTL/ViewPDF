@@ -148,7 +148,7 @@ const BASE_METHODS = ['_get_page_base_width', '_invalidate_base_width_cache'];
     eq('几何变化同步失效（不等 rAF 回调）', r.reads.w, 2);
     env.flushRafs();
     eq('轻量通道：容器矩形缓存作废', r._cached_container_rect, null);
-    eq('轻量通道：页位置缓存置脏', r._page_positions.stale, true);
+    eq('轻量通道：不把页位置缓存置脏（避免重算布局导致页码漂移）', r._page_positions.stale, false);
     eq('轻量通道：移动边界几何置脏', r._dr_mb_dom_dirty, true);
     eq('轻量通道：按冲量做一次缩放校正', r._dr_apply_scale_calls, 1);
     eq('重量通道：防抖重布局定时器已武装', env.armTimers(), 1);

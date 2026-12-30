@@ -211,9 +211,12 @@ const layout_methods = {
                 this._cached_container_rect = null;
                 // 包含块几何变了 → 橡皮擦提示的基准 rect 缓存作废，下一帧重新读取
                 this._eraser_hint_rect_cache = null;
-                this._invalidate_page_positions();
+                // 不要在轻量通道里把页布局位置标脏：此时只知道容器几何变了，页盒尺寸/布局
+                // 还没重算。若标脏，随后的 _dr_apply_scale -> 可见性扫描会按新基准宽重算整份
+                // _page_positions，但 dr_canvas_y 尚未锚定，nearest_page/active_page_index 会
+                // 漂到错误页（表现为 resize 后页码大幅跳变）。页位置重算与锚点修正统一由重量
+                // 通道的 _handle_reader_resize 完成。
                 // 容器尺寸变了 → 移动边界几何（cw/vw/vh）随之失效。
-                // 此处是直接写 stale 而非走 _invalidate_page_positions，故单独置脏。
                 this._dr_mb_dom_dirty = true;
                 // impulse：resize 拖拽中的逐帧校正是冲量，不是手势
                 // （详见 _dr_sync_transform）
@@ -355,6 +358,9 @@ const layout_methods = {
 
         // 应用新盒尺寸（幂等；比例修正也随这次写入完成）
         this._set_page_box_size(page_data, safe_w);
+
+        // 窗口/容器几何变化时允许 canvas backing store 重配（仅此类场景）。
+        if (!box_ok) page_data._dr_backing_resize_ok = true;
 
         if (!coords_ok && old_w > 0 && old_h > 0) {
             this._scale_page_annotations(page_data, safe_w / old_w, new_h / old_h);
