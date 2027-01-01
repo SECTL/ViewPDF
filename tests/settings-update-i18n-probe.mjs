@@ -1039,10 +1039,11 @@ const MAIN_SRC = read_app('main.js');
 
 {
     const fn = extract_fn(SETTINGS_SRC, 'settings_save_all_local');
-    const mk = (impl) => new Function('window',
-        'let _loadedSettings = { language: "zh-CN" };\n' + fn +
+    const renderFn = extract_fn(SETTINGS_SRC, '_render_update_channel');
+    const mk = (impl) => new Function('window', 'document',
+        'let _loadedSettings = { language: "zh-CN" };\n' + renderFn + '\n' + fn +
         '\nreturn { settings_save_all_local, snap: () => _loadedSettings };')(
-        { main_save_settings_patch: impl });
+        { main_save_settings_patch: impl }, { getElementById: () => null });
     const okCtx = mk(async () => true);
     eq('I7 设置保存成功返回 true', await settle_ok('I8 设置保存成功', okCtx.settings_save_all_local({ language: 'de-DE' })), true);
     eq('I9 保存成功才更新内存快照', okCtx.snap().language, 'de-DE');
@@ -1073,11 +1074,13 @@ const MAIN_SRC = read_app('main.js');
                     : id === 'updateChannelOptions' ? options : null,
         };
         const window = { settings_close_select: () => {}, i18n: { format_translate: (k) => k } };
+        const renderFn = extract_fn(SETTINGS_SRC, '_render_update_channel');
         const factory = new Function('document', 'window', '_loadedSettings', 'settings_save_all_local', 'settings_show_dialog', 'setupCheckUpdate', '_resetUpdateUI',
             `let _channel_bound = false;
              let _updateChecked = false;
              let _updateResult = null;
              let _checkSeq = 0;
+             ${renderFn}
              ${fn}
              return { setup: _setup_update_channel, get: () => ({ _channel_bound, _updateChecked, _updateResult, _checkSeq }) };`);
         const ctl = factory(
@@ -1200,6 +1203,45 @@ console.log('\n=== J. Rust 配置契约 ===');
         && /m\.remove\("autoDownloadUpdate"\)/.test(migration));
     ok('J4 配置读改写共用一把进程内锁', /config_lock\(\)/.test(rust));
     ok('J5 写配置是临时文件 + rename 的原子替换', /fn write_atomic\([\s\S]{0,400}?std::fs::rename\(/.test(rust));
+}
+
+console.log('\n=== K. 更新通道回显与保存契约 ===');
+{
+    const panel = read_app('modules/settings/settings-panel.js');
+    const tag = panel.match(/<[^>]*id="updateChannelSelected"[^>]*>/)?.[0] || '';
+    ok('K1 通道选中文案不挂静态 data-i18n（否则 render_page_texts 会拍回正式版）',
+        tag.length > 0 && !/data-i18n/.test(tag));
+    const loadFn = extract_fn(SETTINGS_SRC, 'settings_load_all');
+    const saveFn = extract_fn(SETTINGS_SRC, 'settings_save_all_local');
+    const refreshAt = SETTINGS_SRC.indexOf('window.settings_refresh_dynamic_labels =');
+    const refreshFn = SETTINGS_SRC.slice(refreshAt, SETTINGS_SRC.indexOf('// DPR 限制选择', refreshAt));
+    ok('K2 settings_load_all 加载后回显通道', /_render_update_channel\(\)/.test(loadFn));
+    ok('K3 settings_save_all_local 保存成功后回显通道', /_render_update_channel\(\)/.test(saveFn));
+    ok('K4 语言切换刷新动态文案时回显通道', /_render_update_channel\(\)/.test(refreshFn));
+
+    const renderFn = extract_fn(SETTINGS_SRC, '_render_update_channel');
+    const optStable = { dataset: { value: 'stable' }, textContent: '正式版', classList: mk_class_list(), setAttribute() {} };
+    const optPre = { dataset: { value: 'prerelease' }, textContent: '预发布版', classList: mk_class_list(), setAttribute() {} };
+    const selected = { textContent: '' };
+    const options = { querySelectorAll: () => [optStable, optPre] };
+    const document = { getElementById: (id) => id === 'updateChannelSelected' ? selected : id === 'updateChannelOptions' ? options : null };
+    const run = (channel) => {
+        const c = new Function('document', '_loadedSettings', 'selected', 'optStable', 'optPre',
+            renderFn + '\nreturn { run: _render_update_channel, selected, optStable, optPre };');
+        const ctx = c(document, { updateChannel: channel }, selected, optStable, optPre);
+        ctx.run();
+        return ctx;
+    };
+    const c1 = run('prerelease');
+    eq('K5 快照为 prerelease 时回显「预发布版」', c1.selected.textContent, '预发布版');
+    eq('K6 快照为 prerelease 时选中预发布项', c1.optPre.classList.contains('sp-selected'), true);
+    const c2 = run('stable');
+    eq('K7 快照为 stable 时回显「正式版」', c2.selected.textContent, '正式版');
+    eq('K8 快照为 stable 时取消预发布项选中', c2.optPre.classList.contains('sp-selected'), false);
+
+    const rust = fs.readFileSync(RUST_LIB, 'utf8');
+    const sanitize = rust.slice(rust.indexOf('fn config_sanitize_value('), rust.indexOf('/// settings_fetch_all'));
+    ok('K9 Rust 校验 updateChannel 白名单', /"updateChannel"\s*=>[\s\S]{0,160}?"prerelease"/.test(sanitize));
 }
 
 /* ══════════════════════════════════════════════════════════════════ */

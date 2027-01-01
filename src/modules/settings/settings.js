@@ -303,6 +303,25 @@ async function initSettings() {
 
     // ==================== 设置加载 ====================
     /**
+     * 按设置快照回显更新通道下拉框。
+     * 选中文案是动态值，不能挂 data-i18n：render_page_texts 会把它拍回静态
+     * 「正式版」，让用户误以为通道改动没保存。统一由本函数 + 语言切换时的
+     * settings_refresh_dynamic_labels 刷新。
+     */
+    function _render_update_channel() {
+        const selected = document.getElementById('updateChannelSelected');
+        const options = document.getElementById('updateChannelOptions');
+        if (!selected || !options) return;
+        const saved = _loadedSettings?.updateChannel === 'prerelease' ? 'prerelease' : 'stable';
+        options.querySelectorAll('.sp-select-option').forEach(opt => {
+            const on = opt.dataset.value === saved;
+            opt.classList.toggle('sp-selected', on);
+            opt.setAttribute('aria-selected', on ? 'true' : 'false');
+            if (on) selected.textContent = opt.textContent;
+        });
+    }
+
+    /**
      * 从后端加载设置并更新UI
      */
     async function settings_load_all() {
@@ -313,7 +332,8 @@ async function initSettings() {
                 const settings = (result && typeof result === 'object' && result.settings)
                     ? result.settings : {};
                 _loadedSettings = settings;
-                
+                _render_update_channel();
+
                 const selectSelected = document.getElementById('selectSelected');
                 const languageOptions = document.querySelectorAll('#selectOptions .sp-select-option');
                 
@@ -744,6 +764,7 @@ async function initSettings() {
             // 同步内存快照：默认粗细指示点、更新通道回显等都把它当「当前值」读。
             // 只写盘不更新快照的话，切完通道再进更新页会被旧值弹回去。
             _loadedSettings = { ..._loadedSettings, ...settings };
+            _render_update_channel();
         }
         return saved;
     }
@@ -1146,9 +1167,7 @@ async function initSettings() {
         };
         syncOption('autoClearCacheSelected', 'autoClearCacheOptions', _loadedSettings.autoClearCacheDays ?? 15);
         syncOption('autoClearWordCacheSelected', 'autoClearWordCacheOptions', _loadedSettings.wordCacheClearDays ?? 30);
-        const chSel = document.getElementById('updateChannelSelected');
-        const chOpt = document.querySelector('#updateChannelOptions .sp-select-option.sp-selected');
-        if (chSel && chOpt) chSel.textContent = chOpt.textContent;
+        _render_update_channel();
     };
 
     // DPR 限制选择
@@ -2744,14 +2763,9 @@ async function initSettings() {
         const selected = document.getElementById('updateChannelSelected');
         const options = document.getElementById('updateChannelOptions');
         if (!sel || !selected || !options) return;
-        // 回显：设置面板加载设置时（_loadedSettings）已填好选中项；这里兜底一次。
-        const saved = _loadedSettings?.updateChannel === 'prerelease' ? 'prerelease' : 'stable';
-        options.querySelectorAll('.sp-select-option').forEach(opt => {
-            const on = opt.dataset.value === saved;
-            opt.classList.toggle('sp-selected', on);
-            opt.setAttribute('aria-selected', on ? 'true' : 'false');
-            if (on) selected.textContent = opt.textContent;
-        });
+        // 回显：统一走 _render_update_channel，避免静态 data-i18n 或异步加载
+        // 把选中文案拍回「正式版」。
+        _render_update_channel();
         // 每次进更新页都会调 setupCheckUpdate → 这里。重复绑定会让一次点击
         // 触发 N 次「保存 + 重新检查」，请求量翻 N 倍。
         if (_channel_bound) return;
@@ -2776,7 +2790,7 @@ async function initSettings() {
                     window.i18n?.format_translate('settings.saveFailedRetry') || '保存设置失败，请重试',
                     'error'
                 );
-                _setup_update_channel();
+                _render_update_channel();
                 return;
             }
             // 通道变了，之前的结论作废，重新检查

@@ -2993,6 +2993,10 @@ fn config_sanitize_value(key: &str, value: &serde_json::Value) -> bool {
         "autoUpdateMode" => {
             matches!(value.as_str(), Some("off") | Some("check") | Some("download") | Some("install"))
         }
+        // 更新通道：只接受 stable / prerelease，与 autoUpdateMode 同口径挡下拼错值。
+        "updateChannel" => {
+            matches!(value.as_str(), Some("stable") | Some("prerelease"))
+        }
         "autoClearCacheDays" => {
             value.as_f64().is_some_and(|n| (0.0..=3650.0).contains(&n))
         }
