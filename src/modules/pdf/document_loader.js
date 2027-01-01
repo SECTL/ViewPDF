@@ -10,6 +10,22 @@
 export function init_pdfjs() {
     if (window.pdfjsLib) {
         window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'modules/pdf/pdf.worker.min.mjs';
+        // Renderer worker（pdf.js 6.5 PR #21860）：算子执行与光栅化全部在
+        // OffscreenCanvas worker 里跑，主线程只收成品 bitmap 做一次 blit
+        // （RenderFrame → drawFrame）。多图扫描页（每页几十次 >10MP 的
+        // drawImage）不再把主线程 rAF 顶出 800ms 长帧 / 数百 ms 帧饿。
+        //  - 每个文档一个 renderer worker（getDocument 内建），失败自动回退
+        //    主线程渲染（initialize 失败即置空 worker task）；
+        //  - 诊断开关：localStorage 'vp_disable_renderer_worker' = '1' 时
+        //    不设 rendererSrc，pdf.js 全部回退主线程（回退语义不变）；
+        //    localStorage 不可用（隐私模式 / 测试环境）时默认启用。
+        let renderer_worker_disabled = false;
+        try {
+            renderer_worker_disabled = localStorage.getItem('vp_disable_renderer_worker') === '1';
+        } catch (_) { /* localStorage 不可用：默认启用 */ }
+        if (!renderer_worker_disabled) {
+            window.pdfjsLib.GlobalWorkerOptions.rendererSrc = 'modules/pdf/pdf.renderer.min.mjs';
+        }
         // 抑制 PDF.js 的 CMap/ToUnicode 警告（不影响功能）
         window.pdfjsLib.verbosity = window.pdfjsLib.VerbosityLevel?.ERRORS ?? 0;
         return true;

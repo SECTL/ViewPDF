@@ -12,7 +12,8 @@
  * 相同的排队/合流/取消/字节与画布账本语义，保证调用方无需区分两条车道。
  *
  * 硬上限：整页离屏画布仍按 memory_budget.canvas_bytes 记账（与旧显示 worker 同一份
- * 896MiB 口径），超过就结构化拒绝（worker-memory），绝不因为搬到主线程就放开。
+ * 总预算口径，2027-01 上调为 1024MiB），超过就结构化拒绝（worker-memory），
+ * 绝不因为搬到主线程就放开。
  */
 
 import {
@@ -24,10 +25,20 @@ import {
 const MAX_CANVAS_DIM = 16384;
 const MAX_CANVAS_PIXELS = 268435456;
 
-/** 本宿主在主线程 16 个 PDF 画布名额里的临时画布分区（见 constants.js 注释）。 */
+/** 本宿主在主线程 16 个 PDF 画布名额里的临时画布分区（见 constants.js 注释）。
+ * 名额是**金丝雀**：有字节硬闸（temp_byte_cap>0）时满员只触发孤儿回收+计量，
+ * 任何尺寸放行（内存安全由字节闸兜底）；无字节闸的旧调用方保持结构化拒绝。 */
 const MAIN_HOST_TEMP_CANVAS_MAX = 4;
-/** 在途整页离屏画布上限：与 _max_inflight 同口径，账本再兜一层。 */
-const MAIN_HOST_PAGE_CANVAS_MAX = 4;
+/** 小额临时画布软性超限的准入上限：4MB ≈ 1K×1K RGBA，覆盖缩略图/蒙版/降采样
+ * 链的典型尺寸；页尺寸的透明组画布（几十 MB）不在此列，仍走硬闸。 */
+const SOFT_TEMP_ADMIT_BYTES = 4 * 1024 * 1024;
+/** 在途整页离屏画布上限：页画布只在渲染在途期间存在（resolve 时即释放），
+ * 真实并发模型 = 显示在途 2 + 缩略图在途 10（_drain_thumbs 无正文排队时放开到
+ * 缩略图上限）——闸必须 ≥ 该和，否则缩略图车道（320x453 级申请 4/4 被拒）在
+ * 侧边栏并发场景成批误杀（2027-01-01 高压探针实证）。内存由 canvas_bytes 总预算
+ * 与 _max_inflight_bytes 字节闸兜底，此闸只防账本旁路。 */
+const MAIN_HOST_PAGE_CANVAS_MAX =
+    PDF_RENDER_DISPLAY_MAX_INFLIGHT + PDF_RENDER_SIDEBAR_MAX_INFLIGHT;
 
 function _cancelled_error() {
     const err = new Error('main render cancelled');
@@ -86,7 +97,7 @@ function _page_count_error(w, h, need, size, max) {
 
 // 临时画布**字节**上限的专属报错（与 _temp_count_error 并列）：数量闸只认个数，
 // 一块 8K 透明组画布与一块 1×1 同权；字节闸补上「总量」维度，防止 temp 在
-// 896MB 总预算内无界膨胀（纹理压力记账盲区的主项）。
+// 总预算（1024MB）内无界膨胀（纹理压力记账盲区的主项）。
 function _temp_byte_error(w, h, need, alive, cap) {
     const err = new Error(`main temp canvas byte cap: ${alive}/${cap}B alive ` +
         `(request ${w}x${h} needs ${need}B; orphan reclaim found none)`);
@@ -174,10 +185,13 @@ export class MainThreadRenderHost {
         this._active_canvases = new Set();
         this._admitted_pages = new Set();
         // pdf.js 整页渲染内部申请的临时画布（透明组 / SMask / 平铺图案等）同样
-        // 计入同一本 canvas 账本，超预算/超数量结构拒绝而不是无上限分配。
+        // 计入同一本 canvas 账本：字节闸/总预算闸结构拒绝（真内存压力），
+        // 数量闸在有字节硬闸时只作金丝雀（拒绝会级联泄漏同伴画布，见
+        // _admit_temp 注释）。
         this._temp_records = new Map();
         // 数量闸取「车道预算、主线程分区、全局主线程名额」三者最小：预算只能
-        // 收紧，不能借主线程合并突破 20 画布的全局口径。
+        // 收紧，不能借主线程合并突破 20 画布的全局口径。此闸为金丝雀——有
+        // temp_byte_cap 字节硬闸兜底时满员只触发回收+计量（见 _admit_temp）。
         this._temp_max = Math.max(1, Math.min(
             Number(this._memory_budget?.temp_canvas_max) || 32,
             MAIN_HOST_TEMP_CANVAS_MAX,
@@ -185,13 +199,28 @@ export class MainThreadRenderHost {
         this._page_max = MAIN_HOST_PAGE_CANVAS_MAX;
         // 临时画布独立字节闸（见 RENDER_LANE_BUDGETS.display.temp_byte_cap）：
         // _temp_bytes 只记 temp，与整页画布共用的 _canvas_bytes（总预算）并联生效。
-        // 旧实现 temp 只有数量闸 + 896MB 总闸，快滑孤儿积压时可占到数百 MB 且
+        // 旧实现 temp 只有数量闸 + 896MB 总闸（现 1024MB），快滑孤儿积压时可占到数百 MB 且
         // 纹理压力守卫看不见（GPU 共享内存盲区）。0 = 不设字节闸（兼容旧调用方）。
         this._temp_byte_cap = Math.max(0, Number(this._memory_budget?.temp_byte_cap) || 0);
+        // 弹性上限（2027-01-01 用户口径）：存在未满足渲染需求（has_demand）时
+        // 暂时扩到 burst——大页透明组/扫描件的 temp 合法峰值会超常态闸（真机
+        // 二案 95.7/96MB 误杀 9MB 申请）；空闲时 temp 归零自动收回常态闸。
+        // 0/缺省 = 无弹性（等于常态闸）。
+        this._temp_byte_cap_burst = Math.max(
+            this._temp_byte_cap,
+            Number(this._memory_budget?.temp_byte_cap_burst) || 0);
         this._temp_bytes = 0;
         // 孤儿回收计量（取证快照与诊断日志用）：累计回收条数 + 最近回收时刻
         this._temp_reclaims = 0;
         this._temp_last_reclaim_at = 0;
+        // 软性超限准入计量（诊断口径）：满员/超字节时放行的小额画布条数
+        this._temp_soft_overadmits = 0;
+        // 渲染任务时间窗口（reqId → {start, cancelled_at, end}）：孤儿回收的
+        // 归属判据。取消会掐断算子流，窗口内已建未毁的画布才是真孤儿（永不再
+        // 被绘制，可安全清零）；活窗口/未知来源的画布可能仍被 pdf.js 持有
+        // （透明组/SMask 跨 chunk、回退车道渲染），清零会让后续 endDrawing 对
+        // 零尺寸画布 drawImage 抛 InvalidStateError（2027-01 真机五案）。
+        this._task_windows = new Map();
         this._wrapped_factory = null;
         this._ocg_config = null;
         this._ocg_doc = null;
@@ -280,7 +309,22 @@ export class MainThreadRenderHost {
      * pdf.js 渲染内部的临时画布取自 doc._transport.canvasFactory。包一层把它们的
      * 数量与字节也记入本宿主账本（与旧显示 worker 的 temp_canvas_max 同口径）；
      * 文档关闭时恢复原工厂。
+     *
+     * ⚠️ 账本键必须是 **canvas 对象** 而非 create 返回的 entry 对象：pdf.js 6.x
+     * 的 endGroup（透明组合成）会构造全新的 `{canvas, context}` 包装对象调
+     * destroy（min 源 `this.canvasFactory.destroy({canvas: n.canvas, context: n})`），
+     * 按 entry 身份记账永远查不到 → 每渲染一页含透明组的内容就永久泄漏一笔
+     * ~30MB 的记账（真实画布已被 orig.destroy 归零释放，只有账没销）。真机
+     * 2027-01-01 两次事故（95.7/96MB、170/192MB alive + orphan reclaim found none）
+     * 的账面数字都是这个泄漏堆出来的假象——连续滚动时每页 +30MB 伪造在账，
+     * 5s 孤儿回收窗口内大量记录全是「<5s 的假活」。探针取证（probes/scripts/
+     * temp-byte-real-pdf.mjs，139 页扫描版教科书）：entry 键残余 331MB/68 条，
+     * canvas 键残余 0。
      */
+    static _temp_key(entry) {
+        return (entry && entry.canvas) ? entry.canvas : entry;
+    }
+
     _install_canvas_factory(doc) {
         this._restore_canvas_factory();
         const transport = doc && doc._transport;
@@ -297,21 +341,22 @@ export class MainThreadRenderHost {
                     host._release_temp(rec);
                     throw err;
                 }
-                host._temp_records.set(entry, rec);
-                rec.entry = entry;
-                rec.canvas = entry?.canvas || null;
+                const key = host.constructor._temp_key(entry);
+                host._temp_records.set(key, rec);
+                rec.canvas = key || null;
                 return entry;
             },
             reset(entry, width, height) {
                 host._check_size(width, height);
-                const rec = host._temp_records.get(entry);
+                const rec = host._temp_records.get(host.constructor._temp_key(entry));
                 if (rec) host._resize_temp(rec, width, height);
                 return orig.reset(entry, width, height);
             },
             destroy(entry) {
-                const rec = host._temp_records.get(entry);
+                const key = host.constructor._temp_key(entry);
+                const rec = host._temp_records.get(key);
                 if (rec) {
-                    host._temp_records.delete(entry);
+                    host._temp_records.delete(key);
                     host._release_temp(rec);
                 }
                 return orig.destroy(entry);
@@ -382,26 +427,69 @@ export class MainThreadRenderHost {
         this._check_size(w, h);
         const width = Number(w) | 0, height = Number(h) | 0;
         const bytes = width * height * 4;
+        // 数量闸：名额满先回收孤儿（取消渲染掐断 pdf.js 算子流后已 create 未
+        // destroy 的临时画布成为永久孤儿——快滑合流、抢占、预渲染取消每天都在
+        // 产生孤儿，账本只增不减。回收判据只认「太老」，活任务画布毫秒级即毁）。
+        const byte_guarded = this._temp_byte_cap > 0;
+        // 字节闸生效值：有未满足渲染需求（排队/在途/缩略图/测量等待）时用弹性
+        // 上限（且整个闸降级为金丝雀，见下方注释 2），空闲时收回常态闸执法。
+        const byte_limit_demand = this.has_demand();
+        const byte_limit = byte_limit_demand
+            ? this._temp_byte_cap_burst : this._temp_byte_cap;
+        let count_full = false;
         if (this._temp_records.size >= this._temp_max) {
-            // 名额满：先回收孤儿再判拒绝。取消渲染会掐断 pdf.js 算子流，
-            // 已 create 未 destroy 的临时画布成为永久孤儿——快滑合流、抢占、
-            // 预渲染取消每天都在产生孤儿，账本只增不减，满名额后所有含图
-            // 渲染一律被拒（真机卡死事故的账本侧根因）。
             this._reclaim_temp_orphans();
+            count_full = this._temp_records.size >= this._temp_max;
         }
-        if (this._temp_records.size >= this._temp_max) {
-            throw _temp_count_error(width, height, bytes, this._temp_records.size, this._temp_max);
-        }
-        // 字节闸：超限先回收孤儿（取消渲染泄漏的 temp 是积压主因），仍超才拒绝。
-        if (this._temp_byte_cap > 0 && this._temp_bytes + bytes > this._temp_byte_cap) {
+        // 字节闸：超限先回收孤儿，仍超再判定拒绝。
+        let byte_full = false;
+        if (byte_guarded && this._temp_bytes + bytes > byte_limit) {
             this._reclaim_temp_orphans();
-            if (this._temp_bytes + bytes > this._temp_byte_cap) {
-                throw _temp_byte_error(width, height, bytes, this._temp_bytes, this._temp_byte_cap);
-            }
+            byte_full = this._temp_bytes + bytes > byte_limit;
         }
+        // 总预算闸：满也先回收孤儿（temp 记录是 _canvas_bytes 的组成部分）。
+        let budget_full = false;
         if (this._canvas_budget_bytes > 0 &&
             this._canvas_bytes + bytes > this._canvas_budget_bytes) {
+            this._reclaim_temp_orphans();
+            budget_full = this._canvas_bytes + bytes > this._canvas_budget_bytes;
+        }
+        // 软性超限准入（2027-01 三起真机事故的最终形状）：
+        //  1) 有字节硬闸（temp_byte_cap>0）时数量闸**纯金丝雀**——满员只触发
+        //     回收 + 计量，任何尺寸放行。4 名额的静态分摊 vs 最高 ~17 并发渲染
+        //     （2 正文 + 10 缩略图 + 侧边栏/阅读器回退旁路）根本罩不住，且
+        //     透明组/SMask 可跨 chunk 合法持有 temp、回退渲染不经宿主并发记账，
+        //     在账记录远超并发模型（真机二案：35418312B 的 2502x3539 大页在
+        //     29/4 满员下被 4MB 软阈值误杀）。任何静态尺寸阈值都会误杀大页，
+        //     内存安全由字节闸与总预算（1024MB）兜底，数量闸只留金丝雀职责。
+        //  2) **有渲染需求时字节闸同样纯金丝雀**（四案：169/192MB alive 拒绝
+        //     38.7MB 的 2616x3700 SMask 烘焙画布）：弹性放开并发后，2 个大页
+        //     显示渲染各自合法持有 scratch/烘焙/组画布（探针实测单渲染峰值
+        //     122.5MB），任何静态字节阈值都会继续被误杀。temp 画布是瞬态的
+        //     （渲染结束即毁、真实画布经 canvas 键记账正确出账），需求期拒绝
+        //     的代价（掐断算子流 → 级联泄漏同伴画布）远大于放行的代价；真内存
+        //     压力由总预算闸（1024MB，始终执法）+ 5s 孤儿回收双重收口。
+        //     空闲期字节闸（96MB）照常执法防泄漏。
+        //  3) 空闲满员/超限时 ≤ SOFT_TEMP_ADMIT_BYTES 的小额申请一律放行：
+        //     pdf.js 6.x 同步算子段内的拒绝会掐断算子流、泄漏同一 paint 调用里
+        //     先前已建的同伴画布，连拒即级联 wedge（一案：43KB 的 102x107 缩略图
+        //     申请被 4/4 alive 拒绝后缩略图成批永久空白）；小额超额远小于拒绝
+        //     的代价。
+        //  4) 无字节闸的旧调用方（temp_byte_cap=0）保持原硬闸语义（无兜底不放开）；
+        //     总预算闸满时大额申请仍结构化拒绝——那是真内存压力，有界重试 +
+        //     孤儿回收兜底。
+        const soft_admissible = byte_guarded && (byte_limit_demand || bytes <= SOFT_TEMP_ADMIT_BYTES);
+        if (count_full && !byte_guarded) {
+            throw _temp_count_error(width, height, bytes, this._temp_records.size, this._temp_max);
+        }
+        if (byte_full && !soft_admissible) {
+            throw _temp_byte_error(width, height, bytes, this._temp_bytes, byte_limit);
+        }
+        if (budget_full && !soft_admissible) {
             throw _memory_error(width, height, bytes, this._canvas_budget_bytes);
+        }
+        if (count_full || byte_full || budget_full) {
+            this._temp_soft_overadmits++;
         }
         this._canvas_bytes += bytes;
         this._temp_bytes += bytes;
@@ -410,10 +498,14 @@ export class MainThreadRenderHost {
 
     /**
      * 回收孤儿临时画布记录（存活超过 TEMP_ORPHAN_MIN_AGE_MS 且未被 destroy）。
-     * 只做画布归零 + 扣账 + 出表，不触碰任何在途任务：判据只有「太老」，
-     * 活任务的画布毫秒级即用即毁，reset 复用还会刷新 born_at。
-     * 误伤的唯一场景是合法占用超 5 秒的极端网格渐变页——代价是那次渲染
-     * 失败一次、走有界重试；远好于账本饿死导致全部含图渲染被拒。
+     * **两级处置（2027-01 真机五案后修正）**：
+     *  - 出生在**已取消任务窗口内**（cancel_at ≥ born_at）→ 真孤儿：取消掐断了
+     *    算子流，画布永不再被绘制 → 清零 + 扣账 + 出表（确定性释放保留）；
+     *  - 其余（活任务窗口内 / 未知来源，如回退车道渲染）→ **只出账不清零**：
+     *    大页渲染可合法超过 5 秒（弹性并发 + 6 倍放大页实测），按年龄清零会把
+     *    pdf.js 仍持有的透明组/SMask 画布变成零尺寸，后续 endDrawing 对它
+     *    drawImage 抛 InvalidStateError 且渲染被腐蚀；backing store 交给 GC
+     *    最终释放（账本引用已解除，不再钉住内存）。
      * @returns {number} 回收条数
      */
     _reclaim_temp_orphans() {
@@ -422,9 +514,11 @@ export class MainThreadRenderHost {
         for (const [entry, rec] of [...this._temp_records]) {
             if (now - (rec.born_at || 0) < TEMP_ORPHAN_MIN_AGE_MS) continue;
             this._temp_records.delete(entry);
-            try {
-                if (rec.canvas) { rec.canvas.width = 0; rec.canvas.height = 0; }
-            } catch (_) {}
+            if (this._born_in_cancelled_window(rec.born_at || 0)) {
+                try {
+                    if (rec.canvas) { rec.canvas.width = 0; rec.canvas.height = 0; }
+                } catch (_) {}
+            }
             this._release_temp(rec);
             reclaimed++;
         }
@@ -432,7 +526,26 @@ export class MainThreadRenderHost {
             this._temp_reclaims += reclaimed;
             this._temp_last_reclaim_at = now;
         }
+        this._prune_task_windows(now);
         return reclaimed;
+    }
+
+    /** 画布是否出生在某个「已取消」任务的窗口内（取消时刻 ≥ 出生时刻）——
+     * 只有这种画布能确定算子流已被掐断、永不再被绘制，可安全清零。 */
+    _born_in_cancelled_window(born_at) {
+        for (const win of this._task_windows.values()) {
+            if (win.cancelled_at && win.start <= born_at && born_at <= win.cancelled_at) return true;
+        }
+        return false;
+    }
+
+    /** 窗口表防膨胀：已结束且超过保留期的窗口移除（超过期后再出现的画布
+     * 只能走「未知来源」分支，只出账不清零，语义不变）。 */
+    _prune_task_windows(now) {
+        if (this._task_windows.size <= 64) return;
+        for (const [id, win] of this._task_windows) {
+            if (win.end && now - win.end > 120000) this._task_windows.delete(id);
+        }
     }
 
     _release_temp(rec) {
@@ -492,7 +605,14 @@ export class MainThreadRenderHost {
             const est_bytes = Math.max(0, Number(opts?.est_bytes) | 0);
             const raw_seq = Number(opts?.render_seq);
             const seq = Number.isFinite(raw_seq) ? raw_seq : null;
-            const item = { reqId, pageNum, cssW, dpr, is_prerender, rotation, key, est_bytes, seq };
+            const item = {
+                reqId, pageNum, cssW, dpr, is_prerender, rotation, key, est_bytes, seq,
+                // 渐进帧由调用方按可见性/状态门控后注入（仅活动页空白首次渲染）；
+                // 回调随条目生命周期释放，不进持久化结构。
+                partial_frames: opts.partial_frames === true &&
+                    typeof opts.on_partial_frame === 'function',
+                on_partial_frame: opts.on_partial_frame,
+            };
 
             const prev_id = this._by_page.get(key);
             let coalesced_inflight_id = null;
@@ -585,6 +705,8 @@ export class MainThreadRenderHost {
         if (old.key != null && this._by_page.get(old.key) === reqId) this._by_page.delete(old.key);
         old.cancelled = true;
         old.settled = true;
+        const win = this._task_windows.get(reqId);
+        if (win && !win.cancelled_at) win.cancelled_at = performance.now();
         try { old.task?.cancel?.(); } catch (_) {}
         // 取消掐断算子流：被掐断段创建的临时画布记录永远等不到 destroy。
         // 这里顺手回收已老化的孤儿（刚创建的孤儿要等满 5 秒才够龄，由后续
@@ -719,6 +841,8 @@ export class MainThreadRenderHost {
 
     async _run_render(item, entry) {
         const reqId = item.reqId;
+        const task_window = { start: performance.now(), cancelled_at: 0, end: 0 };
+        this._task_windows.set(reqId, task_window);
         let canvas = null;
         let admitted = null;
         try {
@@ -748,11 +872,32 @@ export class MainThreadRenderHost {
 
             const ocg = this._ocg_for_doc(doc);
             const task = page.render({
-                canvasContext: ctx,
+                // ⚠️ 必须传 canvas 而不是 canvasContext：pdf.js 6.5 的 renderer
+                // worker 路径（WorkerRenderTask）显式拒绝 canvasContext 参数
+                // （createRenderTask 判定 `|| canvasContext ||` 直接 return null
+                // 回退主线程）。传 canvas 时 pdf.js 在 worker 里建同尺寸
+                // OffscreenCanvas 渲染，主线程收 RenderFrame bitmap blit；
+                // worker 初始化失败时 pdf.js 自动回退主线程
+                // （InternalRenderTask._canvasContext 为 null 时走
+                // canvasFactory.getNoAlphaContext —— 已由上方 getContext 预建）。
+                canvas,
                 viewport,
                 annotationMode: 0,
+                // 渐进帧只给活动页空白首次渲染开启（render.js 传入）：worker
+                // 模式下算子在离屏画布上跑，不传 partialFrames 就要等整页完成
+                // 才一次性上屏（实测 p1 封面页 2845ms 白屏）；开启后 worker
+                // 每 ≥500ms 回传一帧，经 onFrame 直接 blit 到显示画布。
+                ...(item.partial_frames ? { partialFrames: true } : {}),
                 ...(ocg ? { optionalContentConfigPromise: ocg } : {}),
             });
+            if (item.partial_frames && typeof item.on_partial_frame === 'function' &&
+                task.isWorkerRendering) {
+                // 只在 worker 渲染时挂：主线程回退模式本就逐块渐进画到显示画布，
+                // 再 blit 一次纯属重复。回调异常不得污染渲染主流程。
+                task.onFrame = () => {
+                    try { item.on_partial_frame(canvas, w, h); } catch (_) {}
+                };
+            }
             entry.task = task;
             const task_promise = task.promise;
             task_promise.catch(() => {});
@@ -802,6 +947,7 @@ export class MainThreadRenderHost {
                 entry.reject(_classify_render_error(err));
             }
         } finally {
+            task_window.end = performance.now();
             this._notify_state('drain');
             this._drain();
         }

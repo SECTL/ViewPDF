@@ -320,11 +320,20 @@ export const RENDER_PERF_TIER_NAMES = ['low', 'balanced', 'high'];
  *
  * 静态分摊（worker 是独立线程，无法与主线程共享一个同步计数器，故按最坏
  * 常驻量分区；两侧各自设闸，合计不超过全局值）：
- *   - 主线程 16：显示宿主在途整页 ≤2 + 宿主临时 ≤4，阅读器在册整页 ≤4，
+ *   - 主线程 16：显示宿主在途整页 ≤2 + 宿主临时 ≤4（**纯金丝雀**：显示车道有
+ *     96MB 字节硬闸兜底时，临时画布满员只触发孤儿回收+计量、任何尺寸放行——
+ *     静态分摊罩不住真实并发持有者（透明组/SMask 跨 chunk 持有 + 回退旁路），
+ *     拒绝会级联泄漏同伴画布把车道顶死；2027-01 两次真机事故，见
+ *     render-main-host.js `_admit_temp`），阅读器在册整页 ≤4，
  *     临时池/显示池/冷备/L2/侧边栏工作画布共享剩余名额（cache.js 的
  *     `_dr_pdf_canvas_*` 守卫在每次新建前记账，满额先归还池，仍满才拒绝）。
  *   - 预取 worker 4：整页画布池 1 + 在途整页 1（预取车道 `_max_inflight=1`）
  *     + 临时画布 2（render-worker.js 的 WORKER_TEMP_CANVAS_MAX）。
+ *
+ * **弹性上限（2027-01-01 用户口径）**：常态仍按上表收紧；但存在**未满足的
+ * 渲染需求**（宿主排队/在途，或侧边栏缩略图等待）时，主线程分区允许暂时
+ * 扩到 `PDF_CANVAS_MAIN_MAX_COUNT_BURST`（全局 32 = 主线程 28 + worker 4），
+ * 需求消失后由既有回收收敛回常态 20。实现见 cache.js `_dr_pdf_canvas_max`。
  *
  * 并发口径 = 同时处于栅格化中的页数：显示宿主 2（含侧边栏缩略图车道）
  * + 预取 worker 1 + 阅读器主线程回退 `_RENDER_MAX + 1` ≤ 3 + 侧边栏主线程
@@ -332,7 +341,9 @@ export const RENDER_PERF_TIER_NAMES = ['low', 'balanced', 'high'];
  * 侧边栏打开后：缩略图渲染并行数最多 10（占 20 个 canvas 预算中的 10 个槽位）。
  */
 export const PDF_CANVAS_MAX_COUNT = 20;
+export const PDF_CANVAS_MAX_COUNT_BURST = 32;
 export const PDF_CANVAS_MAIN_MAX_COUNT = 16;
+export const PDF_CANVAS_MAIN_MAX_COUNT_BURST = 28;
 export const PDF_CANVAS_WORKER_MAX_COUNT = 4;
 export const PDF_RENDER_MAX_CONCURRENCY = 8;
 export const PDF_RENDER_DISPLAY_MAX_INFLIGHT = 2;

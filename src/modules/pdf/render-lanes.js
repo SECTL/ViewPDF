@@ -41,7 +41,11 @@ const MB = 1024 * 1024;
  * 同源；tests/dual-worker-budget.mjs 交叉比对两处数值。
  */
 export const RENDER_LANE_GLOBAL_BUDGET = Object.freeze({
-    canvas_bytes: 1024 * MB,
+    // 2027-01-01 保守上调（用户口径：预算留余量但兼顾低端机显存）：display 1024
+    // + prefetch 128 = 1152，恰好顶格。canvas backing store 主要是 CPU 内存，
+    // 但低端核显纹理上传共享系统内存，不宜给得更大——更大的重负载 PDF 靠
+    // 需求期金丝雀化（数量/字节闸）消化，总预算只小幅放宽。
+    canvas_bytes: 1152 * MB,
     parsed_bytes: 256 * MB,
 });
 
@@ -56,7 +60,10 @@ export const RENDER_LANE_GLOBAL_BUDGET = Object.freeze({
  */
 export const RENDER_LANE_BUDGETS = Object.freeze({
     display: Object.freeze({
-        canvas_bytes: 896 * MB,
+        // 2027-01-01 保守上调（用户口径：余量给足但兼顾低端机）：896 → 1024MB。
+        // 仍是 256MB 纹理上限的 4 倍；更重的 PDF 靠需求期数量/字节闸金丝雀化消化，
+        // 总预算作为最后一道始终执法的真内存闸不宜大幅放宽。
+        canvas_bytes: 1024 * MB,
         parsed_bytes: 192 * MB,
         page_cache_max: 24,
         near_term_radius: 10,
@@ -66,7 +73,13 @@ export const RENDER_LANE_BUDGETS = Object.freeze({
         // 上限的 3.5 倍）约束——快滑合流/取消渲染的孤儿积压时，temp 可在纹理压力记账之外
         // 占到数百 MB（GPU 进程共享内存盲区的主项）。这里加专用字节闸，与总预算并联生效，
         // 超限先回收孤儿再拒绝（retryable，有界重试兜底）。
+        // **弹性**（2027-01-01 用户口径）：常态 96MB；存在未满足渲染需求（宿主
+        // has_demand）时暂时扩到 256MB——大页透明组/扫描件 35MB 级 temp
+        // 在多页并发下合法峰值远超常态闸（二案 95.7/96MB；四案 169/192MB）；
+        // 且有需求时本闸金丝雀化（只回收+计量），此值主要约束 has_demand 抖动
+        // 的边界时刻并作诊断口径。空闲时 temp 归零自动收回常态闸。0/缺省 = 无弹性。
         temp_byte_cap: 96 * MB,
+        temp_byte_cap_burst: 256 * MB,
         pool_max_bytes: 32 * MB,
     }),
     prefetch: Object.freeze({

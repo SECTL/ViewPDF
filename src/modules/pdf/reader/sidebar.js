@@ -1219,6 +1219,27 @@ const sidebar_methods = {
         this._observed_thumbs?.delete(el);
     },
 
+    /**
+     * 有限次延迟重试（1.2s × 3）：取消降级与内存类失败（retryable=true）共用，
+     * 避免快速滚动或账本孤儿回收窗口内留下永久空白缩略图。
+     * @returns {boolean} 是否已安排重试（false = 重试额度用尽，调用方自行收尾）
+     */
+    _sidebar_thumb_limited_retry(page_index, img, page) {
+        page._thumb_retry = (page._thumb_retry || 0) + 1;
+        if (page._thumb_retry > 3) return false;
+        const gen = this._sidebar_thumb_gen;
+        setTimeout(() => {
+            if (gen !== this._sidebar_thumb_gen) return; // 关/换/旋转后不再重试
+            if (!this._sidebar_thumbnail_cache.has(page_index) &&
+                this.page_manager.pages_list[page_index] === page &&
+                img.isConnected) {
+                // 重试同样入队：直接调会让取消重试与 observer 新条目叠加并发
+                this._sidebar_thumb_enqueue(page_index, img);
+            }
+        }, 1200);
+        return true;
+    },
+
     async _load_page_sidebar_thumbnail(page_index, img) {
         const page = this.page_manager.pages_list[page_index];
         if (!page || !img) return;
@@ -1260,24 +1281,25 @@ const sidebar_methods = {
                 }
                 // 快速滚动时缩略图渲染被取消属预期，静默处理
                 if (error?.name !== 'RenderingCancelledException') {
-                    console.error(`渲染 PDF 缩略图 ${page_index + 1} 失败:`, error);
+                    // 2027-01 真机事故（temp-count）：主线程宿主临时画布账本满员后
+                    // 的结构化拒绝（kind=temp-count/temp-byte/memory，retryable=true）
+                    // 旧实现只打日志不重试——账本孤儿回收窗口内（≤5s）成批缩略图
+                    // 永久空白。可重试错误复用取消路径的有限次延迟重试，
+                    // 等孤儿回收/字节闸回落后再试。
+                    if (error?.retryable === true) {
+                        if (this._sidebar_thumb_limited_retry(page_index, img, page)) {
+                            return; // finally 会清 loading 标志，重试自行重置
+                        }
+                        console.error(`渲染 PDF 缩略图 ${page_index + 1} 失败（重试 3 次后放弃）:`, error);
+                    } else {
+                        console.error(`渲染 PDF 缩略图 ${page_index + 1} 失败:`, error);
+                    }
                 } else {
                     // 渲染线程预渲染队列拥挤时缩略图请求可能被降级丢弃
                     // （is_prerender 队列超限丢最旧）：有限次延迟重试，
                     // 避免快速滚侧边栏后留下永久空白缩略图
-                    page._thumb_retry = (page._thumb_retry || 0) + 1;
-                    if (page._thumb_retry <= 3) {
-                        const gen = this._sidebar_thumb_gen;
-                        setTimeout(() => {
-                            if (gen !== this._sidebar_thumb_gen) return; // 关/换/旋转后不再重试
-                            if (!this._sidebar_thumbnail_cache.has(page_index) &&
-                                this.page_manager.pages_list[page_index] === page &&
-                                img.isConnected) {
-                                // 重试同样入队：直接调会让取消重试与 observer 新条目叠加并发
-                                this._sidebar_thumb_enqueue(page_index, img);
-                            }
-                        }, 1200);
-                        return; // finally 会清 loading 标志，重试自行重置
+                    if (!this._sidebar_thumb_limited_retry(page_index, img, page)) {
+                        // 重试额度用尽：静默放弃（与取消语义一致）
                     }
                 }
                 // 失败时移除加载态，避免无限 shimmer 动画常驻消耗 GPU

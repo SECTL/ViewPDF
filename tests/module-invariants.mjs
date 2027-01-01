@@ -277,6 +277,8 @@ console.log('\n--- pdf：加载器 / 页面管理 / 维护线程协议 ---');
   const dl = await imp('modules/pdf/document_loader.js');
   eq('init_pdfjs 成功', dl.init_pdfjs(), true);
   eq('workerSrc 指向本地 worker', globalThis.window.pdfjsLib.GlobalWorkerOptions.workerSrc, 'modules/pdf/pdf.worker.min.mjs');
+  eq('rendererSrc 指向本地 renderer worker（pdf.js 6.5 WorkerRenderTask，多图页光栅化移出主线程）',
+      globalThis.window.pdfjsLib.GlobalWorkerOptions.rendererSrc, 'modules/pdf/pdf.renderer.min.mjs');
   eq('verbosity 设为 ERRORS', globalThis.window.pdfjsLib.verbosity, 1);
   ok('资源基址以 / 结尾', dl.get_pdfjs_assets_base().endsWith('/'));
 

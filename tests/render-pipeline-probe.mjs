@@ -1469,8 +1469,13 @@ function audit_worker(world, label) {
     eq('12.12 账本无残留', W.memory.temp_bytes, 0);
 }
 {
-    // 12d. 条数上限：大量小画布不能靠「字节还很少」无限堆
+    // 12d. 条数上限：大量小画布不能靠「字节还很少」无限堆。
+    //      2027-01 worker 兜底预算上调为 1152MiB（与 RENDER_LANE_GLOBAL_BUDGET 恒等），
+    //      场景显式钉回 1GiB 保持 64 × 16MiB 的干净数学；新默认值单独断言。
     const W = load_worker_memory();
+    eq('12.16a 默认兜底预算 = 1152MiB（= RENDER_LANE_GLOBAL_BUDGET.canvas_bytes）',
+        W.memory.cap_bytes, 1152 * 1024 * 1024);
+    W.memory.configure_budget({ canvas_bytes: 1024 * 1024 * 1024 });
     const live = [];
     let failed = null, peak = 0;
     for (let i = 0; i < 200; i++) {
@@ -1480,13 +1485,17 @@ function audit_worker(world, label) {
     ok('12.13 大量临时画布最终被拒绝，而不是无限分配', !!failed);
     eq('12.14 拒绝是结构化可重试 memory 错误', [failed?.code, failed?.retryable].join('/'), 'worker-memory/true');
     ok('12.15 任意时刻账本都不超上限', peak <= W.memory.cap_bytes, peak + ' > ' + W.memory.cap_bytes);
-    eq('12.16 条数上限先兜住（32 × 16MiB 远小于字节上限）', live.length, 32);
+    // 12.16 数量闸金丝雀化（2027-01-01 p22 worker-render 超时守卫）：条数上限
+    // 不再拒绝（单渲染可嵌套多级透明组，实测一页同时持有 6 块全页级组画布，
+    // 2 名额静态闸必然误杀），实际上限移交字节闸执法（1GiB / 16MiB = 64 块）。
+    eq('12.16 上限移交字节闸：64 × 16MiB = 恰好 1GiB', live.length, 64);
     for (const c of live) W.factory.destroy(c);
     eq('12.17 全部销毁后账本归零', W.memory.total_bytes(), 0);
 }
 {
-    // 12e. 字节上限 + 压力先丢池
+    // 12e. 字节上限 + 压力先丢池（钉回 1GiB：256MiB × 4 恰好占满的数学）
     const W = load_worker_memory();
+    W.memory.configure_budget({ canvas_bytes: 1024 * 1024 * 1024 });
     const live = [];
     let failed = null, peak = 0;
     for (let i = 0; i < 10; i++) {
@@ -1558,6 +1567,7 @@ function audit_worker(world, label) {
     // 12i. 临时画布占满 → 整页请求按 memory 拒绝；释放后下一条请求照常成功
     //      （拒绝路径不得留下永久楔子）
     const world = make_worker_world();
+    world.memory.configure_budget({ canvas_bytes: 1024 * 1024 * 1024 });  // 钉回 1GiB（默认已上调 1152MiB）
     const live = [];
     for (let i = 0; i < 4; i++) live.push(world.factory.create(8192, 8192));   // 4 × 256MiB = 1GiB
     workerCanvasAllocs = 0;

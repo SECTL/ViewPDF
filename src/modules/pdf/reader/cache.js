@@ -4,7 +4,7 @@
  * 从 document_reader.js 拆分（纯搬家，行为不变）。方法通过 install_cache()
  * 安装到 DocumentReaderManager.prototype 上，this 语义与拆分前一致。
  */
-import { PDF_CANVAS_MAIN_MAX_COUNT } from './constants.js';
+import { PDF_CANVAS_MAIN_MAX_COUNT, PDF_CANVAS_MAIN_MAX_COUNT_BURST } from './constants.js';
 
 /**
  * L2 可编码源位图的原始字节上限（宽 × 高 × 4）。
@@ -135,7 +135,34 @@ const cache_methods = {
 
     _dr_pdf_canvas_max() {
         const v = Number(this._pdf_canvas_main_max);
-        return (Number.isFinite(v) && v > 0) ? v : PDF_CANVAS_MAIN_MAX_COUNT;
+        const base = (Number.isFinite(v) && v > 0) ? v : PDF_CANVAS_MAIN_MAX_COUNT;
+        const live = this._dr_pdf_canvas_live_count();
+        if (live < base) return base;
+        // 弹性上限（2027-01-01 用户口径）：常态名额已满、且仍有**未满足的渲染
+        // 需求**（宿主排队/在途，或侧边栏缩略图等待）时，主线程分区暂时扩到
+        // burst（全局 32 = 主线程 28 + worker 4）；需求消失后本方法回到 base，
+        // 既有回收（make_room / 页画布回收）自然收敛回常态 20。
+        // burst 字段误配（有限但 ≤ base）= 弹性关闭（不是回退全局默认 26）；
+        // 达到 burst 顶后仍返回 burst（can_create=false，但 make_room 的腾位
+        // 目标是 burst-1，不会把池过度回收穿）。
+        const burst = Number(this._pdf_canvas_main_max_burst);
+        const demand = this._dr_pdf_canvas_render_demand();
+        if (Number.isFinite(burst) && burst > base) {
+            if (live >= burst) return demand ? burst : base;
+            if (demand) return burst;
+        } else if (Number.isFinite(burst)) {
+            return base;    // 误配：弹性关闭
+        }
+        if (demand) return Math.max(base, PDF_CANVAS_MAIN_MAX_COUNT_BURST);
+        return base;
+    },
+
+    /** 是否存在未满足的渲染需求（弹性上限的判据）：宿主有排队/在途渲染，
+     * 或侧边栏缩略图队列非空。两者都是「特别需要渲染」的直接信号。 */
+    _dr_pdf_canvas_render_demand() {
+        const host = this._render_host?._display || this._render_host;
+        if (typeof host?.has_demand === 'function' && host.has_demand()) return true;
+        return (this._sidebar_thumb_queue?.length || 0) > 0;
     },
 
     /** 还能再新建一块主线程 PDF 画布吗（不创建、不记账，只判定）。 */

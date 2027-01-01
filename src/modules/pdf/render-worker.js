@@ -39,13 +39,17 @@ const WORKER_CANVAS_MAX_PIXELS = 268435456;
 //    画布池已 ≈ 700 MiB，余下约 300 MiB 留给 pdf.js 的透明组/蒙版。
 //  - 主线程一侧的常驻预算同量级：canvas_budget 192 MiB + 显示画布池 48 MiB +
 //    L1 96 MiB + L2 48 MiB ≈ 384 MiB。渲染线程是加速层，不是第二个无界缓存。
-const WORKER_CANVAS_BUDGET_BYTES = 1024 * 1024 * 1024;
+// 单 worker 未配置时的兜底预算 = 全局口径（RENDER_LANE_GLOBAL_BUDGET.canvas_bytes，
+// 2027-01-01 上调到 1152MB 与之保持恒等；生产恒按车道分摊值收紧，此值只是缺省）。
+const WORKER_CANVAS_BUDGET_BYTES = 1152 * 1024 * 1024;
 // pdf.js 同时持有的临时画布条数上限：字节账本管不住大量 1×1 小画布
 // （每块还有对象与 2D context 的固定开销），条数必须单独封顶。
 // 全局 20 画布口径（reader/constants.js）给预取 worker 静态分区 4：
 // 整页画布池 1 + 在途整页 1（预取车道 _max_inflight=1）+ 临时画布 2。
 // 车道预算（display 32 / prefetch 8）只能把这里进一步收紧，不能放大。
 const WORKER_TEMP_CANVAS_MAX = 2;
+// 字节闸满时的小额软放行阈值（与主线程 SOFT_TEMP_ADMIT_BYTES 同语义）。
+const WORKER_SOFT_TEMP_ADMIT_BYTES = 4 * 1024 * 1024;
 // 孤儿临时画布的最小存活时长（与主线程宿主 render-main-host.js 同口径）：
 // 取消渲染掐断 pdf.js 算子流后，已 create 未 destroy 的记录成为永久孤儿；
 // 活任务的画布毫秒级即用即毁，reset 复用会刷新 born_at，超过该时长未动的
@@ -153,6 +157,8 @@ function _create_worker_memory() {
         rejected: 0,
         // 孤儿临时画布累计回收条数（诊断/取证用，不参与预算判定）
         temp_reclaims: 0,
+        // 数量闸金丝雀化后的超限准入累计（诊断/取证用，不参与预算判定）
+        temp_soft_overadmits: 0,
         _parsed_caches: null,
         get temp_count() { return this.temp_records.size; },
 
@@ -344,16 +350,34 @@ function _create_worker_memory() {
             this.check_size(width, height);
             const bytes = (Number(width) | 0) * (Number(height) | 0) * 4;
             if (this.temp_records.size >= this.temp_max) {
-                // 名额满：先回收取消渲染泄漏的孤儿（见 WORKER_TEMP_ORPHAN_MIN_AGE_MS），
-                // 回收后仍满才拒绝——否则快滑合流/抢占取消攒下的孤儿会让预渲染
-                // 车道永久拒掉一切含图页面（与主线程宿主同一根因、同一修法）。
+                // 名额满：先回收取消渲染泄漏的孤儿（见 WORKER_TEMP_ORPHAN_MIN_AGE_MS）。
                 this.reclaim_temp_orphans();
             }
-            if (this.temp_records.size >= this.temp_max) {
+            const count_full = this.temp_records.size >= this.temp_max;
+            if (count_full && !(this.cap_bytes > 0)) {
+                // 无字节预算兜底的旧调用方：保持结构化拒绝。
                 this.rejected++;
                 throw _worker_memory_error('temp-count', bytes, this.total_bytes(), this.cap_bytes);
             }
-            this.reserve('temp', bytes);
+            // 数量闸金丝雀化（2027-01-01 真机 p22 worker-render 超时回退的根因）：
+            // 有字节预算（cap_bytes）兜底时，2 名额的静态闸对「单渲染嵌套多级
+            // 透明组」必然误杀——探针实测一页可同时持有 6 块全页级组画布。
+            // 满员只回收 + 计量，任何尺寸放行；字节压力由 reserve 执法。
+            if (count_full) this.temp_soft_overadmits++;
+            try {
+                this.reserve('temp', bytes);
+            } catch (err) {
+                // 小额软放行（与主线程 SOFT_TEMP_ADMIT_BYTES 同语义）：worker
+                // 车道的 temp 申请几乎都 ≤4MB（缩略图/预渲染小页），cap 满时
+                // 拒绝会掐断 pdf.js 同步算子流、级联泄漏同伴画布；1.2s×3 有界
+                // 重试 + 5s 孤儿回收双重兜底。大额申请保持拒绝（真内存压力）。
+                if (!(this.cap_bytes > 0) || bytes > WORKER_SOFT_TEMP_ADMIT_BYTES) {
+                    throw err;
+                }
+                this.temp_bytes += bytes;
+                this.temp_soft_overadmits++;
+                this._note_peak();
+            }
             const record = { canvas: null, bytes, born_at: performance.now() };
             this.temp_records.add(record);
             return record;

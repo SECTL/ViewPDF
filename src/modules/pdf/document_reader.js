@@ -11,7 +11,7 @@
 import { DocumentReaderPageManager } from './document_reader_page.js';
 import { create_hybrid_pipeline } from './hybrid/pipeline.js';
 import { history_init_manager, history_handle_state_change, history_state } from '../history.js';
-import { PDF_RASTER_MAX_DEV_W_DEFAULT, PDF_RASTER_ZOOM_HEADROOM, DOM_VIRTUALIZE_MIN_PAGES, PREMOUNT_NEAR_PAGES, PDF_CANVAS_MAIN_MAX_COUNT, PDF_RENDER_MAIN_FALLBACK_MAX_INFLIGHT } from './reader/constants.js';
+import { PDF_RASTER_MAX_DEV_W_DEFAULT, PDF_RASTER_ZOOM_HEADROOM, DOM_VIRTUALIZE_MIN_PAGES, PREMOUNT_NEAR_PAGES, PDF_CANVAS_MAIN_MAX_COUNT, PDF_CANVAS_MAIN_MAX_COUNT_BURST, PDF_RENDER_MAIN_FALLBACK_MAX_INFLIGHT } from './reader/constants.js';
 import { install_annotations } from './reader/annotations.js';
 import { install_pages_dom } from './reader/pages-dom.js';
 import { install_pages_render } from './reader/pages-render.js';
@@ -415,6 +415,9 @@ class DocumentReaderManager {
         // cache.js 的 _dr_pdf_canvas_* 守卫在每次新建前按它记账；满额先归还池，
         // 仍满才拒绝/降级（侧边栏占位退化为 div，L2 跳过编码）。
         this._pdf_canvas_main_max = PDF_CANVAS_MAIN_MAX_COUNT;
+        // 弹性上限（2027-01-01 用户口径）：常态名额满且仍有未满足渲染需求时，
+        // 主线程分区暂时扩到 28（全局 32）；空闲由既有回收收敛回常态。
+        this._pdf_canvas_main_max_burst = PDF_CANVAS_MAIN_MAX_COUNT_BURST;
         // 放大清晰度余量：上限 = 基准 × min(1+(scale-1), 余量)。默认 2。
         // 运行时可调（__zoomHeadroom / __setZoomHeadroom）——余量越大放大越锐，
         // 但 2x 以上时单页纹理向 300MB 级别飞涨，GPU 侧扛不住。

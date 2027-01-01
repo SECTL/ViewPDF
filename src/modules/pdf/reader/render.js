@@ -924,6 +924,17 @@ const render_methods = {
                             const est_h = est_w > 0
                                 ? Math.ceil(est_w / (this._get_page_aspect(page_data) || 0.70710678))
                                 : 0;
+                            // 渐进帧门控：只给「用户正看着的空白页首次渲染」开。
+                            // 已有内容的升清/占位页保留原画面，不闪中间态；
+                            // 手势/落笔/非活动页/预渲染/缩略图一律不开（避免
+                            // 中间帧纹理上传挤进手势帧或拖慢缩略图队列）。
+                            // 实测 p1 封面页首帧 2845ms → 568ms，全程 LoAF/
+                            // 帧饿仍为 0（单次显示画布 blit max 16.9ms）。
+                            const can_partial = !is_prerender && !is_placeholder &&
+                                page_index === this.active_page_index && page_data.is_visible &&
+                                !page_data._dr_canvas_painted && !page_data._dr_bmp_active &&
+                                !this._dr_renders_paused() &&
+                                !this._dr_annotation_drawing_active() && !this.is_drawing;
                             page_data._dr_render_stage = 'worker-render';
                             let res;
                             try {
@@ -933,7 +944,15 @@ const render_methods = {
                                     page_data.page_num, css_w, attempt_dpr, is_prerender && !is_placeholder,
                                     this._page_rotation,
                                     // 渲染代次：旧请求晚到时不得取消更新的请求（白屏根因之一）。
-                                    { est_bytes: est_w * est_h * 4, render_seq: my_seq }),
+                                    {
+                                        est_bytes: est_w * est_h * 4, render_seq: my_seq,
+                                        ...(can_partial ? {
+                                            partial_frames: true,
+                                            on_partial_frame: (src, w, h) =>
+                                                this._dr_paint_partial_frame(
+                                                    page_index, page_data, src, w, h, my_seq),
+                                        } : {}),
+                                    }),
                                     this._render_wait_max_ms || 20000, 'worker-render');
                             } catch (err) {
                                 if (err?.name === 'RenderingCancelledException') throw err;
@@ -1446,6 +1465,30 @@ const render_methods = {
         if (!c) return;
         if (c.width || c.height) { c.width = 0; c.height = 0; }
         if (c.style.display !== 'none') c.style.display = 'none';
+    },
+
+    /**
+     * worker 渐进帧直绘：只把中间帧像素提前画到已预尺寸化的显示 2D 画布。
+     * 刻意绕开 _pdf_commit_render_result 状态机——不写缓存、不改升级计数、
+     * 不占 48ms 全局提交节流槽、不改 _dr_canvas_painted / pdf_render_css_width；
+     * 最终帧仍走完整提交，接管全部守卫参数与位图所有权。
+     * @param {OffscreenCanvas|HTMLCanvasElement} src - 主宿主离屏画布（已含新帧）
+     */
+    _dr_paint_partial_frame(page_index, page_data, src, src_w, src_h, my_seq) {
+        if (!page_data || page_data.pdf_render_seq !== my_seq) return;
+        if ((page_data._dr_render_epoch || 0) !== (this._dr_gpu_epoch || 0)) return;
+        if (!page_data.is_visible || page_data._dr_canvas_painted || page_data._dr_bmp_active) return;
+        if (this._dr_renders_paused() || this._dr_annotation_drawing_active() || this.is_drawing) return;
+        const cv = page_data.pdf_canvas;
+        if (!cv || !(src_w > 0) || !(src_h > 0) || cv.width !== src_w || cv.height !== src_h) return;
+        try {
+            const ctx = cv.getContext('2d', { alpha: false });
+            if (!ctx || ctx.isContextLost?.()) return;
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.drawImage(src, 0, 0);
+            // 代次标记：与 2D 提交路径同源，供成图判定识别掉线前旧内容
+            page_data._dr_display_epoch = this._dr_gpu_epoch || 0;
+        } catch (_) {}
     },
 
     /**
