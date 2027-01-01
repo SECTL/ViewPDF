@@ -875,7 +875,7 @@ struct WindowState {
     #[serde(default)] y: i32,
 }
 
-/// 最新窗口几何先记在内存里，关闭时才写盘（拖动/缩放窗口不产生磁盘 I/O）
+/// 最新窗口几何先记在内存里，resize/move 后 30s 或关闭时才写盘（拖动期间不产生磁盘 I/O）
 static PENDING_WINDOW_STATE: std::sync::Mutex<Option<WindowState>> =
     std::sync::Mutex::new(None);
 
@@ -923,15 +923,67 @@ const WINDOW_STATE_CAPTURE_MIN_INTERVAL_MS: u64 = 200;
 static LAST_WINDOW_STATE_CAPTURE_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// 节流版的 window_state_capture：拖动期间最多每 200ms 采集一次。
-fn window_state_capture_throttled(path: &std::path::Path, window: &tauri::WebviewWindow) {
-    use std::sync::atomic::Ordering;
-    let now_ms = std::time::SystemTime::now()
+fn window_state_now_ms() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+/// 进入全屏前的普通窗口几何（进程内内存，不落盘）。
+/// Windows 退出全屏默认回落到窗口创建时的默认矩形，既不是用户全屏前的尺寸/位置，
+/// 也不是 window-state.json 里的值；必须在全屏状态翻转时主动回放全屏前几何。
+static PRE_FULLSCREEN_GEOMETRY: std::sync::Mutex<Option<(u32, u32, i32, i32)>> =
+    std::sync::Mutex::new(None);
+
+/// 全屏状态翻转处理：
+/// - 进入全屏：冻结 PENDING/磁盘里最新的普通几何，并标记 fullscreen=true；
+/// - 退出全屏：显式 set_size/set_position 回放冻结的几何，并标记 fullscreen=false，
+///   避免紧随其后的 Resized 事件用 Windows 恢复中间态覆盖普通几何。
+/// 系统途径（F11 / Alt+Enter）退出全屏同样走 Resized 事件，因此一并覆盖。
+fn window_state_sync_fullscreen(
+    path: &std::path::Path,
+    window: &tauri::WebviewWindow,
+    is_fullscreen_now: bool,
+) {
+    use std::sync::atomic::Ordering;
+    let prev = window_state_latest(path);
+    let mut pre = PRE_FULLSCREEN_GEOMETRY.lock().unwrap_or_else(|e| e.into_inner());
+    let state = if is_fullscreen_now && !prev.fullscreen {
+        *pre = Some((prev.width, prev.height, prev.x, prev.y));
+        WindowState { fullscreen: true, ..prev }
+    } else if !is_fullscreen_now && prev.fullscreen {
+        let (w, h, x, y) = pre.take().unwrap_or((prev.width, prev.height, prev.x, prev.y));
+        if w >= 800 && h >= 600 {
+            let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize { width: w, height: h }));
+            if x.abs() < 100_000 && y.abs() < 100_000 {
+                let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition { x, y }));
+            }
+        }
+        WindowState { maximized: false, fullscreen: false, width: w, height: h, x, y }
+    } else {
+        return;
+    };
+    *PENDING_WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
+    // 回放几何本身会再触发 Resized：压住 200ms，避免中间态覆盖刚写好的 PENDING
+    LAST_WINDOW_STATE_CAPTURE_MS.store(window_state_now_ms(), Ordering::Relaxed);
+}
+
+/// 节流版的 window_state_capture：拖动期间最多每 200ms 采集一次；
+/// 全屏状态翻转不节流，保证冻结/回放恰好发生在切换帧。
+fn window_state_capture_throttled(path: &std::path::Path, window: &tauri::WebviewWindow) {
+    use std::sync::atomic::Ordering;
+    let now_ms = window_state_now_ms();
+    let fullscreen_now = window.is_fullscreen().unwrap_or(false);
+    if fullscreen_now != window_state_latest(path).fullscreen {
+        window_state_sync_fullscreen(path, window, fullscreen_now);
+        window_state_mark_change();
+        return;
+    }
     let last = LAST_WINDOW_STATE_CAPTURE_MS.load(Ordering::Relaxed);
     if now_ms.saturating_sub(last) < WINDOW_STATE_CAPTURE_MIN_INTERVAL_MS {
+        // 被节流跳过也要重置 30s 计时：最后一次几何变化的时间才是延迟落盘基准
+        window_state_mark_change();
         return;
     }
     // 两个窗口事件可能并发进来：CAS 失败说明别人刚采集过，直接放弃这次
@@ -942,6 +994,38 @@ fn window_state_capture_throttled(path: &std::path::Path, window: &tauri::Webvie
         return;
     }
     window_state_capture(path, window);
+    window_state_mark_change();
+}
+
+/// resize/move 后延迟落盘：最后一次几何变化满 30s 写盘；
+/// 若 30s 内关闭窗口，关闭时的无节流采集 + window_state_flush 兜底。
+const WINDOW_STATE_SAVE_DELAY_MS: u64 = 30_000;
+static LAST_WINDOW_STATE_CHANGE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn window_state_mark_change() {
+    use std::sync::atomic::Ordering;
+    LAST_WINDOW_STATE_CHANGE_MS.store(window_state_now_ms(), Ordering::Relaxed);
+}
+
+fn window_state_spawn_delayed_flush(app: tauri::AppHandle, path: std::path::PathBuf) {
+    use std::sync::atomic::Ordering;
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let last = LAST_WINDOW_STATE_CHANGE_MS.load(Ordering::Relaxed);
+        if last == 0 || window_state_now_ms().saturating_sub(last) < WINDOW_STATE_SAVE_DELAY_MS {
+            continue;
+        }
+        // 关窗时可能已落盘并取空 PENDING：此处只在仍有未落盘变更时写，避免重复 I/O。
+        // 落盘前做一次无节流最终采集，补回 200ms 节流窗口内漏掉的末尾几何。
+        if PENDING_WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            if let Some(w) = app.get_webview_window("main") {
+                window_state_capture(&path, &w);
+            }
+            window_state_flush(&path);
+        }
+        LAST_WINDOW_STATE_CHANGE_MS.store(0, Ordering::Relaxed);
+    });
 }
 
 /// 关闭时把内存里的最新状态落盘。
@@ -5752,6 +5836,8 @@ pub fn app_init_run() {
             };
             let config_path = config_dir.join("config.json");
             let window_state_path = config_dir.join("window-state.json");
+            // resize/move 后 30s 延迟落盘（30s 内关闭则由关闭分支兜底）
+            window_state_spawn_delayed_flush(app.handle().clone(), window_state_path.clone());
             
             let is_first_run = !config_path.exists();
             
@@ -5834,7 +5920,7 @@ pub fn app_init_run() {
         })
         // 主窗口关闭拦截：先让前端保存批注/阅读位置，保存完成由 app_confirm_close 放行
         .on_window_event(|window, event| {
-            // 窗口几何：移动/缩放只更新内存，关闭时才写盘（见 PENDING_WINDOW_STATE）。
+            // 窗口几何：移动/缩放只更新内存，最后变更满 30s 或关闭时才写盘（见 PENDING_WINDOW_STATE）。
             // 普通状态下就记下位置，是因为一旦最大化 outer_* 就变成最大化矩形，
             // 之后再读已经拿不到用户原来的位置了。
             if window.label() == "main" {
@@ -5856,6 +5942,8 @@ pub fn app_init_run() {
                                 window_state_capture(&path, &w);
                             }
                             window_state_flush(&path);
+                            // 关闭已落盘：取消 30s 延迟落盘线程的待写计时
+                            LAST_WINDOW_STATE_CHANGE_MS.store(0, std::sync::atomic::Ordering::Relaxed);
                         }
                         log_flush_before_exit();
                     }

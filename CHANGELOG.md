@@ -115,3 +115,8 @@
 - 守卫：新增 `tests/renderer-partial-frames.mjs`（24 项：透传/worker-only/异常隔离/阅读器全部守卫）；回归 temp-ledger 56/56、elastic-cap 12/12、budget 39/39、module-invariants 168/168、pipeline-probe 562 PASS（仅剩 HEAD 存量 5.35）。
 - 完整验收探针：`probes/scripts/image-page-loaf.mjs [pdf] suite` 一键跑 baseline / worker / worker+partial / worker+partial+paint 四组 A/B，自动输出 20 项 PASS/FAIL 断言与 `dev-tools/tmp/image-page-loaf-report.json` 结构化报告；支持 `scale=N` / `hwa` 单项量化。实测 20/20 PASS：主线程 drawImage 2971.3ms → 0.4ms、LoAF 11→0、帧饿 12→0、首帧 567–723ms、中间帧 blit 39 次 max 14.5ms。
 - 边际收益量化（不改生产参数）：scale 2.7→2.0→1.5 使 p1 整页 wall 3778→2708→2009ms，但牺牲 45%/69% 像素清晰度且首帧反而 606→762→903ms；`enableHWA` 3351ms 落在 ±20% 噪声内且增显存风险；缩略图并发节流、多 renderer worker 池均为负收益。主线程已榨干，剩余成本是 worker 软件光栅化像素量，无免费午餐。
+
+### 窗口几何保存（2027-01-01）
+- **退出全屏回放全屏前几何**：Windows 退出全屏默认回落到窗口创建时的默认矩形，既不是用户全屏前的尺寸/位置，也不是 `window-state.json` 里的存储值。现由 Rust 侧 `window_state_sync_fullscreen` 在全屏状态翻转时冻结 `PRE_FULLSCREEN_GEOMETRY`（内存中的最新普通几何），退出时显式 `set_size`/`set_position` 回放并压节流防中间态覆盖；全屏翻转不经过 200ms 节流，快速切换与系统途径（F11/Alt+Enter）退出同样生效。
+- **resize/move 后 30s 延迟落盘**：每次几何变化重置 30s 计时（含被 200ms 节流跳过的事件），满 30s 由后台线程做一次无节流最终采集后写盘，补回节流窗口内漏掉的末尾几何；30s 内关闭窗口则由 `CloseRequested`/`Destroyed` 分支的无节流采集 + `window_state_flush` 兜底并清零待写计时。拖动期间仍不产生磁盘 I/O。
+- 守卫：`tests/window-state.mjs` 扩至 34/34；`cargo check --offline` 通过；`tests/fullscreen-button.mjs` 176/176 回归通过。

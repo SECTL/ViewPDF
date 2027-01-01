@@ -25,7 +25,7 @@ console.log('--- 状态结构 ---');
 ok('状态文件独立于 config.json',
   /window-state\.json/.test(rust) && /window_state_load/.test(rust) && /window_state_flush/.test(rust));
 const captureBody = /fn window_state_capture\([^)]*\) \{([\s\S]*?)\n\}/.exec(rust)?.[1] || '';
-ok('移动/缩放只写内存，关闭才落盘',
+ok('移动/缩放只写内存（延迟或关闭才落盘）',
   /PENDING_WINDOW_STATE/.test(rust) && captureBody.length > 0 && !/std::fs::write/.test(captureBody));
 ok('Moved/Resized 事件更新内存',
   /tauri::WindowEvent::Moved\(_\)\s*\|\s*tauri::WindowEvent::Resized\(_\)/.test(rust));
@@ -45,6 +45,36 @@ ok('关闭请求或窗口销毁时保存',
 ok('只记录主窗口', /window\.label\(\)\s*==\s*"main"/.test(rust));
 ok('保存实际最大化状态', /is_maximized\(\)\.unwrap_or\(false\)/.test(rust));
 ok('保存实际全屏状态', /is_fullscreen\(\)\.unwrap_or\(false\)/.test(rust));
+
+console.log('--- 退出全屏：回放全屏前几何，而不是存储值/默认矩形 ---');
+ok('进入全屏时冻结普通几何',
+  /PRE_FULLSCREEN_GEOMETRY/.test(rust) &&
+  /\*pre\s*=\s*Some\(\(prev\.width,\s*prev\.height,\s*prev\.x,\s*prev\.y\)\)/.test(rust));
+ok('退出全屏显式回放尺寸',
+  /!is_fullscreen_now\s*&&\s*prev\.fullscreen[\s\S]{0,600}?window\.set_size/.test(rust));
+ok('退出全屏显式回放位置',
+  /!is_fullscreen_now\s*&&\s*prev\.fullscreen[\s\S]{0,600}?window\.set_position/.test(rust));
+ok('全屏状态翻转不节流（快速切全屏也能捕获）',
+  /fullscreen_now\s*!=\s*window_state_latest\(path\)\.fullscreen/.test(rust) &&
+  /window_state_sync_fullscreen/.test(rust));
+ok('回放后压节流，防中间态覆盖 PENDING',
+  /LAST_WINDOW_STATE_CAPTURE_MS\.store\(window_state_now_ms\(\)/.test(rust));
+
+console.log('--- 延迟 30s 落盘（30s 内关闭则关闭时落盘） ---');
+ok('延迟落盘阈值 30s',
+  /WINDOW_STATE_SAVE_DELAY_MS:\s*u64\s*=\s*30_000/.test(rust));
+ok('每次几何变化重置计时',
+  /LAST_WINDOW_STATE_CHANGE_MS\.store\(window_state_now_ms\(\)/.test(rust));
+ok('后台线程轮询并落盘',
+  /window_state_spawn_delayed_flush/.test(rust) &&
+  /std::thread::sleep\(std::time::Duration::from_secs\(1\)\)/.test(rust) &&
+  /window_state_flush\(&path\)/.test(rust));
+ok('落盘前无节流最终采集（补回 200ms 节流窗口内末尾几何）',
+  /window_state_flush\(&path\)/.test(rust) &&
+  /if let Some\(w\) = app\.get_webview_window\("main"\)[\s\S]{0,120}?window_state_capture\(&path, &w\)/.test(rust));
+ok('关闭时写盘并取消待写计时',
+  /CloseRequested\s*\{\s*\.\.\s*\}\s*\|\s*tauri::WindowEvent::Destroyed/.test(rust) &&
+  /LAST_WINDOW_STATE_CHANGE_MS\.store\(0/.test(rust));
 
 console.log('--- 启动时回放 ---');
 ok('非首次运行分支里回放',
