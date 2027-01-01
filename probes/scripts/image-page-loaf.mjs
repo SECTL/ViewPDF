@@ -16,7 +16,14 @@
  * 页面选择：用 getOperatorList 数每页 paintImageXObject/paintImageMask 次数，
  * 取多图页（复刻「单面多个图片」场景）与单大图页对照。
  *
- * 用法：node probes/scripts/image-page-loaf.mjs [pdfPath]
+ * 用法：
+ *   完整验收矩阵（4 组 A/B + 自动 PASS/FAIL 断言 + JSON 报告）：
+ *     node probes/scripts/image-page-loaf.mjs [pdfPath] suite
+ *   单模式（兼容旧用法，输出明细）：
+ *     node probes/scripts/image-page-loaf.mjs [pdfPath] "worker partial paint"
+ *   单模式可选参数：worker / partial / paint / hwa / scale=N / thumbs=N
+ *   报告输出：dev-tools/tmp/image-page-loaf-report.json（suite）或
+ *             dev-tools/tmp/image-page-loaf-result.json（单模式）
  */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -86,7 +93,7 @@ const page_html = `<!doctype html><html><head><meta charset="utf-8"><title>image
 const probe_js = String.raw`
 import * as pdfjs from '/pdf/pdf.min.mjs';
 pdfjs.GlobalWorkerOptions.workerSrc = '/pdf/pdf.worker.min.mjs';
-const out = { phases: {}, errors: [], loaf: [], raf_gaps: [], draw: {} };
+const out = { phases: {}, errors: [], loaf: [], raf_gaps: [], draw: {}, render_start_at: 0 };
 const qp = new URLSearchParams(location.search);
 out.worker_mode = qp.get('worker') === '1';
 out.partial_mode = qp.get('partial') === '1';
@@ -302,6 +309,7 @@ const probe_promise = (async () => {
 
         // Phase B：多图页单渲染（display 口径：800css × dpr2 ≈ scale 2.7）
         mark('scan');
+        out.render_start_at = t();
         const single_results = [];
         for (const p of multi_pages.concat(single_pages)) {
             const before = mark_snapshot();
@@ -372,9 +380,7 @@ function mark_snapshot() {
 window.__probe_promise = probe_promise;
 `;
 
-/* ================= Edge CDP 驱动 ================= */
-const edge_profile = path.join(TMP, 'edge-loaf-' + Date.now());
-fs.mkdirSync(edge_profile, { recursive: true });
+/* ================= Edge CDP 驱动（可重复调用，供完整矩阵验收） ================= */
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const port = server.address().port;
 server_listener_patch: {
@@ -391,28 +397,6 @@ server_listener_patch: {
     });
 }
 
-const edge = spawn(EDGE, [
-    '--headless=new', '--disable-gpu', '--no-sandbox',
-    '--remote-debugging-port=0', `--user-data-dir=${edge_profile}`,
-    '--no-first-run', '--no-default-browser-check', '--disable-extensions',
-    '--disable-background-networking', '--mute-audio', '--window-size=1400,900',
-    `http://127.0.0.1:${port}/${(() => {
-        const a = (process.argv[3] || '').split(/\s+/).filter(Boolean);
-        const qs = new URLSearchParams();
-        if (a.includes('worker')) qs.set('worker', '1');
-        if (a.includes('partial')) qs.set('partial', '1');
-        if (a.includes('paint')) qs.set('paint', '1');
-        if (a.includes('hwa')) qs.set('hwa', '1');
-        const sc = a.find((x) => x.startsWith('scale='));
-        if (sc) qs.set('scale', sc.slice('scale='.length));
-        const th = a.find((x) => x.startsWith('thumbs='));
-        if (th) qs.set('thumbs', th.slice('thumbs='.length));
-        const s = qs.toString();
-        return s ? '?' + s : '';
-    })()}`,
-], { stdio: ['ignore', 'ignore', 'pipe'] });
-let edge_stderr = '';
-edge.stderr.on('data', (d) => { if (edge_stderr.length < 20000) edge_stderr += d.toString(); });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function wait_file(f, timeout) {
@@ -432,75 +416,201 @@ async function wait_json(url, timeout) {
     return null;
 }
 
-let cdp_ws = null, cdp_id = 0;
-const cdp_pending = new Map();
-function cdp_send(method, params = {}) {
-    return new Promise((resolve, reject) => {
-        const id = ++cdp_id;
-        cdp_pending.set(id, { resolve, reject });
-        try { cdp_ws.send(JSON.stringify({ id, method, params })); } catch (e) { cdp_pending.delete(id); reject(e); }
-        setTimeout(() => { if (cdp_pending.has(id)) { cdp_pending.delete(id); reject(new Error('cdp timeout: ' + method)); } }, 60000);
-    });
+function args_to_query(argstr) {
+    const a = (argstr || '').split(/\s+/).filter(Boolean);
+    const qs = new URLSearchParams();
+    if (a.includes('worker')) qs.set('worker', '1');
+    if (a.includes('partial')) qs.set('partial', '1');
+    if (a.includes('paint')) qs.set('paint', '1');
+    if (a.includes('hwa')) qs.set('hwa', '1');
+    const sc = a.find((x) => x.startsWith('scale='));
+    if (sc) qs.set('scale', sc.slice('scale='.length));
+    const th = a.find((x) => x.startsWith('thumbs='));
+    if (th) qs.set('thumbs', th.slice('thumbs='.length));
+    return qs.toString();
 }
-function cleanup() {
-    try { cdp_ws && cdp_ws.close(); } catch (_) {}
-    try { execFileSync('taskkill', ['/PID', String(edge.pid), '/T', '/F'], { stdio: 'ignore' }); } catch (_) {}
-    try { server.close(); } catch (_) {}
-    try { fs.rmSync(edge_profile, { recursive: true, force: true }); } catch (_) {}
+
+async function run_once(qs, label) {
+    const edge_profile = path.join(TMP, 'edge-loaf-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7));
+    fs.mkdirSync(edge_profile, { recursive: true });
+    const edge = spawn(EDGE, [
+        '--headless=new', '--disable-gpu', '--no-sandbox',
+        '--remote-debugging-port=0', `--user-data-dir=${edge_profile}`,
+        '--no-first-run', '--no-default-browser-check', '--disable-extensions',
+        '--disable-background-networking', '--mute-audio', '--window-size=1400,900',
+        `http://127.0.0.1:${port}/${qs ? '?' + qs : ''}`,
+    ], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let edge_stderr = '';
+    edge.stderr.on('data', (d) => { if (edge_stderr.length < 20000) edge_stderr += d.toString(); });
+    let cdp_ws = null, cdp_id = 0;
+    const cdp_pending = new Map();
+    function cdp_send(method, params = {}) {
+        return new Promise((resolve, reject) => {
+            const id = ++cdp_id;
+            cdp_pending.set(id, { resolve, reject });
+            try { cdp_ws.send(JSON.stringify({ id, method, params })); } catch (e) { cdp_pending.delete(id); reject(e); }
+            setTimeout(() => { if (cdp_pending.has(id)) { cdp_pending.delete(id); reject(new Error('cdp timeout: ' + method)); } }, 60000);
+        });
+    }
+    function cleanup_one() {
+        try { cdp_ws && cdp_ws.close(); } catch (_) {}
+        try { execFileSync('taskkill', ['/PID', String(edge.pid), '/T', '/F'], { stdio: 'ignore' }); } catch (_) {}
+        try { fs.rmSync(edge_profile, { recursive: true, force: true }); } catch (_) {}
+    }
+    let result = null;
+    try {
+        const port_file = path.join(edge_profile, 'DevToolsActivePort');
+        if (!await wait_file(port_file, 20000)) throw new Error('no DevToolsActivePort. stderr=' + edge_stderr.slice(-1500));
+        const cdp_port = Number(fs.readFileSync(port_file, 'utf8').split(/\r?\n/)[0]);
+        const targets = await wait_json(`http://127.0.0.1:${cdp_port}/json`, 10000);
+        const page = (targets || []).find((tg) => tg.type === 'page' && tg.url.includes('127.0.0.1'));
+        if (!page?.webSocketDebuggerUrl) throw new Error('no page target');
+        await new Promise((resolve, reject) => {
+            const ws = new WebSocket(page.webSocketDebuggerUrl);
+            cdp_ws = ws;
+            ws.addEventListener('open', resolve);
+            ws.addEventListener('error', () => reject(new Error('ws error')));
+        });
+        cdp_ws.addEventListener('message', (ev) => {
+            let msg; try { msg = JSON.parse(String(ev.data)); } catch (_) { return; }
+            if (msg.id && cdp_pending.has(msg.id)) {
+                const p = cdp_pending.get(msg.id); cdp_pending.delete(msg.id);
+                if (msg.error) p.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+                else p.resolve(msg.result);
+            }
+        });
+        console.log(`[probe] (${label}) PDF ${pdfSize} bytes, Edge CDP on ${cdp_port}`);
+
+        const deadline = Date.now() + 420000;
+        while (Date.now() < deadline) {
+            const r = await cdp_send('Runtime.evaluate', {
+                expression: 'window.__probe_result ? JSON.stringify(window.__probe_result) : (window.__probe_promise ? "pending" : "starting")',
+                returnByValue: true,
+            }).catch((e) => ({ error: e }));
+            const v = r?.result?.value;
+            if (v && v !== 'pending' && v !== 'starting') { result = JSON.parse(v); break; }
+            if (v === 'pending') {
+                await cdp_send('Runtime.evaluate', {
+                    expression: 'window.__probe_promise', awaitPromise: true, returnByValue: true,
+                }).catch(() => {});
+                const r2 = await cdp_send('Runtime.evaluate', {
+                    expression: 'JSON.stringify(window.__probe_result)', returnByValue: true,
+                }).catch(() => null);
+                if (r2?.result?.value) { result = JSON.parse(r2.result.value); }
+                break;
+            }
+            await sleep(500);
+        }
+        if (!result) throw new Error('probe timeout. stderr=' + edge_stderr.slice(-1500));
+    } catch (e) {
+        cleanup_one();
+        throw new Error(`[${label}] ${e && (e.message || e)}${edge_stderr ? '\nedge stderr tail:\n' + edge_stderr.slice(-2000) : ''}`);
+    }
+    cleanup_one();
+    return result;
+}
+
+/* ---- 完整验收套件（node probes/scripts/image-page-loaf.mjs [pdf] suite） ---- */
+const argv3 = (process.argv[3] || '').trim();
+const SUITE_MODE = /(^|\s)(suite|full)(\s|$)/.test(argv3);
+if (SUITE_MODE) {
+    const SUITE = [
+        { label: 'baseline', qs: '' },
+        { label: 'worker', qs: 'worker=1' },
+        { label: 'worker+partial', qs: 'worker=1&partial=1' },
+        { label: 'worker+partial+paint', qs: 'worker=1&partial=1&paint=1' },
+    ];
+    const runs = [];
+    for (const cfg of SUITE) {
+        try { runs.push({ label: cfg.label, qs: cfg.qs, result: await run_once(cfg.qs, cfg.label) }); }
+        catch (e) { runs.push({ label: cfg.label, qs: cfg.qs, error: String(e && e.message || e) }); }
+    }
+    server.close();
+    const assertions = [];
+    const add = (id, name, ok, detail) => assertions.push({ id, name, ok: !!ok, detail });
+    const metric = (r) => {
+        const rs = r.phases?.single_render || [];
+        const p1 = rs.find((x) => x.page === 1);
+        const mark = (r.phases?.marks || []).find((m) => m.name === 'scan');
+        const from = mark ? mark.at : (r.render_start_at || 0);
+        return {
+            draw_ms: +(r.draw?.total?.drawImage?.total_ms || 0).toFixed(1),
+            draw_count: r.draw?.total?.drawImage?.count || 0,
+            loaf_render: (r.loaf || []).filter((e) => e.dur >= 200 && e.at >= from).length,
+            raf_gaps: (r.phases?.raf_gaps || []).length,
+            errors: (r.errors || []).length,
+            concurrent_ok: (r.phases?.concurrent?.succeeded || 0) === (r.phases?.concurrent?.jobs || []).length,
+            worker_pct: (r.worker_split?.t || 0) / Math.max(1, (r.worker_split?.t || 0) + (r.worker_split?.m || 0)),
+            p1_first: p1?.frames?.[0] || null,
+            p1_total: p1?.render_ms || 0,
+            blit_count: r.display_blits?.count || 0,
+            blit_max: +(r.display_blits?.max_ms || 0).toFixed(1),
+        };
+    };
+    const by = {};
+    for (const run of runs) {
+        const m = run.result && !run.error ? metric(run.result) : null;
+        by[run.label] = m;
+        if (!m) { add(`run:${run.label}`, `${run.label} 完整跑通`, false, run.error); continue; }
+        add(`run:${run.label}`, `${run.label} 完整跑通`, m.errors === 0 && m.concurrent_ok,
+            `errors=${m.errors} concurrent_ok=${m.concurrent_ok}`);
+        if (run.label !== 'baseline') {
+            add(`worker:${run.label}`, `${run.label} 全程走 worker 零回退`, m.worker_pct === 1,
+                `worker_pct=${m.worker_pct}`);
+            add(`main:${run.label}`, `${run.label} 主线程 drawImage < 300ms`, m.draw_ms < 300,
+                `${m.draw_count} 次 ${m.draw_ms}ms`);
+            add(`loaf:${run.label}`, `${run.label} 渲染阶段 LoAF≥200ms = 0`, m.loaf_render === 0,
+                `${m.loaf_render} 条`);
+            add(`raf:${run.label}`, `${run.label} rAF 帧饿 = 0`, m.raf_gaps === 0, `${m.raf_gaps} 个`);
+        }
+    }
+    if (by['worker+partial'] && by.baseline) {
+        add('partial:first', 'partialFrames 首帧早于整页 2×', by['worker+partial'].p1_first !== null &&
+            by['worker+partial'].p1_first < by['worker+partial'].p1_total * 0.5,
+            `first=${by['worker+partial'].p1_first}ms total=${by['worker+partial'].p1_total}ms`);
+    }
+    if (by['worker+partial+paint']) {
+        const m = by['worker+partial+paint'];
+        add('paint:first', '中间帧上屏首帧 < 1000ms', m.p1_first !== null && m.p1_first < 1000,
+            `first=${m.p1_first}ms`);
+        add('paint:blit', '显示画布 blit 单次 < 25ms', m.blit_count > 0 && m.blit_max < 25,
+            `${m.blit_count} 次 max=${m.blit_max}ms`);
+    }
+    const b = by.baseline, w = by.worker;
+    if (b && w && b.draw_ms > 0) {
+        const drop = 1 - w.draw_ms / b.draw_ms;
+        add('ab:main-draw', 'worker 化主线程 drawImage 降幅 ≥90%', drop >= 0.9,
+            `${b.draw_ms}ms → ${w.draw_ms}ms (-${(drop * 100).toFixed(1)}%)`);
+    }
+    const failed = assertions.filter((a) => !a.ok);
+    console.log('\n================ 完整探针验收矩阵 ================');
+    console.log('模式                    主线程drawImage    首帧/整页(ms)   blit            LoAF   帧饿');
+    for (const run of runs) {
+        const m = by[run.label];
+        if (!m) { console.log(`${run.label.padEnd(24)}FAILED: ${run.error}`); continue; }
+        const draw = `${m.draw_count}次/${m.draw_ms}ms`;
+        const p1 = `${m.p1_first ?? '-'}/${m.p1_total}`;
+        const blit = m.blit_count ? `${m.blit_count}次/max${m.blit_max}ms` : '-';
+        console.log(`${run.label.padEnd(24)}${draw.padEnd(18)}${p1.padEnd(14)}${blit.padEnd(16)}${String(m.loaf_render).padEnd(6)}${m.raf_gaps}`);
+    }
+    console.log('\n---- 断言 ----');
+    for (const a of assertions) console.log(`  ${a.ok ? 'PASS' : 'FAIL'}  ${a.id.padEnd(22)} ${a.name} (${a.detail})`);
+    console.log(`\n合计 ${assertions.length} 项，PASS ${assertions.length - failed.length}，FAIL ${failed.length}`);
+    fs.writeFileSync(path.join(TMP, 'image-page-loaf-report.json'),
+        JSON.stringify({ pdf: pdfPath, pdfSize, runs, assertions }, null, 2));
+    console.log('[probe] 报告: dev-tools/tmp/image-page-loaf-report.json');
+    process.exit(failed.length ? 1 : 0);
 }
 
 let result = null;
 try {
-    const port_file = path.join(edge_profile, 'DevToolsActivePort');
-    if (!await wait_file(port_file, 20000)) throw new Error('no DevToolsActivePort. stderr=' + edge_stderr.slice(-1500));
-    const cdp_port = Number(fs.readFileSync(port_file, 'utf8').split(/\r?\n/)[0]);
-    const targets = await wait_json(`http://127.0.0.1:${cdp_port}/json`, 10000);
-    const page = (targets || []).find((tg) => tg.type === 'page' && tg.url.includes('127.0.0.1'));
-    if (!page?.webSocketDebuggerUrl) throw new Error('no page target');
-    await new Promise((resolve, reject) => {
-        const ws = new WebSocket(page.webSocketDebuggerUrl);
-        cdp_ws = ws;
-        ws.addEventListener('open', resolve);
-        ws.addEventListener('error', () => reject(new Error('ws error')));
-    });
-    cdp_ws.addEventListener('message', (ev) => {
-        let msg; try { msg = JSON.parse(String(ev.data)); } catch (_) { return; }
-        if (msg.id && cdp_pending.has(msg.id)) {
-            const p = cdp_pending.get(msg.id); cdp_pending.delete(msg.id);
-            if (msg.error) p.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
-            else p.resolve(msg.result);
-        }
-    });
-    console.log(`[probe] PDF ${pdfSize} bytes, Edge CDP on ${cdp_port}`);
-
-    const deadline = Date.now() + 420000;
-    while (Date.now() < deadline) {
-        const r = await cdp_send('Runtime.evaluate', {
-            expression: 'window.__probe_result ? JSON.stringify(window.__probe_result) : (window.__probe_promise ? "pending" : "starting")',
-            returnByValue: true,
-        }).catch((e) => ({ error: e }));
-        const v = r?.result?.value;
-        if (v && v !== 'pending' && v !== 'starting') { result = JSON.parse(v); break; }
-        if (v === 'pending') {
-            await cdp_send('Runtime.evaluate', {
-                expression: 'window.__probe_promise', awaitPromise: true, returnByValue: true,
-            }).catch(() => {});
-            const r2 = await cdp_send('Runtime.evaluate', {
-                expression: 'JSON.stringify(window.__probe_result)', returnByValue: true,
-            }).catch(() => null);
-            if (r2?.result?.value) { result = JSON.parse(r2.result.value); }
-            break;
-        }
-        await sleep(500);
-    }
-    if (!result) throw new Error('probe timeout. stderr=' + edge_stderr.slice(-1500));
+    result = await run_once(args_to_query(argv3), argv3 || 'baseline');
 } catch (e) {
     console.error('[probe] FAILED:', e && (e.message || e));
-    if (edge_stderr) console.error('[probe] edge stderr tail:\n' + edge_stderr.slice(-2000));
-    cleanup();
+    server.close();
     process.exit(1);
 }
-cleanup();
+server.close();
 
 /* ================= 分析输出 ================= */
 console.log(`\n打开 ${result.phases.open_ms}ms，共 ${result.phases.numPages} 页`);
