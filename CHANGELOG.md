@@ -120,3 +120,14 @@
 - **退出全屏回放全屏前几何**：Windows 退出全屏默认回落到窗口创建时的默认矩形，既不是用户全屏前的尺寸/位置，也不是 `window-state.json` 里的存储值。现由 Rust 侧 `window_state_sync_fullscreen` 在全屏状态翻转时冻结 `PRE_FULLSCREEN_GEOMETRY`（内存中的最新普通几何），退出时显式 `set_size`/`set_position` 回放并压节流防中间态覆盖；全屏翻转不经过 200ms 节流，快速切换与系统途径（F11/Alt+Enter）退出同样生效。
 - **resize/move 后 30s 延迟落盘**：每次几何变化重置 30s 计时（含被 200ms 节流跳过的事件），满 30s 由后台线程做一次无节流最终采集后写盘，补回节流窗口内漏掉的末尾几何；30s 内关闭窗口则由 `CloseRequested`/`Destroyed` 分支的无节流采集 + `window_state_flush` 兜底并清零待写计时。拖动期间仍不产生磁盘 I/O。
 - 守卫：`tests/window-state.mjs` 扩至 34/34；`cargo check --offline` 通过；`tests/fullscreen-button.mjs` 176/176 回归通过。
+
+### 更新通道保存与回显（2027-01-01）
+- **根因**：`updateChannelSelected` 挂了静态 `data-i18n="settings.channelStable"`，任何一次 `i18n.render_page_texts()`（打开设置面板、切换语言）都会把已选文案拍回「正式版」；而 `settings_load_all()` 只刷新 `_loadedSettings` 快照、不回显 UI，用户看到的就是「通道改了没保存」（磁盘值其实已是 `prerelease`）。
+- **修复**：移除该静态 `data-i18n`；抽出 `_render_update_channel()` 统一回显，在 `settings_load_all()`、`settings_save_all_local()`、`_setup_update_channel()`（含保存失败回退）、`settings_refresh_dynamic_labels()` 全部调用；Rust `config_sanitize_value` 增加 `updateChannel` 白名单（`stable`/`prerelease`），与 `autoUpdateMode` 同口径挡下拼错值。
+- 守卫：新增真实 DOM 探针 `probes/scripts/update-channel-save.mjs`（9/9 PASS，覆盖点击落盘、i18n 重刷、重开/重载回显、保存失败回退）；`tests/settings-update-i18n-probe.mjs` 扩至 206/206（K1–K9）；auto-update 131、home-update-entry 62、inapp-update-toggle 45 全部回归通过；`cargo check --offline` 通过。
+
+### 预发布通道正式版兜底（2027-01-01）
+- **语义**：预发布通道 = 「预发布优先 + 正式版兜底」，不是「只能收预发布」。生产接口实测 `channel=prerelease` 在无领先预发布版时返回 404 `No leading prerelease version found for this project`，旧实现直接置 `channel_empty` 收场，导致预发布通道用户连最新正式版（v0.8.0）都收不到。
+- **修复**：`update.js` 在 prerelease 通道探测为 empty 时回退查询 `channel=stable`（stable 报故障则抛错，绝不伪装「已是最新」）；`update-resolve.js` 在同一次 latest-tag 响应的 `latest` 与 `latest_prerelease` 之间按 semver 取更高者，正式版反超旧预发布版时也不会被挡掉。返回值 `channel` 仍反映用户所选通道（预发布通道走完整安装包，不切到 updater 增量路径）。
+- 真实响应验证：0.7.6 构建 + prerelease 通道 → `has_update=true, latest_tag=v0.8.0, file_name=viewpdf_0.8.0_x64-setup.exe, package_missing=false`。
+- 守卫：`tests/update-resolve.mjs` 316/316（新增回退、双空、回退故障、正式版反超断言）；`tests/settings-update-i18n-probe.mjs` 206/206；`tests/update-mutation.mjs` 锚点同步。
