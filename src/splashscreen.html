@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<!--
+  ViewPDF 启动闪屏
+  参考新版 Word（Microsoft 365）启动页：纯白底 + 官方 Logo + SECTL 品牌行 + 左下角加载状态
+  样式与布局完全复制自 ViewStage/src/splashscreen.html
+-->
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>ViewPDF</title>
+    <script>document.addEventListener('contextmenu', e => e.preventDefault());</script>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        html, body {
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: #ffffff;
+        }
+
+        body {
+            font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+            touch-action: none;
+            -ms-touch-action: none;
+            -webkit-touch-callout: none;
+            -webkit-tap-highlight-color: transparent;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+
+        .splash {
+            position: relative;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: #ffffff;
+        }
+
+        .pill-badge {
+            position: absolute;
+            left: 26px;
+            top: 22px;
+            z-index: 5;
+            display: inline-flex;
+            align-items: center;
+            padding: 4px 11px;
+            background: #e7f0fc;
+            color: #1b5aa8;
+            font-size: 12px;
+            font-weight: 600;
+            line-height: 1.3;
+            letter-spacing: 0.2px;
+            border-radius: 4px;
+        }
+
+        .win-controls {
+            position: absolute;
+            right: 8px;
+            top: 8px;
+            display: flex;
+            z-index: 10;
+        }
+
+        .win-btn {
+            width: 40px;
+            height: 32px;
+            border: 0;
+            padding: 0;
+            background: transparent;
+            border-radius: 4px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            color: #444444;
+            outline: none;
+            transition: background-color 0.12s ease, color 0.12s ease;
+        }
+
+        .win-btn:hover {
+            background-color: rgba(0, 0, 0, 0.06);
+        }
+
+        .win-btn:active {
+            background-color: rgba(0, 0, 0, 0.1);
+        }
+
+        .win-btn.close:hover {
+            background-color: #e81123;
+            color: #ffffff;
+        }
+
+        .win-btn.close:active {
+            background-color: #c50f1f;
+            color: #ffffff;
+        }
+
+        .win-btn svg {
+            width: 12px;
+            height: 12px;
+            stroke: currentColor;
+            stroke-width: 1.15;
+            fill: none;
+        }
+
+        .brand-center {
+            position: absolute;
+            left: 0;
+            right: 0;
+            top: 46%;
+            transform: translateY(-50%);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+
+        .app-logo {
+            width: 112px;
+            height: 112px;
+            border-radius: 20px;
+            overflow: hidden;
+        }
+
+        .app-logo img {
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            display: block;
+        }
+
+        .pub-row {
+            margin-top: 18px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+        }
+
+        .pub-row img {
+            width: 20px;
+            height: 20px;
+            object-fit: contain;
+            display: block;
+        }
+
+        .pub-row span {
+            font-size: 14px;
+            font-weight: 500;
+            color: #595959;
+            letter-spacing: 0.2px;
+            line-height: 1;
+        }
+
+        .status-text {
+            position: absolute;
+            left: 26px;
+            bottom: 20px;
+            max-width: calc(100% - 52px);
+            font-size: 12.5px;
+            font-weight: 400;
+            color: #666666;
+            letter-spacing: 0.1px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .status-text.error {
+            color: #e81123;
+        }
+    </style>
+</head>
+<body>
+    <div class="splash" data-tauri-drag-region>
+        <div class="pill-badge" data-tauri-drag-region>ViewPDF</div>
+
+        <div class="win-controls">
+            <button type="button" class="win-btn" id="btnMinimize" title="最小化" aria-label="最小化">
+                <svg viewBox="0 0 12 12"><line x1="1.5" y1="6" x2="10.5" y2="6"/></svg>
+            </button>
+            <button type="button" class="win-btn close" id="btnClose" title="关闭启动页" aria-label="关闭启动页">
+                <svg viewBox="0 0 12 12"><line x1="2" y1="2" x2="10" y2="10"/><line x1="10" y1="2" x2="2" y2="10"/></svg>
+            </button>
+        </div>
+
+        <div class="brand-center" data-tauri-drag-region>
+            <div class="app-logo" data-tauri-drag-region>
+                <img src="assets/Square1024x1024Logo.png" alt="ViewPDF" draggable="false">
+            </div>
+            <div class="pub-row" data-tauri-drag-region>
+                <img src="assets/logo.png" alt="SECTL" draggable="false">
+                <span>SECTL</span>
+            </div>
+        </div>
+
+        <div class="status-text" id="loadingText" data-tauri-drag-region>正在启动 ViewPDF...</div>
+    </div>
+
+    <script>
+        const loadingText = document.getElementById('loadingText');
+        const btnMinimize = document.getElementById('btnMinimize');
+        const btnClose = document.getElementById('btnClose');
+
+        const listen = window.__TAURI__?.event?.listen;
+        const invoke = window.__TAURI__?.core?.invoke;
+        const currentWindow = window.__TAURI__?.window?.getCurrentWindow?.();
+
+        // 最小化启动页（不影响后台加载）
+        btnMinimize.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            try {
+                if (currentWindow) {
+                    await currentWindow.minimize();
+                }
+            } catch (err) {
+                console.warn('[splash] minimize failed:', err);
+            }
+        });
+
+        // 关闭启动页本身；主窗口继续加载，就绪后由 init.js 正常拉起
+        btnClose.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            try {
+                if (currentWindow) {
+                    await currentWindow.close();
+                    return;
+                }
+            } catch (err) {
+                console.warn('[splash] close failed, fallback to window_hide_splashscreen:', err);
+            }
+            if (invoke) {
+                try {
+                    await invoke('window_hide_splashscreen', { showMain: true });
+                } catch (err) {
+                    console.error('[splash] window_hide_splashscreen failed:', err);
+                }
+            }
+        });
+
+        // 与 init.js 的阶段发射对应；文字随真实进度事件更新
+        const loadingSteps = [
+            { key: 'init',     text: '正在启动 ViewPDF...' },
+            { key: 'settings', text: '正在加载设置...' },
+            { key: 'ui',       text: '正在初始化界面...' },
+            { key: 'theme',    text: '正在加载主题...' },
+            { key: 'restore',  text: '正在恢复文档...' },
+            { key: 'finalize', text: '正在完成...' }
+        ];
+
+        let currentStep = 0;
+
+        function setLoadingText(text, isError = false) {
+            loadingText.textContent = text;
+            loadingText.classList.toggle('error', isError);
+        }
+
+        function splash_update_progress(step) {
+            console.log('[splash] progress:', step);
+            currentStep = Math.max(0, Math.min(step, loadingSteps.length - 1));
+            const stepData = loadingSteps[currentStep];
+            if (stepData) {
+                setLoadingText(stepData.text);
+            }
+        }
+
+        splash_update_progress(0);
+
+        if (listen) {
+            listen('splash-progress', (event) => {
+                const { step, message } = event.payload || {};
+
+                if (step === -1) {
+                    setLoadingText('诊断: ' + message);
+                    return;
+                }
+
+                if (step !== undefined) {
+                    splash_update_progress(step);
+                }
+
+                if (message) {
+                    setLoadingText(message);
+                }
+            }).catch((err) => {
+                console.warn('[splash] listen failed:', err?.message || err);
+            });
+        }
+
+        // 兜底：若 300ms 内未收到进度事件，自动推进到下一步
+        setTimeout(() => {
+            if (currentStep === 0) {
+                splash_update_progress(1);
+            }
+        }, 300);
+
+        // 诊断：如果 5 秒后还没有加载完成，检查主窗口状态
+        setTimeout(async () => {
+            if (invoke) {
+                try {
+                    const loaded = await invoke('main_check_loaded');
+                    console.log('[splash] main_check_loaded =', loaded);
+                    if (!loaded) {
+                        setLoadingText('诊断：主窗口脚本未加载，检查控制台错误', true);
+                    }
+                } catch (e) {
+                    console.warn('[splash] diagnostic error:', e);
+                }
+            }
+        }, 5000);
+
+        // 控制台命令：跳过加载，直接显示主界面
+        window.skipSplash = async function() {
+            if (invoke) {
+                try {
+                    await invoke('window_hide_splashscreen', { showMain: true });
+                } catch (e) {
+                    console.error('[splash] skipSplash 失败:', e);
+                }
+            }
+        };
+    </script>
+</body>
+</html>

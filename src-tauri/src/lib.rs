@@ -4126,6 +4126,22 @@ fn main_check_loaded() -> bool {
     MAIN_SCRIPT_LOADED.load(Ordering::SeqCst)
 }
 
+/// Tauri IPC 命令：关闭启动闪屏；show_main 为 true（默认）时同时显示并聚焦主窗口。
+/// OOBE 首次启动路径传 show_main=false —— 只关闪屏，主窗口保持隐藏，由 OOBE 窗口独占显示。
+#[tauri::command]
+async fn window_hide_splashscreen(app: tauri::AppHandle, show_main: Option<bool>) -> Result<(), String> {
+    if let Some(splashscreen) = app.get_webview_window("splashscreen") {
+        let _ = splashscreen.close();
+    }
+    if show_main.unwrap_or(true) {
+        if let Some(main_window) = app.get_webview_window("main") {
+            let _ = main_window.show();
+            let _ = main_window.set_focus();
+        }
+    }
+    Ok(())
+}
+
 /// Tauri IPC 命令：取出并清空冷启动的文件参数（一次性消费）。
 /// 前端在 file-opened 监听注册完成后调用；取到路径则主动加载，避免事件竞态。
 #[tauri::command]
@@ -5924,6 +5940,7 @@ pub fn app_init_run() {
             oobe_check_active,
             main_signal_loaded,
             main_check_loaded,
+            window_hide_splashscreen,
             app_take_startup_file,
             app_submit_exit,
             app_confirm_close,

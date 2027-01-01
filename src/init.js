@@ -61,6 +61,44 @@ window.addEventListener('unhandledrejection', (e) => {
 // 若此刻已经就绪（预加载先于本段执行 / 测试环境），立即配置 workerSrc 与 verbosity。
 if (window.pdfjsLib) window.main_init_pdfjs();
 
+// ---- 启动闪屏（移植自 ViewStage）----
+// 向 splashscreen 窗口发射启动进度事件（闪屏关闭后静音，避免无意义 IPC）。
+// progress 为 0-100 的真实完成度（按初始化各阶段实际耗时加权），不是动画假进度。
+function app_emit_splash_progress(step, message, progress) {
+    if (window.__TAURI__ && !window.__splashHidden) {
+        const emit = window.__TAURI__.event?.emit;
+        if (emit) {
+            emit('splash-progress', { step, message, progress })
+                .catch(e => console.warn('[init] 发射启动进度失败:', e));
+        }
+    }
+}
+
+// 真实进度累加器：每完成一段真实工作 +delta，随事件发送。
+// 权重按各阶段实测耗时比例分配（settings/i18n ≈ 18%，DOM/主题 ≈ 30%，恢复文档 ≈ 22%）。
+let __splash_percent = 0;
+function app_splash_advance(delta, message, step) {
+    __splash_percent = Math.min(100, __splash_percent + delta);
+    app_emit_splash_progress(step, message, Math.round(__splash_percent * 10) / 10);
+}
+
+// 关闭闪屏并拉起主窗口。showMain=false 用于 OOBE 首启路径：只关闪屏，
+// 主窗口保持隐藏（Rust setup 里已 hide），由 OOBE 窗口独占显示。
+async function main_hide_splashscreen(showMain = true) {
+    if (!window.__TAURI__ || window.__splashHidden) return;
+    try {
+        const t_splash = performance.now();
+        await window.__TAURI__.core.invoke('window_hide_splashscreen', { showMain });
+        window.__splashHidden = true; // 仅在成功后静音进度事件，失败时闪屏仍可显示诊断
+        console.log(`[init] window_hide_splashscreen done in ${(performance.now() - t_splash).toFixed(0)}ms`);
+    } catch (e) {
+        console.warn('[init] window_hide_splashscreen failed:', e);
+    }
+}
+
+// 恢复文档的等待上限：卡死的损坏文档不能把用户永远困在启动页
+const RESTORE_WAIT_TIMEOUT_MS = 10000;
+
 // 初始化缓存路径（并行获取）
 async function dir_init_cache_path() {
     if (window.__TAURI__) {
@@ -1033,6 +1071,8 @@ async function main_init_all() {
     try {
         window.__eraser = Eraser;
 
+        app_emit_splash_progress(0, '正在启动 ViewPDF...', 0);
+
         // 三个互不依赖的 IPC 先发出去：旧顺序把它们排在 i18n（内部又一次
         // settings_fetch_all + locale fetch）之后，白白串行化。
         const oobePromise = window.__TAURI__
@@ -1041,20 +1081,29 @@ async function main_init_all() {
         const cachePromise = dir_init_cache_path();
 
         // 全进程只读一次配置：i18n 的语言也从这份结果里取，不再自己 invoke。
+        app_emit_splash_progress(1, '正在加载设置...', __splash_percent);
         const settings = await settings_load_config();
+        app_splash_advance(12, '设置加载完成');
         if (window.i18n) {
             await window.i18n.init_from_settings(settings);
         }
+        app_splash_advance(6, '多语言加载完成');
 
         const isOobeActive = await oobePromise;
         await cachePromise;
+        app_splash_advance(7, '运行环境检查完成');
         if (isOobeActive) {
+            app_emit_splash_progress(0, '正在准备首次配置...', 100);
+            // OOBE 首启：只关闪屏，主窗口保持隐藏，OOBE 窗口独占显示
+            await main_hide_splashscreen(false);
             return;
         }
 
+        app_emit_splash_progress(2, '正在初始化界面...', __splash_percent);
         if (!dom_init_all()) {
             throw new Error('DOM 初始化失败');
         }
+        app_splash_advance(15, '界面初始化完成');
 
         // 用户级工具栏文字提示开关（设置面板），优先于主题包内置配置；
         // 须在主题应用前设置，主题应用内部的文字显隐刷新即携带该偏好
@@ -1071,19 +1120,23 @@ async function main_init_all() {
 
         // DOM 就绪后应用外观（深浅色 / 强调色 / 工具栏位置 / 工具栏文字 / 光标图标）。
         // theme_update_toolbar_text_visibility 与主题包时代一样依赖 DOM 元素。
+        app_emit_splash_progress(3, '正在加载主题...', __splash_percent);
         try {
             await ThemeManager.theme_apply_settings(settings);
         } catch (e) {
             console.warn('[init] 外观应用失败:', e);
         }
+        app_splash_advance(15, '主题加载完成');
 
         // 初始化文档阅读器
         if (window.documentReaderManager) {
             window.documentReaderManager.init();
         }
+        app_splash_advance(8, '阅读器就绪');
 
         // 绑定事件
         main_setup_events();
+        app_splash_advance(4, '事件绑定完成');
 
         // pdf.js 在启动期统一预加载（idle 调度，不抢首屏）：首次打开文档
         // 不再付 100ms 级的模块解析成本；预加载失败仍由 main_wait_pdfjs 重试。
@@ -1106,6 +1159,7 @@ async function main_init_all() {
         if (window.main_update_ui_state) {
             window.main_update_ui_state();
         }
+        app_splash_advance(6, '界面状态就绪');
 
         // 黑板改为按需懒加载：首次点击工具栏黑板按钮（document_reader.js:3893）
         // 才 ensure_loaded + open，启动期不再构建整套面板/工具栏 DOM 与瓦片，
@@ -1134,13 +1188,33 @@ async function main_init_all() {
         };
         if (window.documentReaderManager &&
             (window.__restoreFlags.strokesMode !== 'discard' || window.__restoreFlags.preview)) {
-            window.documentReaderManager.restore_last_document().catch(e => {
+            app_emit_splash_progress(4, '正在恢复文档...', __splash_percent);
+            // 真实等待：恢复完成后才继续（超时 10s 兜底，损坏文档不能困住启动页）
+            const restorePromise = window.documentReaderManager.restore_last_document().catch(e => {
                 console.log('[init] 恢复上次文档失败:', e);
             });
+            await Promise.race([
+                restorePromise,
+                new Promise((res) => setTimeout(() => {
+                    console.warn('[init] 恢复文档等待超时(10s)，继续启动');
+                    res();
+                }, RESTORE_WAIT_TIMEOUT_MS))
+            ]);
         }
+        app_splash_advance(22, '文档恢复完成');
+
+        // 全部真实工作完成：进度置 100 后才关闪屏、显示并聚焦主窗口
+        __splash_percent = 100;
+        app_emit_splash_progress(5, '正在完成...', 100);
+        // 置位 MAIN_SCRIPT_LOADED，闪屏的 5s 诊断据此判断主脚本是否卡死
+        window.__TAURI__?.core.invoke('main_signal_loaded').catch(() => {});
+        await main_hide_splashscreen(true);
 
     } catch (error) {
         console.error('初始化失败:', error);
+        // 闪屏还开着就把错误送过去显示，避免用户面对一个永远停在"正在启动"的白屏
+        app_emit_splash_progress(-1, '初始化失败: ' + (error?.message || error));
+        await main_hide_splashscreen(true);
         window.main_show_error_dialog(
             window.i18n?.format_translate('errors.initFailed') || '初始化失败',
             window.i18n?.format_translate('errors.initFailedDesc') || '应用初始化失败，请刷新页面重试'

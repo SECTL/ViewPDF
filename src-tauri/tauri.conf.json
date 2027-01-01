@@ -20,7 +20,17 @@
         "center": true,
         "label": "main",
         "title": "viewpdf",
-        "visible": true
+        "visible": false
+      },
+      {
+        "width": 560,
+        "height": 380,
+        "decorations": false,
+        "url": "splashscreen.html",
+        "label": "splashscreen",
+        "title": "ViewPDF",
+        "center": true,
+        "alwaysOnTop": true
       }
     ],
     "security": {
