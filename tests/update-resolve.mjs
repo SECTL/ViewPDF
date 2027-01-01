@@ -311,6 +311,12 @@ eq('无更新且版本不同时：说明必须取当前版本，不能拿最新�
 const STALE_PRE = { channel: 'prerelease', prerelease_leading: false, latest: LATEST_STABLE.latest, latest_prerelease: { tag: 'v0.3.0-Bata2', prerelease: true } };
 const r_stale = resolve_update(STALE_PRE, DIST, BUILD_STABLE, { platform: 'windows', arch: 'x64', channel: 'prerelease' });
 eq('预发布比正式版旧时不得提示"更新"（那是降级）', r_stale.has_update, false);
+const r_stale_upgrade = resolve_update(STALE_PRE, DIST, BUILD_OLD, { platform: 'windows', arch: 'x64', channel: 'prerelease' });
+eq('正式版反超旧预发布版：预发布通道取正式版', r_stale_upgrade.latest_tag, 'v0.3.0');
+eq('正式版反超时可正常升级到正式版', r_stale_upgrade.has_update, true);
+eq('正式版反超时 latest_is_prerelease 为 false', r_stale_upgrade.latest_is_prerelease, false);
+const r_pre_only_stable = resolve_update(LATEST_STABLE, DIST, BUILD_OLD, { platform: 'windows', arch: 'x64', channel: 'prerelease' });
+eq('预发布通道响应没有 latest_prerelease 时取正式版', r_pre_only_stable.latest_tag, 'v0.3.0');
 
 console.log('--- 真实响应：预发布通道 v0.7.5beta1（服务端无 `-`，本地是 -Bata1）---');
 const r_075_beta = resolve_update(LATEST_PRE_075, DIST_075, BUILD_075_BETA1, { platform: 'windows', arch: 'x64', channel: 'prerelease' });
@@ -483,15 +489,64 @@ console.log('--- 真跑 checkForUpdate（注入假 IPC，喂真实响应）---')
   eq('已是最新时仍报出当前版本', s_cur.value?.current_version, '0.3.0');
   eq('已是最新时 latest_tag 照常给出', s_cur.value?.latest_tag, 'v0.3.0');
 
-  // ---- 通道为空：正常业务结果，绝不能抛 ----
+  // ---- 预发布通道无领先预发布版 → 回退 stable，照样收正式版更新 ----
+  // 生产实测（2027-01-01）：channel=prerelease 返回 404
+  // "No leading prerelease version found for this project"，stable 返回 v0.8.0。
+  // 旧实现直接 channel_empty，预发布通道用户连正式版更新都收不到。
+  let fallback_tag_calls = 0;
+  const ipc_fallback = (url) => {
+    if (url.includes('/distribution')) return wrap(200, DIST);
+    if (url.includes('/latest-tag')) fallback_tag_calls++;
+    return url.includes('channel=prerelease')
+      ? wrap(404, LATEST_STABLE_EMPTY_404)
+      : wrap(200, LATEST_STABLE);
+  };
+  const s_fallback = await settle(U.checkForUpdate({
+    channel: 'prerelease', invoke: ipc((url) => ipc_fallback(url)),
+  }));
+  ok('prerelease 空 → 回退 stable 不抛错', !s_fallback.error);
+  eq('回退查了 stable（两次 latest-tag 请求）', fallback_tag_calls, 2);
+  eq('预发布通道也能收到正式版更新', s_fallback.value?.has_update, true);
+  eq('回退后的 latest_tag 是正式版', s_fallback.value?.latest_tag, 'v0.3.0');
+  eq('回退后 latest_is_prerelease 为 false', s_fallback.value?.latest_is_prerelease, false);
+  eq('回退后 channel 仍反映用户所选通道', s_fallback.value?.channel, 'prerelease');
+  eq('回退后不置 channel_empty', !!s_fallback.value?.channel_empty, false);
+  eq('回退后选中正式版安装包', s_fallback.value?.file_name, 'viewpdf_0.3.0_x64-setup.exe');
+  eq('回退后取正式版说明', s_fallback.value?.release_notes, '# v0.3.0 正式版说明');
+
+  // 已是最新时回退 stable 也不误报更新（build 经 IPC 注入，checkForUpdate 只收 opts）
+  const ipc_fallback_cur = async (cmd, args) => {
+    if (cmd === 'app_fetch_platform') return 'windows';
+    if (cmd === 'app_fetch_build_info') return BUILD_STABLE;
+    if (cmd !== 'update_http_get') throw new Error('unexpected command: ' + cmd);
+    return ipc_fallback(args.url);
+  };
+  const s_fallback_cur = await settle(U.checkForUpdate({
+    channel: 'prerelease', invoke: ipc_fallback_cur,
+  }));
+  eq('已是最新 + 回退 stable → 无更新', s_fallback_cur.value?.has_update, false);
+
+  // ---- 两个通道都空：正常业务结果，绝不能抛 ----
   // 这条最容易被写坏：把 empty 分支的条件换成 ok，空通道就会掉进下面的
   // 「状态无法判定 → throw」，用户看到的是红色失败横幅而不是「该通道无版本」。
-  const s_empty = await settle(U.checkForUpdate({ channel: 'prerelease', invoke: ipc(route_empty) }));
-  ok('空通道不抛错（是业务结果，不是故障）', !s_empty.error);
-  eq('prerelease 通道空 → channel_empty', s_empty.value?.channel_empty, true);
+  const route_both_empty = (url) => wrap(404, { ...LATEST_STABLE_EMPTY_404, channel: url.includes('channel=prerelease') ? 'prerelease' : 'stable' });
+  const s_empty = await settle(U.checkForUpdate({ channel: 'prerelease', invoke: ipc(route_both_empty) }));
+  ok('两个通道都空不抛错（是业务结果，不是故障）', !s_empty.error);
+  eq('两个通道都空 → channel_empty', s_empty.value?.channel_empty, true);
   eq('空通道不报 has_update', s_empty.value?.has_update, false);
   ok('空通道返回对象而非抛错', !!s_empty.value && typeof s_empty.value === 'object');
   ok('空通道也没有 result 字段', !('result' in (s_empty.value || {})));
+
+  // ---- 回退 stable 本身故障：必须抛，不能伪装成「已是最新」 ----
+  const s_fallback_broken = await settle(U.checkForUpdate({
+    channel: 'prerelease',
+    invoke: ipc((url) => url.includes('channel=prerelease')
+      ? wrap(404, LATEST_STABLE_EMPTY_404)
+      : wrap(404, LOOKUP_FAILED_404)),
+  }));
+  ok('回退 stable 失败会抛错', !!s_fallback_broken.error);
+  ok('回退失败信息带服务端原因',
+    !!s_fallback_broken.error && String(s_fallback_broken.error.message).includes('not configured'));
 
   // ---- 查询失败：必须抛，且消息要带服务端原因 ----
   const s_broken = await settle(U.checkForUpdate({ invoke: ipc(route_broken) }));

@@ -269,8 +269,11 @@ const MUTATIONS = [
     expect: '无更新且版本不同时：说明必须取当前版本',
   },
   {
-    name: '预发布通道误取 latest 而不是 latest_prerelease',
-    pairs: [['    ? (latestTag?.latest_prerelease || latestTag?.latest)', '    ? (latestTag?.latest)']],
+    name: '预发布通道误取 latest 而不是 latest_prerelease（正式版反超判定被钉死）',
+    pairs: [[
+      '  const stable_beats_pre = is_newer(strip_tag_prefix(pre?.tag), strip_tag_prefix(stable?.tag));',
+      '  const stable_beats_pre = true;',
+    ]],
     expect: '最新 tag 是预发布',
   },
   {
@@ -336,6 +339,9 @@ const MUTATIONS = [
     pairs: [[
       "  if (probe === CHANNEL_PROBE_ERROR) {\n    throw new Error(`latest-tag 查询失败：${channel_probe_reason(tagRes.status, tagRes.body)}`);\n  }",
       '',
+    ], [
+      "    if (stable_probe === CHANNEL_PROBE_ERROR) {\n      throw new Error(`stable 回退查询失败：${channel_probe_reason(stable.status, stable.body)}`);\n    }",
+      '',
     ]],
     expect: '探测出 error 时 throw',
   },
@@ -343,7 +349,7 @@ const MUTATIONS = [
     name: 'empty 的判定被换成 ok（通道真没版本时反而去解析，会误报有更新）',
     file: ORCHESTRATOR,
     pairs: [['  if (probe === CHANNEL_PROBE_EMPTY) {', '  if (probe === CHANNEL_PROBE_OK) {']],
-    expect: '空通道不抛错',
+    expect: '只有 empty 才置 channel_empty',
   },
   {
     name: '未知探测状态被当成「正常」放行（probe_channel 加了新状态就会静默说谎）',

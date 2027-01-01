@@ -165,7 +165,7 @@ export async function checkForUpdate(opts = {}) {
   const build_p = resolve_build_identity(invoke);
 
   const tag_url = build_latest_tag_url(channel);
-  const [platform, build, tagRes, dist] = await Promise.all([
+  let [platform, build, tagRes, dist] = await Promise.all([
     platform_p, build_p, _api_get(tag_url, invoke), _fetch_distribution(invoke),
   ]);
 
@@ -174,9 +174,26 @@ export async function checkForUpdate(opts = {}) {
   // （见 probe_channel 的注释）。早先的实现把非 2xx 一律当成「通道没版本」，
   // 于是任何服务端故障都被翻译成一句绿色的「已是最新」—— 所有版本的用户都被
   // 告知无需更新，而真相是检查压根没成功。故障必须往上抛，让 UI 弹红色横幅。
-  const probe = probe_channel(tagRes.status, tagRes.body);
+  let probe = probe_channel(tagRes.status, tagRes.body);
   if (probe === CHANNEL_PROBE_ERROR) {
     throw new Error(`latest-tag 查询失败：${channel_probe_reason(tagRes.status, tagRes.body)}`);
+  }
+
+  // 预发布通道没有领先的预发布版时，服务端返回 404 empty（实测：
+  // "No leading prerelease version found for this project"）。
+  // 此时回退查 stable 通道，让预发布通道也能收到正式版更新 ——
+  // 它是「预发布优先 + 正式版兜底」，不是「只能收预发布」。
+  // stable 也报 error 必须往上抛，不能伪装成「已是最新」。
+  if (channel === CHANNEL_PRERELEASE && probe === CHANNEL_PROBE_EMPTY) {
+    const stable = await _api_get(build_latest_tag_url(CHANNEL_STABLE), invoke);
+    const stable_probe = probe_channel(stable.status, stable.body);
+    if (stable_probe === CHANNEL_PROBE_ERROR) {
+      throw new Error(`stable 回退查询失败：${channel_probe_reason(stable.status, stable.body)}`);
+    }
+    if (stable_probe === CHANNEL_PROBE_OK) {
+      tagRes = stable;
+      probe = CHANNEL_PROBE_OK;
+    }
   }
 
   // 该通道没有任何版本（例如没发过领先的预发布版）—— 不是错误，别弹失败横幅

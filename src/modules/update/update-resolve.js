@@ -274,9 +274,17 @@ export function resolve_update(latestTag, dist, build, opts) {
   const arch = opts?.arch || '';
   const channel = opts?.channel || CHANNEL_STABLE;
 
+  // 预发布通道是「预发布优先 + 正式版兜底」，不是「只收预发布」：
+  // 同一个 latest-tag 响应里同时带 latest（最新正式版）与 latest_prerelease
+  // （最新预发布版）。按 semver 取更高者 —— 正常预发布领先时选预发布，
+  // 正式版反超（或没有领先预发布版）时选正式版，绝不把更新的正式版挡掉。
+  const pre = latestTag?.latest_prerelease;
+  const stable = latestTag?.latest;
+  // is_newer(current, latest) 的参数顺序：判断「stable 是否比 pre 新」
+  const stable_beats_pre = is_newer(strip_tag_prefix(pre?.tag), strip_tag_prefix(stable?.tag));
   const latest = channel === CHANNEL_PRERELEASE
-    ? (latestTag?.latest_prerelease || latestTag?.latest)
-    : latestTag?.latest;
+    ? (stable_beats_pre ? stable : (pre || stable))
+    : stable;
   const tag = latest?.tag || latestTag?.tag || '';
 
   const versions = Array.isArray(dist?.versions) ? dist.versions : [];
